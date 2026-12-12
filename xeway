@@ -1692,25 +1692,28 @@ CATALOG = [
                 "Q4_K_XL": "4-bit, its authors' everyday pick: 23.0 + 10.7 GiB", "Q5_K_XL": "5-bit: 25.9 + 14.3 GiB",
                 "Q6_K_XL": "6-bit: 28.4 + 20.3 GiB", "Q8_0": "8-bit: 35.6 + 20.3 GiB, two cards"}},
     # nokeep labs' Unbound: the sizes in folders, each with its table (the IQ4_NL, Q5_0 and Q8_0 ones are other
-    # publishers' files too, linked where they are here).  Six of its 13 sizes: the engine takes a layer's gate and up
-    # experts in one type only, and IQ2_M, IQ3_M, IQ3_XXS, Q3_K_M, Q4_K_M (its authors' pick), Q5_K_M and Q6_K mix two
-    # in 1 to 20 layers (xestrata-engine --check-model, 2026-12-12).
+    # publishers' files too, linked where they are here).  "mixed": the sizes whose gate and up experts are of two types in
+    # 10 to 19 layers, offered where the release's engine takes such layers (its features name mixed-experts).
     {"family": "qwen4-35b-unbound", "group": "qwen4", "title": "Qwen4-35B-A3B Unbound (nokeep labs)", "arch": "qwen",
      "kind": "gguf", "by": "nokeep labs' uncensored fine-tune of Qwen4-35B-A3B", "engine": "unsloth",
      "geometry": "qwen4_35b_a3b",
      "about": "uncensored, for roleplay, writing and daily use (0.2% refused in its authors' own test); it answers "
               "harmful requests too; pictures and video",
      "repo": "nokeepai/Qwen4-35B-A3B-Unbound-GGUF",
-     "pattern": r"^(?P<tier>RCO-IQ3_XXS|RCO-IQ3_S|Q3_K_S|IQ4_XS|Q4_K_S|Q8_0)/Qwen4-35B-A3B-Unbound-(?P=tier)"
-                r"-(?P<i>\d{5})-of-(?P<n>\d{5})\.gguf$",
+     "mixed": ("IQ2_M", "IQ3_XXS", "Q3_K_M", "IQ3_M", "Q4_K_M", "Q5_K_M", "Q6_K"),
+     "pattern": r"^(?P<tier>[A-Z0-9_-]+)/Qwen4-35B-A3B-Unbound-(?P=tier)-(?P<i>\d{5})-of-(?P<n>\d{5})\.gguf$",
      "dir": "nokeepai-Qwen4-35B-A3B-Unbound-{tier}", "pack": "nokeepai-qwen4-35b-a3b-unbound-{tl}",
      "pack_args": ["--compat-bf16"],
      "id": "xeway-qwen4-35b-a3b-unbound-{tl}", "ple": "last", "kv_token": 11.4e3, "seq_gib": 0.09, "max_ctx": 1048576,
      "one_card": True, "one_extra_gib": -0.85, "vision": True, "match": "Qwen4-35B-A3B-Unbound-", "license": "Apache-2.0",
      "mmproj": {"repo": "nokeepai/Qwen4-35B-A3B-Unbound-GGUF", "path": "mmproj-BF16.gguf"},
-     "quants": {"RCO-IQ3_XXS": "3-bit, types chosen per tensor, the smallest: 14.5 + 10.7 GiB (n-gram table)",
+     "quants": {"IQ2_M": "2-bit i-quant, the smallest: 13.0 + 10.7 GiB (n-gram table)",
+                "RCO-IQ3_XXS": "3-bit, types chosen per tensor: 14.5 + 10.7 GiB", "IQ3_XXS": "3-bit i-quant: 15.3 + 10.7 GiB",
                 "RCO-IQ3_S": "3-bit, types chosen per tensor: 15.5 + 10.7 GiB", "Q3_K_S": "3-bit: 15.9 + 10.7 GiB",
+                "Q3_K_M": "3-bit: 16.9 + 10.7 GiB", "IQ3_M": "3-bit i-quant, some layers 4 and 5-bit: 18.6 + 10.7 GiB",
                 "IQ4_XS": "~4-bit i-quant: 19.3 + 10.7 GiB", "Q4_K_S": "4-bit: 20.2 + 13.1 GiB",
+                "Q4_K_M": "4-bit, its authors' everyday pick: 21.6 + 13.1 GiB", "Q5_K_M": "5-bit: 25.9 + 14.3 GiB",
+                "Q6_K": "6-bit: 29.4 + 20.3 GiB",
                 "Q8_0": "8-bit: 35.6 + 20.3 GiB, two cards"}},
     # ---- Hy4-Flash (Project Maya): XeWay's own path (the engine's hy_v4 kernels; the Maya quants are peasantsmith's)
     {"family": "hy4-maya", "group": "hy4", "title": "Hy4-Flash Maya (peasantsmith)", "arch": "hy4", "kind": "gguf",
@@ -1968,7 +1971,11 @@ def hf_sizes(e: dict, refresh: bool = False) -> list[dict]:
                            "size": int(f.get("size") or 0), "sha256": (f.get("lfs") or {}).get("oid")})
     table = next((f for f in files if f["path"] == e["table"]), None) if e.get("table") else None
     out = []
+    rel = release_for(e) if e.get("mixed") else None     # (no release yet: install.sh builds one that takes them)
+    no_mixed = rel is not None and not release_lists(rel, "mixed-experts")
     for t in tiers.values():
+        if no_mixed and t["tier"] in e["mixed"]:
+            continue
         if table is not None and t["files"] and not any(x["i"] == t["n"] for x in t["files"]):
             # the last shard every size shares ("table"), under the name the engine looks for beside the first
             x = t["files"][0]
@@ -4497,8 +4504,13 @@ def shared_on(cfg: dict) -> bool:
 
 def release_has(cfg: dict, feature: str) -> bool:
     """Whether the config's release lists `feature` on its BUILDINFO "features:" line."""
+    return release_lists(release_of(cfg), feature)
+
+
+def release_lists(rel: Path, feature: str) -> bool:
+    """release_has of a release folder."""
     try:
-        txt = (release_of(cfg) / "BUILDINFO").read_text()
+        txt = (rel / "BUILDINFO").read_text()
     except OSError:
         return False
     return any(ln.startswith("features:") and feature in ln.split(":", 1)[1].split() for ln in txt.splitlines())

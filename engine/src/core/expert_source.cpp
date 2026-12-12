@@ -4117,20 +4117,17 @@ bool expert_layout_from_gguf(const std::string& gguf, const std::vector<int64_t>
     }
 }
 
-std::vector<std::string> native_layer_problems(bool mixed_gu) {
+std::vector<std::string> native_layer_problems(bool r1q2) {
     using namespace strata::kernels::cpu;
     std::vector<std::string> out;
     const ExpertLayout& lay = expert_layout();
     for (int64_t l = 0; lay.native && l < (int64_t) lay.fmt.size(); ++l) {
         const NativeFmt& f = lay.fmt[(size_t) l];
-        // Qwen3.8's window and prompt paths take the mixed R1Q2 format; PlainModel's mixed-gu path does not yet.
-        if (lay.mixed() && !mixed_gu && f.r1q2) continue;
+        // Qwen3.8's window and prompt paths take the mixed R1Q2 format; PlainModel's does not yet.
+        if (lay.mixed() && !r1q2 && f.r1q2) continue;
         const std::string at = "MoE layer " + std::to_string(l) + " (block " + std::to_string(lay.block_of(l)) + ")";
         const int up = f.up_type >= 0 ? f.up_type : f.gu_type;
-        if (!mixed_gu && native_mixed_gu(f)) {
-            out.push_back(at + " has gate and up of different types (" + strata::ggml_type_name((uint32_t) f.gu_type) +
-                          ", " + strata::ggml_type_name((uint32_t) up) + "), which this engine's experts do not take");
-        } else if (!strata::kernels::native_expert_supported(f.gu_type, f.d_type, f.n_embd, f.n_ff, f.up_type)) {
+        if (!strata::kernels::native_expert_supported(f.gu_type, f.d_type, f.n_embd, f.n_ff, f.up_type)) {
             out.push_back(at + "'s experts are " + strata::ggml_type_name((uint32_t) f.gu_type) + "/" +
                           strata::ggml_type_name((uint32_t) up) + "/" + strata::ggml_type_name((uint32_t) f.d_type) +
                           " (gate/up/down), which this engine has no GPU kernels for");

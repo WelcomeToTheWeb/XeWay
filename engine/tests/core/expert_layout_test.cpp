@@ -141,6 +141,36 @@ void columns() {
     ok = load(d.path, 2, 512, err);
     check(ok && L.gguf_file[3] == "A.gguf" && L.gguf_file[4] == "A.gguf" && L.gguf_file[5] == "A.gguf",
           "v3: one name covers the three roles");
+    // xs3: a layer's gate and up of different types, with one activation for both (Q4_K, Q6_K) or one each (Q8_0)
+    strata::kernels::cpu::NativeFmt m1, m2;
+    if (native_fmt(12, 14, 2048, 512, m1, err, 14) && native_fmt(14, 8, 2048, 512, m2, err, 8)) {
+        const auto xs = [&](int v, const std::string& gu1) {
+            const std::string b1 = std::to_string(m1.bytes), b2 = std::to_string(m2.bytes);
+            return "# xestrata native experts xs" + std::to_string(v) + ": (n_expert 2, expert_embd 2048, expert_ff 512)\n0 12,14 14 0 " +
+                   b1 + " 100 200 300\n1 " + gu1 + " 8 " + std::to_string(2 * m1.bytes) + " " + b2 + " 400 500 600 B.gguf\n";
+        };
+        write_text(d.path / "native_experts.txt", xs(3, "14,8"));
+        ok = load(d.path, 2, 512, err);
+        const auto& F = strata::kernels::cpu::expert_layout().fmt;
+        check(ok && F[0].gu_type == 12 && F[0].up_type == 14 && F[0].d_type == 14 && F[0].up_act_off == 0 &&
+                  F[0].up_off == 512 * F[0].gu_row && F[0].down_off == F[0].up_off + 512 * F[0].up_row &&
+                  F[1].gu_type == 14 && F[1].up_type == 8 && F[1].up_act_off >= 8 * 292 && F[1].up_act_off % 64 == 0 &&
+                  strata::kernels::cpu::expert_layout().gguf_file[3] == "B.gguf",
+              "xs3: `gate,up` types a layer" + (ok ? "" : ": " + err));
+        write_text(d.path / "native_experts.txt", xs(3, "14,"));
+        check(!load(d.path, 2, 512, err), "xs3: a gate type without the up's after its comma is refused");
+        write_text(d.path / "native_experts.txt", xs(3, "14,9999"));
+        check(!load(d.path, 2, 512, err) && err.find("9999") != std::string::npos, "xs3: a number past ggml's types is refused");
+        write_text(d.path / "native_experts.txt", xs(3, "14"));
+        check(!load(d.path, 2, 512, err), "xs3: a blob of other types than the line says is refused");
+        write_text(d.path / "native_experts.txt", xs(1, "14,8"));
+        check(!load(d.path, 2, 512, err), "xs1 with two gate/up types is refused");
+        write_text(d.path / "native_experts.txt", xs(4, "14,8"));
+        check(!load(d.path, 2, 512, err) && err.find("xs4") != std::string::npos, "xs4 is refused");
+    } else {
+        check(false, "mixed gate/up formats: " + err);
+    }
+    check(!native_fmt(42, 42, 2048, 512, m1, err, 12), "a Q2_0 gate beside a Q4_K up is refused");
     write_text(d.path / "native_experts.txt", manifest(5, "", blob));
     ok = load(d.path, 2, 512, err);
     check(!ok && err.find("v5") != std::string::npos, "v5 is refused (\"" + err.substr(0, 40) + "...\")");

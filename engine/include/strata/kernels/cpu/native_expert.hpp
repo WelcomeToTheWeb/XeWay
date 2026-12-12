@@ -34,9 +34,13 @@ inline constexpr int64_t kNativeMaxFF = 4096;   // XeMaya: DeepSeek-V4.1-Flash's
 struct NativeFmt {
     int gu_type = -1, d_type = -1;      ///< ggml types of gate/up and of down
     int gu_act = -1, d_act = -1;        ///< their vec_dot_type (the activation formats)
-    /// The up rows' type: gu_type, or another one with the same activation format (Ornith-1.5's GSQ-RCO files mix
-    /// Q2_K, Q3_K and Q4_K between gate and up in some layers).  gu_row and up_off are the gate rows'.
+    /// The up rows' type: gu_type, or another one (Ornith-1.5's GSQ-RCO files mix Q2_K, Q3_K and Q4_K between gate and
+    /// up in some layers, llama-quantize's _M files Q4_K and Q6_K).  gu_row and up_off are the gate rows'.
     int up_type = -1;
+    /// The up rows' activation where it is of another format than the gate's (a K-quant gate reads Q8_K, a Q8_0 up
+    /// Q8_0): its type, and where in the NativeAct it lies, after the gate's.  -1 and 0: both read the gate's.
+    int up_act = -1;
+    size_t up_act_off = 0;
     int64_t n_embd = 0, n_ff = 0;
     size_t gu_row = 0, d_row = 0;       ///< bytes per weight row
     size_t up_row = 0;                  ///< bytes per up row (gu_row when up_type is gu_type)
@@ -71,7 +75,7 @@ inline bool native_mixed_gu(const NativeFmt& f) { return f.up_type >= 0 && f.up_
 /// Whether this build has the ggml-cpu path.
 bool native_experts_available() noexcept;
 /// Fills `f` for a layer; false (with a reason) when ggml-cpu has no dot product for a type.  `up_type` (-1: the gate's)
-/// is the up rows' when they differ, which must quantize the activation the same way.
+/// is the up rows' when they differ; where the two read different activations, native_quant_act writes both.
 bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt& f, std::string& err,
                 int up_type = -1);
 

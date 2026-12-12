@@ -83,9 +83,17 @@ class Qwen4Variants(unittest.TestCase):
     def test_the_size_the_engine_cannot_run_is_not_offered(self):
         self.assertEqual({t["tier"] for t in X.hf_sizes(self.gsq)}, {"IQ2_S", "IQ3_XXS", "IQ3_S"})
 
-    def test_unbound_s_sizes_with_mixed_experts_are_not_offered(self):
-        self.assertEqual({t["tier"] for t in X.hf_sizes(self.unbound)},
-                         {"RCO-IQ3_XXS", "RCO-IQ3_S", "Q3_K_S", "IQ4_XS", "Q4_K_S", "Q8_0"})
+    def test_sizes_with_mixed_experts_need_a_release_that_takes_them(self):
+        rel = self.models.parent / "release"
+        rel.mkdir()
+        one = {"RCO-IQ3_XXS", "RCO-IQ3_S", "Q3_K_S", "IQ4_XS", "Q4_K_S", "Q8_0"}
+        with mock.patch.object(X, "release_for", lambda e: rel):
+            for features, want in (("shared-pass tensor-parallel", one),
+                                   ("shared-pass mixed-experts", one | set(self.unbound["mixed"]))):
+                (rel / "BUILDINFO").write_text(f"features:     {features}\n")
+                self.assertEqual({t["tier"] for t in X.hf_sizes(self.unbound)}, want)
+            self.assertEqual(len(want), 13)
+            self.assertEqual(want, set(self.unbound["quants"]))
 
     def test_only_complete_sizes_with_their_table(self):
         self.assertEqual([t["tier"] for t in X.hf_sizes(self.swift)], ["Q4_K_XL"])

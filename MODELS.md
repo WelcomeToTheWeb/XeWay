@@ -151,17 +151,24 @@ Uncensored, for roleplay, writing and daily use (0.2% refused in its authors' ow
 
 | Quant | Download | In memory | 1 card | 2 cards | Notes |
 | --- | ---: | ---: | --- | --- | --- |
-| RCO-IQ3_XXS | 27.1 GB | 14.5 GiB | ✓ 256K × 1 | ✓ 128K × 6 | 3-bit, types chosen per tensor, the smallest: 14.5 + 10.7 GiB (n-gram table) |
+| IQ2_M | 25.5 GB | 13.0 GiB | ✓ 256K × 1 | ✓ 128K × 6 | 2-bit i-quant, the smallest: 13.0 + 10.7 GiB (n-gram table) |
+| RCO-IQ3_XXS | 27.1 GB | 14.5 GiB | ✓ 256K × 1 | ✓ 128K × 6 | 3-bit, types chosen per tensor: 14.5 + 10.7 GiB |
+| IQ3_XXS | 27.9 GB | 15.3 GiB | ✓ 256K × 1 | ✓ 128K × 6 | 3-bit i-quant: 15.3 + 10.7 GiB |
 | RCO-IQ3_S | 28.1 GB | 15.5 GiB | ✓ 256K × 1 | ✓ 128K × 6 | 3-bit, types chosen per tensor: 15.5 + 10.7 GiB |
 | Q3_K_S | 28.6 GB | 15.9 GiB | ✓ 256K × 1 | ✓ 128K × 6 | 3-bit: 15.9 + 10.7 GiB |
+| Q3_K_M | 29.7 GB | 16.9 GiB | ✓ 256K × 1 | ✓ 128K × 6 | 3-bit: 16.9 + 10.7 GiB |
+| IQ3_M | 31.5 GB | 18.6 GiB | ✓ 256K × 1 | ✓ 128K × 6 | 3-bit i-quant, some layers 4 and 5-bit: 18.6 + 10.7 GiB |
 | IQ4_XS | 32.2 GB | 19.3 GiB | ✓ 256K × 1 | ✓ 128K × 6 | ~4-bit i-quant: 19.3 + 10.7 GiB |
 | Q4_K_S | 35.8 GB | 20.2 GiB | ✓ 256K × 1 | ✓ 128K × 6 | 4-bit: 20.2 + 13.1 GiB |
+| Q4_K_M | 37.3 GB | 21.6 GiB | ✓ 256K × 1 | ✓ 128K × 6 | 4-bit, its authors' everyday pick: 21.6 + 13.1 GiB |
+| Q5_K_M | 43.1 GB | 25.9 GiB | ✓ 256K × 1 | ✓ 128K × 6 | 5-bit: 25.9 + 14.3 GiB |
+| Q6_K | 53.3 GB | 29.4 GiB | ~ 256K × 1 | ✓ 128K × 6 | 6-bit: 29.4 + 20.3 GiB |
 | Q8_0 | 60.0 GB | 35.6 GiB | ~ 256K × 1 | ✓ 128K × 6 | 8-bit: 35.6 + 20.3 GiB, two cards |
 
-Seven of the repository's 13 sizes are not offered, its authors' everyday pick Q4_K_M among them: IQ2_M, IQ3_M, IQ3_XXS,
-Q3_K_M, Q4_K_M, Q5_K_M and Q6_K store the two halves of some experts in different types, which the engine does not take.
-The n-gram tables are linked, not downloaded, when a model with the same one is installed. Checked from the files'
-headers; not run on a GPU yet.
+IQ2_M, IQ3_XXS, Q3_K_M, IQ3_M, Q4_K_M, Q5_K_M and Q6_K store the two halves of some experts in different types. They
+need an engine release built from this version or a later one; with an older release they are not listed. The n-gram
+tables are linked, not downloaded, when a model with the same one is installed. Q4_K_M was run on
+one B70 and on two (2026-12-12); the other sizes are checked from the files' headers, not run on a GPU yet.
 
 ### Qwen4-35B-A3B Uncensored (AtomicChat)
 

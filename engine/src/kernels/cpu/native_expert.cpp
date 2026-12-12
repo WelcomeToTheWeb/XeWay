@@ -124,6 +124,11 @@ bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt
     // type table by the id, so asking it about 144 reads past the table): their geometry and activation format (Q8_0)
     // are known here, and their rows run on tq_cpu.hpp.
     const bool tq_g = tq_supported(gu_type), tq_d = tq_supported(d_type);
+    for (const int t : {gu_type, up_type, d_type})
+        if (!tq_supported(t) && (t < 0 || t >= GGML_TYPE_COUNT)) {   // a damaged pack's number: past ggml's table
+            err = "native experts: no ggml type " + std::to_string(t);
+            return false;
+        }
     const ggml_type_traits_cpu* tu = tq_g ? nullptr : traits(up_type);
     const ggml_type_traits_cpu* tg = tq_g ? nullptr : traits(gu_type);
     const ggml_type_traits_cpu* td = tq_d ? nullptr : traits(d_type);
@@ -140,18 +145,25 @@ bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt
         err = "native experts: ggml-cpu cannot quantize an activation for this layer";
         return false;
     }
-    if (!tq_g && (tu == nullptr || tu->vec_dot == nullptr || tu->vec_dot_type != tg->vec_dot_type)) {
-        err = "native experts: gate and up of types that read different activations";
+    // the trellis rows and the Q2_0 rows (their ActQ) have kernels of their own, for gate and up together
+    if (up_type != gu_type && (tq_g || tq_supported(up_type) || gu_type == 42 || up_type == 42)) {
+        err = "native experts: a trellis or Q2_0 gate or up beside one of another type";
         return false;
     }
-    if (tq_g && up_type != gu_type) {
-        err = "native experts: a trellis gate with an up of another type";
+    if (!tq_g && (tu == nullptr || tu->vec_dot == nullptr)) {
+        err = "native experts: ggml-cpu has no dot product for type " + std::to_string(up_type);
+        return false;
+    }
+    const ggml_type vdt_u = tq_g ? vdt_g : tu->vec_dot_type;
+    const ggml_type_traits_cpu* au = traits(vdt_u);
+    if (au == nullptr || au->from_float == nullptr) {
+        err = "native experts: ggml-cpu cannot quantize an activation for this layer's up rows";
         return false;
     }
     if ((tq_g ? n_embd % kTqBlock : (n_embd % ggml_blck_size((ggml_type) gu_type) ||
                                      n_embd % ggml_blck_size((ggml_type) up_type))) ||
         (tq_d ? n_ff % kTqBlock : n_ff % ggml_blck_size((ggml_type) d_type)) ||
-        n_embd % ggml_blck_size(vdt_g) || n_ff % ggml_blck_size(vdt_d)) {
+        n_embd % ggml_blck_size(vdt_g) || n_embd % ggml_blck_size(vdt_u) || n_ff % ggml_blck_size(vdt_d)) {
         err = "native experts: expert geometry is not whole blocks";
         return false;
     }
@@ -175,6 +187,13 @@ bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt
         f.bytes += nvfp4::kTailBytes;
     }
     f.act_bytes = gu_type == 42 ? sizeof(ActQ) : ggml_row_size(vdt_g, n_embd);
+    f.up_act = -1;
+    f.up_act_off = 0;
+    if (vdt_u != vdt_g) {   // both activations in the NativeAct, up's from the next 64-byte boundary
+        f.up_act = (int) vdt_u;
+        f.up_act_off = (f.act_bytes + 63) & ~(size_t) 63;
+        f.act_bytes = f.up_act_off + ggml_row_size(vdt_u, n_embd);
+    }
     if (gu_type == 42 && n_embd > H) {
         err = "native experts: a Q2_0 layer wider than the ActQ";
         return false;
@@ -270,8 +289,12 @@ void native_quant_act(const NativeFmt& f, const float* x, void* dst) {
     }
     // native_gu_rows reads a Q2_0 layer's ActQ, not ggml's vec_dot_type
     if (f.gu_type == 42) { act_quant_any(x, (int) f.n_embd, *new (dst) ActQ); return; }
-    if (q8k_avx2(f.gu_act)) { q8k_quant_avx2(x, dst, f.n_embd); return; }
-    traits(f.gu_act)->from_float(x, dst, f.n_embd);
+    const auto quant = [&](int act, void* to) {
+        if (q8k_avx2(act)) q8k_quant_avx2(x, to, f.n_embd);
+        else traits(act)->from_float(x, to, f.n_embd);
+    };
+    quant(f.gu_act, dst);
+    if (f.up_act_off != 0) quant(f.up_act, static_cast<uint8_t*>(dst) + f.up_act_off);
 }
 
 void native_quant_h(const NativeFmt& f, const float* h, void* dst) {
@@ -379,10 +402,14 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
     if (native_mixed_gu(f)) {   // gate and up of different types: each part on its own, then the SwiGLU
         thread_local float ub[MAXT][kNativeMaxFF];
         float* up[MAXT] = {};
-        for (int t = 0; t < nt; ++t) up[t] = ub[t];
+        const void* ua[MAXT] = {};   // up's activations: the gate's, or its own after them
+        for (int t = 0; t < nt; ++t) {
+            up[t] = ub[t];
+            ua[t] = static_cast<const uint8_t*>(act[t]) + f.up_act_off;
+        }
         const int mt = native_gu_mt_min(f.gu_type);
         part_rows(f.gu_type, blob, f.gu_row, (int) f.n_embd, act, nt, ff, r0, r1, mt);
-        part_rows(f.up_type, blob + f.up_off, f.up_row, (int) f.n_embd, act, nt, up, r0, r1, mt);
+        part_rows(f.up_type, blob + f.up_off, f.up_row, (int) f.n_embd, ua, nt, up, r0, r1, mt);
         const float lim = expert_swiglu_limit();
         const float sg = nvfp4::tail_scale(blob, f.tail_off, 0), su = nvfp4::tail_scale(blob, f.tail_off, 1);
         for (int t = 0; t < nt; ++t)

@@ -88,9 +88,22 @@ public:
     void run(const Product& p, void* stream);
 };
 
+/// The ggml type whose rule quantizes a layer's activations for both its gate and its up rows (quantize's): the gate's,
+/// or the up's where only that one reads the rows' sums (kernels::iq_mmq_type_sums: IQ3_S gate, Q4_K up), which a row
+/// quantized for the gate would leave unwritten.  Not for two types that differ in repeating the blocks (Q2_K and
+/// another): those take rows of their own.
+int act_type(const strata::kernels::cpu::NativeFmt& f);
+/// Bytes of one expert's gate and up rows of this layer, one after the other.
+size_t gu_bytes(const strata::kernels::cpu::NativeFmt& f);
+/// The gate/up product `gu` (its type the gate's, w_rows 2 n_ff, the experts' gate rows at w or wtab + woff and their
+/// up rows up_off after them): one launch, or the gate rows and then the up rows in their own type where the two differ
+/// (native_mixed_gu).  The output is the same, gate's n_ff values and up's in each row of 2 n_ff.  `xq_up`: up's
+/// activations where they are rows of their own (act_type), else null.
+void run_gu(Context& ctx, Product gu, const strata::kernels::cpu::NativeFmt& f, void* stream, const void* xq_up = nullptr);
+
 /// A GGUF-native expert (gate at `gate`, up at `up`, down at `down`, each its GGUF rows) into a group buffer's
 /// slot: gate rows then up rows at `gu_dst`, down at `d_dst`.
-void gather_native(const void* gate, const void* up, size_t gu_half_bytes, const void* down, size_t d_bytes,
+void gather_native(const void* gate, size_t gate_bytes, const void* up, size_t up_bytes, const void* down, size_t d_bytes,
                    void* gu_dst, void* d_dst, void* stream);
 /// Experts [first, n) of a group, each a GGUF-native blob (gate rows at its start, up at `up_off`, down at
 /// `down_off`), into their slots of the group buffers (slot q at gu_dst + q * gu_stride and d_dst + q * d_stride), in
@@ -101,7 +114,7 @@ struct GatherGroup {
     const uint8_t* blob[kGatherGroupMax] = {};
     int first = 0, n = 0;
 };
-bool gather_native_group(const GatherGroup& g, size_t up_off, size_t gu_half_bytes, size_t down_off, size_t d_bytes,
+bool gather_native_group(const GatherGroup& g, size_t up_off, size_t up_bytes, size_t down_off, size_t d_bytes,
                          void* gu_dst, size_t gu_stride, void* d_dst, size_t d_stride, void* stream);
 /// h[r, k] = silu(gate) * up of GU rows [2 n_ff wide]: interleaved (gate 2k, up 2k+1: the Strata pack) or split
 /// (gate k, up n_ff + k: GGUF).  FP32 out (the down product's quantizer reads floats).  `canon`: canon_math.hpp's

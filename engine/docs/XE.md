@@ -655,6 +655,8 @@ Note: in Swift 1.5 Q2_0, layer 13's expert tensors span both shards.
 The pack index names a shard per tensor.
 Packs from before 2026-10-02 say v4, newer ones XeStrata's own xs1.
 xs1 is numbered apart from upstream's v&lt;N&gt;, so neither is taken for the other.
+A pack with a layer whose gate and up rows are of two types says xs3 and names both in that layer's line (`gate,up`);
+an engine from before 2026-12-12 refuses it by that number.
 
 Every split from llama.cpp comes at a near-tie of the reference; after it the comparison says nothing.
 The native path writes `--dump-logits` rows from the last prompt token on (its prompt is read batched, without the head).

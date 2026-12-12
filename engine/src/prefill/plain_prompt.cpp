@@ -728,7 +728,7 @@ bool PlainModel::prompt_routed(int64_t ml, int64_t T, bool cpu_share, bool large
     const int up_type = k::cpu::native_mixed_gu(f) ? f.up_type : f.gu_type;
     const bool up_xq2 = k::iq_mmq_type_dup(up_type) != k::iq_mmq_type_dup(f.gu_type);
     if (use_mmq) {
-        prefill::mmq::quantize(P.hn, P.src, P.xq, f.gu_type, N, N, T * K, cs);
+        prefill::mmq::quantize(P.hn, P.src, P.xq, up_xq2 ? f.gu_type : prefill::mmq::act_type(f), N, N, T * K, cs);
         if (up_xq2) prefill::mmq::quantize(P.hn, P.src, P.xq2, up_type, N, N, T * K, cs);
     } else {
         prefill::gather_rows16(P.x16, P.src, P.xs16, T * K, N, cs);

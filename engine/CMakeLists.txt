@@ -2105,6 +2105,22 @@ if(STRATA_NATIVE_EXPERTS)
       add_test(NAME native_expert_parity_${pair_name} COMMAND native_expert_parity --synthetic ${pair})
       set_tests_properties(native_expert_parity_${pair_name} PROPERTIES TIMEOUT 120)
     endforeach()
+    # layers whose gate and up experts differ in type (llama-quantize's _M files): every mix of nokeep labs'
+    # Qwen4-35B-A3B Unbound sizes at its shape, decode's experts here and the prompt's products in mixed_gu_parity
+    set(STRATA_MIXED_GU iq2_s+iq3_s/iq3_s iq2_s+iq3_s/iq2_s iq3_s+iq4_xs/iq4_xs iq3_s+q5_K/q5_K iq3_s+q4_K/q5_K
+                 iq3_xxs+iq4_xs/iq4_xs iq3_xxs+iq4_xs/iq3_xxs iq4_xs+q4_K/q5_K q3_K+q4_K/q5_K q3_K+q4_K/q4_K
+                 q3_K+q5_K/q4_K q3_K+q4_K/q3_K q4_K+q6_K/q6_K q4_K+q6_K/q4_K q6_K+q8_0/q8_0 q5_K+q8_0/q8_0
+                 q5_K+q8_0/q6_K q5_K+q8_0/q5_K q6_K+q8_0/q6_K)
+    foreach(mix ${STRATA_MIXED_GU})
+      string(REGEX REPLACE "[/+]" "_" mix_name "${mix}")
+      add_test(NAME native_expert_parity_mixed_${mix_name} COMMAND native_expert_parity --synthetic ${mix}@2048x512)
+      set_tests_properties(native_expert_parity_mixed_${mix_name} PROPERTIES TIMEOUT 120)
+    endforeach()
+    add_executable(mixed_gu_parity src/prefill/mixed_gu_parity.cpp)
+    target_include_directories(mixed_gu_parity PRIVATE third_party/main/ggml)
+    target_link_libraries(mixed_gu_parity PRIVATE strata_prefill strata_kernels strata_kernels_cpu)
+    add_test(NAME mixed_gu_parity COMMAND mixed_gu_parity ${STRATA_MIXED_GU} q4_K+q6_K/q6_K@2560x768 iq3_s+q4_K/q5_K@2048x256)
+    set_tests_properties(mixed_gu_parity PROPERTIES TIMEOUT 600)
     # upstream 5d56ff8c0, c1d5e4d5e: the Unsloth v3.1 Qwen3.8-Flash-Next mixes - IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S,
     # IQ3_XXS and IQ4_XS gate/up with Q2_0, IQ4_NL, Q5_0 and Q8_0 down, at hidden 2560 / FF 640
     foreach(gu iq1_m iq2_xxs iq2_xs iq2_s iq3_xxs iq4_xs)

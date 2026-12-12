@@ -126,10 +126,12 @@ static int check_blob(const char* label, int l, const std::vector<uint8_t>& blob
     // (a) the float reference
     const auto* tg = ggml_get_type_traits((ggml_type) f.gu_type);
     const auto* td = ggml_get_type_traits((ggml_type) f.d_type);
+    const bool mixed = cpu::native_mixed_gu(f);   // up rows of a type of their own
+    const auto* tu = mixed ? ggml_get_type_traits((ggml_type) f.up_type) : tg;
     std::vector<float> G((size_t) FF * H), U((size_t) FF * H), D((size_t) H * FF);
     for (int64_t r = 0; r < FF; ++r) {
         tg->to_float(blob.data() + r * f.gu_row, G.data() + r * H, H);
-        tg->to_float(blob.data() + f.up_off + r * f.gu_row, U.data() + r * H, H);
+        tu->to_float(blob.data() + f.up_off + r * f.up_row, U.data() + r * H, H);
     }
     for (int64_t r = 0; r < H; ++r) td->to_float(blob.data() + f.down_off + r * f.d_row, D.data() + r * FF, FF);
     std::mt19937 rng(11 + l);
@@ -187,7 +189,8 @@ static int check_blob(const char* label, int l, const std::vector<uint8_t>& blob
         }
         // either multi-token kernel: IQ4_XS has an AVX-2 one and no AVX-512 one, so the gate cannot be
         // iq512_supported alone - that would leave the format untested on every CPU.
-        if (cpu::iq512_supported(f.gu_type) || cpu::iq256_supported(f.gu_type)) {
+        // (they take gate and up of one type: a mixed layer's rows go by part_rows)
+        if (!mixed && (cpu::iq512_supported(f.gu_type) || cpu::iq256_supported(f.gu_type))) {
             // ggml's own vec_dot, same Q8_K activations: the reference for both multi-token kernels
             // (float-order differences only)
             const auto* tc = ggml_get_type_traits_cpu((ggml_type) f.gu_type);
@@ -504,7 +507,7 @@ static uint32_t float_bits(float f) {
     return u;
 }
 
-// --synthetic GU/DOWN[@HxFF] (e.g. q4_K/q5_1, upstream efeffd8): one expert of random weights quantized by ggml into
+// --synthetic GU/DOWN[@HxFF] or GATE+UP/DOWN[@HxFF] (a layer whose gate and up differ: q4_K+q6_K/q6_K) (e.g. q4_K/q5_1, upstream efeffd8): one expert of random weights quantized by ggml into
 // those formats at n_embd H and width FF (2560/640 unless given), three ways as above; then the GPU's f32 dequantizer against ggml's to_float, bit for bit, on
 // the gate rows and the down rows.  A pair the GPU has no kernels for is refused (native_expert_supported): 1.
 static int check_synthetic(const std::string& arg, void* s, bool had = false) {
@@ -524,16 +527,19 @@ static int check_synthetic(const std::string& arg, void* s, bool had = false) {
                 return t;
         return -1;
     };
-    const int gu = slash == std::string::npos ? -1 : type_of(pair.substr(0, slash));
+    const size_t plus = pair.find('+');
+    const bool two = slash != std::string::npos && plus < slash;
+    const int gu = slash == std::string::npos ? -1 : type_of(pair.substr(0, two ? plus : slash));
+    const int ut = two ? type_of(pair.substr(plus + 1, slash - plus - 1)) : gu;
     const int dt = slash == std::string::npos ? -1 : type_of(pair.substr(slash + 1));
-    if (gu < 0 || dt < 0) { std::printf("synthetic: %s is not GU/DOWN ggml type names\n", pair.c_str()); return 2; }
-    if (!strata::kernels::native_expert_supported(gu, dt, H, FF)) {
+    if (gu < 0 || ut < 0 || dt < 0) { std::printf("synthetic: %s is not GU/DOWN ggml type names\n", pair.c_str()); return 2; }
+    if (!strata::kernels::native_expert_supported(gu, dt, H, FF, ut)) {
         std::printf("synthetic %s: refused (no GPU expert kernels for the pair)\n", pair.c_str());
         return 1;
     }
     cpu::NativeFmt f;
     std::string err;
-    if (!cpu::native_fmt(gu, dt, H, FF, f, err)) { std::printf("synthetic %s: %s\n", pair.c_str(), err.c_str()); return 1; }
+    if (!cpu::native_fmt(gu, dt, H, FF, f, err, ut)) { std::printf("synthetic %s: %s\n", pair.c_str(), err.c_str()); return 1; }
     // --synthetic-hadamard: the layer Hadamard-folded (APR, prism.hadamard): random signs, block 128
     std::vector<float> sx((size_t) H), sh((size_t) FF);
     if (had) {
@@ -557,7 +563,7 @@ static int check_synthetic(const std::string& arg, void* s, bool had = false) {
     };
     for (int part = 0; part < 2; ++part) {   // gate, up
         for (auto& v : w) v = nd(rng);
-        q((ggml_type) gu, w.data(), blob.data() + (size_t) part * f.up_off, FF, H);
+        q((ggml_type) (part ? ut : gu), w.data(), blob.data() + (size_t) part * f.up_off, FF, H);
     }
     std::vector<float> wd((size_t) H * FF);
     for (auto& v : wd) v = nd(rng);
@@ -586,6 +592,7 @@ static int check_synthetic(const std::string& arg, void* s, bool had = false) {
         return differ ? 1 : 0;
     };
     failures += dequant_check(gu, blob.data(), FF * H, "gate");
+    if (ut != gu) failures += dequant_check(ut, blob.data() + f.up_off, FF * H, "up");
     failures += dequant_check(dt, blob.data() + f.down_off, H * FF, "down");
     std::printf("native_expert_parity --synthetic %s: %d failures\n", arg.c_str(), failures);
     return failures ? 1 : 0;

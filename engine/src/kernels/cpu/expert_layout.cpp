@@ -12,6 +12,7 @@
 #include <atomic>
 #include <cmath>
 #include <limits>
+#include <cctype>
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
@@ -413,6 +414,7 @@ bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n
     L.bytes.assign((size_t) n_layers, 0);
     L.max_blob = 0;
     int64_t expert_embd = 0, expert_ff = 0;   // v6: the header's own widths (the latent MoE), 0 when absent
+    bool gate_up = false;                     // xs3: gu_type may name two types
     std::string line;
     // the header's "<key>N": false where the key is there without a whole number after it (atoll read the digits up to
     // any other character, or 0 for none)
@@ -441,9 +443,12 @@ bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n
                     const int v = (int) std::strtol(num, nullptr, 10);
                     // xs2: xs1's lines with Hadamard-folded experts (hadamard.txt), what upstream's v5 says
                     L.version = up ? v : v >= 2 ? 5 : 4;
-                    if (v > (up ? 6 : 2)) {
+                    // xs3: a layer's gu_type may be "gate,up", its gate and up rows of different types
+                    if (!up && v == 3) L.version = 4;
+                    gate_up = !up && v == 3;
+                    if (v > (up ? 6 : 3)) {
                         err = std::string("native_experts.txt is ") + (up ? "v" : "xs") + std::to_string(v) +
-                              "; this engine reads upstream's v2-v6 and XeStrata's xs1-xs2 (repack with this "
+                              "; this engine reads upstream's v2-v6 and XeStrata's xs1-xs3 (repack with this "
                               "checkout's tools/iq_pack.py)";
                         return false;
                     }
@@ -464,9 +469,14 @@ bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n
             continue;
         }
         std::istringstream ss(line);
-        long long l = -1, gt = -1, dt = -1;
+        long long l = -1, gt = -1, ut = -1, dt = -1;
         unsigned long long off = 0, blob = 0, go = 0, uo = 0, dox = 0;
-        if (!(ss >> l >> gt >> dt >> off >> blob) || l < 0 || l >= n_layers) {
+        bool read = (bool) (ss >> l >> gt);
+        if (read && gate_up && ss.peek() == ',') {   // xs3: the up rows' own type
+            ss.get();
+            read = std::isdigit(ss.peek()) && (ss >> ut);   // right after the comma, not the next column
+        }
+        if (!read || !(ss >> dt >> off >> blob) || l < 0 || l >= n_layers) {
             err = "native_experts.txt: a malformed line: " + line;
             return false;
         }
@@ -481,7 +491,7 @@ bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n
             if (!native_r1q2_fmt((int) gt, (int) dt, expert_embd ? expert_embd : H,
                                  expert_ff ? expert_ff : FF, p2, f, err)) return false;
         } else if (!native_fmt((int) gt, (int) dt, expert_embd ? expert_embd : H,
-                               expert_ff ? expert_ff : FF, f, err)) return false;
+                               expert_ff ? expert_ff : FF, f, err, (int) ut)) return false;
         if (f.bytes != blob) {
             err = "native_experts.txt: layer " + std::to_string(l) + " blob is " + std::to_string(blob) +
                   " B but its formats make " + std::to_string(f.bytes);

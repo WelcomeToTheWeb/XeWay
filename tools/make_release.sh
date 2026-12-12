@@ -105,6 +105,9 @@ VERSION=$(cat "$HERE/VERSION" 2>/dev/null || echo unknown)
     # what xeway may offer for this release (xeway release_has): the engine's own strings tell
     F=""
     grep -q STRATA_SHARE_PIECE "$D/engine/xestrata-engine" && F="$F shared-pass"
+    # layers whose gate and up experts differ in type: the engine reads their packs (xs3) and the packer writes them
+    grep -qa "XeStrata's xs1-xs3" "$D/engine/xestrata-engine" && grep -q '"xs3: ' "$D/tools/iq_pack.py" &&
+        F="$F mixed-experts"
     F="$F$FEATURES_TP"
     echo "features:    $F"
 } > "$D/BUILDINFO"

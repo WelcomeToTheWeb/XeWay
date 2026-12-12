@@ -1311,12 +1311,17 @@ const MmqPlan& mmq_plan() {
         p.fallback = !on || layers <= 0;
         for (int64_t l = 0; on && l < layers; ++l) {
             const int gt = lay.fmt[(size_t) l].gu_type, dt = lay.fmt[(size_t) l].d_type;
+            // gate and up of different types (native_mixed_gu): a product each (mmq::run_gu), from one set of rows, so
+            // not where only one of them repeats the blocks
+            const bool gu2 = strata::kernels::cpu::native_mixed_gu(lay.fmt[(size_t) l]);
+            const int ut = gu2 ? lay.fmt[(size_t) l].up_type : gt;
             // and gate's rows right before up's (the products read them as one matrix)
             // APR: a Hadamard-folded layer takes the FP16 path, which rotates its rows (the int8 products do not)
             // the experts' width: the shell's, or a latent pack's (Edge0: its experts take the D stage's rows); the
             // products below are written for 640-wide experts
             const int64_t ew = lay.fmt[(size_t) l].n_embd;
-            if (!mmq::supported(gt) || !mmq::supported(dt) || lay.fmt[(size_t) l].n_ff != FF ||
+            if (!mmq::supported(gt) || !mmq::supported(ut) || !mmq::supported(dt) ||
+                strata::kernels::iq_mmq_type_dup(gt) != strata::kernels::iq_mmq_type_dup(ut) || lay.fmt[(size_t) l].n_ff != FF ||
                 lay.fmt[(size_t) l].up_off != mmq::matrix_bytes(gt, FF, ew) ||
                 lay.fmt[(size_t) l].had_gu || lay.fmt[(size_t) l].had_d) {
                 p.fallback = true;
@@ -1325,7 +1330,7 @@ const MmqPlan& mmq_plan() {
             p.layer[(size_t) l] = 1;
             p.any = true;
             p.canon = p.canon || canon_prefill_layer(lay.fmt[(size_t) l]);
-            p.gu_max = std::max(p.gu_max, mmq::matrix_bytes(gt, FF2, ew));
+            p.gu_max = std::max(p.gu_max, mmq::gu_bytes(lay.fmt[(size_t) l]));
             // NVFP4: each expert's down slot keeps the blob's tail after its rows (mmq::TailAt)
             const size_t tail = lay.fmt[(size_t) l].tail_off ? strata::kernels::nvfp4::kTailBytes : 0;
             p.d_max = std::max(p.d_max, mmq::matrix_bytes(dt, ew, FF) + tail);
@@ -1335,7 +1340,12 @@ const MmqPlan& mmq_plan() {
         for (int64_t l = 0; l < layers; ++l)
             if (p.layer[(size_t) l]) {
                 const int64_t ew = lay.fmt[(size_t) l].n_embd;
-                mmq::choose_forms(lay.fmt[(size_t) l].gu_type, FF2, ew, 16, nullptr);
+                if (strata::kernels::cpu::native_mixed_gu(lay.fmt[(size_t) l])) {
+                    mmq::choose_forms(lay.fmt[(size_t) l].gu_type, FF, ew, 16, nullptr);
+                    mmq::choose_forms(lay.fmt[(size_t) l].up_type, FF, ew, 16, nullptr);
+                } else {
+                    mmq::choose_forms(lay.fmt[(size_t) l].gu_type, FF2, ew, 16, nullptr);
+                }
                 mmq::choose_forms(lay.fmt[(size_t) l].d_type, ew, FF, 16, nullptr);
                 if (canon_prefill_layer(lay.fmt[(size_t) l])) {
                     mmq::choose_forms(strata::kernels::iq_mmq_fx(lay.fmt[(size_t) l].gu_type), FF2, ew, 16, nullptr);
@@ -1349,6 +1359,10 @@ const MmqPlan& mmq_plan() {
         if (p.any && mmq_env() < 0 && !lay_latent(lay) && !tails) {
             int64_t first = 0;
             while (!p.layer[(size_t) first]) ++first;
+            // a layer of one gate/up type where there is one: most of a model's are (llama-quantize's _M files give the
+            // first ten another up), and the timing stands for them all
+            for (int64_t l = first; l < layers; ++l)
+                if (p.layer[(size_t) l] && !strata::kernels::cpu::native_mixed_gu(lay.fmt[(size_t) l])) { first = l; break; }
             // as a chunk's layer launches them: MMQ_GROUP experts an int8 launch, each gathered into the group's
             // buffer first; the FP16 path's groups of g_expert_group (MMQ_GROUP at most)
             mmq::ExpertLaunches launches;
@@ -2817,7 +2831,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     for (int l = 0; l < L; ++l) {
                         if (!mmq_plan().layer[(size_t) l]) continue;
                         const auto& f = glay.fmt[(size_t) l];
-                        if (f.had_gu || f.had_d || f.tail_off != 0 || strata::kernels::cpu::native_mixed_gu(f)) continue;
+                        if (f.had_gu || f.had_d || f.tail_off != 0) continue;
                         bool all = true;
                         for (int e = 0; e < E && all; ++e) {
                             const int32_t sl = m.host_res[(size_t) l * E + e];
@@ -3525,16 +3539,16 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         }
                         m.gg_routed_dirty = true;
                         pt.mark(kPfDequant, cs);   // (timing: the scatter apart from the tables)
-                        mmq::quantize_scatter(m.mixed, m.slot_dev, m.src_dev, m.Xq, f.gu_type, N, N, TX, (int) K, m.cs, 0);
+                        mmq::quantize_scatter(m.mixed, m.slot_dev, m.src_dev, m.Xq, mmq::act_type(f), N, N, TX, (int) K, m.cs, 0);
                         const auto* tabs = reinterpret_cast<const uint8_t* const*>(m.gg_tab) + (size_t) l * 2 * E;
                         pt.mark(kPfGemmGU, cs);
                         mmq::Product gu;
                         gu.w = tabs; gu.type = f.gu_type; gu.w_rows = FF2; gu.w_cols = N;
-                        gu.expert_bytes = mmq::matrix_bytes(f.gu_type, FF2, N);
+                        gu.expert_bytes = mmq::gu_bytes(f);
                         gu.n = E; gu.xq = m.Xq; gu.bounds = m.gg_bounds; gu.ids = m.ids_identity;
                         gu.total_rows = TK; gu.max_rows = TX; gu.rows = TK; gu.dst = m.GU; gu.ld_dst = FF2;
                         gu.wtab = tabs; gu.woff = 0;
-                        m.mmq_ctx->run(gu, m.cs);
+                        mmq::run_gu(*m.mmq_ctx, gu, f, m.cs);
                         mmq::swiglu(m.GU, m.H, TK, FF, false, m.cs, false);
                         pt.mark(kPfGemmD, cs);
                         mmq::quantize(m.H, nullptr, m.Hq, f.d_type, FF, FF, TK, m.cs, 0);
@@ -3753,7 +3767,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         const bool fuse_res = fused_on && !use_mmq && ffmt != nullptr && m.host_res && m.cache &&
                                               strata::kernels::has_form(strata::kernels::MatrixForm::f16_from_blocks) &&
                                               (fuse_bih3 ||
-                                               (!lay.mixed() && ffmt->up_off == (size_t) ffmt->n_ff * ffmt->gu_row &&
+                                               (!lay.mixed() && !strata::kernels::cpu::native_mixed_gu(*ffmt) && ffmt->up_off == (size_t) ffmt->n_ff * ffmt->gu_row &&
                                                 strata::kernels::iq_gemm_grouped_ok(ffmt->gu_type, 2 * ffmt->n_ff, ffmt->n_embd) &&
                                                 strata::kernels::iq_gemm_grouped_ok(ffmt->d_type, ffmt->n_embd, ffmt->n_ff)));
                         auto fusable = [&](int32_t e) {
@@ -3864,19 +3878,14 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                     err = std::string("prefill: the helper's tables: ") + strata::gpu::last_error();
                                     return false;
                                 }
-                                mmq::quantize(hs.x, d_src, hs.xq, hf.gu_type, N, N, rows_help, q);
+                                mmq::quantize(hs.x, d_src, hs.xq, up_xq2 ? hf.gu_type : mmq::act_type(hf), N, N, rows_help, q);
                                 if (up_mixed && up_xq2) mmq::quantize(hs.x, d_src, hs.xq2, up_type, N, N, rows_help, q);
                                 const int64_t ff = hf.n_ff;
                                 mmq::Product gu;
                                 gu.type = hf.gu_type; gu.w_rows = 2 * ff; gu.w_cols = N; gu.n = (int) ne; gu.xq = hs.xq;
                                 gu.bounds = d_bounds; gu.ids = d_ident; gu.total_rows = rows_help; gu.max_rows = maxr;
                                 gu.rows = rows_help; gu.dst = hs.gu; gu.ld_dst = 2 * ff; gu.wtab = hs.wtab; gu.woff = 0;
-                                if (up_mixed) {   // the gate rows, then the up rows in their own type
-                                    gu.w_rows = ff;
-                                    hs.ctx->run(gu, q);
-                                    gu.type = up_type; gu.xq = up_xq2 ? hs.xq2 : hs.xq; gu.dst = hs.gu + ff; gu.woff = hf.up_off;
-                                }
-                                hs.ctx->run(gu, q);
+                                mmq::run_gu(*hs.ctx, gu, hf, q, up_mixed && up_xq2 ? hs.xq2 : nullptr);
                                 mmq::Product dn;
                                 dn.type = hf.d_type; dn.w_rows = N; dn.w_cols = ff; dn.n = (int) ne; dn.xq = hs.hq;
                                 dn.bounds = d_bounds; dn.ids = d_ident; dn.total_rows = rows_help; dn.max_rows = maxr;
@@ -3978,7 +3987,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         // outputs U's rows)
                         const int64_t ew = lay.native ? lay.fmt[(size_t) l].n_embd : N;
                         float* const ex_out = m.latent_ ? m.lmmq_yl_ : m.Dm;
-                        const size_t mmq_gub = use_mmq ? mmq::matrix_bytes(mmq_gt, FF2, ew) : 0;
+                        // (the canonical forms' blocks are the types': canon_l has one gate/up type)
+                        const size_t mmq_gub = !use_mmq ? 0 : canon_l || !lay.native ? mmq::matrix_bytes(mmq_gt, FF2, ew)
+                                                                                     : mmq::gu_bytes(lay.fmt[(size_t) l]);
+                        // the activations' rule, for the gate and the up rows alike
+                        const int mmq_at = canon_l || !lay.native ? mmq_gt : mmq::act_type(lay.fmt[(size_t) l]);
                         // NVFP4: a down slot keeps the expert's tail after its rows (the gathers copy it with them)
                         const size_t mmq_dmat = use_mmq ? mmq::matrix_bytes(mmq_dt, ew, FF) : 0;
                         const bool nv_tail = use_mmq && lay.native && lay.fmt[(size_t) l].tail_off != 0;
@@ -3995,10 +4008,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         } else if (use_mmq) {
                             // step 2b: the layer's activations as q8_1 rows in expert order, straight from `mixed`
                             if (m.latent_)   // the D stage's rows, each route's of its expert's group, column-scaled
-                                mmq::quantize(m.lmmq_xl_, m.src_dev, m.Xq, mmq_gt, ew, ew, T * K, m.cs, 0,
+                                mmq::quantize(m.lmmq_xl_, m.src_dev, m.Xq, mmq_at, ew, ew, T * K, m.cs, 0,
                                               strata::kernels::latent_colscale_dev((int) l, (int) ew));
                             else
-                                mmq::quantize_scatter(m.mixed, m.slot_dev, m.src_dev, m.Xq, mmq_gt, N, N, T, (int) K,
+                                mmq::quantize_scatter(m.mixed, m.slot_dev, m.src_dev, m.Xq, mmq_at, N, N, T, (int) K,
                                                       m.cs, canon_l ? 256 : 0);
                             // each group's rows: absolute bounds (gate/up reads the layer's rows), relative ones (down
                             // reads the group's own quantized H)
@@ -4228,12 +4241,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                     strata::gpu::stream_wait_event(m.cs, m.copied[gg_slots[gg_nslots - 1]]);
                                     pt.mark(kPfDequant, cs);
                                 }
-                                if (!mmq::gather_native_group(gg, f.up_off, mmq_gub / 2, f.down_off, mmq_db, m.grp_gu, mmq_gub,
+                                if (!mmq::gather_native_group(gg, f.up_off, mmq_gub - f.up_off, f.down_off, mmq_db, m.grp_gu, mmq_gub,
                                                               m.grp_d, mmq_db, m.cs)) {
                                     for (int i = gg.first; i < gg.n; ++i) {   // not 16-byte aligned: one at a time
                                         const uint8_t* b = gg.blob[i];
                                         if (b == nullptr) continue;   // read in its cache slot (mmq_tab_on)
-                                        mmq::gather_native(b, b + f.up_off, mmq_gub / 2, b + f.down_off, mmq_db,
+                                        mmq::gather_native(b, f.up_off, b + f.up_off, mmq_gub - f.up_off, b + f.down_off, mmq_db,
                                                            m.grp_gu + i * mmq_gub, m.grp_d + i * mmq_db, m.cs);
                                     }
                                 }
@@ -4294,7 +4307,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                     gg = mmq::GatherGroup{};
                                 } else if (!in_place) {
                                     // gather the expert into its group slot (its GGUF blocks; mmq_plan takes native packs)
-                                    mmq::gather_native(blob_dev, blob_dev + f.up_off, mmq_gub / 2, blob_dev + f.down_off,
+                                    mmq::gather_native(blob_dev, f.up_off, blob_dev + f.up_off, mmq_gub - f.up_off, blob_dev + f.down_off,
                                                        mmq_db, m.grp_gu + q * mmq_gub, m.grp_d + q * mmq_db, m.cs);
                                     if (slot >= 0) { strata::gpu::event_record(m.used[slot], m.cs); m.used_of[slot] = slot; }
                                 }
@@ -4320,7 +4333,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 gu.total_rows = T * K; gu.max_rows = maxr; gu.rows = nr; gu.dst = m.GU; gu.ld_dst = FF2;
                                 const auto* tabs = reinterpret_cast<const uint8_t* const*>(m.tab_dev);
                                 if (mtab) { gu.wtab = tabs + j0; gu.woff = 0; }
-                                m.mmq_ctx->run(gu, m.cs);
+                                mmq::run_gu(*m.mmq_ctx, gu, f, m.cs);
                                 mmq::Product dn;
                                 dn.w = mmq_direct ? ring0 + f.down_off : m.grp_d; dn.type = mmq_dt; dn.w_rows = ew; dn.w_cols = FF;
                                 dn.expert_bytes = mmq_direct ? MMQ_SLOT() : mmq_db;
@@ -4366,10 +4379,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 if (dq_fused) {
                                     strata::kernels::iq_dequant_expert_f16(f.gu_type, blob_dev, blob_dev + f.up_off, f.n_ff,
                                                                            f.n_embd, gu16, f.d_type, blob_dev + f.down_off,
-                                                                           d16, m.cs);
+                                                                           d16, m.cs, f.up_type);
                                 } else {
                                     strata::kernels::iq_dequant_gu_f16(f.gu_type, blob_dev, blob_dev + f.up_off, f.n_ff,
-                                                                       f.n_embd, gu16, m.cs);
+                                                                       f.n_embd, gu16, m.cs, f.up_type);
                                     strata::kernels::iq_dequant_f16(f.d_type, blob_dev + f.down_off, f.n_embd * f.n_ff, d16,
                                                                     m.cs);
                                 }
@@ -5507,7 +5520,8 @@ bool Prefill::run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, st
         };
         const int mmq_gt = lay.native ? lay.fmt[(size_t) l].gu_type : 42;
         const int mmq_dt = lay.native ? lay.fmt[(size_t) l].d_type : 42;
-        const size_t mmq_gub = use_mmq ? mmq::matrix_bytes(mmq_gt, FF2, N) : 0;
+        const size_t mmq_gub = !use_mmq ? 0 : lay.native ? mmq::gu_bytes(lay.fmt[(size_t) l]) : mmq::matrix_bytes(mmq_gt, FF2, N);
+        const int mmq_at = lay.native ? mmq::act_type(lay.fmt[(size_t) l]) : mmq_gt;
         const size_t mmq_db = use_mmq ? mmq::matrix_bytes(mmq_dt, N, FF) : 0;
         static const bool dq_fused = [] {   // STRATA_PF_DQ_FUSED=0: the two launches, as the default path
             const char* v = strata::env_get("PF_DQ_FUSED");
@@ -5548,10 +5562,10 @@ bool Prefill::run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, st
                         if (dq_fused) {
                             strata::kernels::iq_dequant_expert_f16(f.gu_type, blob_dev, blob_dev + f.up_off, f.n_ff,
                                                                    f.n_embd, gu16, f.d_type, blob_dev + f.down_off,
-                                                                   d16, cs);
+                                                                   d16, cs, f.up_type);
                         } else {
                             strata::kernels::iq_dequant_gu_f16(f.gu_type, blob_dev, blob_dev + f.up_off, f.n_ff,
-                                                               f.n_embd, gu16, cs);
+                                                               f.n_embd, gu16, cs, f.up_type);
                             strata::kernels::iq_dequant_f16(f.d_type, blob_dev + f.down_off, f.n_embd * f.n_ff, d16, cs);
                         }
                     } else {
@@ -5560,7 +5574,7 @@ bool Prefill::run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, st
                 }
             } else {
                 const auto& f = lay.fmt[(size_t) l];
-                mmq::gather_native(blob_dev, blob_dev + f.up_off, mmq_gub / 2, blob_dev + f.down_off, mmq_db,
+                mmq::gather_native(blob_dev, f.up_off, blob_dev + f.up_off, mmq_gub - f.up_off, blob_dev + f.down_off, mmq_db,
                                    grp_gu + q * mmq_gub, grp_d + q * mmq_db, cs);
             }
             if (j == last_ent[u] && stage_of[u] >= 0) {   // the blob is read: its ring slot is free
@@ -5586,12 +5600,12 @@ bool Prefill::run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, st
                 ++lm_groups_f16;
             } else {
                 pt.mark(kPfGemmGU, cs);
-                mmq::quantize(lb.mixed, d_row_tok + gp.r0, m.Xq, mmq_gt, N, N, gp.nr, cs);
+                mmq::quantize(lb.mixed, d_row_tok + gp.r0, m.Xq, mmq_at, N, N, gp.nr, cs);
                 mmq::Product gu;
                 gu.w = grp_gu; gu.type = mmq_gt; gu.w_rows = FF2; gu.w_cols = N; gu.expert_bytes = mmq_gub;
                 gu.n = ngx; gu.xq = m.Xq; gu.bounds = d_bounds + gp.b_at; gu.ids = m.ids_identity;
                 gu.total_rows = gp.nr; gu.max_rows = gp.maxr; gu.rows = gp.nr; gu.dst = m.GU; gu.ld_dst = FF2;
-                m.mmq_ctx->run(gu, cs);
+                mmq::run_gu(*m.mmq_ctx, gu, lay.fmt[(size_t) l], cs);
                 mmq::swiglu(m.GU, m.H, gp.nr, FF, !lay.native, cs);
                 pt.mark(kPfGemmD, cs);
                 mmq::quantize(m.H, nullptr, m.Hq, mmq_dt, FF, FF, gp.nr, cs);

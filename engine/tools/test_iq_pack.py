@@ -487,9 +487,26 @@ class SplitArtifactTests(unittest.TestCase):
             (pack / "native_experts.txt").write_text("previous pack")
             rc, log = run_pack(paths[0], pack)
             self.assertEqual(rc, 1)
-            self.assertIn("layer 1: gate and up differ in type", log)
+            self.assertIn("layer 1: gate and up differ in type (F32, Q8_0)", log)
             self.assertEqual((pack / "native_experts.txt").read_text(), "previous pack")
             self.assertFalse((pack / "dense.bin").exists())
+
+    def test_gate_and_up_of_different_types(self):
+        """A layer whose gate and up differ (llama-quantize's _M files) names both types and makes the table xs3."""
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            root = Path(tmp)
+            paths = split_model(root, gate1=Q.Q4_0)            # layer 1: gate Q4_0, up Q8_0
+            rc, log = run_pack(paths[0], root / "pack")
+            self.assertEqual(rc, 0, log)
+            self.assertIn("1 layer(s) have gate and up experts of different types", log)
+            head, l0, l1 = (root / "pack" / "native_experts.txt").read_text().splitlines()
+            self.assertTrue(head.startswith("# xestrata native experts xs3:"), head)
+            self.assertEqual(l0.split()[1], "8")
+            self.assertEqual(l1.split()[1], "2,8")
+            self.assertEqual(int(l1.split()[4]), 32 * 18 + 32 * 34 + 32 * 32 * 4)   # gate, up, down (F32)
+            rc, log = run_pack(split_model(root, name="one")[0], root / "one")
+            self.assertEqual(rc, 0, log)
+            self.assertTrue((root / "one" / "native_experts.txt").read_text().startswith("# xestrata native experts xs1:"))
 
     def test_interrupted_pack(self):
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:

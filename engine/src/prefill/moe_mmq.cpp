@@ -90,16 +90,37 @@ void Context::run(const Product& p, void* stream) {
                             p.rows > 0 ? p.rows : p.total_rows);
 }
 
-void gather_native(const void* gate, const void* up, size_t gu_half_bytes, const void* down, size_t d_bytes,
+int act_type(const kernels::cpu::NativeFmt& f) {
+    return kernels::cpu::native_mixed_gu(f) && kernels::iq_mmq_type_sums(f.up_type) ? f.up_type : f.gu_type;
+}
+
+size_t gu_bytes(const kernels::cpu::NativeFmt& f) {
+    return matrix_bytes(f.gu_type, f.n_ff, f.n_embd) +
+           matrix_bytes(kernels::cpu::native_mixed_gu(f) ? f.up_type : f.gu_type, f.n_ff, f.n_embd);
+}
+
+void run_gu(Context& ctx, Product gu, const kernels::cpu::NativeFmt& f, void* stream, const void* xq_up) {
+    if (!kernels::cpu::native_mixed_gu(f)) return ctx.run(gu, stream);
+    gu.w_rows = f.n_ff;
+    ctx.run(gu, stream);
+    gu.type = f.up_type;
+    gu.dst += f.n_ff;
+    if (xq_up != nullptr) gu.xq = xq_up;
+    if (gu.wtab != nullptr) gu.woff += f.up_off;
+    else gu.w = static_cast<const uint8_t*>(gu.w) + f.up_off;
+    ctx.run(gu, stream);
+}
+
+void gather_native(const void* gate, size_t gate_bytes, const void* up, size_t up_bytes, const void* down, size_t d_bytes,
                    void* gu_dst, void* d_dst, void* stream) {
     sycl::queue& q = Q(stream);
     // One kernel of 16-byte copies rather than three memcpys: a device-to-device memcpy goes to the copy engine, behind
     // the streamed experts' host-to-device copies (RTX 4070, IQ2_XS, a 32K prompt: 1228 -> 1244 tok/s)
     const auto a16 = [](const void* p) { return ((uintptr_t) p & 15) == 0; };
-    if (!a16(gate) || !a16(up) || !a16(down) || !a16(gu_dst) || !a16(d_dst) || gu_half_bytes % 16 != 0 ||
-        d_bytes % 16 != 0) {
-        q.memcpy(gu_dst, gate, gu_half_bytes);
-        q.memcpy(static_cast<uint8_t*>(gu_dst) + gu_half_bytes, up, gu_half_bytes);
+    if (!a16(gate) || !a16(up) || !a16(down) || !a16(gu_dst) || !a16(d_dst) || gate_bytes % 16 != 0 ||
+        up_bytes % 16 != 0 || d_bytes % 16 != 0) {
+        q.memcpy(gu_dst, gate, gate_bytes);
+        q.memcpy(static_cast<uint8_t*>(gu_dst) + gate_bytes, up, up_bytes);
         q.memcpy(d_dst, down, d_bytes);
         return;
     }
@@ -109,30 +130,31 @@ void gather_native(const void* gate, const void* up, size_t gu_half_bytes, const
     const auto* dn = static_cast<const u32x4*>(down);
     auto* gu = static_cast<u32x4*>(gu_dst);
     auto* dd = static_cast<u32x4*>(d_dst);
-    const int64_t h = (int64_t) (gu_half_bytes / 16), nd = (int64_t) (d_bytes / 16), total = 2 * h + nd;
+    const int64_t h = (int64_t) (gate_bytes / 16), hu = h + (int64_t) (up_bytes / 16), total = hu + (int64_t) (d_bytes / 16);
     const size_t groups = (size_t) std::min<int64_t>((total + 255) / 256, 1024);
     q.parallel_for(sycl::nd_range<1>(groups * 256, 256), [=](sycl::nd_item<1> it) {
         const int64_t step = (int64_t) it.get_global_range(0);
         for (int64_t i = (int64_t) it.get_global_id(0); i < total; i += step) {
             if (i < h) gu[i] = g[i];
-            else if (i < 2 * h) gu[i] = u[i - h];
-            else dd[i - 2 * h] = dn[i - 2 * h];
+            else if (i < hu) gu[i] = u[i - h];
+            else dd[i - hu] = dn[i - hu];
         }
     });
 }
 
-bool gather_native_group(const GatherGroup& g, size_t up_off, size_t gu_half_bytes, size_t down_off, size_t d_bytes,
+bool gather_native_group(const GatherGroup& g, size_t up_off, size_t up_bytes, size_t down_off, size_t d_bytes,
                          void* gu_dst, size_t gu_stride, void* d_dst, size_t d_stride, void* stream) {
     if (g.first < 0 || g.n <= g.first || g.n > kGatherGroupMax) return false;
-    uintptr_t a = (uintptr_t) gu_dst | (uintptr_t) d_dst | up_off | gu_half_bytes | down_off | d_bytes | gu_stride |
+    uintptr_t a = (uintptr_t) gu_dst | (uintptr_t) d_dst | up_off | up_bytes | down_off | d_bytes | gu_stride |
                   d_stride;
     for (int q = g.first; q < g.n; ++q) a |= (uintptr_t) g.blob[q];
     if (a % 16 != 0) return false;
     using u32x4 = uint32_t __attribute__((ext_vector_type(4)));
     struct Blobs { const u32x4* p[kGatherGroupMax]; } blobs{};
     for (int q = g.first; q < g.n; ++q) blobs.p[q] = reinterpret_cast<const u32x4*>(g.blob[q]);
-    const int64_t h = (int64_t) (gu_half_bytes / 16), nd = (int64_t) (d_bytes / 16), total = 2 * h + nd;
-    const int64_t uo = (int64_t) (up_off / 16), dof = (int64_t) (down_off / 16);
+    // the gate rows are the blob's first up_off bytes, the up rows the next up_bytes
+    const int64_t h = (int64_t) (up_off / 16), hu = h + (int64_t) (up_bytes / 16), total = hu + (int64_t) (d_bytes / 16);
+    const int64_t dof = (int64_t) (down_off / 16);
     const int64_t gs = (int64_t) (gu_stride / 16), ds = (int64_t) (d_stride / 16);
     auto* gu = static_cast<u32x4*>(gu_dst);
     auto* dd = static_cast<u32x4*>(d_dst);
@@ -150,9 +172,8 @@ bool gather_native_group(const GatherGroup& g, size_t up_off, size_t gu_half_byt
         u32x4* cd = dd + q * ds;
         const int64_t step = (int64_t) it.get_global_range(1);
         for (int64_t i = (int64_t) it.get_global_id(1); i < total; i += step) {
-            if (i < h) ab[i] = src[i];
-            else if (i < 2 * h) ab[i] = src[uo + (i - h)];
-            else cd[i - 2 * h] = src[dof + (i - 2 * h)];
+            if (i < hu) ab[i] = src[i];
+            else cd[i - hu] = src[dof + (i - hu)];
         }
     });
     return true;
@@ -351,15 +372,15 @@ static int64_t time_int8_rows_below(const kernels::cpu::NativeFmt& f, size_t blo
         // gate/up, the SwiGLU and its rows to int8, down (PlainModel's prompt_routed, Qwen3.8-Flash-Next's groups)
         auto run8 = [&](int64_t r, int64_t n) {
             const int64_t R = n * r;
-            quantize(zx, ident, xq, f.gu_type, NE, NE, R, s);
+            quantize(zx, ident, xq, act_type(f), NE, NE, R, s);
             for (int64_t e0 = 0; e0 < n; e0 += G8) {
                 const int g = (int) std::min<int64_t>(G8, n - e0);
                 const int64_t r0 = e0 * r, nr = g * r;
                 const uint8_t* const* wt = wtab + e0;
                 if (GG > 0) {   // the group's blobs into its buffer first
                     for (int q = 0; q < g; ++q)
-                        gather_native(tab[(size_t) (e0 + q)], tab[(size_t) (e0 + q)] + f.up_off, f.up_off,
-                                      tab[(size_t) (e0 + q)] + f.down_off, blob - f.down_off, gath + (size_t) q * blob,
+                        gather_native(tab[(size_t) (e0 + q)], f.up_off, tab[(size_t) (e0 + q)] + f.up_off,
+                                      f.down_off - f.up_off, tab[(size_t) (e0 + q)] + f.down_off, blob - f.down_off, gath + (size_t) q * blob,
                                       gath + (size_t) q * blob + f.down_off, s);
                     wt = gtab;
                 }
@@ -367,12 +388,7 @@ static int64_t time_int8_rows_below(const kernels::cpu::NativeFmt& f, size_t blo
                 a.type = f.gu_type; a.w_rows = 2 * FF; a.w_cols = NE; a.n = g; a.xq = xq; a.bounds = bounds + e0;
                 a.ids = ident; a.total_rows = R; a.max_rows = r; a.rows = nr; a.dst = gu; a.ld_dst = 2 * FF;
                 a.wtab = wt; a.woff = 0;
-                if (mixed) {
-                    a.w_rows = FF;
-                    ctx.run(a, s);
-                    a.type = f.up_type; a.dst = gu + FF; a.woff = f.up_off;
-                }
-                ctx.run(a, s);
+                run_gu(ctx, a, f, s);
                 swiglu(gu + r0 * 2 * FF, hh + r0 * FF, nr, FF, false, s);
                 quantize(hh + r0 * FF, nullptr, hq, f.d_type, FF, FF, nr, s);
                 Product b;
