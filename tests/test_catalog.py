@@ -28,6 +28,7 @@ def rec(path: str, size: int = 10, oid: str = "") -> dict:
 
 
 GSQ = "Qwen4-35B-A3B-GSQ-RCO-{}-00001-of-00002.gguf"
+UNBOUND = "{0}/Qwen4-35B-A3B-Unbound-{0}-0000{1}-of-00002.gguf"
 SWIFT = "{0}/Swift-Qwen4-35B-A3B-{0}-0000{1}-of-00002.gguf"
 HUB = {
     "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF":
@@ -35,6 +36,12 @@ HUB = {
         [rec("ngram/Qwen4-35B-A3B-ngram-BF16.gguf", 40),
          rec("ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf", len(TABLE), TABLE_SHA),
          rec("mmproj-Qwen4-35B-A3B-BF16.gguf", 3)],
+    "nokeepai/Qwen4-35B-A3B-Unbound-GGUF":
+        [rec(UNBOUND.format(q, i)) for q in ("IQ2_M", "IQ3_M", "IQ3_XXS", "Q3_K_M", "Q3_K_S", "IQ4_XS", "Q4_K_M", "Q4_K_S",
+                                             "Q5_K_M", "Q6_K", "RCO-IQ3_S", "RCO-IQ3_XXS") for i in (1, 2)] +
+        [rec(UNBOUND.format("Q8_0", 1)), rec(UNBOUND.format("Q8_0", 2), len(TABLE), TABLE_SHA),
+         rec("engram/Qwen4-35B-A3B-Unbound-engram-Q8_0.gguf_file", 40), rec("MTP/mtp-Qwen4-35B-A3B-Unbound-Q8_0.gguf"),
+         rec("mmproj-BF16.gguf", 3)],
     "ukisai/Swift-Qwen4-35B-A3B-GGUF":
         [rec(SWIFT.format("Q4_K_XL", 1)), rec(SWIFT.format("Q4_K_XL", 2), len(TABLE), TABLE_SHA),
          rec(SWIFT.format("Q8_0", 1)),                                  # its second shard is not uploaded yet
@@ -54,6 +61,7 @@ class Qwen4Variants(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
         self.gsq, self.swift = X.variant("qwen4-35b-gsq"), X.variant("qwen4-35b-swift")
+        self.unbound = X.variant("qwen4-35b-unbound")
 
     def size(self, e: dict, tier: str) -> dict:
         return next(t for t in X.hf_sizes(e) if t["tier"] == tier)
@@ -75,12 +83,16 @@ class Qwen4Variants(unittest.TestCase):
     def test_the_size_the_engine_cannot_run_is_not_offered(self):
         self.assertEqual({t["tier"] for t in X.hf_sizes(self.gsq)}, {"IQ2_S", "IQ3_XXS", "IQ3_S"})
 
+    def test_unbound_s_sizes_with_mixed_experts_are_not_offered(self):
+        self.assertEqual({t["tier"] for t in X.hf_sizes(self.unbound)},
+                         {"RCO-IQ3_XXS", "RCO-IQ3_S", "Q3_K_S", "IQ4_XS", "Q4_K_S", "Q8_0"})
+
     def test_only_complete_sizes_with_their_table(self):
         self.assertEqual([t["tier"] for t in X.hf_sizes(self.swift)], ["Q4_K_XL"])
 
     def test_another_publishers_same_table_is_linked(self):
         f = self.unsloth_table()
-        for e, tier in ((self.gsq, "IQ3_XXS"), (self.swift, "Q4_K_XL")):
+        for e, tier in ((self.gsq, "IQ3_XXS"), (self.swift, "Q4_K_XL"), (self.unbound, "Q8_0")):
             plan = X.fetch_plan(e, self.size(e, tier))
             self.assertEqual(list(plan["link"].values()), [f])
             self.assertEqual(plan["bytes"], 10 + 3)                    # the weights and the vision encoder
@@ -101,7 +113,8 @@ class Qwen4Variants(unittest.TestCase):
         self.assertEqual(X.local_sha256(dst), TABLE_SHA)
 
     def test_an_installed_model_is_its_own_variant(self):
-        for e, tier in ((self.gsq, "IQ3_S"), (self.swift, "Q4_K_XL")):
+        for e, tier in ((self.gsq, "IQ3_S"), (self.swift, "Q4_K_XL"), (self.unbound, "RCO-IQ3_S"),
+                        (self.unbound, "Q8_0")):
             t = self.size(e, tier)
             m = {"id": t["id"], "cfg": {"args": ["--native", str(t["dir"] / t["files"][0]["name"])]}}
             self.assertIs(X.family_of(m), e)
