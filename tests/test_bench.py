@@ -235,6 +235,12 @@ class WholeRun(unittest.TestCase):
         with self.assertRaises(ValueError):
             B.compare_variants(self.X, m, "shared", [True])            # this release has no shared pass
 
+    def test_a_value_set_by_hand_is_listed_as_the_current_one(self):
+        self.X.ctx_of = lambda cfg: 100000
+        t = next(t for t in B.toggles(self.X, self.X.models()[0]) if t["key"] == "context")
+        self.assertEqual((t["values"], t["current"]), ([65536, 100000, 131072], 100000))
+        self.assertIn("100000", t["words"])
+
     def test_dead_run_reads_as_failed(self):
         d = B.DIR / "job2"
         d.mkdir(parents=True)
@@ -242,6 +248,13 @@ class WholeRun(unittest.TestCase):
         self.assertEqual(B.job("job2")["status"], "failed")
         self.assertIsNone(B.active())
         self.assertIsNone(B.job("../etc"))
+
+    def test_another_program_under_the_run_s_number_is_not_the_run(self):
+        d = B.DIR / "job3"
+        d.mkdir(parents=True)
+        B._write(d / "job.json", {"id": "job3", "status": "running", "pid": os.getpid()})     # (not a benchmark)
+        self.assertEqual(B.job("job3")["status"], "failed")
+        self.assertFalse(B.stop("job3"))
 
 
 class RouterApi(unittest.TestCase):
@@ -301,6 +314,11 @@ class RouterApi(unittest.TestCase):
         st, data = self.req("POST", "/api/bench/start", {"model": "bad"}, hdr)
         self.assertEqual(st, 400)
         self.assertIn("bad", json.loads(data)["error"])
+
+    def test_a_body_of_another_shape_is_refused_not_dropped(self):
+        hdr = {"Content-Type": "application/json", "X-XeWay-Bench": "1"}
+        for body in ([1], "text", 5):
+            self.assertEqual(self.req("POST", "/api/bench/start", body, hdr)[0], 400, body)
 
     def test_without_bench_the_paths_go_to_the_servers(self):
         table = R.Table(lambda: [], lambda p, k: None)

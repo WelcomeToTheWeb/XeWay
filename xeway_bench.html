@@ -161,8 +161,16 @@ const model = () => OPTS && OPTS.models.find((m) => m.id === $("model").value);
 const toggle = () => { const m = model(); return m && m.toggles.find((t) => t.key === $("cmp").value); };
 const words = (t, v) => t.words[JSON.stringify(v)] ?? String(v);
 
+let drawn = "";
+// the poll's redraw: only when what the form shows has changed, so a field or a list being used is left alone
+function pollForm() {
+  const now = JSON.stringify([OPTS, !!(STATE && STATE.active)]);
+  if (now !== drawn && !(document.activeElement && $("new").contains(document.activeElement) && document.activeElement.matches("select,input[type=text]"))) drawForm();
+  else if (OPTS) drawGo();                          // the button follows the state all the same
+}
 function drawForm() {
   if (!OPTS) return;
+  drawn = JSON.stringify([OPTS, !!(STATE && STATE.active)]);
   const keep = $("model").value;
   $("model").innerHTML = OPTS.models.map((m) =>
     `<option value="${esc(m.id)}">${esc(m.label)}${m.running ? "  (running)" : ""}</option>`).join("");
@@ -178,7 +186,11 @@ function drawForm() {
     `<option value="${t.key}">${esc(t.title)} (now ${esc(t.text ? (t.current || "none") : words(t, t.current))})</option>`).join("") : "");
   if (m && m.toggles.some((t) => t.key === cur)) $("cmp").value = cur;
   drawValues();
-  const busy = STATE && STATE.active;
+  drawGo();
+}
+
+function drawGo() {
+  const m = model(), busy = STATE && STATE.active;
   $("go").disabled = !OPTS.may_start || !!busy || !m;
   $("go-note").textContent = !OPTS.may_start ? OPTS.why_not : busy ? "a benchmark is running: wait for it, or stop it below" :
     plan();
@@ -230,7 +242,7 @@ $("go").onclick = async () => {
   const m = model(), t = toggle();
   const spec = {model: m.id, test: form.test, at_once: OPTS.at_once[form.at], repeat: form.rounds};
   if (t) {
-    const vals = t.text ? [form.flags.trim()] : t.values.filter((v) => form.values.has(JSON.stringify(v)));
+    const vals = t.text ? [(form.flags || "").trim()].filter(Boolean) : t.values.filter((v) => form.values.has(JSON.stringify(v)));
     spec.compare = {key: t.key, values: vals};
   }
   $("err").hidden = true;
@@ -293,15 +305,20 @@ function drawState() {
     try { await api("/api/bench/remove", {id: b.dataset.rm}); } catch (e) { alert(e.message); } refresh(); });
 }
 
-let wasActive = false;
+let wasActive = false, optsAt = 0, down = false;
 async function refresh() {          // load once (buttons call it); loop() keeps polling
   try {
     STATE = await api("/api/bench/state");
     const now = !!STATE.active;
-    if (!OPTS || (wasActive && !now)) OPTS = await api("/api/bench/options");
+    if (!OPTS || (wasActive && !now) || Date.now() - optsAt > 30000) {      // (models start and stop elsewhere too)
+      OPTS = await api("/api/bench/options");
+      optsAt = Date.now();
+    }
     wasActive = now;
-    drawState(); drawForm();
+    if (down) { down = false; $("err").hidden = true; }
+    drawState(); pollForm();
   } catch (e) {
+    down = true;
     $("err").textContent = "The router does not answer (" + e.message + "). The benchmark page needs XeWay's router: xeway router on";
     $("err").hidden = false;
   }

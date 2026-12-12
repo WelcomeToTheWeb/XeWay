@@ -173,7 +173,8 @@ document.addEventListener("click", async (e) => {
   const s = e.target.closest("button[data-save],button[data-save-only]");
   if (!s) return;
   const id = s.dataset.save || s.dataset.saveOnly, restart = !!s.dataset.save;
-  const note = $(`note-${id}`);
+  const note = $(`note-${id}`), old = note.nextElementSibling;
+  if (old && old.classList.contains("err")) old.remove();       // what the last try said
   s.disabled = true;
   note.textContent = "saving ...";
   try {
@@ -193,8 +194,9 @@ async function load() {
   catch (err) { $("models").innerHTML = `<div class="err">${esc(err.message)}</div>`; }
 }
 load();
-setInterval(async () => {   // every 15 s, every 2 s while an update or a check runs
-  if (!Object.keys(picked).length && (Date.now() % 15000 < 2000 || (OPTS && OPTS.update_job && OPTS.update_job.status === "running"))) await load();
+setInterval(async () => {   // every 15 s, every 2 s while an update or a check runs (what is picked stays picked)
+  const picks = Object.values(picked).some((ch) => Object.keys(ch).length);
+  if ((OPTS && OPTS.update_job && OPTS.update_job.status === "running") || (!picks && Date.now() % 15000 < 2000)) await load();
 }, 2000);
 </script>
 </body>

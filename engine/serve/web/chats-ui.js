@@ -150,8 +150,9 @@ function chatItem(c) {
     `</span>`;
   return row;
 }
+let renaming = false;                                  // a name is being typed in the list (renameChat)
 function renderSidebar() {
-  if (!listOn) return;
+  if (!listOn || renaming) return;                     // (an answer that ends meanwhile would take the field away)
   // the search reads every chat's message text, so the whole store is in memory after the first load
   const list = H.filterChats(chats, sidebarQuery, untitled());
   const box = $("sidebar-list");
@@ -229,11 +230,13 @@ function renameChat(row, c) {
   input.value = H.chatTitle(c, untitled());
   input.setAttribute("aria-label", tr("sidebar.nameFor", "Name for this chat"));
   title.replaceWith(input);
+  renaming = true;
   input.focus(); input.select();
   let done = false;
   const finish = (keep) => {
     if (done) return;
     done = true;
+    renaming = false;
     if (keep) { c.title = input.value.trim(); chatStore.put(H.cleanChat(c)); }
     renderSidebar();
   };

@@ -52,7 +52,10 @@ class App:
             except Exception:
                 pcis = []
             names = {c.get("pci"): c.get("name") for c in self.live_view["cards"]}
-            self._cards_cache = [(p, names.get(p) or "Intel card") for p in pcis]
+            out = [(p, names.get(p) or "Intel card") for p in pcis]
+            if not names:                            # asked before the first poll: named once the cards are read
+                return out
+            self._cards_cache = out
         return self._cards_cache
 
     def host(self) -> dict:
@@ -64,7 +67,8 @@ class App:
             return []
         names = {c.get("name", "card") for c in cards}
         h = self.host()
-        return [f"{len(cards)} x {'/'.join(sorted(names))}"[:30], f"{h['vram'] / 2 ** 30:.0f} GiB VRAM",
+        return [f"{len(cards)} x {'/'.join(sorted(names))}"[:30],
+                *([f"{h['vram'] / 2 ** 30:.0f} GiB VRAM"] if h["vram"] else []),      # (0: nothing here reads it)
                 f"{h['ram'] / 2 ** 30:.0f} GiB RAM"]
 
     def host_line(self) -> str:
@@ -161,7 +165,7 @@ class App:
         if self.overlay is not None:
             k = self.overlay["kind"]
             return [("←→", "choose"), ("Enter", "ok"), ("Esc", "cancel")] if k == "confirm" else \
-                [("Enter", "ok"), ("Esc", "cancel")] if k == "input" else [("Esc", "close")]
+                [("Enter", "ok"), ("Esc", "cancel")] if k == "input" else [("↑↓", "scroll"), ("Esc", "close")]
         if self.wizard is not None:
             wz = self.wizard
             if wz.edit is not None:
@@ -201,6 +205,8 @@ class App:
         if isinstance(k, str):
             k = {"UP": 259, "DOWN": 258, "LEFT": 260, "RIGHT": 261, "ENTER": 10, "ESC": 27, "TAB": 9,
                  "BTAB": 353, "PGUP": 339, "PGDN": 338, "HOME": 262, "END": 360, "BS": 263}.get(k, None) or ord(k)
+        if k == 343:                                     # the keypad's Enter
+            k = 10
         if k == 3:                                       # Ctrl-C
             return self.ask_quit()
         if self.overlay is not None:
@@ -227,10 +233,27 @@ class App:
                 self.section = SECTION_KEYS[(i - 1) % len(SECTION_KEYS)]
             elif k in (258, ord("j")):
                 self.section = SECTION_KEYS[(i + 1) % len(SECTION_KEYS)]
-            elif k in (10, 13, 261, ord("l"), 343):
+            elif k in (10, 13, 261, ord("l")):
                 self.focus = "main"
             return
         getattr(self, "key_" + self.section)(k, ch)
+
+    def run_job(self, label: str, fn, then=None) -> bool:
+        """jobs.run, saying so when another job is in the way."""
+        if self.jobs.run(label, fn, then):
+            return True
+        self.jobs.say(f"! not now: {self.jobs.state()[0] or 'another job'} is still going")
+        return False
+
+    def files_changed(self) -> None:
+        """Models came, went or changed on this disk: the catalog's marks, the fits and the lists are read again."""
+        for fam in list(self.cat.sizes):
+            e = next((v for gk, _t, _n in self.cat.groups() for v in self.cat.models(gk) if v["family"] == fam), None)
+            if e is not None:
+                self.cat.quants(e, reload=True)
+        self._fit_cache.clear()
+        self.live._slow = 0
+        self.live.kick.set()
 
     def move(self, attr: str, k: int, n: int) -> bool:
         """↑↓ j k PgUp PgDn g G Home End on a list of `n`."""
@@ -354,13 +377,13 @@ class App:
         elif ch == "x":
             self.ask_remove(m, gr["layouts"])
         elif ch == "c" and hasattr(self.X, "check_updates"):
-            self.jobs.run("checking the Hub for newer model files",
-                          lambda say, progress: self.X.check_updates(say=say),
-                          lambda rows: self.jobs.note(
-                              "the Hub: " + (", ".join(f"{self.name_of(u.get('config') or u['id'])} has an update"
-                                                       for u in rows or [] if u["state"] == "update")
-                                             or "every installed model is current"),
-                              "warn" if any(u["state"] == "update" for u in rows or []) else "ok"))
+            def checked(rows):
+                if rows is None:                      # it failed: the job has said why
+                    return
+                words, well = self.X.updates_words(rows, self.name_of)
+                self.jobs.note("the Hub: " + words, "ok" if well else "warn")
+            self.run_job("checking the Hub for newer model files",
+                         lambda say, progress: self.X.check_updates(say=say), checked)
         elif ch == "u" and hasattr(self.X, "update_size"):
             self.ask_update(m, gr, sv)
 
@@ -388,6 +411,7 @@ class App:
             return ("ok", ok)
 
         def then(res):
+            self.files_changed()
             if res and res[0] == "err":
                 self.jobs.say("! " + res[1])
             elif res:
@@ -398,7 +422,7 @@ class App:
                      [X.update_words(u), f"Downloads about {mb:.0f} GB, then makes its pack (and tensor halves) again.",
                       "The old files are moved aside, not deleted; its conversation saves too."],
                      [("go", "Update", "warn")],
-                     lambda: self.jobs.run(f"updating {label}", job, then))
+                     lambda: self.run_job(f"updating {label}", job, then))
 
     def key_models(self, k, ch) -> None:
         groups = self.cat.groups()
@@ -507,14 +531,15 @@ class App:
         m = self.bench_model()
         if m is None:
             return []
-        c = self._bench_cache["toggles"]
-        if m["id"] not in c:
-            try:
-                c[m["id"]] = self.bench_mod().toggles(self.X, m)
-            except Exception as ex:
-                c[m["id"]] = []
-                self.jobs.say(f"! the settings of {m['id']}: {ex}")
-        return c[m["id"]]
+        c, got = self._bench_cache["toggles"], None
+        if m["id"] in c and c[m["id"]][0] == m["cfg"]:        # (read again when the config's settings change)
+            return c[m["id"]][1]
+        try:
+            got = self.bench_mod().toggles(self.X, m)
+        except Exception as ex:
+            self.jobs.say(f"! the settings of {m['id']}: {ex}")
+        c[m["id"]] = (m["cfg"], got or [])
+        return c[m["id"]][1]
 
     def bench_toggle(self):
         tg = self.bench_toggles()
@@ -612,7 +637,7 @@ class App:
             if tg.get("text"):
                 if k in (10, 13):
                     self.ask_input("Engine flags", "flags for the second run (the first runs as it is):", b["flags"],
-                                   lambda v: b.update(flags=v), "flags: {}")
+                                   lambda v: b.update(flags=v), "flags: {}", most=200)
                 return
             if d:
                 b["vi"] = (b["vi"] + d) % len(tg["values"])
@@ -928,7 +953,7 @@ class App:
             return ("done", m, ok)
 
         def then(res):
-            self.live.kick.set()
+            self.files_changed()
             if not res:
                 return
             if res[0] == "err":
@@ -988,7 +1013,7 @@ class App:
             self.jobs.say(f"! {ex}")
             return
         if plan.get("error"):
-            self.jobs.say(f"! not starting {self.name_of(m['id'])}: {plan['error']}")
+            self.jobs.say(f"! not started: {plan['error']}")
             return
         lines = [self.X.plan_words(plan), "Loading takes a few minutes; the status line follows it."]
         if plan["stop"]:
@@ -1016,23 +1041,22 @@ class App:
             return X.start(m, allow, say=say)
         self.confirm(f"Start the preset {p['name']}?", [X.preset_line(p), X.plan_words(plan)],
                      [("go", "Stop them and start" if allow else "Start", "warn" if allow else "ok")],
-                     lambda: self.jobs.run(f"starting preset {p['name']}", job, self.after_start(m)))
+                     lambda: self.run_job(f"starting preset {p['name']}", job, self.after_start(m)))
 
     def after_start(self, m):
         def then(ok):
             self.live.kick.set()
             if ok:
-                self.jobs.note(f"{self.name_of(m['id'])} is running", "ok")
+                self.jobs.note(f"running: {self.name_of(m['id'])}", "ok")
                 self.section, self.focus = "running", "main"
             elif ok is not None:
-                self.jobs.say(f"! {self.name_of(m['id'])} did not start: see the Log")
+                self.jobs.say(f"! did not start, see the Log (5): {self.name_of(m['id'])}")
         return then
 
     def do_start(self, m, allow) -> None:
         X = self.X
-        if not self.jobs.run(f"starting {self.name_of(m['id'])}", lambda say, progress: X.start(m, allow, say=say),
-                             self.after_start(m)):
-            self.jobs.say("! another job is running")
+        self.run_job(f"starting {self.name_of(m['id'])}", lambda say, progress: X.start(m, allow, say=say),
+                     self.after_start(m))
 
     def do_stop(self, sv) -> None:
         X = self.X
@@ -1040,9 +1064,8 @@ class App:
         def then(ok):
             self.live.kick.set()
             name = self.name_of(sv["id"])
-            self.jobs.note(f"{name} stopped", "ok") if ok else self.jobs.say(f"! {name} did not stop")
-        if not self.jobs.run(f"stopping {self.name_of(sv['id'])}", lambda say, progress: X.stop(sv, say=say), then):
-            self.jobs.say("! another job is running")
+            self.jobs.note(f"stopped: {name}", "ok") if ok else self.jobs.say(f"! did not stop: {name}")
+        self.run_job(f"stopping {self.name_of(sv['id'])}", lambda say, progress: X.stop(sv, say=say), then)
 
     def do_quick(self, fn, msg) -> None:
         try:
@@ -1072,17 +1095,13 @@ class App:
             return X.fetch(e, t, say=say, progress=progress)
 
         def then(mid):
-            self.cat.quants(e, reload=True)
-            self._fit_cache.clear()
-            self.live._slow = 0
-            self.live.kick.set()
+            self.files_changed()
             if mid:
                 self.jobs.note(f"{t['label']} installed as configs/{mid}.json", "ok")
             else:
                 self.jobs.say(f"! {t['label']} was not installed: see the Log (installing again resumes)")
         self.confirm(f"Install {model_label(e)} {t['label']}?", lines, [("go", "Download and install", "ok")],
-                     lambda: self.jobs.run(f"installing {t['label']}", job, then) or
-                     self.jobs.say("! another job is running"))
+                     lambda: self.run_job(f"installing {t['label']}", job, then))
 
     def ask_remove(self, m, layouts=()) -> None:
         """Remove an installed model: its config and its other layouts' configs (and the presets of each); with the
@@ -1124,10 +1143,9 @@ class App:
                 return X.remove_model(m, which == "all", say=say, besides=frozenset(ids - {m["id"]}))
 
             def then(ok):
-                self.live._slow = 0
-                self.live.kick.set()
+                self.files_changed()
                 self.jobs.note(f"{label} removed", "ok") if ok else self.jobs.say(f"! {label} was not removed")
-            self.jobs.run(f"removing {label}", job, then)
+            self.run_job(f"removing {label}", job, then)
         self.confirm(f"Remove {label}?", lines, buttons, go, pass_key=True)
 
     def ask_quit(self) -> None:
@@ -1150,14 +1168,17 @@ class App:
                         "buttons": [("cancel", "Cancel", "text")] + list(buttons), "sel": 0, "on_yes": on_yes,
                         "pass_key": pass_key}
 
-    def ask_input(self, title, prompt, default, fn, done_msg) -> None:
+    def ask_input(self, title, prompt, default, fn, done_msg, most=48) -> None:
         self.overlay = {"kind": "input", "title": title, "prompt": prompt, "buf": default, "fn": fn,
-                        "done": done_msg, "err": ""}
+                        "done": done_msg, "err": "", "most": most}
 
     def key_overlay(self, k) -> None:
         ov = self.overlay
         if ov["kind"] == "help":
-            if k in (27, ord("?"), ord("q"), 10, 13):
+            d = {259: -1, ord("k"): -1, 258: 1, ord("j"): 1, 339: -8, 338: 8, 32: 8}.get(k)
+            if d is not None:
+                ov["top"] = max(0, ov.get("top", 0) + d)        # (the drawing stops it at the end)
+            elif k in (27, ord("?"), ord("q"), 10, 13):
                 self.overlay = None
             return
         if ov["kind"] == "confirm":
@@ -1191,7 +1212,9 @@ class App:
                 ov["buf"] = ov["buf"][:-1]
             elif k == 21:
                 ov["buf"] = ""
-            elif 32 <= k < 127 and len(ov["buf"]) < 48:
+            elif k == 23:                                 # Ctrl-W
+                ov["buf"] = ov["buf"].rstrip().rsplit(" ", 1)[0] if " " in ov["buf"].rstrip() else ""
+            elif 32 <= k < 127 and len(ov["buf"]) < ov["most"]:
                 ov["buf"] += chr(k)
 
 
@@ -1213,8 +1236,11 @@ def run(X) -> int:
     app = App(X, Glyphs(utf8_wanted()))
     app.live.start()
 
+    class Term(BaseException):
+        """SIGTERM: the TUI ends (Ctrl-C asks first while a job runs; a kill does not)."""
+
     def on_term(*_a):
-        raise KeyboardInterrupt
+        raise Term
     old = signal.signal(signal.SIGTERM, on_term)
 
     def main(scr) -> None:
@@ -1236,7 +1262,12 @@ def run(X) -> int:
                 last = now
             else:
                 scr.erase()
-            V.draw(app, Canvas(scr, attrs, app.g))
+            cv = Canvas(scr, attrs, app.g)
+            try:
+                V.draw(app, cv)
+            except Exception as ex:                  # nor may one in the drawing end it: another section still works
+                cv.put(h - 2, 1, f"! this screen cannot be drawn ({type(ex).__name__}: {ex})", "bad")
+                cv.put(h - 1, 1, "Esc or 1-6 goes elsewhere", "mute")
             scr.noutrefresh()
             curses.doupdate()
             try:
@@ -1259,7 +1290,7 @@ def run(X) -> int:
                 app.jobs.say(f"! {type(ex).__name__}: {ex}")
     try:
         curses.wrapper(main)                         # restores the terminal on every exit, an exception too
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, Term):
         pass
     finally:
         signal.signal(signal.SIGTERM, old)

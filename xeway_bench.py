@@ -136,6 +136,10 @@ def toggles(X, m: dict) -> list[dict]:
                 "current": (cfg.get("xeway") or {}).get("extra_args", "") or "",
                 "note": "engine flags added for the second run, e.g. --prefill 4096"})
     for t in out:
+        if t["values"] and t["current"] not in t["values"]:      # set by hand: shown as the current one all the same
+            t["values"] = [*t["values"], t["current"]]
+            if all(isinstance(v, int) for v in t["values"]):
+                t["values"].sort()
         t["words"] = {json.dumps(v): value_words(t["key"], v, X) for v in t["values"]}
     return out
 
@@ -175,6 +179,8 @@ def compare_variants(X, m: dict, key: str, values: list) -> list[dict]:
     for v in values:
         if v != tg["current"]:
             out.append({"name": f"{tg['title']} {value_words(key, v, X)}", "settings": {key: v}})
+    if len(out) < 2 and key == "extra_args":
+        raise ValueError("type the engine flags to compare, e.g. --prefill 4096")
     if len(out) < 2:
         raise ValueError(f"pick a {tg['title'].lower()} other than the current one to compare")
     return out
@@ -195,6 +201,16 @@ def _write(path: Path, obj) -> None:
 
 
 def _alive(pid) -> bool:
+    """Whether a run's process is there: `pid` runs, and it is a benchmark (a number another program has since taken,
+    after a reboot for one, would leave the run "running" for ever and be the one a stop ends)."""
+    try:
+        with open(f"/proc/{int(pid)}/cmdline", "rb") as fh:
+            argv = fh.read().split(b"\0")
+        return b"_run" in argv
+    except (TypeError, ValueError):
+        return False
+    except OSError:
+        pass                                    # gone, or no /proc: the signal tells
     try:
         os.kill(int(pid), 0)
         return True
@@ -687,7 +703,7 @@ class Api:
     def settings(self) -> dict:
         X = self.X
         on = {sv["id"] for sv in X.servers()}
-        busy = (active() or {}).get("model")
+        busy = ((active() or {}).get("spec") or {}).get("model")
         ms = []
         for m in X.models():
             if m.get("error"):
@@ -741,8 +757,10 @@ class Api:
         def fn(progress):
             progress("asking the Hub")
             rows = X.check_updates(say=say)
-            n = sum(1 for u in rows if u["state"] == "update")
-            return f"{n} model(s) have newer files on the Hub" if n else "every installed model is current"
+            words, _well = X.updates_words(rows)
+            if rows and all(u["state"] == "failed" for u in rows):
+                raise ValueError(words)
+            return words
         self._upd_run("checking the Hub", None, fn)
         return {"note": "checking the Hub for newer model files"}
 

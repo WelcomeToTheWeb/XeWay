@@ -162,7 +162,7 @@ class FollowRelease(unittest.TestCase):
             X.start_plan = lambda m: {"error": None, "stop": [], "cards": []}
             X._lock = lambda: Lock()
             X.port_busy = lambda p: False
-            X.loaded = lambda p: "/r9/" in launched[-1]
+            X.loaded = lambda p, key=None: "/r9/" in launched[-1]
             X.router_settings = lambda: {"on": False}
             X.serve_port = lambda c: 1
             X.cards_words = lambda c: "no cards"
@@ -211,7 +211,7 @@ class FollowRelease(unittest.TestCase):
         X.start_plan, X._stop_one, X.launch = plan, fake_stop, fake_launch
         X._lock = lambda: Lock()
         X.port_busy = lambda p: False
-        X.loaded = lambda p: True
+        X.loaded = lambda p, key=None: True
         X.router_settings = lambda: {"on": False}
         X.serve_port = lambda c: 1
         X.cards_words = lambda c: "no cards"

@@ -364,7 +364,7 @@ function renderCards() {
     const h = (xpu.history || {})[c.pci] || {};
     // the ring: the busiest engine class (xpumd's "all" reads far below the compute engine's figure under decode)
     const [ringName, busy] = [["compute", c.compute], ["copy", c.copy], ["render", c.render], ["media", c.media], ["busy", c.busy]]
-      .filter(([, v]) => num(v)).reduce((a, b) => (b[1] > a[1] ? b : a), ["busy", 0]);
+      .filter(([, v]) => num(v)).reduce((a, b) => (b[1] > a[1] ? b : a), ["busy", null]);    // null: no figure to read
     const C = 2 * Math.PI * 50;
     const tags = [];
     const g = gpuOf(c);

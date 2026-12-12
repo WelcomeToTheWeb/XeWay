@@ -630,15 +630,18 @@ def http_json(path: str, port: int, timeout: float = 2.0, key: str | None = None
         return 0, None
 
 
-def answering(port: int) -> bool:
+def answering(port: int, key: str | None = None) -> bool:
     """Loaded, or up and asking for a key this tool does not have."""
-    return loaded(port) or http_json("/v1/models", port)[0] == 401
+    return loaded(port, key) or http_json("/v1/models", port, key=key)[0] == 401
 
 
-def loaded(port: int) -> bool:
-    code, body = http_json("/v1/models", port)
-    return code == 200 and isinstance(body, dict) and any(m.get("status", {}).get("value") == "loaded" or
-                                                          m.get("status") == "loaded" for m in body.get("data", []))
+def loaded(port: int, key: str | None = None) -> bool:
+    """Whether the server on `port` says its model is loaded; `key`: its config's API key (without it a server that has
+    one answers 401, loaded or not)."""
+    code, body = http_json("/v1/models", port, key=key)
+    return code == 200 and isinstance(body, dict) and any(
+        "loaded" in (s, s.get("value") if isinstance(s, dict) else None)
+        for s in (m.get("status") for m in body.get("data") or [] if isinstance(m, dict)))
 
 
 def _lock():
@@ -783,6 +786,8 @@ def start_plan(m: dict) -> dict:
     """What starting `m` means, before anything changes: {"stop": the servers it replaces (they use its cards, or are
     the same model), "keep": the ones that go on running, "cards", "error": why it cannot start, or ""}."""
     cfg, svs = m["cfg"], servers()
+    if not isinstance(cfg.get("exe"), str) or not isinstance(cfg.get("args"), list):
+        return {"cards": [], "stop": [], "keep": [], "error": "its config names no engine (\"exe\") or no \"args\""}
     cards = cards_of(cfg)
     out = {"cards": cards, "stop": [], "keep": [], "error": ""}
     for sv in svs:
@@ -1255,7 +1260,7 @@ def start(m: dict, allow: list | None = None, say=print, wait=True) -> bool:
                 return start(m2, allow, say, wait)
             say(f"{m['id']}: the server exited (code {proc.returncode}): see {log_path(m['id'])}")
             return False
-        if loaded(port):
+        if loaded(port, config_key(m["cfg"])):
             say(f"{m['id']} is ready on port {port} ({time.monotonic() - t0:.0f} s)")
             return True
         time.sleep(2)
@@ -1430,7 +1435,7 @@ def snapshots() -> list[dict]:
     out = []
     for r in servers():
         code, st = http_json("/v1/status", r["port"], key=server_key(r))
-        out.append({"running": r, "ready": answering(r["port"]), "code": code, "st": st})
+        out.append({"running": r, "ready": answering(r["port"], server_key(r)), "code": code, "st": st})
     return out
 
 
@@ -2669,23 +2674,49 @@ def check_size(e: dict, t: dict, hash_now: bool = False) -> dict:
 
 
 def check_updates(hash_now: bool = False, say=print) -> list[dict]:
-    """Every installed size against the Hub (check_size), kept in the state folder for status and the UIs."""
-    out = []
+    """Every installed size against the Hub (check_size), kept in the state folder for status and the UIs.  A family
+    the Hub does not list now keeps the last check's entries there; its models come back with state "failed"."""
+    out, failed = [], []
     for e in CATALOG:
         if not e.get("repo"):
             continue
         try:
             sizes = [t for t in hf_sizes(e, refresh=True) if t["installed"]]
         except (OSError, ValueError) as ex:
-            if any(not m.get("error") and family_of(m) is e for m in models()):
-                say(f"{e['family']}: cannot list {e['repo']} ({ex})")
+            mine = [m for m in models() if not m.get("error") and family_of(m) is e]
+            if mine:
+                say(f"! {e['family']}: cannot list {e['repo']} ({ex})")
+            failed += [{"family": e["family"], "label": "", "id": m["id"], "config": m["id"], "state": "failed",
+                        "changed": [], "unknown": [], "error": str(ex)} for m in mine]
             continue
         for t in sizes:
             if hash_now and any(local_sha256(x["dst"]) is None for x in hub_files_of(e, t) if x["dst"].is_file()):
                 say(f"{e['family']} {t['label']}: hashing its files once (a minute or so each 40 GB)")
             out.append(check_size(e, t, hash_now))
-    _updates_write({"checked": int(time.time()), "sizes": out})
-    return out
+    last, lost = known_updates(), {f["family"] for f in failed}
+    if out or not failed:                            # nothing answered: the last check stands as it was
+        _updates_write({"checked": int(time.time()),
+                        "sizes": out + [s for s in last.get("sizes") or [] if s.get("family") in lost]})
+    return out + failed
+
+
+def updates_words(rows: list[dict], name=None) -> tuple[str, bool]:
+    """A check_updates' result in one line, and whether it says all is well.  `name`: a config id's name for people."""
+    name = name or (lambda i: i)
+    new = [name(u.get("config") or u["id"]) for u in rows if u["state"] == "update"]
+    failed = sum(1 for u in rows if u["state"] == "failed")
+    unknown = sum(1 for u in rows if u["state"] == "unknown")
+    current = sum(1 for u in rows if u["state"] == "current")
+    if not rows:
+        return "no installed model came from the Hub", True
+    if failed == len(rows):
+        return "the Hub did not answer: nothing was checked", False
+    bits = [f"{', '.join(new)} {'has' if len(new) == 1 else 'have'} newer files"] if new else []
+    bits += [f"{failed} model{'s' if failed != 1 else ''} could not be checked"] if failed else []
+    bits += [f"{unknown} cannot be told by date (xeway updates --hash)"] if unknown else []
+    if not bits:
+        return "every installed model is current", True
+    return "; ".join(bits + ([f"{current} current"] if current else [])), False
 
 
 def _updates_write(d: dict) -> None:
@@ -3538,6 +3569,20 @@ def preset_name_ok(name: str) -> bool:
     return bool(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,47}", name or ""))
 
 
+def preset_check(p: dict) -> None:
+    """ValueError for a preset whose values are not of the kind the rest reads them as (a file edited by hand)."""
+    if not isinstance(p.get("model"), str) or not p["model"]:
+        raise ValueError("it names no model")
+    for k in ("context", "concurrency", "gpus", "port"):
+        v = p.get(k)
+        if v is not None and (isinstance(v, bool) or not isinstance(v, int)):
+            raise ValueError(f"{k} is not a whole number: {v!r}")
+    for k, kind, word in (("aliases", list, "a list"), ("cards", list, "a list"), ("video", dict, "an object"),
+                          ("options", dict, "an object"), ("extra_args", str, "a text")):
+        if p.get(k) is not None and not isinstance(p[k], kind):
+            raise ValueError(f"{k} is not {word}: {p[k]!r}")
+
+
 def presets() -> list[dict]:
     out = []
     for f in sorted(PRESETS.glob("*.json")):
@@ -3545,6 +3590,7 @@ def presets() -> list[dict]:
             p = json.loads(f.read_text())
             if not isinstance(p, dict):
                 raise ValueError("not an object")
+            preset_check(p)
         except (OSError, ValueError) as e:
             out.append({"name": f.stem, "error": str(e)})
             continue
@@ -3563,7 +3609,9 @@ def preset_of(m: dict) -> dict:
             **({"helper_mib": lay["helper_mib"]} if lay["helper_mib"] else {}),
             **({"cards": lay["cards"]} if lay["layout"] != "one" and lay.get("cards") else {}),
             **({"card": one_card_of(cfg)} if one_card_of(cfg) else {}), "vision": vision_mode(cfg), "video": video_opts(cfg), "port": (cfg.get("xeway") or {}).get("port", DEFAULT_PORT),
-            "network": network_of(cfg), "aliases": list(cfg.get("aliases") or []),
+            "network": network_of(cfg), "aliases": list(cfg.get("aliases") or []), "api_key": bool(cfg.get("api_key")),
+            "extra_args": (cfg.get("xeway") or {}).get("extra_args", ""),
+            **({"kv": arg_of(cfg, "--kv")} if arg_of(cfg, "--kv") in KV_TYPES else {}),
             **({"shared": True} if shared_on(cfg) else {}), **({"ple": ple_mode(cfg)} if ple_mode(cfg) else {}),
             **({"options": {o["key"]: o["current"] for o in engine_options(cfg)}} if engine_options(cfg) else {})}
 
@@ -3756,7 +3804,7 @@ def apply_settings(m: dict, p: dict, say=None, progress=None) -> None:
     miss = tp_missing(m["cfg"]) if p.get("layout") == "tensor" else []
     if any(TP_ENGINE in x for x in miss):                   # no halves help a release without the engine
         raise ValueError(next(x for x in miss if TP_ENGINE in x))
-    if miss:
+    if miss and not m.get("preview"):                       # (minutes: a preview only shows what would be written)
         make_tp_halves(m, say or (lambda *a, **k: None), progress)
     if p.get("layout"):
         if layout_style(m["cfg"]) == "split" and p["layout"] != "tensor":    # Flash-Next's own split: the cards
@@ -4168,10 +4216,11 @@ def undo_layout(cfg: dict) -> dict:
 
 
 def layout_cfg(cfg: dict, layout: str, split_at=None, helper_mib: int | None = None,
-               cards: list[str] | None = None) -> dict:
+               cards: list[str] | None = None, halves: bool = True) -> dict:
     """A copy of one-card config `cfg` in `layout` (layout_style "any") on `cards` (None: every card, its own first):
     a copy on each, a layer split over all of them, or the helper layout (two cards).  A config that is a split itself
-    (Flash-Next's) takes "tensor" only; undone it is that split again, its shared pass with it."""
+    (Flash-Next's) takes "tensor" only; undone it is that split again, its shared pass with it.  halves False (a
+    preview): the tensor layout is written out though its halves are not made yet."""
     cfg = undo_layout(cfg)
     if layout == "one":
         return cfg
@@ -4251,7 +4300,7 @@ def layout_cfg(cfg: dict, layout: str, split_at=None, helper_mib: int | None = N
         if len(cards) % 2:
             raise ValueError(f"the tensor layout runs on pairs of cards: two, four, six or eight, not {len(cards)}")
         pairs = [cards[i:i + 2] for i in range(0, len(cards), 2)]
-        miss = tp_missing(cfg)
+        miss = [x for x in tp_missing(cfg) if halves or TP_ENGINE in x]
         if miss:
             raise ValueError("tensor parallel needs " + "; ".join(miss))
         h = tp_halves(cfg)
@@ -4376,7 +4425,7 @@ def set_layout(m: dict, layout: str, split_at=None, helper_mib: int | None = Non
     if not bak.exists():
         bak.write_text(path.read_text())
     if layout == "tensor" and layout_style(cfg) == "split":
-        new = layout_cfg(cfg, "tensor", cards=cards)
+        new = layout_cfg(cfg, "tensor", cards=cards, halves=not m.get("preview"))
         tmp = path.with_suffix(".json.tmp")
         tmp.write_text(json.dumps(new, indent=2))
         tmp.replace(path)
@@ -4402,7 +4451,8 @@ def set_layout(m: dict, layout: str, split_at=None, helper_mib: int | None = Non
             m["cfg"] = json.loads(before)
             raise
         return
-    new = plain_ram_cfg({**m, "cfg": layout_cfg(cfg, layout, split_at, helper_mib, cards)})
+    new = plain_ram_cfg({**m, "cfg": layout_cfg(cfg, layout, split_at, helper_mib, cards,
+                                                  halves=not m.get("preview"))})
     tmp = path.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(new, indent=2))
     tmp.replace(path)
@@ -5559,9 +5609,11 @@ def main(argv: list[str]) -> int:
             elif u["state"] == "unknown":
                 print(f"{name}: unknown - the Hub does not date {len(u['unknown'])} file(s) "
                       f"({', '.join(u['unknown'][:2])}{' ...' if len(u['unknown']) > 2 else ''}): xeway updates --hash")
+            elif u["state"] == "failed":
+                print(f"{name}: not checked - the Hub did not answer ({u['error']})")
             else:
                 print(f"{name}: current")
-        return 0
+        return 1 if rows and all(u["state"] == "failed" for u in rows) else 0
     if cmd == "update":
         if len(argv) < 3:
             print("usage: xeway update ID [--yes]   (xeway updates lists what the Hub has changed)")

@@ -97,10 +97,19 @@ fetch("api/xeway").then((r) => (r.ok ? r.json() : null)).then((v) => {
 }).catch(() => {});
 // XeWay's router (one address for every model, xeway_router.py): the page's model picker. The choice is a cookie the
 // router reads for the page's own requests (status, Monitor, About, pictures); a chat names its model itself.
-fetch("api/router").then((r) => (r.ok ? r.json() : null)).then((v) => {
-  const models = (v && Array.isArray(v.models)) ? v.models : [];
+// Read again every 15 s: a model that was loading when the page opened can be picked once it is ready, and one that was
+// started or stopped since comes or goes.
+let routesShown = "";
+const loadRoutes = () => fetch("api/router", {cache: "no-store"}).then((r) => {
+  if (r.status === 404) clearInterval(routesTimer);     // a model's own port: no router to ask
+  return r.ok ? r.json() : null;
+}).then((v) => {
+  if (!v) return;
+  const models = Array.isArray(v.models) ? v.models : [], sel = $("route-select"), key = JSON.stringify(models);
+  if (key === routesShown || document.activeElement === sel) return;    // (an open list is not pulled from under a click)
+  routesShown = key;
+  $("route-switch").hidden = models.length < 2;
   if (models.length < 2) return;
-  const sel = $("route-select");
   sel.innerHTML = models.map((m) => `<option value="${esc(m.id)}"${m.current ? " selected" : ""}${m.ready ? "" : " disabled"}>` +
     `${esc(m.label || m.id)}${m.ready ? "" : ` (${esc(tr("model.loading", "Loading…"))})`}</option>`).join("");
   sel.onchange = () => {
@@ -108,8 +117,9 @@ fetch("api/router").then((r) => (r.ok ? r.json() : null)).then((v) => {
     location.reload();
   };
   sel.title = sel.selectedOptions[0] ? sel.selectedOptions[0].textContent : "";
-  $("route-switch").hidden = false;
 }).catch(() => {});
+const routesTimer = setInterval(() => { if (!document.hidden) loadRoutes(); }, 15000);
+loadRoutes();
 // "1.0.1 · release xeway-r12-qwen4, 2026-12-04" for About (XeWay's version, else the release alone)
 function xewayWords() {
   if (!xeway || !(xeway.version || xeway.release)) return null;

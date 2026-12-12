@@ -151,7 +151,10 @@ class Jobs:
             done, self.done = self.done, []
         for then, res in done:
             if then:
-                then(res)
+                try:
+                    then(res)
+                except Exception as e:               # it runs on the UI thread: never the end of the TUI
+                    self.say(f"! {type(e).__name__}: {e}")
 
     def state(self) -> tuple[str, str, float]:
         with self.lock:
@@ -188,7 +191,7 @@ class Catalog:
                 s = self.X.hf_sizes(e, refresh)
                 res = {"state": "ok", "sizes": s, "err": ""}
             except Exception as ex:
-                res = {"state": "error", "sizes": [], "err": f"Hugging Face: {ex}"}
+                res = {"state": "error", "sizes": got["sizes"], "err": f"Hugging Face: {ex}"}    # the last list stays
             with self.lock:
                 self.sizes[e["family"]] = res
         threading.Thread(target=load, daemon=True, name="xeway-hf").start()
@@ -336,7 +339,8 @@ class Wizard:
         """Why a step does not apply to this model ("" when it does)."""
         e = self.e
         if e is None:
-            return ""
+            return "this model is not in the catalog" if self.m is not None and step in ("family", "model", "quant") \
+                else ""
         if step == "vision" and not e.get("vision"):
             return "this model reads no pictures"
         if step == "vision" and self.m is not None:
@@ -482,9 +486,12 @@ class Wizard:
             X.vision_mode(cfg) if X.vision_mode(cfg) in modes else "off", "video": vo,
             "port": str(p.get("port", X.port_of(cfg))), "network": bool(p.get("network", X.network_of(cfg))),
             "aliases": ", ".join(p.get("aliases") or cfg.get("aliases") or []),
-            "api_key": bool(key), "key": key, "kv": X.arg_of(cfg, "--kv"),
-            "extra": (cfg.get("xeway") or {}).get("extra_args", ""),
+            "api_key": bool(p.get("api_key", key)), "key": key, "kv": p.get("kv") or X.arg_of(cfg, "--kv"),
+            "extra": p.get("extra_args") if isinstance(p.get("extra_args"), str) else
+            (cfg.get("xeway") or {}).get("extra_args", ""),
             "images": (cfg.get("images") or {}).get("quant") or ("Q8_0" if cfg.get("images") else None)})
+        if self.f["api_key"] and not key:            # a preset that wants one, on a model that has none yet
+            self.f["key"] = X.new_api_key()
         self.had_images = bool(cfg.get("images"))
         cur = {o["key"]: o["current"] for o in (X.engine_options(cfg) if hasattr(X, "engine_options") else [])}
         self.f["options"] = {**cur, **{k: v for k, v in (p.get("options") or {}).items() if k in cur}}
@@ -698,6 +705,10 @@ class Wizard:
 
     def cycle(self, field: str, choices: list, d: int) -> None:
         cur = self.f[field]
+        if cur not in choices and isinstance(cur, int) and all(isinstance(c, int) for c in choices):
+            near = [c for c in choices if (c > cur) == (d > 0)]       # a value set by hand: on to the next one listed
+            self.f[field] = (min(near) if d > 0 else max(near)) if near else choices[0 if d > 0 else -1]
+            return
         i = choices.index(cur) if cur in choices else 0
         self.f[field] = choices[(i + d) % len(choices)]
 

@@ -3,7 +3,7 @@ input side, app.py, does).  Layout: a header line, a sidebar of sections on the 
 while the setup is open), the section on the right, a status line and a footer of the keys that work here."""
 import time
 
-from .canvas import bar, clip, fmt_bytes, fmt_dur, spark, wrap
+from .canvas import bar, clip, fmt_bytes, fmt_dur, spark, tail, wrap
 from . import model as M
 
 MIN_W, MIN_H = 80, 24
@@ -12,7 +12,7 @@ SECTIONS = [("running", "Running"), ("presets", "Presets"), ("models", "Models")
 
 
 def sidebar_w(w: int) -> int:
-    return 18 if w >= 110 else 14
+    return 18 if w >= 110 else 15          # (15: "4 Installed" and a count beside it)
 
 
 def sym(g, kind: str) -> str:
@@ -557,7 +557,10 @@ def models(app, cv, top, bottom, x0, cw) -> None:
                              (f" {g.on}" if inst_ else "  ", "ok" if t.get("config") else "warn"),
                              (f" {ft['short']}", ft["style"])])
             app.ti = max(0, min(app.ti, len(rows) - 1))
-            rows_list(app, cv, top + 1, xs[2], ws[2], ch, rows, app.ti, col == 2, "m2")
+            stale = q["state"] == "error"            # asked again and not answered: the list from before, saying so
+            rows_list(app, cv, top + 1, xs[2], ws[2], ch - stale, rows, app.ti, col == 2, "m2")
+            if stale:
+                cv.put(top + ch, xs[2], f"{g.warn} {q['err']}", "warn", ws[2])
     cv.hline(top + ch + 1, x0, cw)
     model_detail(app, cv, top + ch + 2, bottom, x0, cw, groups[app.gi], e,
                  sizes[app.ti] if sizes and app.mcol == 2 and app.ti < len(sizes) else None)
@@ -711,7 +714,7 @@ def log(app, cv, top, bottom, x0, cw) -> None:
             "warn" if "warning" in line.lower()[:40] else "text"
         cv.put(top + 2 + i, x0, line, st, cw)
     if app.log_scroll:
-        cv.put(bottom, x0 + cw - 24, f" {app.log_scroll} lines up · G end ", "warn")
+        cv.put(bottom, x0 + cw - 24, f" {app.log_scroll} lines up {app.g.dot} G end ", "warn")
 
 
 # ------------------------------------------------------------------------------------------------------ wizard
@@ -1149,7 +1152,7 @@ def wizard_body(app, cv, top, bottom, x0, cw) -> None:
             cv.put(y, x0 + 1, r["label"], "sel" if on else "text", lw - 1)
             if editing:
                 buf = wz.edit[1]
-                cv.put(y, x0 + lw + 1, buf + g.caret, "accent", cw - lw - 1)
+                cv.put(y, x0 + lw + 1, tail(buf + g.caret, cw - lw - 1), "accent", cw - lw - 1)
             else:
                 cv.put(y, x0 + lw + 1, r["value"], r["style"] if not on or r["style"] != "text" else "accent",
                        cw - lw - 1)
@@ -1168,7 +1171,7 @@ def wizard_body(app, cv, top, bottom, x0, cw) -> None:
             fits = wz.fit_ok(ft)
             cv.segs(y + 1, x0 + 1, [(f"{g.ok if fits and ft['tier'] == 0 else g.part if fits else g.no} ",
                                      "ok" if fits and ft["tier"] == 0 else "warn" if fits else "bad"),
-                                    (ft["words"] + (f" · {ft['note']}" if ft.get("note") else ""), "text")], cw - 2)
+                                    (ft["words"] + (f" {g.dot} {ft['note']}" if ft.get("note") else ""), "text")], cw - 2)
     if wz.name == "finish":
         for i, (line, st) in enumerate(wz.plan_text()):
             for j, part in enumerate(wrap(line, cw - 6)):
@@ -1226,7 +1229,7 @@ def confirm_overlay(app, cv, ov) -> None:
 def input_overlay(app, cv, ov) -> None:
     y, x, h, w = _dialog(cv, 4, ov["title"], 60)
     cv.put(y + 2, x + 3, ov["prompt"], "mute", w - 6)
-    cv.put(y + 3, x + 3, ov["buf"] + app.g.caret, "accent", w - 6)
+    cv.put(y + 3, x + 3, tail(ov["buf"] + app.g.caret, w - 6), "accent", w - 6)
     if ov.get("err"):
         cv.put(y + 4, x + 3, f"{app.g.no} {ov['err']}", "bad", w - 6)
     cv.segs(y + h - 2, x + 3, [("Enter", "key"), (" ok   ", "mute"), ("Esc", "key"), (" cancel", "mute")], w - 6)
@@ -1281,7 +1284,11 @@ def help_overlay(app, cv) -> None:
     if top:
         cv.segs(y + 2, x + 10, [("XeWay ", "head"), (app.version, "mute")], w - 13)
         cv.put(y + 3, x + 10, "Large open-weight AI models on your own Intel Arc GPUs", "text", w - 13)
+    room = h - 4 - top
+    ov = app.overlay or {}
+    off = ov["top"] = max(0, min(ov.get("top", 0), rows - room))
     for c, part in enumerate(parts):
-        for i, segs in enumerate(part[:h - 4 - top]):
+        for i, segs in enumerate(part[off:off + room]):
             cv.segs(y + 2 + top + i, x + 3 + c * 48, segs, 46)
-    cv.segs(y + h - 1, x + 3, [(" Esc", "key"), (" closes ", "mute")], w - 6)
+    cv.segs(y + h - 1, x + 3, [(" Esc", "key"), (" closes ", "mute")] +
+            ([(f" {g.ud}", "key"), (f" scrolls, {off + 1}-{off + room} of {rows} ", "mute")] if rows > room else []), w - 6)

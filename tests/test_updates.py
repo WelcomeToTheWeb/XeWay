@@ -172,6 +172,45 @@ class Updates(unittest.TestCase):
         self.assertTrue(any(self.state.glob("conv-save-cfg-q8-tensor.aside-*")))
         self.assertEqual((fetched, remade), (["Q8_0"], ["cfg-q8"]))
 
+    def check_with(self, sizes):
+        """check_updates over two families; `sizes`: family -> its sizes, or the error its repo answers with."""
+        fams = [{"family": f, "repo": f"org/{f}"} for f in ("a", "b")]
+        keep = {k: getattr(X, k) for k in ("CATALOG", "family_of", "check_size")}
+
+        def hf_sizes(e, refresh=False):
+            if isinstance(sizes[e["family"]], Exception):
+                raise sizes[e["family"]]
+            return sizes[e["family"]]
+        X.CATALOG, X.hf_sizes = fams, hf_sizes
+        X.models = lambda: [{"id": f["family"], "error": None, "f": f} for f in fams]
+        X.family_of = lambda m: m["f"]
+        X.check_size = lambda e, t, h=False: {"family": e["family"], "label": "Q8", "id": e["family"],
+                                              "config": e["family"], "state": t["state"], "changed": [], "unknown": []}
+        try:
+            return X.check_updates(say=lambda s: None)
+        finally:
+            for k, v in keep.items():
+                setattr(X, k, v)
+
+    def test_a_check_that_fails_keeps_what_is_known(self):
+        size = lambda s: [{"installed": True, "state": s}]                        # noqa: E731
+        self.check_with({"a": size("update"), "b": size("current")})
+        before = X.UPDATES_FILE.read_text()
+        rows = self.check_with({"a": OSError("offline"), "b": OSError("offline")})
+        self.assertEqual({r["state"] for r in rows}, {"failed"})
+        self.assertEqual(X.UPDATES_FILE.read_text(), before)
+        self.assertIn("did not answer", X.updates_words(rows)[0])
+        rows = self.check_with({"a": OSError("offline"), "b": size("current")})   # one of the two answers
+        kept = {s["family"]: s["state"] for s in json.loads(X.UPDATES_FILE.read_text())["sizes"]}
+        self.assertEqual(kept, {"a": "update", "b": "current"})
+        self.assertIn("could not be checked", X.updates_words(rows)[0])
+
+    def test_words_call_only_what_is_current_current(self):
+        row = lambda s: {"id": "m", "config": "m", "state": s}                    # noqa: E731
+        self.assertEqual(X.updates_words([row("current")]), ("every installed model is current", True))
+        self.assertFalse(X.updates_words([row("unknown")])[1])
+        self.assertIn("m has newer files", X.updates_words([row("update"), row("current")])[0])
+
     def test_status_names_a_known_update(self):
         X.UPDATES_FILE.write_text(json.dumps({"checked": 1, "sizes": [
             {"family": "fam", "label": "Q8_0", "id": "m-q8-0", "config": "cfg-q8", "state": "update",
@@ -181,6 +220,50 @@ class Updates(unittest.TestCase):
         line = "update: " + X.update_words(X.update_of("cfg-q8"))
         self.assertIn("a.gguf", line)
         self.assertIn('"Official MTP update"', line)
+
+
+class Ready(unittest.TestCase):
+    def test_a_server_with_a_key_is_seen_to_be_ready(self):
+        keep = X.http_json
+
+        def http_json(path, port, timeout=2.0, key=None):
+            return (200, {"data": [{"status": "loaded"}]}) if key == "k" else (401, None)
+        X.http_json = http_json
+        try:
+            self.assertFalse(X.loaded(1))
+            self.assertTrue(X.loaded(1, X.config_key({"api_key": "k"})))
+            self.assertTrue(X.answering(1))                 # up, with a key this tool does not have
+        finally:
+            X.http_json = keep
+
+    def test_a_config_without_an_engine_is_refused_in_words(self):
+        for cfg in ({"args": []}, {"exe": "/r/engine/xestrata", "args": None}):
+            self.assertIn("names no engine", X.start_plan({"id": "m", "cfg": cfg})["error"])
+
+
+class Presets(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.keep, X.PRESETS = X.PRESETS, Path(self.tmp.name)
+
+    def tearDown(self):
+        X.PRESETS = self.keep
+        self.tmp.cleanup()
+
+    def test_values_of_the_wrong_kind_make_it_unreadable_not_a_crash(self):
+        good = {"model": "m", "context": 8192, "concurrency": 2}
+        for name, p in (("good", good), ("text", {**good, "context": "128k"}), ("bool", {**good, "concurrency": True}),
+                        ("alias", {**good, "aliases": "x"}), ("nomodel", {"context": 8192}), ("list", [1])):
+            (X.PRESETS / f"{name}.json").write_text(json.dumps(p))
+        bad = {p["name"]: bool(p.get("error")) for p in X.presets()}
+        self.assertEqual(bad, {"good": False, "text": True, "bool": True, "alias": True, "nomodel": True, "list": True})
+
+    def test_a_preset_keeps_the_kv_the_flags_and_that_there_is_a_key(self):
+        cfg = {"exe": "/r/engine/xestrata", "args": ["--native", "/m/a.gguf", "--max-context", "8192", "--kv", "fp16"],
+               "api_key": "secret", "xeway": {"extra_args": "--prefill 4096", "port": 32123}}
+        p = X.preset_of({"id": "m", "cfg": cfg, "path": "/nonexistent/m.json"})
+        self.assertEqual((p["kv"], p["extra_args"], p["api_key"]), ("fp16", "--prefill 4096", True))
+        self.assertNotIn("secret", json.dumps(p))
 
 
 if __name__ == "__main__":

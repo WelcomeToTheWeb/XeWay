@@ -19,6 +19,8 @@ import http.client
 import http.server
 import json
 import os
+import select
+import socket
 import sys
 import threading
 import time
@@ -116,6 +118,27 @@ def read_body(headers, rfile) -> bytes:
             rfile.readline(3)                                                # the CRLF after the chunk
     n = int(headers.get("Content-Length") or 0)
     return rfile.read(n) if n > 0 else b""
+
+
+def watch_client(client, server, done: threading.Event, left: threading.Event, every: float = 0.5) -> None:
+    """Ends a request whose client hung up.  A request that is not streamed writes nothing until its answer is whole, so
+    the router would not see the client go and the model would write the answer for nobody.  Every `every` seconds: the
+    client's socket readable with nothing to read means it closed (the model server's own test); the connection to the
+    server is shut then, which is how that server learns of it."""
+    while not done.wait(every):
+        try:
+            gone = bool(select.select([client], [], [], 0)[0]) and client.recv(1, socket.MSG_PEEK) == b""
+        except (ConnectionError, TimeoutError):
+            gone = True
+        except (OSError, ValueError):                # closed on this side: the request has ended
+            return
+        if gone and not done.is_set():
+            left.set()
+            try:
+                server.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            return
 
 
 def make_handler(table: Table, fetch_models, bench=None):
@@ -221,6 +244,9 @@ def make_handler(table: Table, fetch_models, bench=None):
                 return self._json(404, {"error": f"no {self.command} {path}"})
             except ValueError as e:
                 return self._json(400, {"error": str(e)})
+            except (TypeError, AttributeError, KeyError) as e:      # a body of another shape than the page sends
+                log(f"{self.client_address[0]} {self.command} {path}: {type(e).__name__}: {e}")
+                return self._json(400, {"error": f"the request is not of the form this page sends ({e})"})
             except OSError as e:
                 log(f"{self.client_address[0]} {self.command} {path}: {e}")
                 return self._json(500, {"error": str(e)})
@@ -273,6 +299,9 @@ def make_handler(table: Table, fetch_models, bench=None):
                 return self._json(404, {"error": f"no {self.command} {path}"})
             except ValueError as e:
                 return self._json(400, {"error": str(e)})
+            except (TypeError, AttributeError, KeyError) as e:      # a body of another shape than the page sends
+                log(f"{self.client_address[0]} {self.command} {path}: {type(e).__name__}: {e}")
+                return self._json(400, {"error": f"the request is not of the form this page sends ({e})"})
             except OSError as e:
                 log(f"{self.client_address[0]} {self.command} {path}: {e}")
                 return self._json(500, {"error": str(e)})
@@ -299,11 +328,18 @@ def make_handler(table: Table, fetch_models, bench=None):
             headers["Host"] = f"127.0.0.1:{port}"
             if body:
                 headers["Content-Length"] = str(len(body))
+            done = threading.Event()
+            left = threading.Event()
             try:
                 conn.request(self.command, self.path, body=body or None, headers=headers)
+                threading.Thread(target=watch_client, args=(self.connection, conn.sock, done, left), daemon=True).start()
                 r = conn.getresponse()
-            except OSError as e:
+            except (OSError, http.client.HTTPException) as e:
+                done.set()
                 conn.close()
+                if left.is_set():                 # the client hung up before the answer: nobody to tell
+                    self.close_connection = True
+                    return None
                 log(f"{self.client_address[0]} {self.command} {self.path}: 502, port {port} did not answer: {e}")
                 return self._json(502, {"error": {"type": "bad_gateway", "message": f"the model server on port {port} "
                                                   f"did not answer: {e}"}})
@@ -319,9 +355,13 @@ def make_handler(table: Table, fetch_models, bench=None):
                         break
                     self.wfile.write(chunk)
                     self.wfile.flush()
-            except (BrokenPipeError, ConnectionResetError):
-                pass                          # the client left: closing the server's side ends its request there too
+            except (OSError, http.client.HTTPException) as e:
+                # the client left: closing the server's side ends its request there too; or the server went mid-answer
+                if not left.is_set() and not isinstance(e, (BrokenPipeError, ConnectionResetError)):
+                    log(f"{self.client_address[0]} {self.command} {self.path}: port {port} ended its answer early: {e!r}")
             finally:
+                done.set()
+                r.close()
                 conn.close()
 
         do_GET = do_POST = do_PUT = do_DELETE = do_PATCH = do_HEAD = do_OPTIONS = _handle

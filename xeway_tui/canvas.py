@@ -1,12 +1,45 @@
 """Drawing: a Canvas writes styled text into a curses window, or into a plain grid for the tests.  Nothing here knows
 about XeWay; views draw through these few calls only."""
+import unicodedata
+
+# control characters (a log's colour codes, a lone carriage return) take a cell each as a space: written as they are they
+# would move the cursor, or make curses refuse the whole line
+_CTRL = {i: " " for i in [*range(32), *range(127, 160)]}
+
+
+def width(s: str) -> int:
+    """The cells `s` takes on the screen: two for a wide character (Chinese, Japanese, Korean, most emoji), none for
+    one that combines with the character before it."""
+    if s.isascii():
+        return len(s)
+    return sum(0 if unicodedata.combining(c) or c in "\u200d\ufe0f" else 2 if unicodedata.east_asian_width(c) in "WF"
+               else 1 for c in s)
+
+
+def cut(s: str, w: int) -> str:
+    """The start of `s` that fits `w` cells."""
+    if s.isascii() or width(s) <= w:
+        return s[:w] if s.isascii() else s
+    n = 0
+    for i, c in enumerate(s):
+        n += width(c)
+        if n > w:
+            return s[:i]
+    return s
+
+
+def tail(s: str, w: int) -> str:
+    """The end of `s` that fits `w` cells: what a text field shows while it is typed."""
+    while s and width(s) > w:
+        s = s[1:]
+    return s
 
 
 def clip(s: str, w: int, more: str = "…") -> str:
-    s = str(s).replace("\n", " ").replace("\t", " ")
+    s = str(s).translate(_CTRL)
     if w <= 0:
         return ""
-    return s if len(s) <= w else (s[:w - 1] + more if w > 1 else s[:w])
+    return s if width(s) <= w else (cut(s, w - 1) + more if w > 1 else cut(s, w))
 
 
 def fmt_bytes(b, unit="GiB") -> str:
@@ -62,8 +95,8 @@ class Canvas:
             return x
         room = self.w - x if w is None else min(w, self.w - x)
         s = clip(s, room, self.g.more if self.g else "…")
-        if y == self.h - 1 and x + len(s) >= self.w:
-            s = s[:max(0, self.w - x - 1)]             # curses cannot write the bottom-right cell
+        if y == self.h - 1 and x + width(s) >= self.w:
+            s = cut(s, max(0, self.w - x - 1))         # curses cannot write the bottom-right cell
         if not s:
             return x
         if self.win is not None:
@@ -72,10 +105,18 @@ class Canvas:
             except Exception:                           # a resize between measuring and drawing
                 pass
         else:
-            for i, ch in enumerate(s):
-                self.grid[y][x + i] = ch
-                self.styles[y][x + i] = style
-        return x + len(s)
+            at = x
+            for ch in s:
+                n = width(ch)
+                if n == 0:
+                    continue
+                self.grid[y][at] = ch
+                self.styles[y][at] = style
+                if n == 2 and at + 1 < self.w:
+                    self.grid[y][at + 1] = ""       # the second cell of a wide character
+                    self.styles[y][at + 1] = style
+                at += n
+        return x + width(s)
 
     def segs(self, y: int, x: int, parts, w: int | None = None) -> int:
         """Write [(text, style), ...] one after another within `w` columns."""

@@ -4,6 +4,8 @@ import http.client
 import http.server
 import json
 import os
+import select
+import socket
 import sys
 import threading
 import time
@@ -62,6 +64,12 @@ def fake_server(name, aliases=(), key=None):
                     time.sleep(0.15)
                 self.wfile.write(b"0\r\n\r\n")
                 return
+            if body.get("slow"):              # an answer that takes 8 s, given up when the connection closes
+                for _ in range(80):
+                    if select.select([self.connection], [], [], 0.1)[0] and not self.connection.recv(1, socket.MSG_PEEK):
+                        seen.append("gave up")
+                        self.close_connection = True
+                        return
             return self._send(200, {"server": name, "model": body.get("model")})
 
     srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
@@ -198,6 +206,20 @@ class RouterTest(unittest.TestCase):
         self.assertLess(t_first, 0.25)                          # the first event before the last is written
         events = [ln for ln in (first + rest).split(b"\n") if ln.startswith(b"data:")]
         self.assertEqual(len(events), 3)
+
+    def test_a_client_that_hangs_up_ends_its_request(self):
+        body = json.dumps({"model": "xeway-unsloth", "slow": True}).encode()
+        s = socket.create_connection(("127.0.0.1", self.srv.server_port))
+        s.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n"
+                  b"Content-Length: %d\r\n\r\n" % len(body) + body)
+        time.sleep(0.4)
+        self.assertNotIn("gave up", self.a_seen)
+        s.close()
+        for _ in range(30):
+            if "gave up" in self.a_seen:
+                break
+            time.sleep(0.1)
+        self.assertIn("gave up", self.a_seen)
 
     def test_no_server(self):
         self.backs.clear()

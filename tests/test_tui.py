@@ -9,7 +9,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from xeway_tui import app as A, model as M, views as V          # noqa: E402
-from xeway_tui.canvas import Canvas, clip, wrap                   # noqa: E402
+from xeway_tui.canvas import Canvas, clip, tail, width, wrap                   # noqa: E402
 from xeway_tui.theme import Glyphs, color_wanted                  # noqa: E402
 
 GiB = 2 ** 30
@@ -168,6 +168,8 @@ def fake_backend(running=True, presets=True):
     X.start_plan = lambda m: {"cards": [CARDS[1][0]], "stop": [sv] if running else [], "keep": [], "error": ""}
     X.plan_words = lambda plan: "It runs on xe1."
     X.previewed = lambda m, p: m
+    X.updates_words = lambda rows, name=None: ("the Hub did not answer: nothing was checked", False)
+    X.check_updates = lambda say=print: [{"id": "xeway-q4-iq3", "config": "xeway-q4-iq3", "state": "failed"}]
 
     def record(name, ret=True):
         def f(*a, **k):
@@ -581,6 +583,91 @@ class Wizard(Fixture):
         self.keys("ENTER")
         self.assertEqual(wz.name, "params")
         self.assertIn("does not fit", wz.err)
+
+
+class Cleanup(Fixture):
+    """2026-12-12's clean-up, a test for each fault found by driving the TUI with random keys and through a terminal."""
+
+    def test_wide_and_control_characters_keep_a_line_in_its_width(self):
+        self.assertEqual(clip("\x1b[31mred\rx", 20), " [31mred x")
+        self.assertEqual(width("\u6a21\u578b a"), 6)
+        self.assertLessEqual(width(clip("\u6a21\u578b\u6a21\u578b\u6a21", 6)), 6)
+        self.assertEqual(tail("--prefill 4096", 4), "4096")
+        cv = Canvas(size=(3, 10), glyphs=self.app.g)
+        self.assertEqual(cv.put(1, 0, "\u6a21b"), 3)
+
+    def test_a_failing_then_is_a_message(self):
+        self.app.jobs.run("x", lambda s, p: 1, lambda res: 1 / 0)
+        self.wait_jobs()
+        self.assertIn("ZeroDivisionError", self.app.jobs.log[-1][1])
+
+    def test_a_hub_that_does_not_answer_is_not_called_current(self):
+        self.keys(ord("4"), ord("c"))
+        self.wait_jobs()
+        self.assertIn("did not answer", self.app.jobs.toast[0])
+
+    def test_a_refused_job_says_so(self):
+        self.app.jobs.run("the long one", lambda s, p: time.sleep(0.2))
+        self.keys(ord("4"), ord("c"))
+        self.assertIn("the long one", self.app.jobs.log[-1][1])
+        self.wait_jobs()
+
+    def test_a_preset_s_own_kv_flags_and_key_open_in_the_wizard(self):
+        p = {**self.X.presets()[0], "kv": "fp16", "extra_args": "--prefill 4096", "api_key": True}
+        self.app.open_wizard(model=self.X.installed[0], preset=p)
+        f = self.app.wizard.f
+        self.assertEqual((f["kv"], f["extra"], f["api_key"]), ("fp16", "--prefill 4096", True))
+        self.assertTrue(f["key"])
+
+    def test_a_model_outside_the_catalog_has_no_quant_to_go_back_to(self):
+        m = {"id": "by-hand", "path": "/nonexistent/h.json", "error": None,
+             "cfg": {**self.X.installed[0]["cfg"], "args": list(self.X.installed[0]["cfg"]["args"])}}
+        self.X.installed.append(m)
+        self.X.model_need = lambda _m: {"family": None, "resident": 16 * GiB, "download": 0, "conv_cache": 0,
+                                        "reserve": 0}
+        self.app.open_wizard(model=m)
+        for step in ("family", "model", "quant"):
+            self.assertTrue(self.app.wizard.skipped(step))
+        for _ in range(6):
+            if self.app.wizard:
+                self.keys(27)
+                self.screen()
+
+    def test_a_value_set_by_hand_moves_to_the_next_one_listed(self):
+        self.app.open_wizard(model=self.X.installed[0])
+        wz = self.app.wizard
+        wz.f["ctx"] = 100000
+        wz.cycle("ctx", self.X.CONTEXTS, 1)
+        self.assertEqual(wz.f["ctx"], 131072)
+        wz.f["ctx"] = 100000
+        wz.cycle("ctx", self.X.CONTEXTS, -1)
+        self.assertEqual(wz.f["ctx"], 65536)
+
+    def test_the_keypad_s_enter_is_enter(self):
+        self.keys(ord("4"), 343)
+        self.assertEqual(self.app.overlay["kind"], "confirm")
+
+    def test_help_scrolls_to_its_end_at_80x24(self):
+        self.keys(ord("?"))
+        self.assertNotIn("SYMBOLS", self.screen(80, 24))
+        self.keys(*[258] * 60)
+        self.assertIn("SYMBOLS", self.screen(80, 24))
+
+    def test_long_flags_are_kept_and_their_end_is_seen(self):
+        got = []
+        self.app.ask_input("t", "p", "", got.append, "{}", most=200)
+        flags = "--prefill 4096 --draft-depth 8 --batch-groups 1 --expert-cache-mib 20000"
+        self.keys(*map(ord, flags))
+        self.assertIn("20000", self.screen(80, 24))
+        self.keys(10)
+        self.assertEqual(got, [flags])
+
+    def test_cards_asked_before_the_first_poll_get_their_names_later(self):
+        app = A.App(self.X, Glyphs(True))
+        self.assertEqual([n for _p, n in app.cards()], ["Intel card"] * 2)
+        app.live.poll()
+        app.tick()
+        self.assertEqual([n for _p, n in app.cards()], ["Arc Pro B70"] * 2)
 
 
 class Jobs(unittest.TestCase):

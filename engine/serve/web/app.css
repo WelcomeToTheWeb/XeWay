@@ -649,7 +649,7 @@ button.chip__name:hover { color: var(--st-ink); text-decoration: underline; }
 
 /* Math (serve/web/math.js): a formula never widens the chat; a long display formula scrolls inside its own box. */
 .chat-math { overflow-wrap: normal; }
-.chat-math--display { display: block; text-align: center; overflow-x: auto; max-width: 100%; margin: .6em 0; padding: .25em 0; }
+.chat-math--display { display: block; text-align: center; overflow: auto hidden; max-width: 100%; margin: .6em 0; padding: .25em 0; }
 .chat-math--display > * { margin: 0 !important; }
 .chat-math[data-math-error] { white-space: pre-wrap; }
 .chat-math .katex { font-size: 1.08em; }
