@@ -1442,6 +1442,10 @@ bool PlainModel::prompt_split_xm(const int32_t* tokens, int64_t n, int64_t pos, 
                 }
                 cv.notify_all();
                 if (!good) return;
+                // the last stage's chunk is read: the progress (PP lines and the serve watchdog's heartbeat).  Before,
+                // a Hy4-flash call beat only at its end, and a 16K-token call slower than 60 s was ended as stuck
+                // (2026-12-14)
+                if (i + 1 == S && prompt_progress_) prompt_progress_(c1, n);
             }
         };
         std::vector<std::thread> th;
@@ -1459,6 +1463,7 @@ bool PlainModel::prompt_split_xm(const int32_t* tokens, int64_t n, int64_t pos, 
         ok = prompt_step(tokens, n, pos, c0, c0 + longest, nullptr, out, logits, err);
         if (ok && remote_ != nullptr)
             ok = remote_->prompt_chunk(c0, c0 + longest, n, tail().hand_host_, out, logits, err);
+        if (ok && prompt_progress_) prompt_progress_(std::min(n, c0 + longest), n);   // (as the pipeline's, above)
     }
     if (remote_ != nullptr && remote_->connected() && !remote_->prompt_end(err2) && ok) { err = err2; ok = false; }
     if (!prompt_close(ok, err2) && ok) { err = err2; ok = false; }
