@@ -372,9 +372,12 @@ bool qsa_rows_pays(int n_rows, int64_t blocks, const QsaShapes& s, void* stream)
     const size_t buf_n = nq * (nb * IDX_DIM + IDX_DIM + (size_t) IDX_HEADS * IDX_DIM) + nq * nb + 64;
     float* buf = sycl::malloc_device<float>(buf_n, q);
     int32_t* steps = sycl::malloc_device<int32_t>(nq * kStepCount, q);
-    if (buf == nullptr || steps == nullptr) {
+    const int64_t cap = qsa_selection_width(kTopkMaxCells, s);
+    int32_t* ids = sycl::malloc_device<int32_t>(nq * (size_t) cap, q);
+    if (buf == nullptr || steps == nullptr || ids == nullptr) {
         sycl::free(buf, q);
         sycl::free(steps, q);
+        sycl::free(ids, q);
         return false;
     }
     float* pooled = buf;
@@ -387,7 +390,7 @@ bool qsa_rows_pays(int n_rows, int64_t blocks, const QsaShapes& s, void* stream)
         int32_t* p = st.data() + (size_t) r * kStepCount;
         p[kStepNKv] = (int32_t) (blocks * R);
         p[kStepNBid] = (int32_t) (blocks - 1);
-        p[kStepWidth] = (int32_t) (blocks * R);
+        p[kStepWidth] = (int32_t) qsa_selection_width(blocks * R, s);   // a real selection: the top-k's own work
     }
     q.memcpy(steps, st.data(), st.size() * sizeof(int32_t)).wait_and_throw();
     QsaScoreRows rows;
@@ -396,20 +399,31 @@ bool qsa_rows_pays(int n_rows, int64_t blocks, const QsaShapes& s, void* stream)
         rows.pooled[r] = pooled + (size_t) r * nb * IDX_DIM;
         rows.dead[r] = dead + (size_t) r * IDX_DIM;
     }
+    // XeWay: each form with its top-k, as the window runs it - a row a launch selects a row at a time (one work-group
+    // each, one after the other), the one launch every row at once.  The scores alone chose a row a launch on the B70
+    // (34 / 41 us at 2 rows of 32,770 blocks), and two chats' windows then ran three ~45 us top-k launches a QSA layer
+    // in a row (2026-12-13: XESTRATA_BATCH_ATTN_ROWS=1 gave two chats on the tensor layout +5% decode)
     auto one_row = [&] {
-        for (int r = 0; r < n_rows; ++r)
+        for (int r = 0; r < n_rows; ++r) {
             qsa_block_scores(rows.pooled[r], rows.dead[r], qidx + (size_t) r * IDX_HEADS * IDX_DIM,
                              steps + (size_t) r * kStepCount, 1, blocks, s, scores + (size_t) r * nb, stream);
+            qsa_block_topk(scores + (size_t) r * nb, steps + (size_t) r * kStepCount, 1, blocks, cap, s,
+                           ids + (size_t) r * cap, stream);
+        }
     };
-    auto all_rows = [&] { qsa_block_scores_rows(rows, qidx, steps, n_rows, blocks, s, scores, stream); };
+    auto all_rows = [&] {
+        qsa_block_scores_rows(rows, qidx, steps, n_rows, blocks, s, scores, stream);
+        qsa_block_topk(scores, steps, n_rows, blocks, cap, s, ids, stream);
+    };
     const auto measured = core::timed_choice({{[&] { one_row(); return true; }}, {[&] { all_rows(); return true; }}},
                                              [&] { q.wait_and_throw(); }, 5, 1.05, 0.0);
     const bool on = measured.pick == 1;
-    std::fprintf(stderr, "xestrata: QSA block scores %s (%d rows, %lld blocks; %.1f / %.1f us)\n",
+    std::fprintf(stderr, "xestrata: QSA block scores and top-k %s (%d rows, %lld blocks; %.1f / %.1f us)\n",
                  on ? "one launch" : "a row a launch", n_rows, (long long) blocks, measured.seconds[0] * 1e6,
                  measured.seconds[1] * 1e6);
     sycl::free(buf, q);
     sycl::free(steps, q);
+    sycl::free(ids, q);
     return choices.put(q.get_device(), key, on);
 }
 

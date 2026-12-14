@@ -494,6 +494,7 @@ if(STRATA_ENABLE_XE)
   option(XEWAY_MMVQ_BENCH "Build mmvq_bench (the dense decode products of a layer-split card)" OFF)
   option(XEWAY_EXPERT_BENCH "Build expert_bench (the routed experts of a decode window, full and half width)" OFF)
   option(XEWAY_EP_BENCH "Build ep_bench (expert parallel phase 0: routed experts a layer, full / half width / a card's own)" OFF)
+  option(XEWAY_QSA_BENCH "Build qsa_decode_select_bench (the decode window's QSA indexer scores and top-k at long context)" OFF)
 
   add_library(strata_kernels STATIC src/kernels/xe/elementwise.cpp src/kernels/xe/iq_kernels.cpp
                                     src/kernels/xe/native_mmvq.cpp src/kernels/xe/native_mmvq_wide.cpp
@@ -545,6 +546,10 @@ if(STRATA_ENABLE_XE)
   if(XEWAY_EP_BENCH)
     add_executable(ep_bench src/kernels/ep_bench.cpp)
     target_link_libraries(ep_bench PRIVATE strata_kernels)
+  endif()
+  if(XEWAY_QSA_BENCH)
+    add_executable(qsa_decode_select_bench src/kernels/qsa_decode_select_bench.cpp)
+    target_link_libraries(qsa_decode_select_bench PRIVATE strata_kernels)
   endif()
   # plan v0.3 P6: llama.cpp's block layouts and codebook grids for the i-quant formats (MIT, third_party/main/ggml)
   target_include_directories(strata_kernels PRIVATE third_party/main/ggml)
