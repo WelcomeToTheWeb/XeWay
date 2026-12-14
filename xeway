@@ -1719,13 +1719,18 @@ CATALOG = [
     # ---- Hy4-Flash (Project Maya): XeWay's own path (the engine's hy_v4 kernels; the Maya quants are peasantsmith's)
     {"family": "hy4-maya", "group": "hy4", "title": "Hy4-Flash Maya (peasantsmith)", "arch": "hy4", "kind": "gguf",
      "by": "peasantsmith's Maya quantizations of Hy4-Flash", "engine": "(XeWay: hy_v4 kernels)",
-     "about": "text only (no vision tower); its MTP drafter is the sub-variant's file; Strata offers no batch slots "
+     "about": "text only (no vision tower); its MTP drafter is the repository's mtp/ block; Strata offers no batch slots "
               "for it, so concurrency above 1 is untested",
      "repo": "peasantsmith/Hy4-Flash-Maya-GGUF",
      "pattern": r"^(?P<sub>Maya-[A-Z]+)/Hy4-Flash-(?P=sub)-(?P<tier>[A-Za-z0-9_]+)-(?P<i>\d{5})-of-(?P<n>\d{5})\.gguf$",
      "dir": "peasantsmith-Hy4-Flash-{sub}", "pack": None, "pack_args": [],
      "id": "xeway-hy4-{sl}", "ple": "last", "kv_token": 16.9e3, "seq_gib": 0.02, "max_ctx": 1048576, "max_par": 1,
-     "vision": False, "match": "Hy4-Flash-Maya", "drafter": "Hy4-Flash-{sub}-drafter.dfly2",
+     # its MTP draft block is the repository's mtp/ file, one for every size (saved as .gguf); the sizes' own
+     # .dfly2 files are another drafter (hy_v4_flash_dfly, a 5-layer block) the engine does not read
+     "vision": False, "match": "Hy4-Flash-Maya", "drafter": "Hy4-Flash-mtp-BF16.gguf",
+     "drafter_path": "mtp/Hy4-Flash-mtp-BF16.gguf_file",
+     # a smaller requantized copy of the block beside the model, when there is one, is what the config names
+     "drafter_local": ["Hy4-Flash-mtp-Q8e5.gguf", "Hy4-Flash-mtp-Q8_0.gguf"],
      "quants": {"Maya-XS": "IQ2_XXS, 44.8 + 63.4 GB", "Maya-S": "IQ2_S, 53.0 + 63.4 GB",
                 "Maya-M": "IQ3_XXS, 68.4 + 63.4 GB", "Maya-L": "IQ4_XS, 89.5 + 63.4 GB"}},
     # ---- Inkling-2-Mini (Thinking Machines, Apache-2.0): the engine's .strata path (setup.py 1530-1558, 1606-1621):
@@ -1999,6 +2004,9 @@ def hf_sizes(e: dict, refresh: bool = False) -> list[dict]:
         t["id"] = e["id"].format(**names).replace("_", "-")
         t["parts"] = [[*p, t["dir"] / Path(p[1]).name] for p in e.get("parts", []) if p[2]]
         t["drafter"] = t["dir"] / e["drafter"].format(**names) if e.get("drafter") else None
+        # where the Hub keeps it (default: beside the size's shards, under the same name)
+        t["drafter_path"] = (e.get("drafter_path") or "{sub}/" + e["drafter"]).format(**names) \
+            if e.get("drafter") else None
         t["mmproj"] = t["dir"] / Path(e["mmproj"]["path"]).name if e.get("mmproj") else None
         t["installed"] = all((t["dir"] / x["name"]).is_file() and (t["dir"] / x["name"]).stat().st_size == x["size"]
                              for x in t["files"]) and \
@@ -2488,7 +2496,7 @@ def extra_files(e: dict, t: dict) -> list[dict]:
     if e.get("mmproj"):
         want.append((e["mmproj"]["repo"], e["mmproj"]["path"], t["dir"] / Path(e["mmproj"]["path"]).name))
     if t.get("drafter") and not t["drafter"].is_file():
-        want.append((e["repo"], f"{t['sub']}/{t['drafter'].name}", t["drafter"]))
+        want.append((e["repo"], t["drafter_path"], t["drafter"]))
     for repo, path, dst in want:
         if dst.is_file():
             continue
@@ -2639,7 +2647,7 @@ def hub_files_of(e: dict, t: dict) -> list[dict]:
     if e.get("mmproj"):
         want.append((e["mmproj"]["repo"], e["mmproj"]["path"], t["dir"] / Path(e["mmproj"]["path"]).name))
     if t.get("drafter") and t["drafter"].is_file():
-        want.append((e["repo"], f"{t['sub']}/{t['drafter'].name}", t["drafter"]))
+        want.append((e["repo"], t["drafter_path"], t["drafter"]))
     for repo, path, dst in want:
         rec = next((f for f in hf_files(repo) if f["path"] == path), None)
         if rec:
@@ -3215,13 +3223,14 @@ def write_config(e: dict, t: dict, say=print) -> str | None:
                     dst.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copy2(v, dst)
                 setarg(flag, str(dst))
-    if t.get("drafter") is not None:            # Hy4-Flash: its MTP drafter is the sub-variant's file in the repository
+    if t.get("drafter") is not None:            # Hy4-Flash: its MTP draft block (the repository's mtp/ file)
         v = arg_of(cfg, "--mtp-gguf")
-        if t["drafter"].is_file():
+        mtp = next((t["dir"] / n for n in e.get("drafter_local", []) if (t["dir"] / n).is_file()), t["drafter"])
+        if mtp.is_file():
             if v:
-                setarg("--mtp-gguf", str(t["drafter"]))
+                setarg("--mtp-gguf", str(mtp))
             else:
-                a += ["--mtp-gguf", str(t["drafter"]), "--spec", "3"]
+                a += ["--mtp-gguf", str(mtp), "--spec", "3"]
         elif v:                                  # the repository has no drafter for it: plain decode
             i = a.index("--mtp-gguf")
             del a[i:i + 2]
