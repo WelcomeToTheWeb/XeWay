@@ -67,6 +67,22 @@ int main(int argc, char** argv) {
             };
             const double us_sc = timed([&] { k::qsa_block_scores_rows(d_pool, d_dead, d_q, d_st, rows, mb, s, d_sc, st); });
             const double us_tk = timed([&] { k::qsa_block_topk(d_sc, d_st, rows, mb, cap, s, d_ids, st); });
+            // the ids against the reference top-k's, row by row over each row's width
+            std::vector<int32_t> got((size_t) rows * cap), ref((size_t) rows * cap);
+            g::copy(got.data(), d_ids, got.size() * 4);
+            k::qsa_block_topk_ref(d_sc, d_st, rows, mb, cap, s, d_ids, st);
+            g::stream_sync(st);
+            g::copy(ref.data(), d_ids, ref.size() * 4);
+            for (int r = 0; r < rows; ++r) {
+                const int64_t w = steps[(size_t) r * k::kStepCount + k::kStepWidth];
+                for (int64_t j = 0; j < w; ++j)
+                    if (got[(size_t) r * cap + j] != ref[(size_t) r * cap + j]) {
+                        std::printf("MISMATCH: %lld cells, row %d, id %lld: %d against the reference's %d\n",
+                                    (long long) cells, r, (long long) j, got[(size_t) r * cap + j],
+                                    ref[(size_t) r * cap + j]);
+                        return 1;
+                    }
+            }
             std::printf("%6lld  %4d  %14.1f  %7.1f\n", (long long) cells, rows, us_sc, us_tk);
         }
         for (void* p : {(void*) d_pool, (void*) d_dead, (void*) d_q, (void*) d_sc, (void*) d_st, (void*) d_ids}) g::free(p);
