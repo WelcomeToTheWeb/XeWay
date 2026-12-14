@@ -166,8 +166,20 @@ bool PlainModel::prompt_chunks_hy4flash(const int32_t* tokens, int64_t n, int64_
     }();
     if (c_begin == 0) stage_ms.fill(0.0);
     auto t_mark = std::chrono::steady_clock::now();
+    // XEMAYA_HY4FLASH_TRACE=1 (with STRATA_PROMPT_PROFILE): a line before each stage's sync, so a GPU stage that never
+    // finishes is the last one written (the hang past 32K of context, 2026-12-14)
+    static const bool trace = [] {
+        const char* v = std::getenv("XEMAYA_HY4FLASH_TRACE");
+        return v != nullptr && v[0] == '1';
+    }();
+    int64_t tr_l = -1;
     auto mark = [&](int stage) {
         if (!profile) return;
+        if (trace) {
+            std::fprintf(stderr, "hy4 trace: stage-gpu %d stage %d layer %lld chunk %lld..%lld\n", first() ? 0 : 1, stage,
+                         (long long) tr_l, (long long) c_begin, (long long) c_end);
+            std::fflush(stderr);
+        }
         strata::gpu::stream_sync(cs);
         if (pg.xs != nullptr) strata::gpu::stream_sync(pg.xs);
         const auto now = std::chrono::steady_clock::now();
@@ -213,12 +225,23 @@ bool PlainModel::prompt_chunks_hy4flash(const int32_t* tokens, int64_t n, int64_
         dense(b.q_b, P.g_qr, P.h_q, T);
         if (b.idx) f32(P.g_qr, QL, b.idx_q_b, P.g_iq, IH * ID, T);
         mark(1);
+        // XEMAYA_HY4FLASH_TRACE: each of stage 3's kernels synced on its own (which one never finishes)
+        auto sub = [&](const char* what) {
+            if (!profile || !trace) return;
+            std::fprintf(stderr, "hy4 trace: stage-gpu %d layer %lld chunk %lld..%lld after %s\n", first() ? 0 : 1,
+                         (long long) l, (long long) c_begin, (long long) c_end, what);
+            std::fflush(stderr);
+            strata::gpu::stream_sync(cs);
+        };
         // q's nope part head-major into qn (its tail as it is into qf, then rotated over it), each head's wk_b
         k::hy4flash_q_split(P.h_q, P.h_qn, P.h_qf, H, NOPE, RP, R, T, cs);
         k::hy4flash_q_tail(P.h_q, mpos, rq.freq_base, P.h_qf, H, NOPE, RP, R, T, cs);
+        sub("q_split, q_tail");
         const size_t kb = k::native_mmvq_weight_bytes(file_type(b.k_b.type), (int) NOPE, (int) R);
         heads(b.k_b.type, b.k_b.data, kb, H, NOPE, R, P.h_qn, P.h_absT, T);
+        sub("heads (wk_b)");
         k::hy4flash_q_join(P.h_absT, P.h_qf, H, R, RP, T, cs);
+        sub("q_join");
         const float scale = 1.0f / std::sqrt((float) QK);
         if (b.idx) {   // the chunk's indexer rows (value | gate of the normed key) and the pools they close
             k::native_qsa_rms_norm_weighted(P.h_ikr, b.idx_k_norm, P.g_ik, (int) ID, (int) T, eps, cs);
@@ -261,6 +284,7 @@ bool PlainModel::prompt_chunks_hy4flash(const int32_t* tokens, int64_t n, int64_
                                                            b.idx ? h_sel_cap_ : 0, b.sinks, scale, (int) H, (int) KW,
                                                            (int) R, T, P.h_att, cs);
         if (!fast) window_attn(P.h_att);
+        sub(fast ? "attention (xmx)" : "attention (window kernel)");
         if (fast && check_attn) {   // XEMAYA_HY4FLASH_CHECK=1: the window kernel on the same rows, compared
             static std::map<const PlainModel*, std::pair<float*, size_t>> chks;   // a stage's own (its device's)
             static std::mutex chks_mu;
@@ -460,6 +484,7 @@ bool PlainModel::prompt_chunks_hy4flash(const int32_t* tokens, int64_t n, int64_
             mark(9);
             size_t eng_at = 0;
             for (int64_t l = lb_; l < le_; ++l) {
+                tr_l = l;
                 const HBlock& b = hblocks_[(size_t) l];
                 if (b.eng >= 0) {   // Engram: the staged, normed table rows through engram_kv, gated into the streams
                     if (!strata::gpu::copy_async(P.d_engr, P.h_eng + (int64_t) eng_at * U * RW, (size_t) (T * RW) * 4, cs) ||
