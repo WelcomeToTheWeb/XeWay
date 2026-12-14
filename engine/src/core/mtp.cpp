@@ -1433,7 +1433,10 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
                        float* probs, const More& more, int* n_drafts) {
     if (tp_peer_ != nullptr && !tp_in_) {   // tensor parallel: GPU 1's drafter the same chain (its picks discarded)
         MtpDrafter* pr = tp_peer_;
-        std::vector<int32_t> d2((size_t) std::max(1, max_drafts_ + T));
+        // draft() zeroes the slots past its last draft up to max_t_ - 1 (the caller's buffers hold that many): GPU 1's
+        // too.  max_drafts_ + T alone was short where max_t_ is above it (--lookup-chain: an 8-row layer, 3 drafts, a
+        // 1-row round), and the zeroing ran past the vector's end - glibc's "double free or corruption" at its free
+        std::vector<int32_t> d2((size_t) std::max({1, max_drafts_ + T, max_t_}));
         std::vector<float> p2(probs ? d2.size() : 0);
         int n2 = 0;
         TpFollow f;
@@ -1777,7 +1780,7 @@ bool MtpDrafter::draft_first(int T, const float* R_row, int32_t token, int64_t c
                              float* probs, const More& more, int* n_drafts) {
     if (tp_peer_ != nullptr && !tp_in_) {
         MtpDrafter* pr = tp_peer_;
-        std::vector<int32_t> d2((size_t) std::max(1, max_drafts_ + T));
+        std::vector<int32_t> d2((size_t) std::max({1, max_drafts_ + T, max_t_}));   // as draft()'s
         std::vector<float> p2(probs ? d2.size() : 0);
         int n2 = 0;
         TpFollow f;
