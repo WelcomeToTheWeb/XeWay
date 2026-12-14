@@ -380,6 +380,18 @@ struct ExpertDispatch {
     int64_t cache_hits = 0;      ///< lookups already resident
     int64_t cache_admitted = 0;  ///< lookups that took a slot
     int64_t cache_refused = 0;   ///< lookups with no slot free (the cache is full)
+    /// XeWay: the same lookups per MoE layer of this dispatch's pass (`layers` at the lookup), for the hit rate's
+    /// per-layer line (XESTRATA_LAYER_MISS=1).  An average hides where the misses are: a RAM-heavy cache misses most
+    /// at the first and last layers (r/LocalLLaMA 1yjwlkb, 2026-12), which is where the eviction rule matters.
+    static constexpr int kLayerStats = 128;
+    int64_t layer_hit[kLayerStats] = {};
+    int64_t layer_miss[kLayerStats] = {};
+    void note_layer(bool hit) {
+        if (layers >= 0 && layers < kLayerStats) ++(hit ? layer_hit : layer_miss)[layers];
+    }
+    void note_layer_n(bool hit, int64_t n) {   // the plain path's resident lookups, counted a layer at a time
+        if (layers >= 0 && layers < kLayerStats) (hit ? layer_hit : layer_miss)[layers] += n;
+    }
     void* cache_stream = nullptr;
     const char* cache_fail = nullptr;
 

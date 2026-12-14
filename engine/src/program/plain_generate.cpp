@@ -2096,6 +2096,11 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
         model.set_sampler(sp);
         const Clock::time_point t0 = Clock::now();
         const int64_t hits0 = model.hits(), look0 = model.hits() + model.misses();
+        // XESTRATA_LAYER_MISS=1: the request's expert misses per layer, after its DONE line
+        static const bool layer_miss_on = [] { const char* v = std::getenv("XESTRATA_LAYER_MISS"); return v && v[0] == '1'; }();
+        constexpr int kLS = strata::core::ExpertDispatch::kLayerStats;
+        std::vector<int64_t> lhit0(layer_miss_on ? kLS : 0, 0), lmiss0(layer_miss_on ? kLS : 0, 0);
+        if (layer_miss_on) model.layer_stats(lhit0.data(), lmiss0.data());
         const int64_t acc0 = model.spec_accepted(), off0 = model.spec_drafted();
         const int64_t ram0 = model.ram_reads(), files0 = model.file_reads(), offload0 = model.offloaded();
         const uint64_t file_bytes0 = model.file_read_bytes();
@@ -2532,6 +2537,25 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                                      (double) (model.file_read_bytes() - file_bytes0) / 1e6, (int64_t) (n_end - resume),
                                      (int64_t) (model.offloaded() - offload0), ""});
         std::fflush(stdout);
+        if (layer_miss_on) {   // "layer:miss%" for every layer looked up in this request (prompt and decode)
+            std::vector<int64_t> lh(kLS, 0), lm(kLS, 0);
+            model.layer_stats(lh.data(), lm.data());
+            std::string line;
+            int64_t worst_m = 0, worst_l = -1, all_h = 0, all_m = 0;
+            for (int l = 0; l < kLS; ++l) {
+                const int64_t h = lh[(size_t) l] - lhit0[(size_t) l], m = lm[(size_t) l] - lmiss0[(size_t) l];
+                if (h + m == 0) continue;
+                char b[32];
+                std::snprintf(b, sizeof b, " %d:%.1f", l, 100.0 * (double) m / (double) (h + m));
+                line += b;
+                all_h += h; all_m += m;
+                if (m > worst_m) { worst_m = m; worst_l = l; }
+            }
+            std::fprintf(stderr, "xestrata (%s): expert misses per layer (%% of its lookups, %.1f%% of %lld in all; most: "
+                         "layer %lld, %lld):%s\n", arch.c_str(),
+                         all_h + all_m ? 100.0 * (double) all_m / (double) (all_h + all_m) : 0.0,
+                         (long long) (all_h + all_m), (long long) worst_l, (long long) worst_m, line.c_str());
+        }
         if (req_df2 && strata::env_auto("DF2_BLOCK_LOG") == 1)
             std::fprintf(stderr, "xestrata dflash2: block rounds 8=%lld 16=%lld static=%d\n",
                          (long long) (dr.df2.rounds_short - df2_short0), (long long) (dr.df2.rounds_wide - df2_wide0),

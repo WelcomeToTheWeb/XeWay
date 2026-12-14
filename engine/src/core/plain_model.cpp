@@ -3195,6 +3195,14 @@ int64_t PlainModel::misses() const {
     return n;
 }
 
+void PlainModel::layer_stats(int64_t* hit, int64_t* miss) const {
+    for (int l = 0; l < ExpertDispatch::kLayerStats; ++l) {
+        hit[l] += disp_.layer_hit[l];
+        miss[l] += disp_.layer_miss[l];
+    }
+    for (const auto& st : next_) st->layer_stats(hit, miss);
+}
+
 int64_t PlainModel::swaps() const {
     int64_t n = swaps_total_;
     for (const auto& st : next_) n += st->swaps();
@@ -4577,6 +4585,8 @@ void PlainModel::direct_account(const int64_t* layers, int64_t n_layers, int T) 
             if (ids[j] >= 0 && ids[j] < E) heat_[(size_t) (layer * E + ids[j])] += 1.0;
         dump_routes(layer, ids, T, K);
         disp_.cache_hits += (int64_t) T * K;
+        disp_.layers = layer;
+        disp_.note_layer_n(true, (int64_t) T * K);
         if (!disp_.usage.empty() && disp_.usage_by_window && !disp_.route_rec.empty() && layer < disp_.route_rec_layers &&
             T <= disp_.route_rec_t)
             std::copy(ids, ids + (int64_t) T * K, disp_.route_rec.data() + (size_t) layer * (size_t) (disp_.route_rec_t * K));
@@ -5494,6 +5504,7 @@ void PlainModel::res_count() {
         disp_.layers = layer;
         expert_pool_count(disp_, ids, res_t_, K);
         disp_.cache_hits += (int64_t) res_t_ * K;   // every routed entry a VRAM hit, as the pool's plan counts them
+        disp_.note_layer_n(true, (int64_t) res_t_ * K);
     }
     res_rings_.clear();
 }

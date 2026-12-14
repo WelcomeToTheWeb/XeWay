@@ -633,6 +633,9 @@ public:
     std::vector<int> pool_worker_cpus() const;
     int64_t hits() const;
     int64_t misses() const;
+    /// XESTRATA_LAYER_MISS: the dispatch's lookups per layer, this stage and the next ones', added into hit/miss
+    /// (ExpertDispatch::kLayerStats entries each)
+    void layer_stats(int64_t* hit, int64_t* miss) const;
     int64_t swaps() const;
     /// The tiers below VRAM, for the report: the routed entries the GPUs read over PCIe (not in hits or misses), the
     /// experts taken from the RAM copy and from the model's files, and the bytes read from the files.

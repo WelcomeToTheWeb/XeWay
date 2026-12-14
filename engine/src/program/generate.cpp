@@ -14312,6 +14312,13 @@ int main(int argc, char** argv) {
             const int64_t ram0 = src.ram_reads(), files0 = src.file_reads();
             const uint64_t file_bytes0 = src.file_read_bytes();
             const int64_t decode_look0 = drive.d.cache_hits + drive.d.cache_admitted + drive.d.cache_refused;
+            // XESTRATA_LAYER_MISS=1: the request's misses per MoE layer, beside the hit rate (copies: 2 KiB)
+            static const bool layer_miss_on = [] { const char* v = strata::env_get("LAYER_MISS"); return v && v[0] == '1'; }();
+            std::vector<int64_t> layer_hit0, layer_miss0;
+            if (layer_miss_on) {
+                layer_hit0.assign(drive.d.layer_hit, drive.d.layer_hit + strata::core::ExpertDispatch::kLayerStats);
+                layer_miss0.assign(drive.d.layer_miss, drive.d.layer_miss + strata::core::ExpertDispatch::kLayerStats);
+            }
             const int64_t offload0 = drive.d.offload_entries;   // #588
             if (cancelled) finish = nf_hit ? "nonfinite" : "cancel";
             // ======== --pipeline-windows 2: the decode windows with the two cards overlapped ========
@@ -15694,6 +15701,21 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "xestrata serve: decode expert cache hit rate: %.1f%% (%lld hits / %lld lookups)%s\n",
                              100.0 * (double) req_hits / (double) req_look,
                              (long long) req_hits, (long long) req_look, off);
+                if (layer_miss_on) {   // "layer:miss%" for every layer the decode looked up, in pass order
+                    std::string line;
+                    int64_t worst_m = 0, worst_l = -1;
+                    for (int l = 0; l < strata::core::ExpertDispatch::kLayerStats; ++l) {
+                        const int64_t h = drive.d.layer_hit[l] - layer_hit0[(size_t) l];
+                        const int64_t m = drive.d.layer_miss[l] - layer_miss0[(size_t) l];
+                        if (h + m == 0) continue;
+                        char b[32];
+                        std::snprintf(b, sizeof b, " %d:%.1f", l, 100.0 * (double) m / (double) (h + m));
+                        line += b;
+                        if (m > worst_m) { worst_m = m; worst_l = l; }
+                    }
+                    std::fprintf(stderr, "xestrata serve: decode expert misses per MoE layer (%% of its lookups; most: "
+                                 "layer %lld, %lld):%s\n", (long long) worst_l, (long long) worst_m, line.c_str());
+                }
             }
             if (drive.d.tail_experts > 0)   // STRATA_ROUTE_TAIL_SKIP, cumulative
                 std::fprintf(stderr, "xestrata serve: route tail skip: %lld missed experts skipped (%lld entries) since the "
