@@ -202,11 +202,15 @@ struct SharePoint {
     const float* w = nullptr;
     float* out = nullptr;
     bool taken = false, done = false;
+    // the prompt offered a layer since the last 2 s wait that timed out: a piece that never offers (a layer off the
+    // device grouping, a full chunk with no tail) would otherwise cost every window layer 2 s (2026-12-14: UD-Q3_K_XL,
+    // two chats, a 30K prompt read in 434 s beside one slot)
+    bool offering = true;
     void* pstream = nullptr;
     strata::gpu::Event* e_in[2] = {nullptr, nullptr};
     strata::gpu::Event* e_out[2] = {nullptr, nullptr};
     int64_t n_taken = 0, n_own = 0;
-    int64_t own_noread = 0, own_busy = 0, own_timeout = 0, own_ended = 0;   // why own experts
+    int64_t own_noread = 0, own_busy = 0, own_timeout = 0, own_ended = 0, own_idle = 0;   // why own experts
 };
 
 // A dump file closed on whichever return leaves the function that opened it.
@@ -13590,12 +13594,13 @@ int main(int argc, char** argv) {
                             }
                         for (int st = 0; st < n_stages; ++st) {
                             SharePoint* sh = share_pts[(size_t) st].get();
-                            { std::lock_guard<std::mutex> lk(sh->mu); sh->read_on = true; sh->win_l = -1; }
+                            { std::lock_guard<std::mutex> lk(sh->mu); sh->read_on = true; sh->win_l = -1; sh->offering = true; }
                             strata::prefill::Prefill& psp = st == 0 ? sp : stages[(size_t) st - 1]->sp;
                             psp.on_moe_extra = [sh](int64_t l, strata::prefill::Prefill::MoeExtra& ex, std::string&) -> bool {
                                 strata::gpu::Event* ein = nullptr;
                                 {
                                     std::lock_guard<std::mutex> lk(sh->mu);
+                                    sh->offering = true;
                                     if (sh->win_l != l || sh->taken || sh->rows > ex.max_rows) return true;
                                     sh->taken = true;
                                     sh->pstream = ex.stream;
@@ -13619,6 +13624,7 @@ int main(int argc, char** argv) {
                                         ++(sh->read_on ? sh->own_busy : sh->own_noread);
                                         return 0;
                                     }
+                                    if (!sh->offering) { ++sh->n_own; ++sh->own_idle; return 0; }
                                 }
                                 if (!strata::gpu::event_record(sh->e_in[l & 1], (strata::gpu::Stream) stream)) {
                                     err = "the shared pass: event";
@@ -13644,7 +13650,12 @@ int main(int argc, char** argv) {
                                 const bool got = sh->done;
                                 sh->win_l = -1;
                                 sh->taken = sh->done = false;
-                                if (!got) { ++sh->n_own; ++(sh->read_on ? sh->own_timeout : sh->own_ended); return 0; }
+                                if (!got) {
+                                    ++sh->n_own;
+                                    ++(sh->read_on ? sh->own_timeout : sh->own_ended);
+                                    if (sh->read_on) sh->offering = false;   // until the prompt offers a layer again
+                                    return 0;
+                                }
                                 lk.unlock();
                                 if (!strata::gpu::stream_wait_event((strata::gpu::Stream) stream, sh->e_out[l & 1])) {
                                     err = "the shared pass: wait";
@@ -13683,10 +13694,11 @@ int main(int argc, char** argv) {
                             SharePoint* sh = share_pts[(size_t) st].get();
                             std::fprintf(stderr, "xestrata batch: shared pass stage %d: %lld window layers rode in the prompt, "
                                                  "%lld ran their own experts (read over %lld, read ended while waiting %lld, "
-                                                 "timed out %lld, busy %lld)\n", st, (long long) sh->n_taken, (long long) sh->n_own,
-                                         (long long) sh->own_noread, (long long) sh->own_ended, (long long) sh->own_timeout,
-                                         (long long) sh->own_busy);
-                            sh->n_taken = sh->n_own = sh->own_noread = sh->own_busy = sh->own_timeout = sh->own_ended = 0;
+                                                 "timed out %lld, busy %lld, no offer since a time-out %lld)\n", st, (long long) sh->n_taken,
+                                         (long long) sh->n_own, (long long) sh->own_noread, (long long) sh->own_ended,
+                                         (long long) sh->own_timeout, (long long) sh->own_busy, (long long) sh->own_idle);
+                            sh->n_taken = sh->n_own = sh->own_noread = sh->own_busy = sh->own_timeout = sh->own_ended =
+                                sh->own_idle = 0;
                         }
                     };
                     std::atomic<bool> done{false};
