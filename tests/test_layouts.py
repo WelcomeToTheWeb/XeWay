@@ -591,6 +591,16 @@ class TensorFit(unittest.TestCase):
     def test_without_pictures_256k_fits(self):
         self.assertTrue(X.tp_fit(self.cfg(262144), card=31.89 * X.GiB)["fits"])
 
+    def test_kv_type_counts(self):
+        # k8v4's sessions are 0.85 of int8's (Flash-Next's halves at 128K x 2, 2026-12-13): 3 sessions at par 2
+        card = 31.89 * X.GiB
+        int8 = X.tp_fit(self.cfg(262144), card=card)["free"]
+        k8v4 = self.cfg(262144)
+        k8v4["args"] += ["--kv", "k8v4"]
+        self.assertAlmostEqual(X.tp_fit(k8v4, card=card)["free"] - int8, 3 * 0.66 * 11400 * 262144 * 0.15, delta=1e6)
+        k8v4["args"][-1] = "int8"
+        self.assertEqual(X.tp_fit(k8v4, card=card)["free"], int8)
+
     def test_free_never_above_the_engines(self):
         # the engine's "expert cache auto: N GiB free" at the starts the formula was fitted to (Q8_0, int8 KV)
         for ctx, par, engine in ((262144, 2, 23.08), (131072, 2, 25.83), (32768, 4, 27.30)):

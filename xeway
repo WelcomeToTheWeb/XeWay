@@ -42,7 +42,8 @@
                            four, six or eight cards tensor runs a pair on each two, behind one server (not yet run on
                            four cards). A card pair that cannot run it goes back to the layer split at the start.
                            Qwen3.8-Flash-Next: split, or tensor on a release built with it (one chat decodes about a
-                           third faster, long prompts read about a quarter slower; 128K is one chat at a time there)
+                           third faster, long prompts read about a quarter slower; 128K is one chat at a time there
+                           with the int8 KV cache, two with kv k8v4 and flags "--vram-reserve-mib 256")
     xeway set ID ple disk|ram
                            where a Flash-Next or Qwen4 model's n-gram table is read from: disk (the default; the table
                            never sits in RAM) or ram (read into RAM at the start, locked there when ulimit -l allows:
@@ -4035,6 +4036,12 @@ def tp_halves(cfg: dict) -> dict:
 # (0.66 below at x 6).  The first form (a KV and a slot term fitted on the two x 2 starts alone) was 3 GiB low at x 4
 # and 8 at x 6, and refused Q8_0 200K x 4, which the engine has room for.
 TP_KV_SHARE = 0.66            # a TP session's bytes a token against the family's kv_token (half the KV heads, and more)
+# a KV type's bytes a token against int8's, the type the Qwen families' kv_token is counted in.  k8v4 is measured:
+# Flash-Next's halves at 128K x 2 (2026-12-13) gave a slot session of 1.05 GiB with int8 and 0.88 with k8v4, and the
+# expert cache 0.51 GiB more room, 0.85 of int8's bytes (its cells are 816 B against 1,056, the rest of a session is
+# not KV).  q4_0 and fp16 are that share with their cells (half of int8's, two bytes a value against 1 + 2/64): not
+# measured on the tensor layout.
+TP_KV_CELL = {"int8": 1.0, "k8v4": 0.85, "q4_0": 0.66, "fp16": 1.64}
 TP_FIXED = 2.75 * GiB         # the rest gone before the cache is sized: the dense half's buffers, the head, the runtime
 TP_DRAFT = 0.30 * GiB         # the draft head, bound after the cache
 TP_SPARE = 0.25 * GiB         # left over, for the start-to-start drift of the free memory
@@ -4099,9 +4106,10 @@ def tp_fit(cfg: dict, ctx: int | None = None, par: int | None = None, card: floa
     prof = arg_of(cfg, "--expert-profile")       # with a ranking each slot has its expert's size, without one the largest
     need = (total if prof and Path(prof).is_file() else n * blob) + reserve + TP_DRAFT + tp_prompt(cfg) + TP_SPARE
     sessions = 1 if par == 1 else par + 1
+    kv_token = e["kv_token"] * TP_KV_CELL.get(arg_of(cfg, "--kv") or "int8", 1.0)
 
     def free_at(c: int) -> float:
-        return card - dense - sessions * TP_KV_SHARE * e["kv_token"] * c - TP_FIXED
+        return card - dense - sessions * TP_KV_SHARE * kv_token * c - TP_FIXED
     best = max((c for c in CONTEXTS if c <= e.get("max_ctx", c) and free_at(c) >= need), default=0)
     return {"fits": free_at(ctx) >= need, "need": need, "free": free_at(ctx), "experts": n, "best": best,
             "reserve": reserve}
