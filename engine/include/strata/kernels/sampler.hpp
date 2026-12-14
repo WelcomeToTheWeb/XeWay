@@ -89,6 +89,21 @@ void coupled_draft_stage(const SamplerParams* mapped_params, const int32_t* mapp
 void coupled_draft_sample(float* logits, int nv, const int32_t* sub_to_id, const int32_t* id_to_sub, int id_vocab,
                           const SamplerParams* params, int32_t* ring, int cap, int j, const int32_t* step_rec,
                           void* scratch, int32_t* out_id, float* out_prob, void* stream);
+// The tensor-parallel split draft head's coupled_draft_sample, in two halves around one exact exchange (tp_allreduce):
+// each GPU penalizes its share's `nv` logits (`sub_to_id` / `id_to_sub`: the share's index <-> token id, both
+// required), takes each block's first KMAX as stage 1 does and writes them into `x` at its blocks' place - GPU 0's
+// `nb0` blocks first, then GPU 1's `nb1` - as (value, token id) and zeroes the other GPU's place.  After the exchange
+// coupled_draft_pick_merged runs stage 2 over the two lists: the lists in draft-index order are the ones one head's
+// stage 1 makes, so the token is the one the whole head draws.  `scratch` is coupled_draft_scratch_bytes(nv)'s.
+// coupled_draft_split_floats(nb0 + nb1): the floats `x` holds (the exchange's first 2 * (nb0 + nb1) * KMAX, then ids).
+// 0: the lists are too long for stage 2 (the head is not split).
+size_t coupled_draft_split_floats(int nb_total);
+int coupled_draft_blocks(int nv);
+void coupled_draft_lists_local(float* logits, int nv, const int32_t* sub_to_id, const int32_t* id_to_sub, int id_vocab,
+                               const SamplerParams* params, const int32_t* ring, int cap, int j, void* scratch,
+                               int gpu, int nb0, int nb1, float* x, void* stream);
+void coupled_draft_pick_merged(float* x, int nb_total, int id_vocab, const SamplerParams* params, int32_t* ring,
+                               int cap, int j, const int32_t* step_rec, int32_t* out_id, float* out_prob, void* stream);
 
 // The penalty-history rows of a verify window, on the host: row t of `out` (T rows of `h` slots) is the last `h`
 // tokens of `tail[0..n_tail)` followed by `window[0..t]`, most recent LAST, -1 in the unused front slots.

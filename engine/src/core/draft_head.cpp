@@ -106,13 +106,18 @@ int64_t DraftSubset::file_tokens(const std::string& path) {
 }
 
 bool DraftSubset::load(const std::string& path, int64_t n_vocab, const void* head_rows, size_t row_bytes, void* stream,
-                       const char* who, std::string& err, bool virtual_rows) {
+                       const char* who, std::string& err, bool virtual_rows, int part) {
     ids_.clear();
     if (std::FILE* f = std::fopen(path.c_str(), "rb")) {
         int32_t v = 0;
         while (std::fread(&v, sizeof v, 1, f) == 1)
             if (v >= 0 && v < n_vocab) ids_.push_back(v);
         std::fclose(f);
+    }
+    if (part == 0 || part == 1) {   // the tensor-parallel split draft head: this GPU's half
+        const size_t h = (ids_.size() + 1) / 2;
+        if (part == 0) ids_.resize(h);
+        else ids_.erase(ids_.begin(), ids_.begin() + (std::ptrdiff_t) h);
     }
     if (ids_.empty() || row_bytes == 0) {
         std::fprintf(stderr, "%s: %s: no draft tokens read; the drafts use the whole head\n", who, path.c_str());
@@ -150,8 +155,9 @@ bool DraftSubset::load(const std::string& path, int64_t n_vocab, const void* hea
         return false;
     }
     bytes_ = (uint64_t) n * row_bytes + ids_.size() * 4;
-    std::fprintf(stderr, "%s: draft head over %lld tokens (%.1f MiB)\n", who, (long long) n,
-                 (double) ((uint64_t) n * row_bytes) / 1048576.0);
+    std::fprintf(stderr, "%s: draft head over %lld tokens (%.1f MiB)%s\n", who, (long long) n,
+                 (double) ((uint64_t) n * row_bytes) / 1048576.0,
+                 part == 0 ? ", the first half (tensor parallel)" : part == 1 ? ", the second half (tensor parallel)" : "");
     return true;
 }
 

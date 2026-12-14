@@ -72,6 +72,14 @@ public:
     /// The tensor-parallel layout (Verifier::set_tp): this GPU's half of the layer, the other GPU's partial sums added
     /// after the attention output and the combine.  Set before the first draft; null: none.
     void set_tp(const strata::kernels::TpRing* ring, int gpu) { tp_ring_ = ring; tp_gpu_ = gpu; }
+    /// The tensor-parallel layout's split draft head (XESTRATA_TP_DRAFT_HEAD_SPLIT, on by default): this GPU (`gpu`
+    /// 0 or 1) gathers and scores one half of the draft head's rows (the first or the second half of the token
+    /// subset, or of the whole head), and a draft's pick crosses in one exact exchange a step - the greedy pick with
+    /// its softmax mass, or under coupled sampling each half's stage-1 lists, so the drawn token is the whole head's.
+    /// Half the head's bytes read a step and half its VRAM.  Called on both GPUs' drafters after load and before
+    /// bind_bytes / bind (a slot drafter bound on a split one takes its split); the 2-bit head is not used with it.
+    void set_head_split(int gpu);
+    bool head_split() const { return hs_part_ >= 0; }
     /// On GPU 0's drafter: GPU 1's (set_tp(ring, 1)), whose same calls run on `worker` beside this one's.  `my_R` /
     /// `peer_R` (`R_bytes`): GPU 0's and GPU 1's window residual rows, so a row pointer passed in is the peer's there.
     void set_tp_peer(MtpDrafter* peer, TpWorker* worker, const float* my_R, const float* peer_R, size_t R_bytes) {
@@ -256,6 +264,13 @@ private:
         return a >= c && a < c + tp_R2_bytes_ ? tp_R2_[1] + (a - c) / sizeof(float) : x;
     }
     int tp_gpu_ = 0;
+    // set_head_split: this GPU's half of the draft head (0 or 1; -1: the whole head), both halves' rows and stage-1
+    // blocks (bind), the exchange buffer, and the ids of a whole head's half (owned; a subset's half is subset_'s)
+    int hs_part_ = -1;
+    int64_t hs_n_[2] = {0, 0};
+    int hs_nb_[2] = {0, 0};
+    float* hs_x_ = nullptr;
+    int32_t* hs_ids_own_ = nullptr;
     bool hnorm_stream_ = false;
     void record_top2(int j);
     std::vector<int32_t> top2_, dvocab_host_;

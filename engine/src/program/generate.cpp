@@ -5323,6 +5323,12 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "xestrata generate: tensor parallel, CUDA%d: %s\n", tp_st->dev, err.c_str());
                 return 1;
             }
+            // the split draft head: each GPU's drafter scores half of the head's rows (XESTRATA_TP_DRAFT_HEAD_SPLIT=0:
+            // each the whole head, as before)
+            if (!o.mtp.empty() && o.serve) {
+                mtp.set_head_split(0);
+                tp_mtp.set_head_split(1);
+            }
         }
     }
     if (want_df2 && !df2_deferred) {
@@ -8604,6 +8610,13 @@ int main(int argc, char** argv) {
                 tp_mtp.set_parkable_head(false);
                 if (!tp_mtp.bind(st.wt, &st.head, st.ver.final_R_all(), err)) {
                     std::fprintf(stderr, "xestrata serve: tensor parallel, CUDA%d drafter: %s\n", st.dev, err.c_str());
+                    return 1;
+                }
+                // the split draft head's halves must be of the same vocabulary file, split the same way
+                if (tp_mtp.head_split() != mtp.head_split() || tp_mtp.vocab_file() != mtp.vocab_file()) {
+                    std::fprintf(stderr, "xestrata serve: tensor parallel: the two drafters' heads differ (%s, %s%s)\n",
+                                 mtp.vocab_file().c_str(), tp_mtp.vocab_file().c_str(),
+                                 tp_mtp.head_split() != mtp.head_split() ? ", one split" : "");
                     return 1;
                 }
             }

@@ -636,6 +636,28 @@ void sample_token_rows(const float* logits, int n_tokens, int n_vocab, const int
 }
 
 
+namespace {
+// coupled draft sampling's penalties over one row of `nv` logits: the counts of the ring's window (draft j's) in
+// `counts` (nv ints of scratch), then each logit penalized in place
+void coupled_penalize(sycl::queue& q, float* logits, int nv, const int32_t* id_to_sub, int id_vocab,
+                      const SamplerParams* params, const int32_t* ring, int cap, int j, int32_t* counts) {
+    q.memset(counts, 0, (size_t) nv * sizeof(int32_t));
+    q.parallel_for(sycl::range<1>((size_t) cap), [=](sycl::id<1> i) {
+        const int h = core::coupled_hist_len(params->penalty_last_n, cap);
+        if ((int) i[0] >= h) return;
+        const int id = ring[core::coupled_hist_start(cap, j, h) + i[0]];
+        if (id < 0 || id >= id_vocab) return;
+        const int sub = id_to_sub ? id_to_sub[id] : id;
+        if (sub >= 0 && sub < nv)
+            sycl::atomic_ref<int32_t, sycl::memory_order::relaxed, sycl::memory_scope::device,
+                             sycl::access::address_space::global_space>(counts[sub]).fetch_add(1);
+    });
+    q.parallel_for(sycl::range<1>((size_t) nv), [=](sycl::id<1> i) {
+        logits[i] = apply_penalties(logits[i], counts[i], *params);
+    });
+}
+}  // namespace
+
 size_t coupled_draft_scratch_bytes(int nv) {
     if (nv <= 0) return 0;
     const size_t nb = ((size_t) nv + SPLIT_BL - 1) / SPLIT_BL;
@@ -664,25 +686,55 @@ void coupled_draft_sample(float* logits, int nv, const int32_t* sub_to_id, const
     const int k = sycl::min(nv, KMAX);
     auto* lv = static_cast<float*>(scratch);
     auto* li = reinterpret_cast<int32_t*>(lv + (size_t) nb * KMAX);
-    auto* counts = li + (size_t) nb * KMAX;
-    q.memset(counts, 0, (size_t) nv * sizeof(int32_t));
-    q.parallel_for(sycl::range<1>((size_t) cap), [=](sycl::id<1> i) {
-        const int h = core::coupled_hist_len(params->penalty_last_n, cap);
-        if ((int) i[0] >= h) return;
-        const int id = ring[core::coupled_hist_start(cap, j, h) + i[0]];
-        if (id < 0 || id >= id_vocab) return;
-        const int sub = id_to_sub ? id_to_sub[id] : id;
-        if (sub >= 0 && sub < nv)
-            sycl::atomic_ref<int32_t, sycl::memory_order::relaxed, sycl::memory_scope::device,
-                             sycl::access::address_space::global_space>(counts[sub]).fetch_add(1);
-    });
-    q.parallel_for(sycl::range<1>((size_t) nv), [=](sycl::id<1> i) {
-        logits[i] = apply_penalties(logits[i], counts[i], *params);
-    });
+    coupled_penalize(q, logits, nv, id_to_sub, id_vocab, params, ring, cap, j, li + (size_t) nb * KMAX);
     SamplerParams unpenalized;
     split_stage1(q, logits, 1, nv, nullptr, 0, unpenalized, k, nb, lv, li);
     const auto launch = xe::has_fp64(q) ? split_stage2<double> : split_stage2<float>;
     launch(q, 1, nv, unpenalized, k, nb, lv, li, out_id, params, step_rec, sub_to_id, ring + cap + j, out_prob, nullptr, false);
+}
+
+int coupled_draft_blocks(int nv) { return nv <= 0 ? 0 : (nv + SPLIT_BL - 1) / SPLIT_BL; }
+
+size_t coupled_draft_split_floats(int nb_total) {
+    if (nb_total <= 0 || nb_total * KMAX > SPLIT_MAX) return 0;
+    return (size_t) 3 * nb_total * KMAX;   // values, ids (as floats: they cross the exchange), ids as ints
+}
+
+void coupled_draft_lists_local(float* logits, int nv, const int32_t* sub_to_id, const int32_t* id_to_sub, int id_vocab,
+                               const SamplerParams* params, const int32_t* ring, int cap, int j, void* scratch,
+                               int gpu, int nb0, int nb1, float* x, void* stream) {
+    auto& q = core::Runtime::get().stream(stream);
+    const int nb = (nv + SPLIT_BL - 1) / SPLIT_BL;
+    auto* lv = static_cast<float*>(scratch);
+    auto* li = reinterpret_cast<int32_t*>(lv + (size_t) nb * KMAX);
+    coupled_penalize(q, logits, nv, id_to_sub, id_vocab, params, ring, cap, j, li + (size_t) nb * KMAX);
+    SamplerParams unpenalized;
+    split_stage1(q, logits, 1, nv, nullptr, 0, unpenalized, KMAX, nb, lv, li);
+    const int nt = (nb0 + nb1) * KMAX;
+    const int mine0 = (gpu == 0 ? 0 : nb0) * KMAX, mine_n = (gpu == 0 ? nb0 : nb1) * KMAX;
+    q.parallel_for(sycl::range<1>((size_t) nt), [=](sycl::id<1> i) {
+        const int c = (int) i[0], o = c - mine0;
+        if (o >= 0 && o < mine_n) {
+            const int id = o < nb * KMAX ? li[o] : nv;
+            x[c] = o < nb * KMAX ? lv[o] : -std::numeric_limits<float>::infinity();
+            x[nt + c] = id < nv ? (float) sub_to_id[id] : (float) id_vocab;   // exact: ids < 2^24
+        } else {
+            x[c] = 0.0f;
+            x[nt + c] = 0.0f;
+        }
+    });
+}
+
+void coupled_draft_pick_merged(float* x, int nb_total, int id_vocab, const SamplerParams* params, int32_t* ring,
+                               int cap, int j, const int32_t* step_rec, int32_t* out_id, float* out_prob, void* stream) {
+    auto& q = core::Runtime::get().stream(stream);
+    const int nt = nb_total * KMAX;
+    auto* li = reinterpret_cast<int32_t*>(x + (size_t) 2 * nt);
+    q.parallel_for(sycl::range<1>((size_t) nt), [=](sycl::id<1> i) { li[i] = (int32_t) x[nt + i[0]]; });
+    SamplerParams unpenalized;
+    const auto launch = xe::has_fp64(q) ? split_stage2<double> : split_stage2<float>;
+    launch(q, 1, id_vocab, unpenalized, KMAX, nb_total, x, li, out_id, params, step_rec, nullptr, ring + cap + j,
+           out_prob, nullptr, false);
 }
 
 }  // namespace strata::kernels

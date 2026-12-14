@@ -33,6 +33,7 @@
 #include "strata/kernels/s2_expert_grouped.hpp"
 #include "strata/kernels/sampler.hpp"
 #include "strata/kernels/shared_expert.hpp"
+#include "strata/kernels/tp_head.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 #include "strata/platform/env.hpp"
 
@@ -137,6 +138,8 @@ MtpDrafter::~MtpDrafter() {
     if (cring_) strata::gpu::free(cring_);
     if (dinv_) strata::gpu::free(dinv_);
     if (cscratch_) strata::gpu::free(cscratch_);
+    if (hs_x_) strata::gpu::free(hs_x_);
+    if (hs_ids_own_) strata::gpu::free(hs_ids_own_);
     if (h_cparams_) strata::gpu::free(h_cparams_);
     if (h_chist_) strata::gpu::free(h_chist_);
     if (ev_chain_) strata::gpu::event_destroy(ev_chain_);
@@ -533,10 +536,14 @@ bool MtpDrafter::use_vocab_file(const std::string& name) {
 
 uint64_t MtpDrafter::bind_bytes(uint64_t head_row_bytes, int64_t n_vocab) const {
     uint64_t bytes = head_logits_ ? 0 : (uint64_t) max_t_ * (uint64_t) n_vocab * sizeof(float);
-    if (dhead_ == nullptr && owns_draft_head_ && !full_head_env())
-        bytes += (uint64_t) DraftSubset::file_tokens(rt_dir_ + "/" + vocab_file_) * (head_row_bytes + 4);
+    if (dhead_ == nullptr && owns_draft_head_ && !full_head_env()) {
+        const int64_t n = DraftSubset::file_tokens(rt_dir_ + "/" + vocab_file_);
+        bytes += (uint64_t) (hs_part_ >= 0 ? (n + 1) / 2 : n) * (head_row_bytes + 4);   // the split head: a half
+    }
+    if (hs_part_ >= 0) bytes += strata::kernels::coupled_draft_split_floats(64) * sizeof(float) + (uint64_t) n_vocab * 4;   // the exchange, a half's ids
     // the draft head at 2 bits, an upper bound (it is dropped again where it does not measure faster)
-    if (int2_ == nullptr && owns_draft_head_ && !coupled_draft_env() && g_ != nullptr && int2_allowed(g_->n_embd)) {
+    if (int2_ == nullptr && owns_draft_head_ && hs_part_ < 0 && !coupled_draft_env() && g_ != nullptr &&
+        int2_allowed(g_->n_embd)) {
         const int64_t sub = full_head_env() ? 0 : DraftSubset::file_tokens(rt_dir_ + "/" + vocab_file_);
         const int64_t rows = sub > 0 ? sub : n_vocab;
         constexpr int kMaxCand = strata::kernels::kTopKMax;
@@ -608,8 +615,30 @@ void MtpDrafter::set_draft_history(const int32_t* tail, int64_t n_tail, int32_t 
 
 
 MtpDrafter::SharedHead MtpDrafter::shared_head() const {
+    if (hs_part_ >= 0) return {nullptr, nullptr, 0, -1};   // a half: not the bytes another drafter reads
     return {dhead_, dvocab_, n_dvocab_, head_ != nullptr ? head_->type() : -1};
 }
+
+void MtpDrafter::set_head_split(int gpu) {
+    static const bool on = [] {
+        const char* v = strata::env_get("TP_DRAFT_HEAD_SPLIT");
+        return v == nullptr || std::strtol(v, nullptr, 10) != 0;
+    }();
+    hs_part_ = on && (gpu == 0 || gpu == 1) ? gpu : -1;
+}
+
+namespace {
+// the usable ids of a draft vocabulary file (as DraftSubset::load counts them)
+int64_t usable_ids(const std::string& path, int64_t n_vocab) {
+    int64_t n = 0;
+    if (std::FILE* f = std::fopen(path.c_str(), "rb")) {
+        int32_t v = 0;
+        while (std::fread(&v, sizeof v, 1, f) == 1) n += v >= 0 && v < n_vocab;
+        std::fclose(f);
+    }
+    return n;
+}
+}  // namespace
 
 bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float* window_R, std::string& err,
                       const MtpDrafter* shared, bool prompt_only) {
@@ -638,12 +667,57 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
         dvocab_host_ = shared->dvocab_host_;
         n_dvocab_ = shared->n_dvocab_;
         owns_draft_head_ = false;
+        hs_part_ = shared->hs_part_;   // the split head's half, as the main drafter's
+        hs_n_[0] = shared->hs_n_[0]; hs_n_[1] = shared->hs_n_[1];
+        hs_nb_[0] = shared->hs_nb_[0]; hs_nb_[1] = shared->hs_nb_[1];
     }
     // the draft head's token subset, when tools/draft_vocab.py wrote one (the shared part: core/draft_head)
     const std::string vocab = rt_dir_ + "/" + vocab_file_;
-    if (dhead_ == nullptr && shared == nullptr && !full_head_env() && DraftSubset::file_tokens(vocab) > 0) {
+    const bool use_subset = !full_head_env() && DraftSubset::file_tokens(vocab) > 0;
+    if (hs_part_ >= 0 && shared == nullptr) {
+        // the split head: both halves' sizes (each GPU the same numbers), and whether stage 2 takes their lists
+        const int64_t n = use_subset ? usable_ids(vocab, n_vocab_) : n_vocab_;
+        const int64_t h = use_subset ? (n + 1) / 2 : std::min<int64_t>(n, ((n + 1) / 2 + 255) / 256 * 256);
+        hs_n_[0] = h;
+        hs_n_[1] = n - h;
+        hs_nb_[0] = strata::kernels::coupled_draft_blocks((int) hs_n_[0]);
+        hs_nb_[1] = strata::kernels::coupled_draft_blocks((int) hs_n_[1]);
+        if (n < 2 || hs_n_[1] < 1 || strata::kernels::coupled_draft_split_floats(hs_nb_[0] + hs_nb_[1]) == 0) {
+            std::fprintf(stderr, "xestrata mtp: the draft head over %lld tokens is not split (tensor parallel)\n",
+                         (long long) n);
+            hs_part_ = -1;
+        }
+    }
+    if (hs_part_ >= 0) {
+        // this GPU's exchange buffer (every drafter its own: a slot's graphs hold their pointer)
+        const size_t xf = std::max<size_t>(8, strata::kernels::coupled_draft_split_floats(hs_nb_[0] + hs_nb_[1]));
+        if (hs_x_ == nullptr && !strata::gpu::alloc_device((void**) &hs_x_, xf * sizeof(float))) {
+            err = "mtp: the split draft head's exchange buffer does not fit";
+            return false;
+        }
+        vram_ += xf * sizeof(float);
+    }
+    if (hs_part_ >= 0 && dhead_ == nullptr && shared == nullptr && !use_subset) {
+        // the whole head split: this GPU's row range of the main head, read in place, and its ids
+        const int64_t v0 = hs_part_ == 0 ? 0 : hs_n_[0], vn = hs_n_[hs_part_];
+        dvocab_host_.resize((size_t) vn);
+        for (int64_t i = 0; i < vn; ++i) dvocab_host_[(size_t) i] = (int32_t) (v0 + i);
+        if (!strata::gpu::alloc_device((void**) &hs_ids_own_, (size_t) vn * sizeof(int32_t)) ||
+            !strata::gpu::copy(hs_ids_own_, dvocab_host_.data(), (size_t) vn * sizeof(int32_t))) {
+            err = "mtp: the split draft head's ids do not fit";
+            return false;
+        }
+        dhead_ = const_cast<uint8_t*>((const uint8_t*) head->weights() + (size_t) v0 * head->row_bytes());
+        dvocab_ = hs_ids_own_;
+        n_dvocab_ = vn;
+        vram_ += (uint64_t) vn * sizeof(int32_t);
+        std::fprintf(stderr, "xestrata mtp: the draft head's tokens %lld..%lld of the whole head (tensor parallel)\n",
+                     (long long) v0, (long long) (v0 + vn));
+    }
+    if (dhead_ == nullptr && shared == nullptr && use_subset) {
         auto sub = std::make_shared<DraftSubset>();
-        if (!sub->load(vocab, n_vocab_, head->weights(), head->row_bytes(), nullptr, "xestrata mtp", err, parkable_head_)) return false;
+        if (!sub->load(vocab, n_vocab_, head->weights(), head->row_bytes(), nullptr, "xestrata mtp", err, parkable_head_,
+                       hs_part_)) return false;
         if (sub->size() > 0) {
             subset_ = sub;
             dhead_ = const_cast<uint8_t*>(sub->rows());
@@ -653,8 +727,12 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
             vram_ += sub->bytes();
         }
     }
+    if (hs_part_ >= 0 && (dhead_ == nullptr || n_dvocab_ != hs_n_[hs_part_])) {
+        err = "mtp: the split draft head's half was not loaded";
+        return false;
+    }
     if (shared != nullptr) int2_ = shared->int2_;
-    else if (int2_ == nullptr && !coupled_draft_env()) setup_int2();   // coupled sampling reads the whole head's logits
+    else if (int2_ == nullptr && hs_part_ < 0 && !coupled_draft_env()) setup_int2();   // coupled sampling reads the whole head's logits
     if (coupled_draft_env() && cparams_ == nullptr && !setup_coupled(err)) return false;
     return true;
 }
@@ -966,6 +1044,26 @@ bool MtpDrafter::record_forward(int T, int step_row0, strata::gpu::Stream cs, st
         native_quantize_q8_1(sample_, xq_, (int) N, T, cs);
         const bool sub = dhead_ != nullptr;
         const int64_t nv = sub ? n_dvocab_ : n_vocab_;
+        if (hs_part_ >= 0) {
+            // the split draft head: this GPU's half of the rows, then one exact exchange (the picks, or the lists)
+            if (tp_ring_ == nullptr || T != 1) { err = "mtp: the split draft head needs the tensor-parallel ring"; return false; }
+            native_mmvq(head_->type(), dhead_, xq_, head_logits_, (int) N, (int) nv, 1, cs);
+            tick("q8, head");
+            if (coupled_rec_) {
+                const int nbt = hs_nb_[0] + hs_nb_[1];
+                coupled_draft_lists_local(head_logits_, (int) nv, dvocab_, dinv_, (int) n_vocab_, cparams_, cring_,
+                                          kCoupledHistCap, coupled_j_, cscratch_, tp_gpu_, hs_nb_[0], hs_nb_[1], hs_x_, cs);
+                strata::kernels::tp_allreduce(hs_x_, coupled_draft_split_floats(nbt) / 3 * 2, tp_gpu_, *tp_ring_, cs, true);
+                coupled_draft_pick_merged(hs_x_, nbt, (int) n_vocab_, cparams_, cring_, kCoupledHistCap, coupled_j_,
+                                          step, out_ids_, probs_, cs);
+                return true;
+            }
+            tp_draft_pick_local(head_logits_, (int) nv, dvocab_, tp_gpu_, hs_x_, cs);
+            strata::kernels::tp_allreduce(hs_x_, 6, tp_gpu_, *tp_ring_, cs, true);
+            tp_draft_pick_merge(hs_x_, out_ids_, probs_, cs);
+            tick("sample, top prob, map");
+            return true;
+        }
         if (int2_ != nullptr && T == 1) {   // the head at 2 bits, its best rows taken again from the head
             const int type = head_->type();
             int2_->logits(sample_, (const uint8_t*) (sub ? (const void*) dhead_ : head_->weights()),

@@ -1630,6 +1630,10 @@ if(STRATA_ENABLE_XE)
     target_link_libraries(tp_head_test PRIVATE strata_kernels)
     add_test(NAME tp_head_test COMMAND tp_head_test)
     set_tests_properties(tp_head_test PROPERTIES SKIP_RETURN_CODE 77)
+    add_executable(tp_draft_head_test src/kernels/tp_draft_head_test.cpp)
+    target_link_libraries(tp_draft_head_test PRIVATE strata_kernels)
+    add_test(NAME tp_draft_head_test COMMAND tp_draft_head_test)
+    set_tests_properties(tp_draft_head_test PROPERTIES SKIP_RETURN_CODE 77)
     # plan v0.3 P6: the i-quant kernels against gguf-py on real rows; needs logs/iq_fixture (tools/iq_fixture.py), so
     # it is built but not registered, as in the CUDA build.
     add_executable(iq_parity src/kernels/iq_parity.cpp)
