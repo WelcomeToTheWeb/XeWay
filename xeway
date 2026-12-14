@@ -3293,6 +3293,23 @@ def write_config(e: dict, t: dict, say=print) -> str | None:
         v = arg_of(cfg, flag)
         if v:
             setarg(flag, str(Path(v).with_name(f"conv-save-{new}")))
+    # the expert RAM budget is the template's, sized for its own model (IQ3_XXS: 14): a bigger size's experts past
+    # its cards then came from the files (UD-Q5_K_XL, 2026-12-14: 14 GiB held 14 of the 46.8 GiB, 33.7 tok/s; 66 GiB
+    # held all of it, 44.5 tok/s, prompts 35% faster).  This size's own: what its cards cannot hold and 2 GiB more.
+    if arg_of(cfg, "--resident-budget-gib"):
+        try:
+            need = model_need({"id": new, "path": "", "cfg": cfg})
+            if need is not None:
+                host = host_memory()
+                h = host_for(host, 1) if gpus_of(cfg) == 1 else {**host, "split": True}
+                ft = fit(need, h, ctx_of(cfg), par_of(cfg))
+                old_b = arg_of(cfg, "--resident-budget-gib")
+                b = int(-(-(ft["over"] + 2 * GiB) // GiB))
+                if old_b and old_b.isdigit() and b > int(old_b):
+                    setarg("--resident-budget-gib", str(b))
+                    say(f"expert RAM budget {b} GiB (the experts its cards cannot hold; {old_b} in {old})")
+        except Exception as x:   # noqa: BLE001 - the template's budget stays
+            say(f"expert RAM budget: the template's ({x})")
     cfg["model_name"] = new
     cfg["cwd"] = str(CONFIGS / new)
     cfg["tokenizer"] = str(CONFIGS / new / "tokenizer")
