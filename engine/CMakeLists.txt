@@ -495,6 +495,7 @@ if(STRATA_ENABLE_XE)
   option(XEWAY_EXPERT_BENCH "Build expert_bench (the routed experts of a decode window, full and half width)" OFF)
   option(XEWAY_EP_BENCH "Build ep_bench (expert parallel phase 0: routed experts a layer, full / half width / a card's own)" OFF)
   option(XEWAY_QSA_BENCH "Build qsa_decode_select_bench (the decode window's QSA indexer scores and top-k at long context)" OFF)
+  option(XEWAY_TP_BENCH "Build tp_bulk_bw (tp_allreduce_bulk's line rate at the prefill chunk's T x n_embd sizes)" OFF)
 
   add_library(strata_kernels STATIC src/kernels/xe/elementwise.cpp src/kernels/xe/iq_kernels.cpp
                                     src/kernels/xe/native_mmvq.cpp src/kernels/xe/native_mmvq_wide.cpp
@@ -534,6 +535,10 @@ if(STRATA_ENABLE_XE)
   if(XEWAY_HC_BENCH)
     add_executable(hc_q8_bench src/kernels/hc_q8_bench.cpp)
     target_link_libraries(hc_q8_bench PRIVATE strata_kernels)
+  endif()
+  if(XEWAY_TP_BENCH)
+    add_executable(tp_bulk_bw src/kernels/tp_bulk_bw.cpp)
+    target_link_libraries(tp_bulk_bw PRIVATE strata_kernels)
   endif()
   if(XEWAY_MMVQ_BENCH)
     add_executable(mmvq_bench src/kernels/mmvq_bench.cpp)
