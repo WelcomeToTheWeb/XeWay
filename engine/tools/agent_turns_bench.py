@@ -27,6 +27,7 @@ the short turns (the time to the first token on a cached conversation), and the 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import statistics
@@ -294,9 +295,15 @@ def run_turn(port: int, tag: str, msgs: list[dict], max_new: int, seed: int) -> 
     r = post(port, msgs, max_new, seed)
     wall = time.time() - t0
     t = r.get("timings", {}) or {}
+    msg = ((r.get("choices") or [{}])[0].get("message") or {})
+    calls = [{k: v for k, v in c.items() if k != "id"} for c in (msg.get("tool_calls") or [])]   # ids are random
+    text = (msg.get("reasoning_content") or "") + "\x00" + (msg.get("content") or "") + "\x00" + \
+        json.dumps(calls, sort_keys=True)
     return {"turn": tag, "decode": t.get("predicted_per_second"), "prompt_n": t.get("prompt_n"),
             "cache_n": t.get("cache_n"), "prompt_ms": t.get("prompt_ms"), "prompt": t.get("prompt_per_second"),
-            "decode_ms": t.get("predicted_ms"), "n": r.get("usage", {}).get("completion_tokens"), "wall": wall}
+            "decode_ms": t.get("predicted_ms"), "n": r.get("usage", {}).get("completion_tokens"), "wall": wall,
+            # the reply's hash: arms that should give the same text (same seed, same bits) can be checked for it
+            "text_sha": hashlib.sha256(text.encode()).hexdigest()[:16]}
 
 
 def is_long(msgs: list[dict], small: int) -> bool:
