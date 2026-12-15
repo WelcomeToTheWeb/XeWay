@@ -41,6 +41,7 @@ import os
 import pathlib
 import subprocess
 import sys
+import threading
 import time
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -88,6 +89,26 @@ def cmd_ids(a) -> int:
 
 
 # ------------------------------------------------------------------------------------------------ run
+def wait_ready(p: subprocess.Popen, errpath: str) -> None:
+    """Read the engine's stdout to READY; an engine not READY in XESTRATA_QQ_READY_S seconds (default 1800) is
+    killed.  A start that never ended (a VM bind the driver tried again for hours: UD-Q5_K_XL, 2026-12-14) waited
+    here for three hours."""
+    limit = float(os.environ.get("XESTRATA_QQ_READY_S", "1800"))
+    timer = threading.Timer(limit, p.kill)
+    timer.daemon = True
+    timer.start()
+    try:
+        assert p.stdout is not None
+        for line in p.stdout:
+            if line.startswith("READY"):
+                return
+    finally:
+        timer.cancel()
+    rc = p.wait()
+    why = f"not READY in {limit:.0f} s, killed" if rc == -9 else f"the engine ended before READY (exit {rc})"
+    raise SystemExit(f"{why}; see {errpath}")
+
+
 def mem_available_gb() -> float:
     try:
         for line in open("/proc/meminfo"):
@@ -173,11 +194,7 @@ def cmd_run(a) -> int:
     p = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errf, text=True,
                          cwd=cfg.get("cwd"), env=env, bufsize=1)
     assert p.stdin is not None and p.stdout is not None
-    for line in p.stdout:
-        if line.startswith("READY"):
-            break
-    else:
-        raise SystemExit(f"the engine ended before READY (exit {p.wait()}); see {out}.stderr.txt")
+    wait_ready(p, f"{out}.stderr.txt")
     segs, info = [], []
 
     def lines() -> int:
@@ -254,11 +271,7 @@ def cmd_prompt(a) -> int:
     p = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errf, text=True,
                          cwd=cfg.get("cwd"), env=env, bufsize=1)
     assert p.stdin is not None and p.stdout is not None
-    for line in p.stdout:
-        if line.startswith("READY"):
-            break
-    else:
-        raise SystemExit(f"the engine ended before READY (exit {p.wait()}); see {out}/stderr.txt")
+    wait_ready(p, f"{out}/stderr.txt")
     index = []
     for s in st["segments"]:
         for n in PROMPT_LENS:
