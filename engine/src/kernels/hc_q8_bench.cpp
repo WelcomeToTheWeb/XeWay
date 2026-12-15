@@ -1,7 +1,9 @@
 // Qwen4-35B-A3B's hyper-connection read on the Q8_0 path (fused_gr_read_multi: gr_read_q8 + gr_up_q8): every output
-// dumped for a byte comparison between STRATA_GR_UP_Q8_FAST=0 and =1, and the read timed per T.
+// dumped for a byte comparison between STRATA_GR_UP_Q8_FAST=0 and =1, and the read timed per T.  The shapes are the
+// compiled geometry's (Qwen4's or Flash-Next's, whichever the build is for).
 //   hc_bench OUT.bin
 #include "strata/kernels/fused_gr.hpp"
+#include "strata/core/layout.hpp"
 #include "parity_device.hpp"
 #include <chrono>
 #include <cstdlib>
@@ -27,7 +29,17 @@ static std::vector<uint8_t> q8rows(int rows, int cols, std::mt19937& rng) {   //
     return out;
 }
 int main(int argc, char** argv) {
-    const int N = 2048, HC = 4, D = N * HC, LR = 256;
+    // the compiled model's shape: fused_gr's kernels are built for it (kCompiledGeometry), so buffers of another
+    // model's sizes are read and written past their ends.  Qwen4's 2048 x 4 / 256 on a Flash-Next build (2560 x 4 /
+    // 320) faulted the card (CAT errors, then UR_RESULT_ERROR_DEVICE_LOST, 2026-12-14)
+    const int N = (int) strata::core::kCompiledGeometry.n_embd, HC = (int) strata::core::kCompiledGeometry.hc;
+    const int D = N * HC, LR = (int) strata::core::kCompiledGeometry.hc_lr;
+    if (argc < 2) { std::fprintf(stderr, "usage: hc_q8_bench OUT.bin\n"); return 2; }
+    if (!k::fused_gr_supported(N, HC, LR)) {
+        std::fprintf(stderr, "hc_q8_bench: fused_gr does not take n_embd %d, %d streams, rank %d\n", N, HC, LR);
+        return 2;
+    }
+    std::printf("hc_q8_bench: n_embd %d, %d streams, rank %d (the compiled geometry)\n", N, HC, LR);
     std::mt19937 rng(42); std::normal_distribution<float> g(0.f, 1.f);
     std::vector<float> wn(D); for (auto& x : wn) x = 1.0f + 0.1f * g(rng);
     float* d_wn = up(wn);
