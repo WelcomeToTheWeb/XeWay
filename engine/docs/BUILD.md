@@ -2,7 +2,7 @@
 SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 SPDX-License-Identifier: LGPL-3.0-or-later
 -->
-# Building XeStrata
+# Building and Packaging XeStrata
 
 > **Inherited XeStrata documentation.** For XeMaya's current model support, qualification limits and
 > direct oneAPI build, start with the [XeMaya documentation map](../DOCUMENTATION.md).
@@ -14,14 +14,19 @@ This guide comes from XeStrata (its Japanese original is in the [XeStrata reposi
 
 ## Installing from the source
 
-On a distribution without the packages, or for development, install from the repository with `./setup.sh`.
+1. `git clone https://github.com/MistVVK/XeStrata && cd XeStrata`
+1. Install the OS packages listed under [Packages](#packages) below (`setup.sh` does not install OS packages).
+1. Run **`./setup.sh`** in a terminal. It checks your GPU, RAM, and CPU, builds the engine with `dpclang++` 7+
+   (offering to build `intel/llvm` if missing), and walks through the same interactive prompts as
+   [INSTALL.md](INSTALL.md#running-xestrata---setup).
 
 1. [Download this project](https://github.com/MistVVK/XeStrata/archive/refs/heads/main.zip) and unpack it
    (`git clone` works too).
 1. Install the packages in the [table](#packages): setup installs no system packages.
 1. Run **`./setup.sh`** in a terminal and answer its questions, the same as in the [README](XESTRATA.md#install).
 
-setup checks the GPU, RAM and CPU, chooses a SYCL compiler and builds the engine ([Setup](#setup)), downloads the model and starts it.
+The CMake option `STRATA_LICENSE` chooses between two modes named after Debian archive areas (Intel oneAPI `icpx` is
+refused in both):
 
 - **Compiler**: the default is the contrib-llvm build, with intel/llvm's DPC++ 7 or later, the one with the CUDA target when there is an NVIDIA GPU.
   When the distribution's `dpclang++` is older, setup asks whether to build intel/llvm here (about 13 minutes;
@@ -166,33 +171,25 @@ as well: with Make the SYCL device code's dependencies do not connect), so insta
 ninja-build` on Fedora, `sudo apt install ninja-build` on Ubuntu, `sudo pacman -S --needed ninja` on Arch.
 
 ```bash
-L=$PWD/.tools/intel-llvm/install
-cmake -S . -B build/free -G Ninja \
-  -DCMAKE_CXX_COMPILER=$L/bin/clang++ -DCMAKE_C_COMPILER=$L/bin/clang -DSTRATA_LICENSE=free \
-  -DSTRATA_ENABLE_XE=ON \
-  -DSTRATA_NATIVE_EXPERTS=OFF \
-  -DSTRATA_BUILD_TESTS=ON
-cmake --build build/free --target xestrata-device xestrata-load elementwise_parity \
-  gguf_reader_test suffix_drafter_test controller_test draft_policy_test conv_cache_test \
-  platform_memory_test ple_reader_test -j4
+# free build
+cmake -B build/free -G Ninja -DSTRATA_LICENSE=free -DCMAKE_CXX_COMPILER=.tools/intel-llvm/install/bin/clang++
+cmake --build build/free
+ctest --test-dir build/free -j$(nproc) -LE slow
+
+# contrib-llvm build
+cmake -B build/contrib-llvm -G Ninja -DSTRATA_LICENSE=contrib -DCMAKE_CXX_COMPILER=.tools/intel-llvm/install/bin/clang++
+cmake --build build/contrib-llvm
 ```
 
-- `platform_memory_test` mlocks 256 MiB and fails under the default 8 MiB `ulimit -l`.
-  It passes only where that limit is raised.
-- The host platform library (`memory.cpp`, `direct_file.cpp`) and the PLE n-gram reader build without the GPU toolchain.
-  CPU-only tools can be configured with `STRATA_ENABLE_XE=OFF`.
-- The CPU canonical expert tests need AVX-512 or model files and are not in the commands above.
-- `build/free/BUILD.json` records the backend, version, upstream reference, compiler and build scope.
-- **Run a free build in a shell without oneAPI's environment (`setvars.sh`), with intel/llvm's `lib` on `LD_LIBRARY_PATH`.**
-  With oneAPI's environment, oneAPI's adapters (`libur_adapter_level_zero` and others) and `libumf` come first on `LD_LIBRARY_PATH` and are loaded.
-  With a runtime they did not match (dpclang 6.2's `libsycl.so.8`), the tests that use the GPU stopped with a segmentation fault as they started.
-  setup puts no oneAPI on the engine's library path, so the engine setup runs is not affected.
+- **Key CMake options:** `STRATA_CUDA_ARCHS`, `STRATA_HIP_ARCHS`, `STRATA_ONEMKL`, `STRATA_WERROR=ON`,
+  `STRATA_SANITIZE=address,undefined`, and `STRATA_PORTABLE=ON`.
+- **Offline builds:** supports offline dependency paths for OBS (`tools/package/obs/`) with no network access.
 
-### The engine
+## Packages
 
-The engine (the `xestrata-engine` executable) uses llama.cpp for the native i-quant experts.
-llama.cpp goes in `third_party/main/llama.cpp` at the pinned commit (`3cf03257f219afbe7334045ff7c6a06ac68c627d`).
-setup.py fetches it.
+System packages for source builds and GPU runtimes (on Ubuntu 24.04 / 26.04 needing a newer Intel compute-runtime /
+IGC, use the HWE kernel with Intel's graphics PPA; `xestrata --setup` prints the exact commands when anything is
+missing):
 
 ```bash
 L=$PWD/.tools/intel-llvm/install
@@ -368,153 +365,51 @@ What any distribution needs:
 
 ## The deb and rpm packages
 
-`tools/package/build.sh` makes the packages.
-Each time it starts a new container from the distribution's official image and builds in it.
+GitHub Releases `contrib-llvm` packages (deb / rpm), the Windows 7z, and `xestrata-gui` are built inside rootless
+Podman containers with `tools/package/build.sh` (set `XESTRATA_PKG_CCACHE_DIR` to a persistent host ccache directory,
+and leave `XESTRATA_JOBS` unset):
 
 ```bash
-tools/package/build.sh ubuntu26.04 free       # xestrata-free
-tools/package/build.sh ubuntu26.04 cuda13.1   # xestrata-contrib-cuda13.1
-tools/package/build.sh ubuntu26.04 cuda12.4   # xestrata-contrib-cuda12.4
-tools/package/build.sh fedora44 free
-tools/package/build.sh fedora44 cuda13.4
-tools/package/build.sh fedora45 free
-tools/package/build.sh fedora45 cuda13.5
+export XESTRATA_PKG_CCACHE_DIR="$HOME/.cache/ccache"
+tools/package/build.sh ubuntu26.04 cuda13.1   # xestrata-contrib-cuda13.1 (.deb)
+tools/package/build.sh ubuntu26.04 cuda12.4   # xestrata-contrib-cuda12.4 (.deb)
+tools/package/build.sh fedora44 cuda13.4      # xestrata-contrib-cuda13.4 (.rpm)
+tools/package/build.sh fedora45 cuda13.5      # xestrata-contrib-cuda13.5 (.rpm)
+tools/package/build.sh ubuntu26.04 gui        # xestrata-gui (.deb)
+tools/package/build.sh fedora45 gui           # xestrata-gui (.rpm)
+tools/package/build.sh windows cuda12.4       # XeStrata-<version>-windows-x64.7z
 ```
-
-- **The input is a commit**: `git archive` passes the commit's files, nothing else, to the container.
-  The default is HEAD, and then uncommitted changes in the work tree stop it; a third argument names another commit.
-  Nothing of the work tree (`build-xe`, `.tools`, `.venv`) is used.
-- **A clean container each time**: the images are pinned by digest in `build.sh`.
-  In the container it installs the build tools and the distribution's ROCm and builds intel/llvm (`tools/intel_llvm_build.py`,
-  with the HIP target, and the CUDA target for the cuda variants), the CPU image encoder and the engine (with the GPU picture reader), and CPack makes the packages
-  (`tools/package/container.sh`, `cmake/packaging.cmake`).
-  The container is removed at the end. intel/llvm is built every time, so a build takes a while.
-  Kept between builds: the compiler cache (ccache, `build/pkg-ccache/<distro>/`, at most `XESTRATA_CCACHE_MAX`, default 30G),
-  from which a second package of the same distribution takes most of intel/llvm's and the engine's objects.
-  `build/pkg-cache/<distro>/` also keeps the packages apt and dnf fetched and the finished intel/llvm toolchains (used while the version, the patches, the base image and the CUDA and ROCm packages stay the same).
-  `XESTRATA_PKG_CLEAN=1` leaves those two out: the build tools are fetched and intel/llvm is built again (a release's builds do this).
-  Deleting a folder makes the next build start without it.
-  The packages are compressed on every thread (the deb with zstd, the rpm with zstd 19).
-  `XESTRATA_JOBS=16 tools/package/build.sh …` sets how many files compile at once (default: the threads; intel/llvm links as many at once as the free RAM allows).
-- **No GPU needed**: the container gets no GPU and nothing of this PC's.
-  CMake values that come from this PC's GPUs or CPU (`auto` for `STRATA_CUDA_ARCHS`, `STRATA_HIP_ARCHS`, `STRATA_ONEMKL`, `STRATA_CUDA_PATH` and
-  `STRATA_CUDA_PTX`, and `STRATA_PORTABLE=OFF`) are refused with `STRATA_PACKAGE=ON`; `build.sh` sets them all.
-  AMD GPUs get `STRATA_HIP_ARCHS=rocblas`: every RDNA2 or later GPU the distribution's rocBLAS has code for.
-- **Network**: it fetches the distribution's packages, intel/llvm, llama.cpp, oneMath, and for the cuda variants NVIDIA's
-  and Intel's repositories (the CUDA toolkit and oneMKL).
-- **What comes out**: `build/pkg/<distro>-<variant>/` with the packages and `BUILDINFO` (the commit, the image, the intel/llvm
-  and llama.cpp versions, the compiles taken from ccache and not, the versions of the packages the build had).
-
-| Variant | Distribution | CUDA toolkit | NVIDIA code |
-| --- | --- | --- | --- |
-| free | Ubuntu 26.04, Fedora 44 and 45 | — | — |
-| cuda13.1 | Ubuntu 26.04 | `cuda-toolkit-13-1` from multiverse | sm_75, sm_80, sm_86, sm_89, sm_90 |
-| cuda13.4 | Fedora 44 | `cuda-toolkit-13-4` from NVIDIA's repository | sm_75, sm_80, sm_86, sm_89, sm_90 |
-| cuda13.5 | Fedora 45 | `cuda-toolkit-13-5` from NVIDIA's repository | sm_75, sm_80, sm_86, sm_89, sm_90 |
-| cuda12.4 | Ubuntu 26.04 | `nvidia-cuda-toolkit` | sm_60, sm_61, sm_70, sm_75, sm_80, sm_86, sm_89, sm_90 |
-
-Every variant has AMD code for the GPUs the distribution's rocBLAS (ROCm 7.1; Fedora 45's is 7.2) has code for (but gfx1152 and gfx1153, which intel/llvm 7.2.0 has no target for).
-
-| Distribution | AMD code |
-| --- | --- |
-| Ubuntu 26.04 | gfx1030, gfx1100, gfx1101, gfx1151, gfx1200, gfx1201 |
-| Fedora 44 | gfx1030, gfx1031, gfx1035, gfx1036, gfx1100, gfx1101, gfx1102, gfx1103, gfx1150, gfx1151, gfx1200, gfx1201 |
-| Fedora 45 | gfx1030, gfx1031, gfx1035, gfx1036, gfx1100, gfx1101, gfx1102, gfx1103, gfx1150, gfx1151, gfx1200, gfx1201 |
-
-- A cuda variant is named after the CUDA version it is built with. Fedora 44's rpm is 13.4 and Fedora 45's is 13.5.
-  NVIDIA has no repository of Fedora 45's own, so Fedora 45 uses fedora44's (switch when NVIDIA publishes one; on 2026-11-18 its fedora45
-  repository holds DCGM only). Fedora has no CUDA 12 either, so cuda12.4 is Ubuntu's only.
-- CUDA 13 builds no Pascal (sm_60, sm_61) or Volta (sm_70) code: a P100, P40 or V100 takes cuda12.4.
-- intel/llvm 7.2.0's SYCL has no name above sm_90: newer GPUs (an RTX 50) run sm_90's PTX, which their driver compiles.
-- The PTX is the toolkit's version, so the driver must support that CUDA version.
-
-### The Windows 7z
-
-The Windows 7z is built with the same `tools/package/build.sh`, in a disposable Ubuntu 26.04 container (`tools/package/windows.sh`).
-
-```bash
-tools/package/build.sh windows cuda12.4      # XeStrata-<version>-windows-x64.7z
-```
-
-- All of it is cross-built on Linux for Windows: intel/llvm (the Linux contrib toolchain and the SYCL runtime for Windows), the engine (the contrib-llvm mode, the NVIDIA code as the cuda12.4 deb's), the picture reader (`xestrata-vision.exe`), the .NET launchers (`dotnet-sdk-10.0`), and Python's embeddable distribution with the wheels; `tools/package/windows_bundle.py` makes the folder and the 7z.
-- The MSVC CRT and the Windows SDK come from Microsoft through xwin, its license accepted (they are not free software and do not go into the 7z). Neither do the Windows CUDA headers and import libraries.
-- It uses the Ubuntu 26.04 packages' ccache (`build/pkg-ccache/ubuntu26.04/`) and keeps xwin's and NuGet's downloads in `build/pkg-cache/windows/`.
-- Every exe, DLL and Python package in the 7z must be one of `windows_bundle.py`'s components; a Visual C++ runtime or an NVIDIA library in it stops the build.
-  `THIRD-PARTY-NOTICES.md` names each component, its version, license and source, and `licenses/` holds the license texts.
-- What comes out: the 7z and `BUILDINFO` in `build/pkg/windows-cuda12.4/`.
-
-### The window's package (xestrata-gui)
-
-Linux's window (`launcher/`) is built with the same `tools/package/build.sh`, in a throwaway container of the
-distribution (`tools/package/gui.sh`).
-
-```bash
-tools/package/build.sh ubuntu26.04 gui   # xestrata-gui_<version>_amd64.deb
-tools/package/build.sh fedora44 gui      # xestrata-gui-<version>-<release>.fc44.x86_64.rpm
-tools/package/build.sh fedora45 gui      # xestrata-gui-<version>-<release>.fc45.x86_64.rpm
-```
-
-- The distribution's `dotnet-sdk-10.0` (Ubuntu's archive, Fedora's updates) publishes the window for linux-x64,
-  framework-dependent.
-  The .NET runtime is not bundled: the package depends on the distribution's `dotnet-runtime-10.0`, and it is the only
-  package that depends on .NET.
-- The NuGet packages come from nuget.org only (`launcher/nuget.config`), their versions and hashes fixed in each
-  project's `packages.lock.json`.
-  The packages and the Windows 7z restore with `RestoreLockedMode`, which takes nothing the lock files do not name.
-  After a version is changed, `dotnet restore launcher/Tests --force-evaluate` writes the lock files again.
-  The packages fetched are kept in `build/pkg-cache/<distro>/nuget/`.
-- It holds `/usr/lib/xestrata/launcher/` (`xestrata-gui` and its DLLs, `libSkiaSharp.so`, `libHarfBuzzSharp.so`), the
-  menu's entry and icon, and `THIRD-PARTY-NOTICES.md` and `licenses/` in `/usr/share/doc/xestrata-gui/`
-  (`tools/package/launcher_notices.py`, which stops on a library of the window's folder that is in no component).
-- The window draws its fields from setup's `--describe`, so it depends on the main package of the same version: each
-  variant provides `xestrata-engine` at its version, and `xestrata-gui` depends on that.
-  The main package only suggests `xestrata-gui`, and depends neither on .NET nor on the window.
-- Its parts are all free software (of Adobe's DNG SDK in libSkiaSharp.so the code only, none of its documentation,
-  whose terms are not free), so the same one package goes with the free and the contrib-llvm main packages.
 
 ### What the packages hold
 
-Each variant (`xestrata-free`, `xestrata-contrib-cuda<version>`) is one package with the following.
-Its version is, after Debian's, the upstream version integrated and the count of XeStrata's releases on it (from 1):
-xe0.1.43.1-1 is `0.1.43.1-1` (for rpm, Version 0.1.43.1 and Release 1).
+Package versions follow `<upstream>-<revision>` (e.g., `0.2.23-1`, tag `xe0.2.23-1`):
 
-| What | Where |
+| Contents | Location |
 | --- | --- |
-| the `xestrata` command (setup.py), the server, the web app, the tools setup runs, llama.cpp's gguf-py, the data files, a systemd user unit | `/usr/share/xestrata`, `/usr/bin/xestrata`, `/usr/lib/systemd/user/xestrata.service` |
-| the engine (`xestrata-engine`), the image encoders, intel/llvm's SYCL runtime (`libsycl.so.9`, UR's loader, its Level Zero and HIP (AMD) adapters and in the cuda variants its CUDA adapter, `libumf`), oneMath (its rocBLAS backend, and in the cuda variants its oneMKL and cuBLAS backends) | `<libdir>/xestrata/engine` |
+| `xestrata` (`setup.py`), server, web UI, tools, data, systemd user unit | `/usr/share/xestrata`, `/usr/bin/xestrata`, `/usr/lib/systemd/user/xestrata.service` |
+| `xestrata-engine`, `xestrata-image`, `xestrata-vision`, `xestrata-device`, `libsycl.so.9`, UR adapters, oneMath, AOTriton | `<libdir>/xestrata/engine` |
+| `xestrata-gui` (optional separate package depending on distro `dotnet-runtime-10.0`) | `/usr/lib/xestrata/launcher/`, `/usr/share/doc/xestrata-gui/` |
 
-- The packages provide `xestrata-engine` at their version and conflict with it: one is installed at a time, and
-  installing another replaces it.
-  They only suggest the window's package `xestrata-gui` ([the window's package](#the-windows-package-xestrata-gui)).
-- Neither Ubuntu 26.04 (`dpclang` up to 6) nor Fedora (44 and 45) has libsycl 9, so the packages carry it.
-  intel/llvm's `libsycl-jit` (157 MB) is opened only to compile kernels from source, which the engine does not: it is left out.
-- The dependencies are the distribution's.
-  The Python packages are the distribution's versions, not pip's pinned ones (`requirements.txt`).
-  The dependencies on the libraries the engine links come from `dpkg-shlibdeps` (deb) and rpmbuild (rpm).
-  The bundled libraries are neither required nor provided.
-- No package requires a GPU maker's driver or library.
-  The free package recommends Intel's Level Zero driver and, for AMD GPUs, ROCm's libraries (the HIP runtime, rocBLAS,
-  hipBLASLt), all free software.
-  The contrib-llvm packages, which go on a PC with Intel, NVIDIA or AMD GPUs, only suggest the makers' ones (Level Zero, cuBLAS,
-  oneMKL, ROCm's HIP runtime, rocBLAS and hipBLASLt): apt and dnf install recommendations by default, which would bring another maker's too.
-  The UR adapters and oneMath's backends open them at run time, so the packages install without them, and a GPU without them is not used.
-- Nothing that is not free software (oneMKL, cuBLAS, NVIDIA's driver) is bundled.
-- Every variant's build makes intel/llvm's HIP target and adapter with the distribution's ROCm (7.1, in Ubuntu's universe
-  and Fedora's own repositories), and carries the adapter. The AMD code the engine has is recorded in `BUILD.json`
-  (`hip_archs`), from which setup decides whether a GPU can be used.
-- The makers' packages the package recommends or suggests are recorded in `BUILD.json` too, by maker (`runtime`). setup asks apt or dnf which of those of the GPUs it uses are missing, and shows how to install them (adding a repository first where needed). Without the GPU's runtime it stops; without oneMKL or cuBLAS it only shows them and goes on.
-  With AMD's own ROCm installed from AMD's packages (amdrocm, `/opt/rocm/core-<version>`), the tree holding the libraries the engine links (its executables' NEEDED) and the code of the GPUs in use, the distribution's ROCm is not asked for: the engine's library path is pointed at that tree.
-- `third_party/nonfree/` is not packaged: the chat template is the one setup writes into the model's pack.
-  The experimental speed projection's vector is downloaded by setup from the version's tag on GitHub when it is turned on.
-- The Python files are compiled when the package is built, and `xestrata` runs with `PYTHONDONTWRITEBYTECODE=1`: nothing is written
-  under `/usr` later and nothing goes in `/etc`, so removing the packages leaves nothing behind.
+- Each main variant provides versioned `xestrata-engine` and conflicts with others so one is installed at a time. Main
+  packages only suggest `xestrata-gui` and never depend on .NET.
+- Vendor GPU drivers and non-free libraries (oneMKL, cuBLAS, NVIDIA drivers) are never bundled; `xestrata --setup`
+  checks `BUILD.json`'s `runtime` entries and shows what to install.
+- Model weights, refusal-removal `cvec`, and Twindex `.twx` files are never bundled; setup fetches them from Hugging
+  Face with pinned revisions and SHA-256 verification.
 
-### Distributions not covered
+### OBS packages (`tools/package/obs/`)
 
-- **Debian 13 (trixie)**: its archive has no Level Zero driver for Intel GPUs (`intel-compute-runtime`)
-  (2026-10-06; forky and sid have 26.27).
-- **openSUSE Leap 16.0**: its compute-runtime is 25.18, which does not list the Arc Pro B70, and openSUSE's OBS has no newer one
-  for Leap 16 (2026-10-06).
+The free-software package **`xestrata-free`** (10 distributions) and **`xestrata-gui`** (6 distributions with official
+.NET 10 packages) are built and published on openSUSE Build Service (`home:MistVVKs:xestrata`; installation:
+[INSTALL.md](INSTALL.md#1-linux-without-an-nvidia-gpu-obs)).
+
+- **Targets (10, `x86_64`):** Debian 13, Ubuntu 24.04 / 26.04 / 26.10, Fedora 44 / 45, openSUSE Leap 16.1 / Slowroll /
+  Tumbleweed, and Arch Linux.
+- **Four-package split:** because OBS workers build offline, `xestrata-rocm7-stubs` (ROCm 7.2 stubs for Debian 13 and
+  Ubuntu 24.04, unpublished) is build-only, while `xestrata-intel-llvm` (`intel/llvm` for all 10 targets),
+  `xestrata-free`, and `xestrata-gui` are published.
+- **Staging sources:** `python3 tools/package/obs/prepare.py --ref <git-ref>` stages pinned upstream archives, the MIT
+  AOTriton shared library, offline NuGet caches, and `.spec` / `debian.*` / `PKGBUILD` recipes under `build/obs/`.
 
 ## Podman
 
@@ -533,38 +428,15 @@ The image is built on the user's PC and not distributed: the contrib packages' i
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `XESTRATA_VERSION` | `latest` | the release's tag (`xe0.1.43.1`, for example) |
-| `XESTRATA_VARIANT` | `contrib-cuda13.5` | the rpm's variant |
-| `XESTRATA_NONFREE` | `1` | `0` leaves out oneMKL and NVIDIA's cuBLAS and cuDNN (Intel's and NVIDIA's dense products and NVIDIA's image attention then run on XeStrata's own kernels) |
-| `XESTRATA_ROCM` | `10.1` | the ROCm version for AMD GPUs (AMD's repository's; `10.1` for now); `fedora` installs Fedora's (7.2). Both are free software, installed with `XESTRATA_NONFREE=0` as well |
+| `XESTRATA_VERSION` | `latest` | Release tag (e.g., `xe0.2.23-1`) |
+| `XESTRATA_VARIANT` | `contrib-cuda13.5` | RPM variant to install |
+| `XESTRATA_NONFREE` | `1` | `0` omits oneMKL, cuBLAS, and cuDNN |
+| `XESTRATA_ROCM` | `10.1` | AMD ROCm version (`fedora` uses Fedora 7.2) |
 
-- **A local rpm**: one rpm in `container/rpm/` is installed instead of the release's.
-  `xestrata-free`, which the Releases do not have, is made with `tools/package/build.sh fedora45 free` and put there.
-- **GPU**: `/dev/dri` is passed, and `userns_mode: keep-id` with `group_add: keep-groups` opens it as the host's user, with its uid and render group
-  (`keep-groups` needs the crun runtime). For AMD, `compose.amd.yaml` adds `/dev/kfd`.
-  For NVIDIA, `compose.nvidia.yaml` passes CDI's `nvidia.com/gpu=all`: install the NVIDIA Container Toolkit (`nvidia-container-toolkit`, in NVIDIA's repository) on the host and make its CDI specification once.
-
-```bash
-sudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml
-```
-
-- **Network**: the host's. The server listens on 127.0.0.1:8095, as the packages' does;
-  for other devices, `--host 0.0.0.0 --api-key <a secret>` as with the packages.
-- **Where things go**: `~/.config/xestrata`, `~/.local/state/xestrata` and `~/.local/share/xestrata` are passed at the same paths as on the host, and `HOME` is the host's.
-  The absolute paths in the settings are then the same in the host and in the container, so the host's package (Ubuntu's deb as well) shares the settings and the models.
-  The engine's place in a model's settings is pointed on every start at the package that runs.
-  The kernels the GPU drivers compile are kept in the named volume `cache` (`~/.cache`).
-- **A data folder elsewhere** (`--data-dir`) is passed at its own path in `container/compose.override.yaml`.
-  Run with `-f`, list `-f compose.override.yaml` as well.
-
-```yaml
-services:
-  xestrata:
-    volumes:
-      - /mnt/models/XeStrata-data:/mnt/models/XeStrata-data
-```
-
-- **SELinux** (Fedora and others): the container runs with `label=disable`, so the host's folders are not relabeled; only the build labels `container/` to read it (`relabel=shared`).
-- **memlock**: a rootless container cannot go above the host user's limit. When setup says the limit is too low, raise it on the host.
-- **seccomp**: Podman's default seccomp profile denies io_uring. compose runs the container with that profile plus one entry allowing io_uring's three system calls (`third_party/main/containers-common/seccomp-io_uring.json`): the engine pins its expert arena with io_uring for an Intel GPU (#42). The profile's path is relative to `container/`, so `podman compose` runs there.
-- **Stopping**: `podman compose down`. `init`'s PID 1 passes the signal to setup and the server, and the engine gets up to 60 seconds to stop.
+- **GPU passthrough:** Intel uses `/dev/dri` (`userns_mode: keep-id`, `group_add: keep-groups`); AMD adds `/dev/kfd`
+  via `compose.amd.yaml`; NVIDIA uses CDI via `compose.nvidia.yaml`
+  (`sudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml`).
+- **seccomp (`io_uring`):** `container/compose.yaml` applies `third_party/main/containers-common/seccomp-io_uring.json`
+  so Intel GPU expert arenas can pin buffers with `io_uring`.
+- **Local RPM and shared data:** drop an rpm in `container/rpm/` to install it instead of fetching from Releases.
+  Configs, logs, and models share host paths; mount custom `--data-dir` paths in `container/compose.override.yaml`.

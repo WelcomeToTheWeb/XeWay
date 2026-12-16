@@ -20,6 +20,8 @@
 #include "strata/kernels/window_limits.hpp"
 
 #include <cstdint>
+#include <string>
+#include <vector>
 
 namespace strata::kernels {
 
@@ -80,8 +82,8 @@ struct GdnGroups {
 bool gdn_commit_layers(float* state, int64_t state_stride, int64_t conv_off, const float* qkv, int64_t qkv_stride,
                        const float* h, int64_t h_stride, const float* gate, const float* beta, int64_t gb_stride,
                        int conv_channels, int h_k, int h_v, int n_max, int n_layers, const int32_t* n_keep, void* stream);
-/// (`y_q8_1`: the outputs from t_out_begin on also as native_quantize_q8_1 writes them, value_dim per token - the same
-/// bytes, a launch fewer; upstream 22abb92d's QFUSE.)
+/// (`y_q8_1`: the outputs from t_out_begin on also as quantize_q8_1 (Decode) writes them, value_dim per token - the
+/// same bytes, a launch fewer; upstream 22abb92d's QFUSE.)
 /// Times gdn_step_norm_multi's forms (the same bits) on the stream's device for every window size and keeps the
 /// fastest; call it before any graph is recorded (once a device; later calls return at once).  Untuned, the
 /// one-work-group-a-head form runs.  STRATA_GDN_STEP=0|1|2 fixes the form.
@@ -105,6 +107,10 @@ void gpu_stamp(unsigned long long* buf, int i, void* stream);
 bool gpu_stamp_available();
 
 // ---- perf-review E-6: a layer whose routed experts are all in VRAM needs nothing from the host
+/// Publish the host table before the next window, in one dispatch for sparse changes, or one copy for a full table.
+/// `shadow` belongs to this device table and is updated only after the upload completes.
+bool refresh_verify_residency(int32_t* dst, const std::vector<int32_t>& res, std::vector<int32_t>& shadow,
+                              std::string& err);
 /// One group's plan, built on the device when every routed expert of its n*k entries is resident: the host pool's
 /// layout (counts | start | dst | tok | pad | ptr | ptr2 | start2, `capx` entries) and order (distinct experts in
 /// routing order, their entries ascending), no PCIe groups.  *skip = ring when it did, else 0.
@@ -126,9 +132,10 @@ void broadcast_streams(const float* x, float* R, int64_t n_embd, int hc, int n_t
 void copy_indexed(float* dst, const float* src, int64_t stride, const int32_t* index, int64_t n, void* stream);
 
 /// Plan v0.3 P6: copy *n (device memory) blobs of `blob_bytes` from mapped host memory (src[k], device aliases)
-/// into dst + k * blob_bytes with coalesced 16-byte loads - the PCIe share of a layer's missed experts, staged
-/// into VRAM before the grouped expert kernel reads them.  Launched for a capacity of `cap` blobs.
-void fetch_blobs(const unsigned long long* src, const int32_t* n, uint8_t* dst, int64_t blob_bytes, int cap, void* stream);
+/// into `dst_slots[k]` when `dst_slots != nullptr && dst_slots[k] != 0`, else dst + k * blob_bytes with coalesced
+/// 16-byte loads - the PCIe share of a layer's missed experts, staged or admitted straight into VRAM.
+void fetch_blobs(const unsigned long long* src, const int32_t* n, uint8_t* dst, int64_t blob_bytes, int cap, void* stream,
+                 const unsigned long long* dst_slots = nullptr);
 /// R1Q2: copy each expert's exact size, derived from its K pair, into slots stride bytes apart.
 void fetch_r1q2_blobs(const unsigned long long* src, const int32_t* count, uint8_t* dst, int64_t stride, int cap,
                       const int32_t* starts, const int32_t* entries, const int32_t* route_ids, const uint8_t* k_pairs,
@@ -136,8 +143,9 @@ void fetch_r1q2_blobs(const unsigned long long* src, const int32_t* count, uint8
 /// Measures once per device how many work-groups fetch_blobs needs to fill the link (the fewest within 2% of the
 /// fastest), so the VRAM hits beside it keep the rest of the GPU.  Before it fetch_blobs runs two a compute unit.
 void fetch_blobs_tune(void* stream);
-/// ptr[k] = base + k * blob_bytes for k < *n (the staged copies `fetch_blobs` made).
-void rebase_ptrs(unsigned long long* ptr, const int32_t* n, uint8_t* base, int64_t blob_bytes, void* stream);
+/// ptr[k] = dst_slots[k] (when non-zero), else base + k * blob_bytes for k < *n (the staged/admitted copies).
+void rebase_ptrs(unsigned long long* ptr, const int32_t* n, uint8_t* base, int64_t blob_bytes, void* stream,
+                 const unsigned long long* dst_slots = nullptr);
 /// XeMaya: a window's expert plan made on the device, for a layer whose every expert stands in a VRAM slot
 /// (MoeWindow::direct): entry i is routed row i of ids [n_entries] (k a token), a group of its own - counts = (n, n,
 /// 0, 0), start[i] = dst[i] = i, tok[i] = i / k, ptr[i] = slots[ids[i]] (an id outside [0, n_expert) takes expert 0).
@@ -161,9 +169,10 @@ void force_token(int32_t* tok, const int32_t* force, int j, void* stream);
 /// row 0).  Graph-capturable: the row is read on the device.
 void copy_row_to_first(const int32_t* row_dev, float* a, int64_t a_n, float* b, int64_t b_n, float* c, int64_t c_n,
                        void* stream);
-/// dst row i = src row ids[i] (row_bytes each), for n rows; an id below 0 (topk's mark for an empty slot) gives a row
-/// of zeros.
-void gather_rows(const uint8_t* src, int64_t row_bytes, const int32_t* ids, int64_t n, uint8_t* dst, void* stream);
+/// dst row i = src row (id_map ? id_map[ids[i]] : ids[i]) (row_bytes each), for n rows; an id below 0 (topk's mark
+/// for an empty slot) gives a row of zeros.
+void gather_rows(const uint8_t* src, int64_t row_bytes, const int32_t* ids, int64_t n, uint8_t* dst, void* stream,
+                 const int32_t* id_map = nullptr);
 /// ids[t] = table[ids[t]] for n entries (a subset index back to a token id).
 void map_ids(int32_t* ids, const int32_t* table, int n, void* stream);
 /// probs[t] = softmax(logits[t])[ids[t]] for n_rows rows of n_vocab (the probability of each row's argmax).
@@ -172,7 +181,8 @@ void row_top_prob(const float* logits, int n_rows, int n_vocab, const int32_t* i
 /// NaN or an infinity, else 0, for n_rows rows.  Every word is written on every launch (nothing to clear between
 /// windows), so `flags` can be mapped host memory read after the window's own sync.  Graph-capturable.
 inline constexpr int kNonfiniteBlocks = 16;
-void logits_nonfinite_rows(const float* logits, int n_rows, int n, uint32_t* flags, void* stream);
+// With sticky=true, flags is one word, only set on a failure and cleared by the caller after draining the stream.
+void logits_nonfinite_rows(const float* logits, int n_rows, int n, uint32_t* flags, void* stream, bool sticky = false);
 /// Dense-attention step records for `n` cells: [cell, cell+1, (cell+1)/4, cell+1] from cells[i] (device memory).
 void dense_steps(const int32_t* cells, int n, int32_t* steps, void* stream);
 /// A sliding attention window: for `n` step records (kStepCount ints each, n_kv at [1]) the selection becomes the

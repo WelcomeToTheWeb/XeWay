@@ -74,7 +74,7 @@ ROWS: list[dict[str, Any]] = [
      "source": "https://github.com/uxlfoundation/oneDNN",
      "texts": ["src:third_party/main/oneDNN/LICENSE", "src:third_party/main/oneDNN/THIRD-PARTY-PROGRAMS"],
      "part": "onednn", "win": ["app/engine/dnnl.dll"]},
-    {"name": "cuDNN Frontend (compiled into the image engine)", "version": "1.32.2",
+    {"name": "cuDNN Frontend (compiled into the image engine)", "version": "1.33.0",
      "license": "Apache-2.0 (parts MIT)",
      "source": "https://github.com/NVIDIA/cudnn-frontend", "texts": ["src:third_party/main/cudnn-frontend/LICENSE.txt"],
      "part": "cudnn_frontend"},
@@ -92,6 +92,14 @@ ROWS: list[dict[str, Any]] = [
      "texts": ["src:third_party/main/quantscope/LICENSE-MIT", "src:third_party/main/quantscope/LICENSE-APACHE"]},
     {"name": "py3langid (the translation APIs' language detection)", "version": "0.4.0", "license": "BSD-3-Clause",
      "source": "https://github.com/adbar/py3langid", "texts": ["src:third_party/main/py3langid/LICENSE"]},
+    {"name": "gguf-radar (GGUF and chat template security checks)", "version": "0.1.3", "license": "MIT",
+     "source": "https://github.com/Root0ne/gguf-radar", "texts": ["src:third_party/main/gguf-radar/LICENSE"]},
+    {"name": "ERNIE 5.5 Flash Preview chat protocol (encoding_ernie.py and decoding_ernie.py)", "version": "ace1100d",
+     "license": "Apache-2.0", "source": "https://huggingface.co/baidu/ERNIE-5.5-Flash-Preview",
+     "texts": ["src:third_party/main/ernie-5.5/LICENSE"]},
+    {"name": "SudachiDict core (Japanese kanji wordlist for script guard)", "version": "20261015",
+     "license": "Apache-2.0 AND BSD-3-Clause", "source": "https://github.com/WorksApplications/SudachiDict",
+     "texts": ["src:third_party/main/sudachidict/LICENSE-2.0.txt", "src:third_party/main/sudachidict/LEGAL"]},
     # what the contrib mode's engine opens where the user installed it: never carried, not free software
     {"name": "Intel oneMKL (Intel GPUs' dense products)", "version": "the one installed",
      "license": "Intel Simplified Software License", "source": "https://www.intel.com/content/www/us/en/developer/"

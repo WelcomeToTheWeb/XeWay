@@ -115,7 +115,7 @@ int main(int argc, char** argv) {
     float* dx = static_cast<float*>(P::alloc_bytes(x.size() * 4));
     P::copy_bytes_in(dx, x.data(), x.size() * 4);
     void* xq = P::alloc_bytes(k::native_q8_1_bytes(s.embd, T));
-    k::native_quantize_q8_1(dx, xq, s.embd, T, st);
+    k::quantize_q8_1(dx, xq, s.embd, T, k::Q81Rule::Canon, st);
     void* scratch = P::alloc_bytes(k::native_expert_scratch_bytes(cap, s.ff));
     float* out = static_cast<float*>(P::alloc_bytes((size_t) cap * s.embd * 4));
 

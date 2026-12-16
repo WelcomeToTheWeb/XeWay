@@ -153,7 +153,7 @@ function showTab(name) {
   if (tab === "monitor") { loadMcp(); showMonSub(); }
   if (tab === "about") { loadConfig(); loadUpdate(); showAboutSub(); }
   if (tab === "video") vidJobs();
-  if (tab === "translate") { trnLoad(); $("trn-input").focus(); }
+  if (tab === "translate") { trnLoad(); trnSetupLoad(); $("trn-input").focus(); }
   if (lastMetrics) render(lastMetrics);
 }
 for (const b of document.querySelectorAll(".st-header .st-tab")) b.onclick = () => showTab(b.dataset.tab);
@@ -200,12 +200,20 @@ async function loadHealth() {
       health = await (await fetch("health")).json();
       renderEmptyChat();
       paintCtxRing();                    // the model's context is known now
+      $("tab-btn-chat").hidden = !!(health.image_only || health.llm === false);
       $("tab-btn-images").hidden = !health.image_generation;
       $("img-note").hidden = !health.image_note;
       $("img-note").textContent = health.image_note || "";
+      // before the first /metrics poll: /health's short line has no volume path in it
+      if (health.disk_warning && $("disk-note")) {
+        $("disk-note").hidden = false;
+        $("disk-note").dataset.level = health.disk_warning.startsWith("Disk is critically") ? "danger" : "warn";
+        $("disk-note").textContent = health.disk_warning;
+      }
       imgModels();
       thinkingButtons();
       if (["#images", "#tools"].includes(location.hash) && health.image_generation) showTab(location.hash.slice(1));
+      else if (health.image_only || health.llm === false) showTab(!$("tab-btn-images").hidden ? "images" : "tools");
       $("tab-btn-translate").hidden = !health.translation;
       if (location.hash === "#translate" && health.translation) showTab("translate");
       return;                            // the callers wait for the real health, e.g. to read kept replies
@@ -272,6 +280,7 @@ function imageStep(img) {
 }
 let lastMetrics = null, metricsFailures = 0, keyWarned = false, mcpTick = 0;
 let failureSeen = null;   // issue #10: the engine failure already shown as a toast (its time)
+let diskSeenAt = 0;       // the last disk warning/recovery event shown as a toast
 let metricsEpoch = 0;
 // After Load or Unload returns, a poll that started earlier can still say the opposite. Hold the POST's state until a later
 // poll agrees, or until the first poll that started after the POST arrives. (PR #3550 by sakuumomo)
@@ -290,7 +299,7 @@ async function poll() {
     const r = await fetch(reqShowAll ? "metrics?requests=all" : "metrics", {headers: headers()});
     if (r.status === 401) {
       setPill("error", tr("pill.keyNeeded", "API key needed"));
-      if (!keyWarned) { keyWarned = true; toast("warn", tr("pill.keyNeeded", "API key needed"), tr("toast.keyAbout", "This server needs a key: add it under About > Settings."), 6000); }
+      if (!keyWarned) { keyWarned = true; toast("warn", tr("pill.keyNeeded", "API key needed"), tr("toast.keyAbout", "This server needs a key: add it under About > Settings.") + " " + tr("toast.keyFrom", "It is the key the server was started with (--api-key, XESTRATA_API_KEY, or the run config's api_key)."), 6000); }
     } else if (r.ok) {
       const m = await r.json();
       if (metricsHold && epoch <= metricsHold.after && !metricsAgree(m.live, metricsHold.state)) {
@@ -492,7 +501,7 @@ $("unload-btn").onclick = async () => {
     try { body = await r.json(); } catch (e) { /* the connection dropped */ }
     const status = body.status || "";
     const msg = (body.error && body.error.message) ||
-                (r.status === 401 ? tr("toast.keyAbout2", "API key needed: add it under About > Settings.") : tr("toast.httpAnswer", "The server answered HTTP {code}.", {code: r.status}));
+                (r.status === 401 ? tr("toast.keyAbout2", "API key needed: add it under About > Settings.") + " " + tr("toast.keyFrom", "It is the key the server was started with (--api-key, XESTRATA_API_KEY, or the run config's api_key).") : tr("toast.httpAnswer", "The server answered HTTP {code}.", {code: r.status}));
     const failTitle = loadingNow ? tr("model.loadFailed", "Load failed") : tr("model.unloadFailed", "Unload failed");
     if (loadingNow) {
       if (r.ok && status === "loaded") {
@@ -530,8 +539,37 @@ $("unload-btn").onclick = async () => {
   }
 };
 
+// /metrics' disk block: a standing note while space is short, one toast per event (the server repeats danger events).
+function renderDisk(d) {
+  const el = $("disk-note");
+  if (!el) return;
+  const short = d && d.measured && (d.level === "warn" || d.level === "danger");
+  if (!short) {
+    el.hidden = true;
+    const event = d && (d.event_at || d.at);
+    if (event && event !== diskSeenAt && d.level === "ok") {
+      diskSeenAt = event;
+      toast("info", tr("disk.recovered", "Disk space recovered"), "", 6000);
+    }
+    return;
+  }
+  const vars = {free: fmt(d.free_gib, 1), total: fmt(d.total_gib, 1), volume: d.volume || "volume"};
+  const title = d.level === "danger" ? tr("disk.danger", "Disk is critically full")
+                                     : tr("disk.warn", "Disk is nearly full");
+  const detail = tr("disk.detail", "{free} GiB free of {total} GiB on {volume}.", vars);
+  el.hidden = false;
+  el.dataset.level = d.level;
+  el.textContent = title + " \u2014 " + detail;
+  const event = d.event_at || d.at;
+  if (event && event !== diskSeenAt) {
+    diskSeenAt = event;
+    toast(d.level === "danger" ? "error" : "warn", title, detail, 12000);
+  }
+}
+
 function render(m) {
   const live = m.live || {}, hw = m.hardware || {}, st = m.hardware_static || {}, eng = m.engine || {}, h = m.history || {};
+  renderDisk(m.disk);
   const last = (m.requests || []).find((r) => r.kind !== "image");   // the chat's last request (image jobs aside)
   // the header pill. modelOp and a local load win over "N queued": with parallel requests, queued stays up through
   // ensure_loaded(), and metrics stay "unloaded" until the engine is READY. An image job runs beside an unloaded text
@@ -547,6 +585,7 @@ function render(m) {
   pillLive = {lanes, idle};
   renderPillPop();
   chatVideoNote(live.video);
+  chatVisionDetail(eng.vision);
   modelButton(live);
   // issue #10: an engine that stopped in a request says why once (the server starts it again for the next one)
   const fail = m.engine_failure;
@@ -570,12 +609,27 @@ function render(m) {
   // said once a release
   if (eng.svm_workaround && eng.svm_workaround !== "none" && store.get("svm-told", "") !== eng.svm_workaround) {
     store.set("svm-told", eng.svm_workaround);
-    toast("warn", tr("svm.toast", "The xe driver's SVM is broken on this Linux kernel"), tr("svm.toastText", "Linux {version} has the xe driver's drm/pagemap bug (Ubuntu's 7.0.0 from ABI 40 on): a page its SVM moves can oops the kernel or leak memory silently. XeWay works around nothing; use Fedora 44 or 45, or a kernel without the error (Ubuntu's 7.0.0-38 or earlier, or the build with the fix).", {version: eng.svm_workaround}), 15000,
+    toast("warn", tr("svm.toast", "The xe driver's SVM is broken on this Linux kernel"), tr("svm.toastText", "Linux {version} has the xe driver's drm/pagemap bug (Ubuntu's 7.0.0 from ABI 40 on): a page its SVM moves can oops the kernel or leak memory silently. XeWay works around nothing; switch to Ubuntu 26.04's HWE kernel (linux-hwe-7.3), use Fedora 44 or 45, or stay on a kernel without the error (Ubuntu's 7.0.0-38 or earlier, or the build with the fix).", {version: eng.svm_workaround}), 15000,
           {label: tr("show", "Show"), run: () => showTab("about")});
   }
   if (tab === "monitor") renderMonitor(live, hw, st, eng, h, last, m.requests || [], m.totals, m.requests_kept, fail);
   if (tab === "monitor") renderConvCache(m.conversation_cache);
-  if (tab === "about") renderAbout(eng, hw, st, m.xe_kernel);
+  // Windows: a GPU that supports hardware-accelerated GPU scheduling runs without it (serve/telemetry.py's hags);
+  // said once a state ("disabled", then "pending_reboot" once it is turned on)
+  if (m.hags && store.get("hags-told", "") !== m.hags) {
+    store.set("hags-told", m.hags);
+    toast("warn", hagsTitle(m.hags), hagsText(m.hags), 15000, {label: tr("show", "Show"), run: () => showTab("about")});
+  }
+  if (tab === "about") renderAbout(eng, hw, st, m.xe_kernel, m.hags);
+}
+function hagsTitle(state) {
+  return state === "pending_reboot" ? tr("hags.rebootToast", "Restart Windows")
+                                    : tr("hags.toast", "Turn on hardware-accelerated GPU scheduling");
+}
+function hagsText(state) {
+  return state === "pending_reboot"
+    ? tr("hags.rebootText", "Hardware-accelerated GPU scheduling is turned on in Windows' settings, but it takes effect only after Windows restarts.")
+    : tr("hags.toastText", "The GPU supports Windows' hardware-accelerated GPU scheduling, but it is off. Turn it on in Settings > System > Display > Graphics > Default graphics settings (ms-settings:display-advancedgraphics), then restart Windows.");
 }
 
 // #596: the conversation cache - the prompt's state the engine keeps between requests (always), and the whole
@@ -861,15 +915,15 @@ function facts(el, rows) {
   el.innerHTML = rows.filter((r) => r[1] != null && r[1] !== "").map(([k, v, copy]) =>
     `<dt>${esc(k)}</dt><dd>${copy ? `<code>${esc(v)}</code><button class="st-btn st-btn--icon" data-copy="${esc(v)}" aria-label="${esc(tr("chat.copy", "Copy"))}">${icon("copy")}</button>` : esc(v)}</dd>`).join("");
 }
-// INFO cvec=project:4-44[:singleL] | add:A-B | 0
+// INFO cvec=block-project:0-47[:singleL] | project:A-B[:singleL] | add:A-B | 0
 function projectionText(c) {
   if (!c || c === "0" || c === 0) return null;
   const [mode, range, single] = String(c).split(":");
   const [a, b] = (range || "").split("-");
   const vars = {a, b, single: single ? tr("about.projSingle", " (layer {n}'s direction)", {n: single.replace("single", "")}) : ""};
-  return mode === "project"
-    ? tr("about.projProject", "Projection control vector on layers {a}–{b}{single}. Per chat in Sampling. Its package describes the vector as a refusal-direction projection; measure the speed yourself", vars)
-    : tr("about.projAdd", "Additive control vector on layers {a}–{b}{single}. Per chat in Sampling. Its package describes the vector as a refusal-direction projection; measure the speed yourself", vars);
+  return mode === "project" || mode === "block-project"
+    ? tr("about.projProject", "Refusal-removal projection control vector on layers {a}–{b}{single}. Toggle per chat in Settings.", vars)
+    : tr("about.projAdd", "Additive refusal-removal control vector on layers {a}–{b}{single}. Toggle per chat in Settings.", vars);
 }
 // the picture reader that serves: where it runs and how many tokens a picture becomes (an older server: on or off)
 function visionText(eng) {
@@ -935,7 +989,7 @@ function gpuPlanRows(eng, hw, st) {
 // defined, so About stopped at the plan on a machine with more than one card and left its cards empty
 const ROLES = {text: () => tr("gpu.text", "Text"), image: () => tr("gpu.image", "Image"), helper: () => tr("gpu.helper", "Helper"),
                prefill: () => tr("gpu.prefill", "Prefill"), decode: () => tr("gpu.decode", "Decode")};
-function renderAbout(eng, hw, st, xeKernel) {
+function renderAbout(eng, hw, st, xeKernel, hags) {
   const kv = {int8: tr("about.kv8", "8-bit"), q4_0: tr("about.kv4", "4-bit (Hadamard-rotated)"), fp16: tr("about.kv16", "16-bit")}[eng.kv] || eng.kv;
   const drafts = Math.max(0, (eng.mtp_max || eng.spec) - 1);
   facts($("facts-engine"), [
@@ -953,10 +1007,11 @@ function renderAbout(eng, hw, st, xeKernel) {
     ...gpuPlanRows(eng, hw, st),
     [tr("about.vision", "Reading images"), visionText(eng)],
     ...imageModelRows(eng.image_models),
-    [tr("about.projection", "Experimental speed projection"), projectionText(eng.cvec)],
+    [tr("about.projection", "Refusal removal"), projectionText(eng.cvec)],
     [tr("igc.label", "Intel compiler"), eng.igc_workaround && eng.igc_workaround !== "none" ? tr("igc.about", "IGC {version} has a bug (2.27 to 2.30 miscompile some reads for Xe2 and later GPUs); XeWay works around it, the decode of short prompts up to 10% slower. For full speed, use Fedora 44 or 45 (their IGC is 2.32 or later), or install with Podman (Fedora 45 inside).", {version: eng.igc_workaround}) : null],
     [tr("xekernel.label", "Linux kernel"), xeKernel ? tr("xekernel.about", "Linux {version} lacks the fix of the xe driver's CVE-2026-68264 (a GPU memory bind that is retried can crash the driver). Update the kernel; a container (Podman, incus) runs on the host's kernel.", {version: xeKernel}) : null],
-    [tr("svm.label", "xe driver's SVM"), eng.svm_workaround && eng.svm_workaround !== "none" ? tr("svm.about", "Linux {version} has the xe driver's drm/pagemap bug (Ubuntu's 7.0.0 from ABI 40 on): a page its SVM moves can oops the kernel or leak memory silently. XeWay works around nothing here; use Fedora 44 or 45, or a kernel without the error (Ubuntu's 7.0.0-38 or earlier, or the build with the fix).", {version: eng.svm_workaround}) : null],
+    [tr("hags.label", "GPU scheduling"), hags ? hagsText(hags) : null],
+    [tr("svm.label", "xe driver's SVM"), eng.svm_workaround && eng.svm_workaround !== "none" ? tr("svm.about", "Linux {version} has the xe driver's drm/pagemap bug (Ubuntu's 7.0.0 from ABI 40 on): a page its SVM moves can oops the kernel or leak memory silently. XeWay works around nothing here; switch to Ubuntu 26.04's HWE kernel (linux-hwe-7.3), use Fedora 44 or 45, or stay on a kernel without the error (Ubuntu's 7.0.0-38 or earlier, or the build with the fix).", {version: eng.svm_workaround}) : null],
   ]);
   facts($("facts-hw"), [
     ["GPU", st.gpu_name ? `${st.gpu_name}${hw.gpu_mem_total ? `, ${gb(hw.gpu_mem_total, 0)} GB` : ""}` : tr("about.gpuUnreadable", "not readable (xe driver)")],
@@ -995,7 +1050,9 @@ function textBlock(t) {
 }
 const TERM_ROLES = {model: () => tr("terms.roleModel", "Text model"), mmproj: () => tr("terms.roleMmproj", "Picture reader of the text model"),
   image: () => tr("terms.roleImage", "Image model"), tool: () => tr("terms.roleTool", "Image tool"), lora: () => tr("terms.roleLora", "LoRA"),
-  translation: () => tr("terms.roleTranslation", "Translation model"), speed_projection: () => tr("about.projection", "Experimental speed projection")};
+  translation: () => tr("terms.roleTranslation", "Translation model"),
+  refusal_removal: () => tr("about.projection", "Refusal removal"),
+  speed_projection: () => tr("about.projection", "Refusal removal")};
 let termsTimer = null;
 async function loadTerms() {
   let got;
@@ -1259,15 +1316,19 @@ $("skills-file").onchange = async () => {
 let cfgKeys = [], cfgGlobalFile = "settings.json";
 // the keys' help in the language of the moment: the English text is serve/runconfig.py's (a key not here shows the server's)
 const CFG_HELP = {
+  sampling_mode: () => tr("about.cfgSamplingMode", "Default sampling policy for requests that send none: auto (phase-linked Thinking/Answer/Tool temperatures + dynamic Answer temperature), card (the model card's fixed set), or greedy (temperature 0)"),
   "sampling.temperature": () => tr("about.cfgTemperature", "Default temperature for requests that send none (0 = greedy; without it the model card's: 1.0 thinking, 0.7 not)"),
   "sampling.top_p": () => tr("about.cfgTopP", "Default top_p for requests that send none"),
   "sampling.top_k": () => tr("about.cfgTopK", "Default top_k for requests that send none (1-64)"),
   "sampling.min_p": () => tr("about.cfgMinP", "Default min_p for requests that send none"),
+  "sampling.thinking_temperature": () => tr("about.cfgThinkingTemp", "Default Thinking-phase temperature for requests that send none (empty: 0.9 x base in auto mode)"),
   reasoning_budget_tokens: () => tr("about.cfgBudget", "Cap the thinking of every request at this many tokens (0 or empty: no cap)"),
   fit_max_tokens: () => tr("about.cfgFit", "Shorten a max_tokens that does not fit the context (on by default); off: answer 400 like llama.cpp"),
   anthropic_thinking: () => tr("about.cfgAnthropic", "Anthropic requests that do not ask for thinking: think as the model does (model) or not (on_request)"),
   effort_position: () => tr("about.cfgEffort", "Where a non-default reasoning effort goes: start (the default) or end (keeps the cache when it changes)"),
-  script_guard: () => tr("about.cfgScript", "Keep other languages' characters out of the answers of requests that name none: ja, en (English and the like: no CJKV), ko, zh-cn or zh-tw; off: as the model writes"),
+  script_guard: () => tr("about.cfgScript", "Keep other languages' characters out of the answers of requests that name none: auto (soft suppression for detected CJK prose, no hard bans), ja, en (English and the like: no CJKV), ko, zh-cn or zh-tw; off: as the model writes"),
+  script_guard_soft: () => tr("about.cfgScriptSoft", "CJK (ja/ko/zh-cn/zh-tw) soft logit-bias strength outside code blocks: strong-dic (ja default), strong-strict-dic / strong-strict (ja only), strong (ko/zh default), mild, or off"),
+  context_compress: () => tr("about.cfgContextCompress", "Compress large tool outputs in API requests (BETA) for requests that name none: auto (compress tool outputs past 75% of the context), lossless, tool or off"),
   aliases: () => tr("about.cfgAliases", "Other model names the server lists and answers to (comma-separated)"),
   idle_unload_s: () => tr("about.cfgIdle", "Unload the model after this many seconds without requests (0 or empty: never)"),
   lazy_load: () => tr("about.cfgLazy", "Start without loading the model; the first request loads it (text only)"),
@@ -1537,20 +1598,53 @@ function markdown(text) {
 // fields: the server picks the card's set for the request's thinking state (thinking 1.0 / 0.95 / 20, not thinking
 // 0.7 / 0.8 / 20 with a presence penalty). Before 0.1.45 the page sent 0.6 itself; a stored 0.6 with the other two
 // values untouched counts as "not set" too.
-const DEFAULTS = {thinking: "", temperature: 1.0, top_p: 0.95, top_k: 20, min_p: "", max: "", seed: "", show: true, esp: true,
+const DEFAULTS = {thinking: "", samplingMode: "", temperature: 1.0, thinking_temperature: "", top_p: 0.95, top_k: 20, min_p: "", max: "", seed: "", show: true, esp: true,
                   mcp: true, math: true, chatList: true, chatEdit: true, whileBusy: "queue", segments: true, segmentLimit: "",
-                  script: "", scriptContext: true};
+                  script: "", scriptContext: true, scriptSoft: "", compress: ""};
 const OLD_DEFAULT_TEMPERATURE = 0.6;
-// the script guard (serve/script_guard.py): "" follows the page's language until the user picks one - its own mode for
-// Japanese, Korean and Chinese (the page's Chinese is Simplified), off for Vietnamese, en for every other
-const scriptChoice = (s) => s.script || ({ja: "ja", ko: "ko", zh: "zh-cn", vi: "off"})[StrataI18n.lang] || "en";
+// the script guard (serve/script_guard.py): "" defaults to "auto" (soft suppression for detected CJK prose, no hard bans)
+const scriptChoice = (s) => s.script || "auto";
+const scriptHasSoft = (lang) => ["auto", "ja", "ko", "zh-cn", "zh-tw"].includes(lang);
+const scriptAllowsJaSoft = (lang) => lang === "ja" || lang === "auto";
+const scriptDefaultSoft = (lang) => scriptAllowsJaSoft(lang) ? "strong-dic" : "strong";
+const scriptSoftJaOnly = (v) => ["strong-strict-dic", "strong-dic", "strong-strict"].includes(v);
 function scriptGuard(s) {
   const lang = scriptChoice(s);
-  return lang === "off" || s.scriptContext !== false ? lang : {lang, allow_context: false};
+  if (lang === "off") return "off";
+  const allowCtx = s.scriptContext !== false;
+  let soft = scriptHasSoft(lang) && s.scriptSoft ? s.scriptSoft : "";
+  if (soft && !scriptAllowsJaSoft(lang) && scriptSoftJaOnly(soft)) soft = "";
+  if (soft === scriptDefaultSoft(lang)) soft = "";
+  if (allowCtx && !soft) return lang;
+  const out = {lang};
+  if (!allowCtx) out.allow_context = false;
+  if (soft) out.soft_bias = soft;
+  return out;
 }
 function samplingUntouched(s) {
   const t = +s.temperature;
   return (t === DEFAULTS.temperature || t === OLD_DEFAULT_TEMPERATURE) && +s.top_p === DEFAULTS.top_p && +s.top_k === DEFAULTS.top_k;
+}
+function resolveSamplingMode(s) {
+  if (s.samplingMode === "auto" || s.samplingMode === "greedy" || s.samplingMode === "custom") return s.samplingMode;
+  if (!(+s.temperature > 0)) return "greedy";
+  const noMinP = s.min_p === "" || s.min_p == null;
+  const noThinkT = s.thinking_temperature === "" || s.thinking_temperature == null;
+  return samplingUntouched(s) && noMinP && noThinkT ? "auto" : "custom";
+}
+function applySamplingFields(target, s) {
+  const mode = resolveSamplingMode(s);
+  if (mode === "greedy") {
+    target.temperature = 0;
+  } else if (mode === "custom") {
+    if (!(+s.temperature > 0)) {
+      target.temperature = 0;
+    } else {
+      Object.assign(target, {temperature: +s.temperature, top_p: +s.top_p, top_k: +s.top_k});
+      if (s.min_p !== "" && s.min_p != null) target.min_p = +s.min_p;
+      if (s.thinking_temperature !== "" && s.thinking_temperature != null) target.thinking_temperature = +s.thinking_temperature;
+    }
+  }
 }
 let settings = {...DEFAULTS, ...store.get("sampling", {})};
 if (settings.whileBusy === "wait") settings.whileBusy = "queue";   // "wait" (Send off while it answered) is no more
@@ -1559,6 +1653,7 @@ if (settings.thinking_v !== 2 && settings.thinking === "high") settings.thinking
 // the math, the saved-chats list and the edit controls were off by default before defaults_v 2, and saved so: on once
 if (settings.defaults_v !== 2) settings.math = settings.chatList = settings.chatEdit = true;
 if (samplingUntouched(settings)) settings.temperature = DEFAULTS.temperature;
+if (!settings.samplingMode) settings.samplingMode = resolveSamplingMode(settings);
 let messages = store.get("chat", []);   // the open chat's messages (chats-ui.js: with the saved-chats list on, also that chat's own)
 let attachments = [];                 // {name, url}
 let busy = null;                      // the open chat's answer being written: {controller, msg, cut, cutAfterTool, rid, home}
@@ -1949,7 +2044,7 @@ function apiMessages(partial, msgs = messages, live = busy && busy.msg) {
       const imgs = (m.images || []).filter((i) => i.url);
       const text = userText(m) + (m.ctx ? `\n\n${m.ctx}` : "");
       out.push({role: "user", content: imgs.length ? [{type: "text", text},
-        ...imgs.map((i) => ({type: "image_url", image_url: {url: i.url}}))] : text});
+        ...imgs.map((i) => ({type: "image_url", image_url: i.detail ? {url: i.url, detail: i.detail} : {url: i.url}}))] : text});
     } else if (m !== live) {                           // the answer being asked for now is not history yet
       out.push(...assistantMessages(m));
     } else if (partial) {
@@ -2307,15 +2402,11 @@ async function generateReply(opts = {}) {
   const effort = thinkingEffort(settings);
   if (effort) body.reasoning_effort = effort;
   body.script_guard = scriptGuard(settings);
-  if (!(settings.temperature > 0)) {
-    body.temperature = 0;
-  } else if (!samplingUntouched(settings)) {
-    Object.assign(body, {temperature: +settings.temperature, top_p: +settings.top_p, top_k: +settings.top_k});
-  }
-  if (settings.temperature > 0 && settings.min_p !== "" && settings.min_p != null) body.min_p = +settings.min_p;
+  if (settings.compress) body.context_compress = settings.compress;
+  applySamplingFields(body, settings);
   if (settings.seed) body.seed = +settings.seed;
   if (settings.max) body.max_tokens = +settings.max;
-  if (projectionLoaded()) body.experimental_speed_projection = !!settings.esp;
+  if (projectionLoaded()) body.refusal_removal = !!settings.esp;
   if (settings.mcp !== false && mcpInfo.tools > 0) body.strata_mcp = true;   // this server may run MCP tools for it
   if (settings.skills !== false && userSkillsOn()) body.xestrata_skills = true;   // the skills the user added (load_skill)
   if (health.translation) body.xestrata_translate = true;   // translations go to the translation model (its tool)
@@ -2391,7 +2482,7 @@ async function generateReply(opts = {}) {
       if (!r.ok) {
         let msg = `HTTP ${r.status}`;
         try { msg = (await r.json()).error.message || msg; } catch (e) { /* not json */ }
-        if (r.status === 401) msg = tr("toast.keyNeeded", "This server needs an API key: add it under About > Settings.");
+        if (r.status === 401) msg = tr("toast.keyNeeded", "This server needs an API key: add it under About > Settings.") + " " + tr("toast.keyFrom", "It is the key the server was started with (--api-key, XESTRATA_API_KEY, or the run config's api_key).");
         overflow = r.status === 400 && /exceeds the context window/.test(msg);
         throw new Error(msg);
       }
@@ -2464,7 +2555,7 @@ async function generateReply(opts = {}) {
     // a resumed answer was read in one go (resumeReplies): its speed is not known here
     const secs = opts.resume ? 0 : (performance.now() - firstAt - toolMs) / 1000;
     m.meta = tr("chat.tokens", "{n} tokens", {n: fmt(n)}) + (secs > 0.25 ? ` · ${fmt(n / secs, 1)} tok/s` : "") + (m.stopped ? ` · ${ended}` : "") +
-             (projectionLoaded() ? (settings.esp ? ` · ${tr("chat.projectionOn", "projection on")}` : ` · ${tr("chat.projectionOff", "projection off")}`) : "");
+             (projectionLoaded() ? (settings.esp ? ` · ${tr("chat.projectionOn", "refusal removal on")}` : ` · ${tr("chat.projectionOff", "refusal removal off")}`) : "");
   } else if (m.stopped) {
     m.meta = cut ? tr("chat.interrupted", "Interrupted") : tr("chat.stopped", "Stopped");
   }
@@ -2581,8 +2672,9 @@ function addFiles(files) {
     if (f.type.startsWith("image/")) {
       if (!health.images) { toast("warn", tr("file.picturesOff", "Pictures are off"), tr("file.picturesOffText", "This model was set up for text only.")); continue; }
       if (f.size > 20e6) { toast("warn", tr("file.pictureBig", "Picture too large"), tr("file.pictureBigText", "{name} is over 20 MB.", {name: f.name})); continue; }
+      const detail = currentVisionDetail();
       const r = new FileReader();
-      r.onload = () => { attachments.push({kind: "image", name: f.name || tr("file.pasted", "pasted image"), url: r.result}); renderAttachments(); };
+      r.onload = () => { attachments.push({kind: "image", name: f.name || tr("file.pasted", "pasted image"), url: r.result, detail}); renderAttachments(); };
       r.readAsDataURL(f);
       continue;
     }
@@ -2614,7 +2706,7 @@ function userText(m) {
 function attachChip(a, kind) {
   const c = document.createElement("span"), name = a.name || tr("chat.image", "image");
   c.className = "chip";
-  c.title = name;
+  c.title = a.detail ? `${name} (${visionDetailLabel(a.detail)})` : name;
   c.innerHTML = icon(kind, "st-icon st-icon--sm");
   const can = a.url || typeof a.text === "string";
   const n = document.createElement(can ? "button" : "span");
@@ -2987,16 +3079,32 @@ function openDrawer(open) {
 let memoryShown = "";   // the memory field's value when the drawer was filled, so a tool's write is not read as an edit
 const checked = (id) => $(id).getAttribute("aria-checked") === "true";
 const segValue = (id) => { const b = [...$(id).children].find((x) => x.getAttribute("aria-checked") === "true"); return b ? b.dataset.v : null; };
+function syncScriptSoft(lang, desired) {
+  const allowJa = scriptAllowsJaSoft(lang), def = scriptDefaultSoft(lang);
+  let val = desired || def;
+  if (!allowJa && scriptSoftJaOnly(val)) val = def;
+  for (const b of $("s-scriptsoft").children) {
+    b.hidden = !allowJa && b.dataset.jaOnly === "1";
+    b.setAttribute("aria-checked", String(b.dataset.v === val));
+  }
+  $("script-soft-row").hidden = !scriptHasSoft(lang);
+}
 function loadDrawer(s = settings) {
   const level = thinkingChosen(s);
   for (const b of $("s-thinking").children) b.setAttribute("aria-checked", String(b.dataset.v === level));
+  const sMode = resolveSamplingMode(s);
+  for (const b of $("s-sampling").children) b.setAttribute("aria-checked", String(b.dataset.v === sMode));
   $("s-temp").value = s.temperature; $("s-topp").value = s.top_p; $("s-topk").value = s.top_k;
+  $("s-thinktemp").value = s.thinking_temperature ?? "";
   $("s-max").value = s.max; $("s-seed").value = s.seed; $("s-minp").value = s.min_p ?? "";
   $("s-math").setAttribute("aria-checked", String(!!s.math));
   const script = scriptChoice(s);
   for (const b of $("s-script").children) b.setAttribute("aria-checked", String(b.dataset.v === script));
   $("s-scriptctx").setAttribute("aria-checked", String(s.scriptContext !== false));
   $("script-ctx-row").hidden = script === "off";
+  syncScriptSoft(script, s.scriptSoft);
+  const compress = s.compress || "off";
+  for (const b of $("s-compress").children) b.setAttribute("aria-checked", String(b.dataset.v === compress));
   $("s-show").setAttribute("aria-checked", String(!!s.show));
   $("s-esp").setAttribute("aria-checked", String(s.esp !== false));
   $("esp-row").hidden = !projectionLoaded();
@@ -3029,13 +3137,12 @@ function sharedDefaults(s) {
   const d = {};
   const effort = thinkingEffort(s);
   if (effort) d.reasoning_effort = effort;
-  if (!(+s.temperature > 0)) d.temperature = 0;
-  else if (!samplingUntouched(s)) Object.assign(d, {temperature: +s.temperature, top_p: +s.top_p, top_k: +s.top_k});
-  if (+s.temperature > 0 && s.min_p !== "" && s.min_p != null) d.min_p = +s.min_p;
+  applySamplingFields(d, s);
   if (s.seed) d.seed = +s.seed;
   if (s.max) d.max_tokens = +s.max;
-  if (projectionLoaded()) d.experimental_speed_projection = s.esp !== false;
-  if (s.script) d.script_guard = scriptGuard(s);      // only a choice of the user's, as the values above
+  if (projectionLoaded()) d.refusal_removal = s.esp !== false;
+  if (s.script || s.scriptSoft) d.script_guard = scriptGuard(s);      // only a choice of the user's, as the values above
+  if (s.compress) d.context_compress = s.compress;
   return d;
 }
 async function saveShared(on, s) {
@@ -3084,6 +3191,13 @@ function thinkingButtons() {
 }
 const SAMPLING_SLIDERS = [["s-temp", "temperature"], ["s-topp", "top_p"], ["s-topk", "top_k"]];
 function outputs() {
+  const sMode = segValue("s-sampling") || "auto";
+  $("sampling-custom").hidden = sMode !== "custom";
+  $("o-sampling").textContent = {
+    auto: tr("drawer.samplingAutoNote", "Adjusts temperature automatically by phase (thinking, answer, tool call) and token uncertainty."),
+    greedy: tr("drawer.samplingGreedyNote", "Always picks the most likely token (temperature 0, repeatable)."),
+    custom: tr("drawer.samplingCustomNote", "Sends your custom sampling values below."),
+  }[sMode] || "";
   const t = +$("s-temp").value;
   $("o-temp").textContent = t === 0 ? tr("drawer.greedy", "0 · greedy") : t.toFixed(2);
   $("o-topp").textContent = (+$("s-topp").value).toFixed(2);
@@ -3096,16 +3210,30 @@ function outputs() {
   const busyMode = segValue("s-busy");
   $("o-busy").textContent = {queue: tr("drawer.busyQueueNote", "Your message waits and goes as soon as the answer is done."),
     interject: tr("drawer.busyInterjectNote", "The answer stops where it is (what is written stays) and your message goes at once. A tool that is running finishes first.")}[busyMode] || "";
-  for (const id of ["s-topp", "s-topk", "s-minp"]) $(id).disabled = t === 0;
+  for (const id of ["s-thinktemp", "s-topp", "s-topk", "s-minp"]) $(id).disabled = t === 0;
   for (const [id, key] of SAMPLING_SLIDERS) {   // a default button where the slider is off its default
     const b = $(id)._reset;
     if (b) b.disabled = $(id).disabled || +$(id).value === +DEFAULTS[key];
   }
 }
+for (const b of $("s-sampling").children) b.onclick = () => {
+  for (const x of $("s-sampling").children) x.setAttribute("aria-checked", String(x === b));
+  if (b.dataset.v === "custom" && !(+($("s-temp").value) > 0)) $("s-temp").value = DEFAULTS.temperature;
+  outputs();
+};
 for (const b of $("s-busy").children) b.onclick = () => { for (const x of $("s-busy").children) x.setAttribute("aria-checked", String(x === b)); outputs(); };
 for (const b of $("s-script").children) b.onclick = () => {
+  const prevLang = segValue("s-script"), prevSoft = segValue("s-scriptsoft");
   for (const x of $("s-script").children) x.setAttribute("aria-checked", String(x === b));
   $("script-ctx-row").hidden = b.dataset.v === "off";        // the switch under it is kept as it was while hidden
+  const nextSoft = prevSoft === scriptDefaultSoft(prevLang) ? scriptDefaultSoft(b.dataset.v) : prevSoft;
+  syncScriptSoft(b.dataset.v, nextSoft);
+};
+for (const b of $("s-scriptsoft").children) b.onclick = () => {
+  for (const x of $("s-scriptsoft").children) x.setAttribute("aria-checked", String(x === b));
+};
+for (const b of $("s-compress").children) b.onclick = () => {
+  for (const x of $("s-compress").children) x.setAttribute("aria-checked", String(x === b));
 };
 for (const id of ["s-temp", "s-topp", "s-topk"]) $(id).oninput = outputs;
 // the sampling sliders' default buttons (beside their values): DEFAULTS', applied with the drawer's Apply as a move is
@@ -3129,15 +3257,23 @@ $("s-apply").onclick = async () => {
   // the list and the edit controls change the messages on the screen: not while an answer is written or something is open
   const locked = !!busy || !!panel;
   const sel = segValue("s-thinking");
-  settings = {thinking: sel && sel !== thinkingInfo().default ? sel : "", thinking_v: 2, defaults_v: 2, temperature: +$("s-temp").value, top_p: +$("s-topp").value,
+  const sampSel = segValue("s-sampling") || "auto";
+  const compSel = segValue("s-compress") || "off";
+  const chosenScript = segValue("s-script"), chosenSoft = segValue("s-scriptsoft") || "";
+  settings = {thinking: sel && sel !== thinkingInfo().default ? sel : "", thinking_v: 2, defaults_v: 2,
+              samplingMode: sampSel, temperature: +$("s-temp").value,
+              thinking_temperature: $("s-thinktemp").value.trim(), top_p: +$("s-topp").value,
               top_k: +$("s-topk").value, min_p: $("s-minp").value.trim(), max: $("s-max").value.trim(),
               seed: $("s-seed").value.trim(),
               math: checked("s-math"), show: checked("s-show"), esp: checked("s-esp"), mcp: checked("s-mcp"),
               skills: checked("s-skills"), textGpu: $("s-textgpu").value, imageGpu: $("s-imagegpu").value,
               chatList: locked ? !!prev.chatList : checked("s-list"), chatEdit: locked ? !!prev.chatEdit : checked("s-edit"),
               whileBusy: segValue("s-busy") || "queue", segments: checked("s-seg"), segmentLimit: $("s-seglimit").value.trim(),
-              // the language's own choice stays "": it follows a later change of the page's language
-              script: segValue("s-script") === scriptChoice({}) ? "" : segValue("s-script"), scriptContext: checked("s-scriptctx")};
+              // keep "" while untouched at default "auto", unless sharing settings with other apps
+              script: chosenScript === "auto" && !prev.script && !checked("s-share") ? "" : chosenScript,
+              scriptContext: checked("s-scriptctx"),
+              scriptSoft: !chosenSoft || chosenSoft === scriptDefaultSoft(chosenScript) ? "" : chosenSoft,
+              compress: compSel === "off" && !prev.compress ? "" : compSel};
   store.set("sampling", settings);
   // the chat's memory, edited here: kept on the last message, so a rewind past it takes the edit back too (segments.js)
   const memory = $("s-memory").value;
@@ -3326,6 +3462,9 @@ const INFO = {   // "\n" between lines, "- " before a list's items
   bgRefine: () => tr("info.bgRefine", "Estimates the subject's own colors at its edge, so that the old background's color does not stay on the edge on another background (on by default)."),
   bgGrow: () => tr("info.bgGrow", "Moves the cut's edge out by this many pixels; below 0, in."),
   bgBlur: () => tr("info.bgBlur", "Softens the cut's edge: the blur's radius in pixels."),
+  vecPreset: () => tr("info.vecPreset", "Quick temperature presets for Unlimited-SVG: 0.0 (greedy) for logos, icons and diagrams; 0.2 for balanced graphics; 0.6 for photos and rich illustrations."),
+  vecTemp: () => tr("info.vecTemp", "Sampling temperature (0 to 1). 0 is deterministic greedy decoding; 0.5 to 0.8 works better for photographs and complex illustrations."),
+  vecMaxTokens: () => tr("info.vecMaxTokens", "Maximum number of SVG tokens generated (64 to 30000). Keep 30000 for intricate illustrations."),
   steps: () => tr("info.steps", "The sampler's steps: more is slower and often finer, up to a point. Empty: the model's own (Turbo models take few)."),
   cfg: () => tr("info.cfg", "How strongly the picture follows the prompt over the negative prompt (classifier-free guidance). Higher follows the words more; too high oversaturates. 1 turns it off and is faster."),
   strength: () => tr("info.strength", "How much of the first image is changed (above 0, at most 1): the lower, the more of it is kept, and the fewer steps run. By default 1 for an edit, 0.87 for drawing from an image (img2img)."),
@@ -3428,6 +3567,23 @@ for (const r of imgRanges) r.addEventListener("input", () => {
   if (f.tagName === "SELECT") f.dispatchEvent(new Event("change", {bubbles: true}));
 });
 for (const f of ["img-form", "tool-form", "vid-form"]) $(f).addEventListener("input", (e) => { if (!imgRanges.includes(e.target)) imgSliders(); });
+// Before a form's submit the browser checks its fields' limits (min, max, step) and stops at one that fails, pointing at
+// it - but a field it cannot point at stops the job with nothing shown (the console's "An invalid form control ... is
+// not focusable").  A field this page hides keeps the value typed while it showed, and its limits can change with the
+// model (/health's defaults: Turbo's steps_fixed hides the steps and raises their least to 8), yet a request leaves it
+// out; at the submit button's click, before the check, such a field is taken out of it (disabled until the click is
+// over, its value kept for when it shows again).  A field in a closed section is the user's to fix: its section opens.
+function formCheckShown(form) {
+  const off = [];
+  for (const c of form.elements) {
+    if (!c.willValidate || c.checkValidity()) continue;
+    if (c.closest("[hidden]")) { c.disabled = true; off.push(c); continue; }
+    for (let d = c.closest("details:not([open])"); d; d = d.parentElement.closest("details:not([open])")) d.open = true;
+  }
+  if (off.length) setTimeout(() => { for (const c of off) c.disabled = false; });
+}
+for (const [f, go] of [["img-form", "img-go"], ["tool-form", "tool-go"], ["vid-form", "vid-go"]])
+  $(go).addEventListener("click", () => formCheckShown($(f)));
 // the image model's defaults (/health's image_defaults, what the API gives a request that leaves a field out): the
 // fields' placeholders, the steps hidden where they are fixed (Turbo), the transparent background where it has one,
 // the negative prompt hidden where the guidance is one token the model reads (HunyuanImage 3.0: guidance_token), and
@@ -3461,6 +3617,59 @@ function fitChatImages() {
 }
 $("chat-images").onchange = () => { store.set("chat_images", $("chat-images").value); fitChatImages(); };
 window.addEventListener("resize", fitChatImages);   // its padding follows the width (app.css)
+// Image detail for newly attached pictures (from /metrics engine.vision.max_tokens):
+// shows the configured default tier and below (hidden when default is low; xhigh omitted on CPU).
+let visionDetailState = {tiers: ["low"], def: "low"};
+function visionDetailRange(v) {
+  if (!v || v.error || !health.images) return {tiers: [], def: "low"};
+  const isCpu = v.kind === "cpu" || /CPU/.test(v.encoder || "");
+  const mt = Number(v.max_tokens);
+  if (isCpu) {
+    return (mt === 0 || mt >= 1024) ? {tiers: ["low", "high"], def: "high"} : {tiers: ["low"], def: "low"};
+  }
+  if (mt === 0 || mt >= 8192) return {tiers: ["low", "high", "xhigh"], def: "xhigh"};
+  if (mt >= 4096) return {tiers: ["low", "high"], def: "high"};
+  return {tiers: ["low"], def: "low"};
+}
+function visionDetailLabel(tier) {
+  if (tier === "xhigh") return tr("chatDetail.xhigh", "Detail: xhigh");
+  if (tier === "high") return tr("chatDetail.high", "Detail: high");
+  return tr("chatDetail.low", "Detail: low");
+}
+function currentVisionDetail() {
+  const sel = $("chat-detail");
+  if (sel && !$("chat-detail-box").hidden && visionDetailState.tiers.includes(sel.value)) return sel.value;
+  return visionDetailState.def || "low";
+}
+function fitChatDetail() {
+  const sel = $("chat-detail"), o = sel && sel.options[sel.selectedIndex];
+  if (!o) return;
+  const cs = getComputedStyle(sel), g = (fitChatImages.c || (fitChatImages.c = document.createElement("canvas"))).getContext("2d");
+  g.font = `${cs.fontWeight} ${cs.fontSize} ${cs.fontFamily}`;
+  const pad = parseFloat(cs.paddingLeft) + parseFloat(cs.paddingRight) + parseFloat(cs.borderLeftWidth) + parseFloat(cs.borderRightWidth);
+  sel.style.width = `${Math.ceil(g.measureText(o.text).width + pad + 24)}px`;
+}
+function chatVisionDetail(v) {
+  const sel = $("chat-detail"), box = $("chat-detail-box");
+  if (!sel || !box) return;
+  const info = visionDetailRange(v === undefined ? (lastMetrics && lastMetrics.engine && lastMetrics.engine.vision) : v);
+  visionDetailState = info;
+  const show = info.tiers.length > 1;
+  box.hidden = !show;
+  if (!show) { sel.replaceChildren(); sel.dataset.key = ""; return; }
+  const saved = store.get("chat_vision_detail", "");
+  const prev = sel.value || saved || info.def;
+  const want = info.tiers.includes(prev) ? prev : info.def;
+  const key = info.tiers.map((t) => `${t}:${visionDetailLabel(t)}`).join("|");
+  if (sel.dataset.key !== key) {
+    sel.replaceChildren(...info.tiers.map((t) => new Option(visionDetailLabel(t), t)));
+    sel.dataset.key = key;
+  }
+  sel.value = want;
+  fitChatDetail();
+}
+$("chat-detail").onchange = () => { store.set("chat_vision_detail", $("chat-detail").value); fitChatDetail(); };
+window.addEventListener("resize", fitChatDetail);
 // the chat's web search (the server's search_url): on or off, kept here; on sends web_search_options
 function chatSearch() {
   const sel = $("chat-search"), was = sel.value || store.get("chat_search", "on");
@@ -3506,6 +3715,7 @@ function gpuMoved(fig) {
 }
 function imgModels() {
   chatImages();
+  chatVisionDetail();
   chatSearch();
   gpuPicks();
   const ms = health.image_models || [], sel = $("img-model"), was = sel.value;
@@ -4669,8 +4879,8 @@ async function auxWait(err, signal, show) {
 // /v1/images/segmentations (prompt, task, model, score_threshold, mask_threshold), the background removed
 // /v1/images/remove-background (model, operating_resolution, refine_foreground, mask_only, background_color, mask_grow,
 // mask_blur, output_format).  The image is one of this browser's files or one the Images tab sends (toolOpen).
-const TOOL_NAMES = {upscale: "upscale_image", fix: "fix_image", segment: "find_region", rembg: "remove_background"};
-let toolKind = store.get("tool_kind", "upscale"), toolSrc = null, toolAbort = null, toolTimer = 0, toolLast = null;
+const TOOL_NAMES = {upscale: "upscale_image", fix: "fix_image", segment: "find_region", rembg: "remove_background", vectorize: "vectorize_image"};
+let toolKind = store.get("tool_kind", "upscale"), toolSrc = null, toolAbort = null, toolTimer = 0, toolLast = null, toolSvgUrl = null;
 // the tools some image model offers (/health's defaults.tools): the tab, and each tool's button
 function toolsSetup() {
   const ms = health.image_models || [];
@@ -4690,10 +4900,12 @@ function toolsSetup() {
 }
 // the tool's name (its button) and what it does
 const toolRunText = (k) => k === "fix" ? tr("tool.fix", "Fix parts") : k === "segment" ? tr("tool.segment", "Find parts")
-  : k === "rembg" ? tr("tool.rembg", "Remove background") : tr("tool.upscale", "Upscale");
+  : k === "rembg" ? tr("tool.rembg", "Remove background") : k === "vectorize" ? tr("tool.vectorize", "Vectorize (SVG)")
+  : tr("tool.upscale", "Upscale");
 const toolAboutText = (k) => k === "fix" ? tr("tool.aboutFix", "Finds faces, hands or people and draws each again, finer. The image keeps its size.")
   : k === "segment" ? tr("tool.aboutSegment", "Finds the parts the words name. A mask found here can be the mask of an edit in the Images tab.")
   : k === "rembg" ? tr("tool.aboutRembg", "Cuts the subject out (BiRefNet): a PNG with a transparent background, or its mask.")
+  : k === "vectorize" ? tr("tool.aboutVectorize", "Converts a raster image into an editable SVG vector (Unlimited-SVG). Transparent images are composited onto white.")
   : tr("tool.aboutUpscale", "Makes the image larger on the GPU; with the redraw, the image model draws the larger picture again for detail.");
 // The fields several tools show (the prompt, the image model, the seed) hold the chosen tool's values; the others'
 // are kept aside and come back with their tool, so that nothing one tool was given goes with another's request
@@ -4731,11 +4943,11 @@ function toolShow() {
   $("tool-about").textContent = toolAboutText(k);
   const redraw = $("tool-up-redraw").checked;
   $("tool-up-strength-f").hidden = !redraw;
-  $("tool-prompt-f").hidden = k === "rembg" || (k === "upscale" && !redraw);
+  $("tool-prompt-f").hidden = k === "rembg" || k === "vectorize" || (k === "upscale" && !redraw);
   $("tool-prompt-l").textContent = k === "segment" ? tr("tool.promptParts", "The parts to find (a few words: hair, the sky)")
     : k === "fix" ? tr("tool.promptFix", "Prompt (optional: each part's own words otherwise)")
     : tr("tool.promptRedraw", "What the picture shows (the redraw's prompt)");
-  $("tool-model-f").hidden = $("tool-model").options.length < 2 || (k === "upscale" && !redraw);
+  $("tool-model-f").hidden = k === "vectorize" || $("tool-model").options.length < 2 || (k === "upscale" && !redraw);
   $("tool-seed-f").hidden = k === "upscale" && !redraw;
   toolFormat();
   toolUpSize();
@@ -4813,6 +5025,12 @@ function toolRequest() {
             ...(num("tool-seg-score") != null && {score_threshold: num("tool-seg-score")}),
             ...(num("tool-seg-mask") != null && {mask_threshold: num("tool-seg-mask")})}];
   }
+  if (k === "vectorize") {
+    return ["v1/images/vectorize", {...body,
+            ...(num("tool-vec-temp") != null && {temperature: num("tool-vec-temp")}),
+            ...(num("tool-vec-max") != null && {max_tokens: num("tool-vec-max")}),
+            ...(seed != null && {seed}), response_format: "json"}];
+  }
   return ["v1/images/remove-background", {...body, model: $("tool-bg-model").value,
           ...($("tool-bg-res").value.trim() && {operating_resolution: $("tool-bg-res").value.trim()}),
           refine_foreground: $("tool-bg-refine").checked, mask_only: $("tool-bg-mask").checked,
@@ -4823,12 +5041,24 @@ function toolRequest() {
 // the result: the new picture over the image (a divider to compare them), or the parts found drawn over it
 function toolResult(r) {
   toolLast = r;
+  if (toolSvgUrl) { URL.revokeObjectURL(toolSvgUrl); toolSvgUrl = null; }
   const after = $("tool-after"), ov = $("tool-overlay");
   after.hidden = ov.hidden = $("tool-split").hidden = $("tool-divider").hidden = true;
-  $("tool-found").hidden = $("tool-to-mask").hidden = true;
+  $("tool-found").hidden = $("tool-to-mask").hidden = $("tool-copy-svg").hidden = $("tool-svg-box").hidden = true;
   $("tool-actions").hidden = $("tool-info-box").hidden = !r;
   if (!r) return;
   $("tool-info").textContent = r.info;
+  if (r.svg) {
+    toolSvgUrl = URL.createObjectURL(new Blob([r.svg], {type: "image/svg+xml"}));
+    after.src = toolSvgUrl;
+    after.hidden = $("tool-split").hidden = $("tool-divider").hidden = false;
+    toolSplit();
+    Object.assign($("tool-save"), {href: toolSvgUrl, download: r.name});
+    $("tool-save").hidden = $("tool-copy-svg").hidden = $("tool-svg-box").hidden = false;
+    $("tool-to-ref").hidden = true;
+    $("tool-svg-code").textContent = r.svg;
+    return;
+  }
   if (r.url) {
     after.src = r.url;
     after.hidden = $("tool-split").hidden = $("tool-divider").hidden = false;
@@ -4924,7 +5154,16 @@ $("tool-to-mask").onclick = async () => {
   if (img.complete && img.naturalWidth && c.width) paint(); else img.addEventListener("load", () => setTimeout(paint, 0), {once: true});
 };
 $("tool-to-ref").onclick = () => toolLast && imgUseAsRef(toolLast.url, toolLast.name);
+$("tool-copy-svg").onclick = () => toolLast && toolLast.svg && copyText(toolLast.svg, $("tool-copy-svg"));
 $("tool-copy").onclick = () => toolLast && copyText(JSON.stringify(toolLast.req, null, 2), $("tool-copy"));
+$("tool-vec-preset").onchange = () => {
+  const v = $("tool-vec-preset").value;
+  if (v !== "custom") { $("tool-vec-temp").value = v; $("tool-vec-temp").dispatchEvent(new Event("input", {bubbles: true})); }
+};
+$("tool-vec-temp").addEventListener("input", () => {
+  const v = String(Number($("tool-vec-temp").value));
+  $("tool-vec-preset").value = ["0", "0.2", "0.6"].includes(v) ? v : "custom";
+});
 $("tool-sam-license").onclick = (ev) => $("img-sam-license").onclick(ev);
 // The seconds left from how fast the bar has moved lately (its last 20 s), not since the button was pressed: the time
 // before the job moves it (the upload, the queue, a weights' download, the model's start) and a bar that starts again
@@ -5011,6 +5250,11 @@ $("tool-form").onsubmit = async (ev) => {
       toolResult({req: body, info: imgInfoText(url, body, [`model: ${j.model}`, `task: ${j.task}`, `found: ${items.length}`, `seconds: ${seconds}`]),
                   found: {items, width: j.width, height: j.height, prompt: body.prompt}});
       $("tool-sam-license").hidden = !(j.xestrata && /license/.test(j.xestrata.fallback || ""));
+    } else if (url.endsWith("vectorize")) {
+      const xs = j.xestrata || {};
+      const answer = [`model: ${j.model}`, j.width ? `size: ${j.width}x${j.height}` : "",
+                      xs.tokens != null ? `tokens: ${xs.tokens}` : "", `seconds: ${seconds}`].filter(Boolean);
+      toolResult({svg: j.svg, name: "xestrata-vectorize.svg", req: body, info: imgInfoText(url, body, answer)});
     } else {
       const fmt = j.output_format || "png", d = j.data[0];
       const fix = j.xestrata && j.xestrata.fix;   // the parts' fix's regions found and drawn again
@@ -5681,7 +5925,7 @@ async function chatVideo(f) {
 // The translation model's (health.translation): the text translated through /v1/chat/completions, its settings in
 // chat_template_kwargs, the translation streamed into the right pane.  The languages are the model's (/v1/models),
 // named in the page's language by the browser (Intl.DisplayNames).
-let trnModel = null, trnAbort = null, trnStarted = null;
+let trnModel = null, trnAbort = null, trnStarted = null, trnSetup = null;
 const trnTag = (code) => ({"zh-hans": "zh-Hans", "zh-hant": "zh-Hant"})[code] || code;
 function trnName(code) {
   try { return new Intl.DisplayNames([StrataI18n.lang], {type: "language"}).of(trnTag(code)) || code; } catch (e) { return code; }
@@ -5711,6 +5955,83 @@ async function trnLoad() {
   $("trn-form").value = store.get("trn_form", "");
   trnFormShown();
 }
+// The model and the place it runs on (GET / POST /v1/xestrata/translate): the server switches between requests
+// (a running translation finishes first) and writes the choice back to the run config.  The models offered are the
+// ones downloaded beside the current GGUF; the places are auto / same / cpu and this machine's GPUs.
+function trnPlaceLabel(gpu) {
+  if (gpu === "auto") return tr("trn.placeAuto", "Auto (the image jobs' GPU, else the text model's)");
+  if (gpu === "same") return tr("trn.placeSame", "The text model's GPU");
+  if (gpu === "cpu") return tr("trn.placeCpu", "CPU");
+  const g = ((trnSetup && trnSetup.gpus) || []).find((x) => x.pci === gpu);
+  return g ? `${g.name} (${g.pci})` : gpu;
+}
+function trnSetupStatus() {
+  if (!trnSetup) return;
+  const m = (trnSetup.models || []).find((x) => x.id === trnSetup.model);
+  const state = trnSetup.loaded ? tr("trn.loaded", "loaded") : tr("trn.notLoaded", "not loaded");
+  $("trn-setup-status").textContent = `${m ? m.name : trnSetup.model} · ${trnPlaceLabel(trnSetup.gpu)} · ${state}`
+    + (trnSetup.error ? ` · ${trnSetup.error}` : "");
+}
+function trnSetupPaint() {
+  if (!trnSetup) return;
+  $("trn-model").replaceChildren(...(trnSetup.models || []).map((m) => {
+    const o = document.createElement("option");
+    o.value = m.id;
+    o.textContent = m.present ? m.name : `${m.name} (${tr("trn.notDownloaded", "not downloaded")})`;
+    o.disabled = !m.present;
+    o.selected = m.id === trnSetup.model;
+    return o;
+  }));
+  const places = [["auto", tr("trn.placeAuto", "Auto (the image jobs' GPU, else the text model's)")],
+                  ["same", tr("trn.placeSame", "The text model's GPU")],
+                  ["cpu", tr("trn.placeCpu", "CPU")],
+                  ...((trnSetup.gpus || []).map((g) => [g.pci, `${g.name} (${g.pci})`]))];
+  $("trn-place").replaceChildren(...places.map(([v, n]) => {
+    const o = document.createElement("option");
+    o.value = v; o.textContent = n; o.selected = v === trnSetup.gpu;
+    return o;
+  }));
+  trnSetupStatus();
+}
+async function trnSetupLoad() {
+  if (!health.translation) return;
+  try {
+    const r = await fetch("v1/xestrata/translate", {headers: headers()});
+    if (!r.ok) return;
+    trnSetup = await r.json();
+    trnModel = trnSetup.model;             // the panel's requests name the model now served
+    trnSetupPaint();
+  } catch (e) { /* tried again when the tab is opened again */ }
+}
+// After a translation: the loaded state only (the selects keep an edit not applied yet; an Apply in flight wins)
+let trnApplying = false;
+function trnSetupRefresh() {
+  if (trnApplying) return;
+  fetch("v1/xestrata/translate", {headers: headers()}).then((r) => (r.ok ? r.json() : null)).then((j) => {
+    if (j && !trnApplying) { trnSetup = j; trnModel = j.model; trnSetupStatus(); }
+  }).catch(() => {});
+}
+$("trn-apply").onclick = async () => {
+  const model = $("trn-model").value, gpu = $("trn-place").value;
+  trnApplying = true;
+  $("trn-apply").disabled = true;
+  $("trn-setup-status").textContent = tr("trn.switching", "Switching… (a running translation finishes first)");
+  try {
+    const r = await fetch("v1/xestrata/translate", {method: "POST", headers: headers(true),
+      body: JSON.stringify({model, gpu})});
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error((j.error && (j.error.message || j.error)) || `HTTP ${r.status}`);
+    trnSetup = j;
+    trnModel = j.model;
+    trnSetupPaint();
+    const m = (j.models || []).find((x) => x.id === j.model);
+    toast("success", tr("trn.switched", "Translation model switched"),
+          `${m ? m.name : j.model} · ${trnPlaceLabel(j.gpu)}`);
+  } catch (e) {
+    toast("error", tr("trn.switchFailed", "Could not switch the translation model"), String(e.message || e));
+    trnSetupLoad();
+  } finally { trnApplying = false; $("trn-apply").disabled = false; }
+};
 function trnFormShown() { $("trn-form-field").hidden = $("trn-target").value !== "ja"; }
 $("trn-target").onchange = () => { store.set("trn_target", $("trn-target").value); trnFormShown(); };
 $("trn-source").onchange = () => store.set("trn_source", $("trn-source").value);
@@ -5801,6 +6122,7 @@ async function trnRun() {
     trnBusy(false);
     trnAbort = null;
     $("trn-copy").disabled = !got;
+    trnSetupRefresh();
   }
 }
 $("tr-form").onsubmit = (ev) => {

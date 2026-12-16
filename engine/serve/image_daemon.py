@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import json
 import os
 import queue
 import secrets
@@ -36,13 +37,15 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from serve import line_process  # noqa: E402
 from serve import idle_watch  # noqa: E402
+from serve import disk_watch  # noqa: E402
+from serve import vram_ledger  # noqa: E402
 
 ANSWERS = {"IMG": ("IMAGE",), "NEED": ("NEED",), "FREE": ("FREE",), "W8": ("W8",), "FIT": ("BUDGET",),
            "BUDGET": ("BUDGET",), "RELEASE": ("RELEASE",), "RATIO": ("RATIO",), "DETECT": ("DETECT",),
            "UPS": ("UPSCALED",), "UPSNEED": ("NEED",), "SEGMENT": ("SEGMENT",), "FLORENCE": ("FLORENCE",),
            "POLYMASK": ("POLYMASK",), "MATTE": ("MATTE",), "AUXNEED": ("NEED",), "UPSV": ("UPSVIDEO",),
            "UPSVNEED": ("NEED",), "SEGV": ("SEGVIDEO",), "CONTROL": ("CONTROL",),
-           "COLORMAP": ("COLORMAP",)}
+           "COLORMAP": ("COLORMAP",), "VECTORIZE": ("VECTORIZED",)}
 START_TIMEOUT_S = 600
 # A running request's engine silent this long is stalled, not slow: a step, a tile, a video's frame and a load's share
 # each print a line, and the slowest seen take minutes (a layer read from a slow SSD, HunyuanImage 3.0's step).  The
@@ -53,8 +56,9 @@ SILENCE_S = 900
 
 
 class Daemon:
-    def __init__(self, cmd: list[str], idle: float, log, silence: float = SILENCE_S):
+    def __init__(self, cmd: list[str], idle: float, log, silence: float = SILENCE_S, gpu_key: str = ""):
         self.cmd, self.idle, self.log, self.silence = cmd, idle, log, silence
+        self.gpu_key = gpu_key                       # the GPU's VRAM ledger, for an engine that did not start
         self.srv: socket.socket | None = None
         self.addr: str | None = None
         self.ino: int | None = None              # the address file's, so that the daemon removes its own alone
@@ -86,7 +90,8 @@ class Daemon:
             except queue.Empty:
                 raise RuntimeError(f"the image engine did not start in {START_TIMEOUT_S} s") from None
             if line is None:
-                raise RuntimeError(f"the image engine ended (exit code {self.proc.poll()})")
+                held = vram_ledger.other_holders(self.gpu_key) if self.gpu_key else ""
+                raise RuntimeError(f"the image engine ended (exit code {self.proc.poll()}){held}")
             if line.startswith("READY"):
                 # the engine's pid: a server enters the engine's VRAM in the GPU's ledger under it (vram_ledger.py), so
                 # the entry lasts while the engine holds the memory, whichever server asked for it
@@ -264,12 +269,21 @@ def main() -> int:
     ap.add_argument("--socket", required=True)
     ap.add_argument("--idle", type=float, default=1800)
     ap.add_argument("--silence", type=float, default=SILENCE_S)
+    ap.add_argument("--gpu-key", default="", help="the GPU's VRAM ledger (vram_ledger.gpu_key), for an error of the "
+                                                  "engine's start")
     ap.add_argument("--log")
+    ap.add_argument("--disk-paths", default="[]", help="JSON [[label, path], ...] from the image engine's config")
     ap.add_argument("cmd", nargs=argparse.REMAINDER)
     a = ap.parse_args()
     cmd = a.cmd[1:] if a.cmd[:1] == ["--"] else a.cmd
     log = open(a.log, "a", encoding="utf-8", errors="replace") if a.log else sys.stderr
-    d = Daemon(cmd, a.idle, log, a.silence)
+    d = Daemon(cmd, a.idle, log, a.silence, a.gpu_key)
+    try:
+        given = json.loads(a.disk_paths)
+        disk_paths = [(str(label), Path(p)) for label, p in given if isinstance(p, str)]
+    except (ValueError, TypeError):
+        disk_paths = []                         # a bad argument must not stop the engine
+    disk_watch.start(disk_paths, say=lambda line: d.say(f"{disk_watch.severity(line)}: {line}"))
     try:
         d.start()
     except (OSError, RuntimeError) as e:

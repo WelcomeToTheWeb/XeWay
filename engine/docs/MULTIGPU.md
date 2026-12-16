@@ -2,7 +2,7 @@
 SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 SPDX-License-Identifier: LGPL-3.0-or-later
 -->
-# Several GPUs (the layer split)
+# Multi-GPU Execution
 
 > **Inherited XeStrata documentation.** For XeMaya's current model support, qualification limits and
 > direct oneAPI build, start with the [XeMaya documentation map](../DOCUMENTATION.md).
@@ -17,42 +17,63 @@ So the split pays most on a PC where one GPU's window waits on the CPU's experts
 How long it waits is in the `xestrata decode timing:` line the log gets for each request with `XESTRATA_DECODE_TIMING=1` in the engine's environment (the GPU's wait per window, `GPU-reach wait`, and the CPU's experts per layer and window, `CPU experts`).
 GPUs of different makers can be combined (Intel, AMD and NVIDIA; with NVIDIA, in the contrib-llvm build).
 
-The GPUs hand off once per verify window, through the CPU's memory (12,804 floats a token).
-The prefill path borrows its buffers from each GPU's expert cache, as on one GPU (with one chunk size on every GPU).
-When a later GPU's cache is too small to lend the chunk the first GPU alone would read, the log names it (`WARNING: prompt chunk`, upstream #448).
+Combine two or more GPUs in one PC — including mixed Intel, AMD, and NVIDIA cards (mixing NVIDIA requires the
+`contrib-llvm` build). On systems with 2+ GPUs where it fits, `xestrata --setup` recommends **SC117 Swift**
+(`IQ3_S` / `IQ3_XXS`) first.
 
-It is opt-in and changes nothing when the options are absent (a port of upstream's layer split).
+> **Contents:** [Choosing a mode](#choosing-a-mode) · [Layer split and helper cache](#layer-split-and-helper-cache) ·
+> [Replicas and split serving](#replicas-and-split-serving) · [Pipelined windows and limits](#pipelined-windows-and-limits)
 
-## Turning it on
+## Choosing a mode
 
-List the GPUs in setup's `--gpus` (numbered as `--check` lists them; the first runs the early layers).
+| Mode | Setting | Best for |
+| --- | --- | --- |
+| **Layer split** | `--gpus 1,2` / `--layer-split auto` | Spreading experts across GPUs when one card cannot fit them, cutting CPU offload |
+| **Helper expert cache** | `--split-roles helper` / `--expert-cache-device1` | Sharing GPU 2 with image generation while offloading cold experts when idle |
+| **Replicas** | Config JSON `"replicas": N` | Running independent engines per GPU for concurrent requests when the model fits on one card |
+| **Split serving** | Config JSON `"split_serve": true` | Dedicating one GPU to prefill and another to decode so long prompts never stall decode |
 
-```sh
-./setup.sh --gpus 1,2                    # at install or at a start (kept in the model's config)
-./setup.sh --gpus 1,2 --layer-split 36   # split points of your own (auto by default)
-./setup.sh --gpu 1                       # this start on one GPU (the saved split stays)
+## Layer split and helper cache
+
+```bash
+xestrata --setup --gpus 1,2                    # automatic split (--layer-split auto)
+xestrata --setup --gpus 1,2 --layer-split 36   # start GPU 2 at layer 36
+xestrata --gpu 1                               # run on GPU 1 for this session only
 ```
 
-setup writes the first GPU's PCI address in `"gpu_pci"` and the others' in `"split_pci"`, and the server passes
-`--layer-split` and `--split-device` to the engine.
-With two cards from `--gpus` and the model fitting one of them, setup and the start log say how many engines replicas or split serving would run ([replicas](#independent-engines-side-by-side-replicas), [split serving](#read-the-prompt-on-one-card-make-the-answer-on-another-split-serving)); the layer split stays unless the config's `"replicas"` or `"split_serve"` asks for them (a request alone is slower there).
-The engine's own options:
+- **GPU numbering:** GPU 0 is the primary card (`XESTRATA_GPU_PCI` / `--gpu`); remaining GPUs are ordered by discrete
+  first, then VRAM size and compute units (integrated GPUs are used only when explicitly named). Log labels `CUDA0`,
+  `CUDA1`, etc. are device indices regardless of vendor.
+- **Automatic split (`--layer-split auto`):** measures VRAM bandwidth, free VRAM, PCIe link speed, and CPU RAM
+  bandwidth at startup to pick the fastest split point and stage order (`--split-order auto`). On two GPUs, it also
+  compares helper-cache and single-GPU timings, using GPU 2 only when estimated gain exceeds 5%
+  (`XESTRATA_SPLIT_GAIN_PCT`).
+- **Inter-GPU handoff:** prefill chunks pipeline in 8 slices by default (`XESTRATA_HANDOFF_PIPE=2..16`, `0` disables)
+  using shared peer-registered host memory (`XESTRATA_TP2_PEER=0` disables) to avoid redundant copies.
+- **Plain engine:** Qwen3.6-35B-A3B, Ornith-1.5, and other plain models share the same layer-split and helper-cache
+  machinery (defaulting to free-VRAM ratio split; override with `XESTRATA_SPLIT_ROLE=split|helper`).
+- **Sharing GPU 2 with images:** when `--image-gpu auto` picks GPU 2, the text model uses GPU 2 only as a helper cache
+  and releases it in tens of milliseconds during image jobs ([IMAGE](IMAGE.md#sharing-the-gpus-memory)).
 
-| Option | Meaning |
+### Key flags and environment variables
+
+| Option / variable | Meaning |
 | --- | --- |
-| `--layer-split auto` | The split points are chosen from what this PC measures ([below](#choosing-the-split-points)). With one GPU visible there is no split. |
-| `--layer-split K[,K2..]` | The next GPU takes over at layer K (K from 2, rising). One GPU per split point. K is the **first layer** of each later GPU, not a count of layers per card (`24,36,42` for 4 GPUs). The config's `"layer_split"` may be a string or a JSON list (`[24, 36, 42]`); the server checks it before the start and says the format when it is wrong (upstream #644). |
-| `--split-device D[,D2..]` | The GPU for each split point, by engine number (from 1, see [GPU numbers](#gpu-numbers)) or PCI address. Without it, the GPUs that are not the processor's own graphics, in their order. |
-| `--split-order auto` / `as-given` | `auto` (the default): `--layer-split auto` also chooses which of the later GPUs runs which stage. `as-given` keeps the order of `--split-device` (`"gpu_order": "as_given"` in the config). |
-| `--batch-groups G` / `auto` | With `--batch N`: the slots in G groups, each GPU on another group at once ([below](#decoding-several-conversations)). |
-| `--batch-cpu-split N0,N1` | Experimental, off by default ([below](#the-cpu-experts-per-stage-experimental)). |
+| `--layer-split auto\|K[,K2..]` | Auto split, or starting layer for each subsequent GPU (e.g., `24,36,42` for 4 GPUs) |
+| `--split-device D[,D2..]` | GPU index or PCI address for each stage |
+| `--split-order auto\|as-given` | Auto-optimize stage order or preserve given order |
+| `--split-skip-if-fits` | Stay on GPU 0 if all profiled experts fit (default `auto`) |
+| `--batch-groups G\|auto` | With `--batch N`, divide slots into G groups to pipeline across stages ([BATCHING](BATCHING.md)) |
+| `XESTRATA_DECODE_TIMING=1` | Log `GPU-reach wait` and per-layer CPU expert counts |
 
-It needs:
+## Replicas and split serving
 
-- `--serve` (the server passes it) and `--expert-profile`.
+- **Replicas (`"replicas"`):** when a model fits on one GPU, launch independent engine instances per GPU to serve
+  concurrent requests in parallel without slowing single-request decode.
+- **Split serving (`"split_serve"`):** separates prefill and decode onto different GPUs and transfers KV / GDN state so
+  long prompts do not block ongoing decode.
 
-With the experts' copy in RAM (`--resident-experts`), the experts of the slots the prefill path borrows from every GPU's cache are kept in that copy too, as many as fit in the RAM (upstream aea9dc3e, 51d55a9a).
-Those that do not fit are read from the files on every prefill.
+## Pipelined windows and limits
 
 Conversation parking (`--conversation-cache-mib`, `--conversation-save`) copies every GPU's session out and back.
 A saved file is read only by an engine with the same split points; `--layer-split auto` can choose others from what it measures, and then the earlier files are not read.

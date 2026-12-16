@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 # tools/package/windows.sh - the inside of `tools/package/build.sh windows cuda12.4`: run as root in a fresh Ubuntu 26.04
 # container, with the commit's files in /src, /out for the 7z and /cache for the downloads kept between builds (xwin's
-# and NuGet's).  Everything is built here, on Linux, for Windows (docs/DEVTOOLS.md#windows-cross-build): intel/llvm's
+# and NuGet's).  Everything is built here, on Linux, for Windows (cmake/toolchain-windows-msvc.cmake): intel/llvm's
 # contrib toolchain (whose tools the next step runs), intel/llvm's SYCL runtime for Windows, the engine (the
 # contrib-llvm mode: Intel's GPUs through Level Zero, NVIDIA's through CUDA, AMD's through HIP; oneMath with its oneMKL,
 # cuBLAS and rocBLAS backends, which run where the user installed oneMKL, cuBLAS and rocBLAS), the
@@ -14,7 +14,7 @@ src=/src
 variant=$XESTRATA_VARIANT
 cuda_ver=${variant#cuda}
 # as the cuda12.4 deb (tools/package/container.sh): from Pascal on
-archs="sm_60;sm_61;sm_70;sm_75;sm_80;sm_86;sm_89;sm_90"
+archs="sm_60;sm_61;sm_70;sm_75;sm_80;sm_90"
 # as the Ubuntu debs (the RDNA2 and later GPUs their rocBLAS has code for)
 hip_archs="gfx1030;gfx1031;gfx1035;gfx1036;gfx1100;gfx1101;gfx1102;gfx1103;gfx1150;gfx1151;gfx1200;gfx1201"
 xwin_ver=0.10.0
@@ -43,28 +43,34 @@ apt-get install -y -q --no-install-recommends git cmake ninja-build g++ libhwloc
   opencl-headers patch xz-utils libamdhip64-dev rocm-device-libs-21 librocblas-dev libhipblaslt-dev \
   libhipblas-common-dev
 cuda_path=/usr/lib/cuda
-# cuDNN's headers (the same on Windows), for the image engine's attention, which opens cuDNN where the user installed
-# it (cudnn64_9.dll): from NVIDIA's redistributable archive, its SHA-256 checked, kept in /cache
-cudnn_tar="cudnn-linux-x86_64-9.27.0.42_cuda12-archive.tar.xz"
-[ -f "/cache/$cudnn_tar" ] || curl -fsSL -o "/cache/$cudnn_tar" \
-  "https://developer.download.nvidia.com/compute/cudnn/redist/cudnn/linux-x86_64/$cudnn_tar"
-echo "dc45f8c5fd44955c6e950c690ea92c28ea848ffb1fefbaabf3a9d175d961263a  /cache/$cudnn_tar" | sha256sum -c -
-mkdir -p /opt/cudnn
-tar -xJf "/cache/$cudnn_tar" -C /opt/cudnn --strip-components=1 --wildcards '*/include/*'
+# cuDNN's headers and its import library (cudnn.lib: the engine links cuDNN on Windows and loads cudnn64_9.dll where
+# the user installed it, CMakeLists.txt), for the image engine's attention: from NVIDIA's redistributable archive for
+# Windows, its SHA-256 checked, kept in /cache
+cudnn_zip="cudnn-windows-x86_64-9.27.0.42_cuda12-archive.zip"
+[ -f "/cache/$cudnn_zip" ] || curl -fsSL -o "/cache/$cudnn_zip" \
+  "https://developer.download.nvidia.com/compute/cudnn/redist/cudnn/windows-x86_64/$cudnn_zip"
+echo "93949680d6499ad0f17fc1abb131825c9dd41b460844513f608e840e0c8ce72b  /cache/$cudnn_zip" | sha256sum -c -
+mkdir -p /opt/cudnn/include /opt/cudnn/lib/x64
+unzip -q -j -o "/cache/$cudnn_zip" '*/include/*' -d /opt/cudnn/include
+unzip -q -j -o "/cache/$cudnn_zip" '*/lib/x64/cudnn.lib' -d /opt/cudnn/lib/x64
 # Windows' import libraries for cuBLAS, the CUDA runtime and the CUDA driver (oneMath's cuBLAS backend, which loads
-# cuBLAS where the user installed it): from NVIDIA's redistributable archives for CUDA 12.4, their SHA-256 checked
+# cuBLAS where the user installed it) and NVRTC (cudnn-frontend's, CMakeLists.txt): from NVIDIA's redistributable
+# archives for CUDA 12.4, their SHA-256 checked
 mkdir -p /build/cudalib/include
 cuda_lib() {   # archive path, its SHA-256
   f=/cache/$(basename "$1")
   [ -f "$f" ] || curl -fsSL -o "$f" "https://developer.download.nvidia.com/compute/cuda/redist/$1"
   echo "$2  $f" | sha256sum -c -
-  unzip -q -j -o "$f" '*/lib/x64/cublas.lib' '*/lib/x64/cudart.lib' '*/lib/x64/cuda.lib' -d /build/cudalib || true
+  unzip -q -j -o "$f" '*/lib/x64/cublas.lib' '*/lib/x64/cudart.lib' '*/lib/x64/cuda.lib' '*/lib/x64/nvrtc.lib' \
+    -d /build/cudalib || true
 }
 cuda_lib cuda_cudart/windows-x86_64/cuda_cudart-windows-x86_64-12.4.127-archive.zip \
   6a1c32e68ee1a95ca17334691ff9ad1ffe7f352c24a083d55e4c96b8063b2bcb
 cuda_lib libcublas/windows-x86_64/libcublas-windows-x86_64-12.4.5.8-archive.zip \
   698140f12da055a3709eee2e022fcfe7bc8edf31f30115e3f7a5c877a9491de5
-for l in cublas cudart cuda; do [ -f "/build/cudalib/$l.lib" ] || { echo "no $l.lib" >&2; exit 1; }; done
+cuda_lib cuda_nvrtc/windows-x86_64/cuda_nvrtc-windows-x86_64-12.4.127-archive.zip \
+  f140545e06d0d10780c1382a577db2e2c242db7a2d94970f0e6026b2d01aeb1b
+for l in cublas cudart cuda nvrtc; do [ -f "/build/cudalib/$l.lib" ] || { echo "no $l.lib" >&2; exit 1; }; done
 # and the headers, those of the same toolkit (the same on Windows), apart from the C library's that Ubuntu's toolkit
 # has its own among
 dpkg -L nvidia-cuda-dev libcu++-dev | sed -n 's|^/usr/include/||p' |
@@ -98,6 +104,17 @@ llvm_restore windows-contrib "$src/.tools/intel-llvm-contrib" "$key"
 host_reused=$llvm_reused
 python3 "$src/tools/intel_llvm_build.py" --contrib --yes ${XESTRATA_JOBS:+--jobs "$XESTRATA_JOBS"}
 llvm_keep windows-contrib "$src/.tools/intel-llvm-contrib" "$key"
+# the AMD device code's link: the MSVC and Windows SDK headers' #pragma comment(lib, ...) (msvcrt, msvcprt) reach the
+# device objects too, and this intel/llvm's lld refuses a library it cannot find there.  cmake/toolchain-windows-msvc.cmake
+# makes a wrapper for it, but the device link is a custom command that calls this lld by name, so the wrapper goes where
+# that name points: lld.real is the same binary, with --no-dependent-libraries for the ELF (amdgpu) links alone.
+lld=$src/.tools/intel-llvm-contrib/install/bin/lld
+mv "$lld" "$lld.real"
+# shellcheck disable=SC2016   # the wrapper's own $0 and $@, expanded when it runs
+printf '%s\n' '#!/bin/sh' \
+  'case " $* " in *" elf64_amdgpu "*) exec "$(dirname "$0")/lld.real" "$@" --no-dependent-libraries ;; esac' \
+  'exec "$(dirname "$0")/lld.real" "$@"' > "$lld"
+chmod 755 "$lld"
 
 # the MSVC CRT and the Windows SDK (not free software: Microsoft's license, accepted here; never in the 7z)
 mkdir -p /cache/xwin /build
@@ -115,6 +132,11 @@ python3 "$src/tools/intel_llvm_build.py" --windows --xwin /build/xwin ${XESTRATA
 llvm_keep windows-sycl "$src/.tools/intel-llvm-win" "$wkey"
 lap intel-llvm
 sycl=$src/.tools/intel-llvm-win/install
+# the engine's zstd (src/artifact/strata_reader.cpp includes <zstd.h>): CMakeLists.txt finds it with find_library, and
+# the Windows cross toolchain (cmake/toolchain-windows-msvc.cmake) searches the libraries of its roots alone.  This
+# build made a Windows zstd for intel/llvm; its header goes where the toolchain's flags already look (the SYCL tree's
+# include) and its .lib is named to the engine's configure below, so the 7z carries zstd inside the engine.
+install -m644 "$src/.tools/intel-llvm-win/zstd/include/"*.h "$sycl/include/"   # zstd.h includes zstd_errors.h
 
 # oneMKL for Windows, unpacked from its wheels' Library/ folders: the headers, the import libraries and the CMake
 # package, and the DLLs, which oneMKL's CMake package checks are there (kept in /cache between builds)
@@ -142,8 +164,18 @@ cmake -G Ninja -S "$src" -B /build/engine -DCMAKE_BUILD_TYPE=Release \
   -DSTRATA_XWIN=/build/xwin -DSTRATA_SYCL_WINDOWS="$sycl" -DSTRATA_CUDA_ARCHS="$archs" -DSTRATA_CUDA_PATH="$cuda_path" \
   -DSTRATA_CUDA_PTX= -DSTRATA_ONEMKL=ON -DMKL_ROOT=/build/mkl -DSTRATA_HIP_ARCHS="$hip_archs" -DSTRATA_ENABLE_XE=ON \
   -DSTRATA_NATIVE_EXPERTS=ON -DSTRATA_BUILD_TESTS=OFF -DSTRATA_PORTABLE=ON -DSTRATA_GGML_DIR="$llama" \
-  -DSTRATA_CUDNN_ROOT=/opt/cudnn -DSTRATA_CUDA_WINDOWS_LIBS=/build/cudalib -DSTRATA_ROCM_WINDOWS_LIBS=/build/rocmwin
-targets="strata strata-device strata-image strata-vision onemath_backend_libs"   # CMake's targets keep upstream's names
+  -DSTRATA_CUDNN_ROOT=/opt/cudnn -DSTRATA_CUDA_WINDOWS_LIBS=/build/cudalib -DSTRATA_ROCM_WINDOWS_LIBS=/build/rocmwin \
+  -DSTRATA_ZSTD_LIB="$src/.tools/intel-llvm-win/zstd/lib/zstd_static.lib"
+# CUTLASS's uint128.h takes MSVC's _umul128/_udiv128 when _MSC_VER is set, but the clang that compiles it (the contrib
+# toolchain) has neither in its <intrin.h> (MSVC's has them): CUTLASS's own portable forms are used instead.  The file
+# comes from FetchContent at the configure above, so it is patched before the build reads it.
+cu128=$(find /build/engine/_deps -path '*_cutlass-src/include/cutlass/uint128.h')   # FetchContent's folder
+sed -i 's|^#if defined(_MSC_VER) && defined(_M_AMD64)$|#if 0  /* xestrata: the contrib clang has no _umul128/_udiv128 */|' \
+  "$cu128"
+grep -q 'xestrata: the contrib clang has no _umul128' "$cu128" || {
+  echo "cutlass uint128.h: the MSVC guard is not where this script expects it" >&2; exit 1; }
+
+targets="strata strata-device strata-image strata-vision strata-image-qi-train strata-image-mf-train strata-image-mf-pre strata-image-moss-train strata-image-anima-train strata-image-p-h3-image-train onemath_backend_libs"   # CMake's targets keep upstream's names
 # shellcheck disable=SC2086
 cmake --build /build/engine --target $targets -j "$jobs"
 lap engine
@@ -181,7 +213,8 @@ version=$(sed -n 's/^set(STRATA_UPSTREAM_VERSION "\(.*\)")$/\1/p' "$src/CMakeLis
   's/^set(XESTRATA_REVISION \([0-9]*\))$/\1/p' "$src/CMakeLists.txt")
 python3 "$src/tools/package/windows_bundle.py" --src "$src" --engine /build/engine --sycl "$sycl" \
   --launcher /build/launcher --nuget /cache/nuget --python-zip "/build/python-$python_ver-embed-amd64.zip" \
-  --wheels /build/wheels --llama "$llama" --jxl "/build/jxl-$jxl_ver/x64-windows-static" --rocm /build/rocmwin --version "$version" --cuda-archs "$archs" \
+  --wheels /build/wheels --llama "$llama" --jxl "/build/jxl-$jxl_ver/x64-windows-static" --rocm /build/rocmwin \
+  --version "$version" --commit "${XESTRATA_COMMIT:-}" --cuda-archs "$archs" \
   --hip-archs "$hip_archs" --mkl-version "$mkl_ver" --out /build/out
 cp /build/out/*.7z /out/
 lap package

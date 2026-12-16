@@ -17,6 +17,7 @@
 #include <thread>
 #include <typeindex>
 #include <unordered_map>
+#include <vector>
 
 namespace strata::core {
 
@@ -36,6 +37,9 @@ bool svm_broken_kernel(const char* release);
 /// tell: Linux, svm_broken_kernel's release, and an xe GPU (src/core/device.cpp).  The start log, the web app's
 /// notice and About, and xestrata --setup say it.
 std::string svm_workaround();
+/// Sets CUDA's PTX JIT cache limit (CUDA_CACHE_MAXSIZE) to 4 GiB unless already set, avoiding NVIDIA's 256 MiB
+/// default thrashing on newer CUDA architectures (src/core/device.cpp).
+void cuda_code_cache();
 /// Ends the process on SIGTERM and SIGINT after the GPUs' queues are drained (at most 5 s), on a thread of its own; called
 /// first in main, before any thread exists (src/core/device.cpp).
 void route_stop_signals();
@@ -111,6 +115,9 @@ public:
     };
     // `what` names the wait in the watchdog's report; it must outlive the call.
     void wait(sycl::event event, const char* what = "event");
+    // The event is an in-order barrier on queue. Try a coherent completion marker; retain the
+    // ordinary event wait (including the watchdog and error reporting) on a refusal or timeout.
+    void wait_short(sycl::queue& queue, const sycl::event& barrier, const char* what);
     void finish(sycl::queue& queue);
     // Drains compute, transfer and every engine stream.
     void finish();
@@ -126,18 +133,28 @@ public:
     // Builds every kernel the binary carries for the device, on a thread of its own (the program: strata generate),
     // so that their modules are loaded while the model is: SYCL builds a kernel's on its first launch, and the first
     // verify window took 22 module loads, 30 ms of its first token, on the RTX 4070.  A kernel the device cannot run
-    // (another GPU's matrix shape) is skipped.  Once.
+    // (another GPU's matrix shape) is skipped.  Once.  XESTRATA_PRELOAD_KERNELS=0 disables it.
     void preload_kernels();
     // Waits for preload_kernels' thread to end (timings taken beside it read its CPU work as theirs).
     void wait_preload() { if (preload_.joinable()) preload_.join(); }
     // wait_preload() on every runtime made so far (it makes none): before a timing of the CPU beside them.
     static void wait_preload_all();
+    // Pauses preload_kernels() after the kernel currently building (without waiting for the remaining modules) so
+    // short CPU/memory probes run without preload contention; resume_preload() lets the background loop continue.
+    void pause_preload();
+    void resume_preload();
+    class PausePreload {
+    public:
+        PausePreload();
+        ~PausePreload();
+        PausePreload(const PausePreload&) = delete;
+        PausePreload& operator=(const PausePreload&) = delete;
+    private:
+        std::vector<Runtime*> paused_;
+    };
     // Stops it after the kernel it is building, and waits.  Before main returns: exit() tears the GPU compiler (IGC)
     // down before the runtimes, and a build still running in it then hung or crashed the engine at QUIT.
-    void stop_preload() {
-        preload_stop_.store(true, std::memory_order_relaxed);
-        wait_preload();
-    }
+    void stop_preload();
     // Whether an event only ordered or waited on (gpu::event_record without timing) is recorded as an in-order
     // barrier rather than a timestamp (submit_profiling_tag): measured when the runtime is made (measure_marks).
     bool marks_by_barrier() const { return marks_by_barrier_; }
@@ -153,6 +170,7 @@ private:
     };
     Runtime(int ordinal, const sycl::device& device);
     void check_async();
+    bool try_coherent_wait(sycl::queue& queue);
     static bool drain_pass(bool& failed, bool quiet) noexcept;
     sycl::async_handler handler();
     bool owns(const sycl::queue* queue);
@@ -181,6 +199,10 @@ private:
     std::list<Waiter> waiters_;
     bool stop_ = false;
     std::thread watchdog_;
+    std::mutex preload_mutex_;
+    std::condition_variable preload_cv_;
+    int preload_pause_ = 0;
+    bool preload_building_ = false;
     std::atomic<bool> preload_stop_{false};
     std::thread preload_;
     bool marks_by_barrier_ = false;

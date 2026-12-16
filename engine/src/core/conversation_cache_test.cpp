@@ -193,7 +193,8 @@ int main() {
         check(cache.best(std::vector<int64_t>{1}, {}, true).tokens == 0, "short prompt cannot match");
         check(cache.best(std::vector<int64_t>{}, {}, true).tokens == 0, "empty prompt cannot match");
         cache.put(image({1, 2, 3}));
-        check(cache.best(a, {}, true).index == 1, "ties prefer most recently parked");
+        check(cache.best(a, {}, true).index == 0 && cache.size() == 1,
+              "an equal snapshot replaces the older one (the newest serves)");
     }
     {
         auto s = image({1, 2, 3});
@@ -308,8 +309,9 @@ int main() {
         check(cache.parked_prefix_tokens({1, 2, 3, 4, 60, 70, 71}, {}, chain, true) == 5,
               "an appended tail keeps the reported depth at the parked one");
         SavedConversation no_cp = image({1, 2, 3, 9});
-        check(cache.put(std::move(no_cp)) && cache.parked_prefix_tokens({1, 2, 3, 9}, {}, {}, true) == 0,
-              "an entry without checkpoints is never reported");
+        check(cache.put(std::move(no_cp)) && cache.parked_prefix_tokens({1, 2, 3, 9}, {}, {}, true) == 4 &&
+              cache.parked_prefix_tokens({1, 2, 3, 8}, {}, {}, true) == 0,
+              "an entry without checkpoints is reported by its live length, only when the state extends it");
     }
     {
         // borrowing: a NEW conversation that starts with a checkpoint inside a parked one (a sibling subagent with
@@ -493,6 +495,99 @@ int main() {
         // what drop_superseded does with the slot's chain (the park this rule prevents): the root goes
         check(cache.drop_superseded(slot_ids, {}, slot_chain, true) == 1 && cache.size() == 0,
               "the slot's chain supersedes the richer copy");
+    }
+    {   // Candidate 8: dedicated protected head snapshot (tools + system prompt) outside normal LRU slots
+        const size_t head_b = image({100, 101, 102}).bytes();
+        const size_t one_b = image({100, 101, 102, 1, 2}).bytes();
+        ConversationCache cache(head_b + one_b * 2 + 256, 2);
+        check(cache.put_head(image({100, 101, 102})), "put_head stores dedicated head snapshot");
+        check(cache.has_head() && cache.size() == 0 && cache.bytes() == head_b,
+              "head snapshot does not consume normal slots but counts toward RAM budget");
+        // Rotate 5 distinct conversations through a 2-slot cache: head must survive every eviction
+        for (int c = 1; c <= 5; ++c) {
+            check(cache.put(image({100, 101, 102, c * 10, c * 10 + 1})), "rotate normal conversation");
+        }
+        check(cache.size() == 2 && cache.has_head() && cache.evictions() == 3,
+              "LRU rotation evicts only normal entries and never evicts protected head");
+        // A brand-new conversation sharing only the head hits & borrows head_entry_
+        const auto hm = cache.best(std::vector<int64_t>{100, 101, 102, 999}, {}, true);
+        check(hm.tokens == 3 && hm.index == ConversationCache::kHeadIndex && cache.borrows(hm),
+              "new conversation borrows protected head snapshot");
+        check(cache.find(hm.serial) == cache.head(), "find(serial) resolves protected head");
+        check(cache.holds({100, 101, 102}, {}, true), "holds() sees protected head");
+        // #879 poison safety: clear() drops head too
+        check(cache.clear() == 3 && !cache.has_head() && cache.bytes() == 0,
+              "clear() drops normal entries and protected head");
+    }
+    {   // Parked K/V page locking: dynamic cap re-read on each park, partial-lock fallback, and immediate unlock
+        // across take / evict_oldest / drop_superseded / put_head replacement / clear / destructor.
+        struct MockLock {
+            std::map<const void*, size_t> held;
+            size_t total = 0, max_per_call = SIZE_MAX, lock_calls = 0, unlock_calls = 0;
+        };
+        static MockLock* mock = nullptr;
+        static const HostRangeLock kMock = {
+            [](const void* p, size_t n) -> size_t {
+                ++mock->lock_calls;
+                const size_t got = std::min(n, mock->max_per_call);
+                if (got == 0) return 0;
+                check(mock->held.emplace(p, got).second, "mock range is not locked twice");
+                mock->total += got;
+                return got;
+            },
+            [](const void* p, size_t n) {
+                ++mock->unlock_calls;
+                const auto it = mock->held.find(p);
+                check(it != mock->held.end() && it->second == n, "unlock matches exact locked range");
+                mock->total -= n;
+                mock->held.erase(it);
+            }
+        };
+        auto kv_image = [](std::initializer_list<int32_t> ids, size_t kv_bytes) {
+            SavedConversation s = image(ids);
+            ConversationKv layer;
+            layer.k.resize(kv_bytes, 1);
+            s.kv.push_back(std::move(layer));
+            return s;
+        };
+        MockLock ml;
+        mock = &ml;
+        size_t dynamic_cap = 4096;
+        {
+            ConversationCache cache(1 << 20, 4);
+            cache.set_lock(&kMock, [&] { return dynamic_cap; });
+            // Tight cap on first park (e.g., startup beside an outgoing engine): only 4 KiB locked.
+            check(cache.put(kv_image({1, 2, 3}, 8192)), "park A under tight cap");
+            check(cache.locked_bytes() == 4096 && ml.total == 4096, "first park respects tight dynamic cap");
+            // Cap recovers on subsequent park; partial OS grant (2 KiB) keeps remaining bytes pageable.
+            dynamic_cap = 32768;
+            ml.max_per_call = 2048;
+            check(cache.put(kv_image({4, 5, 6}, 8192)), "park B with partial OS grant");
+            check(cache.locked_bytes() == 6144 && ml.total == 6144, "partial grant records actual locked bytes");
+            ml.max_per_call = SIZE_MAX;
+            // take() unlocks immediately.
+            auto taken = cache.take(0);
+            check(taken.live.ids == std::vector<int32_t>({1, 2, 3}), "taken A matches");
+            check(cache.locked_bytes() == 2048 && ml.total == 2048, "take unlocks removed entry immediately");
+            // put_head() locks and replacing head unlocks the previous head immediately.
+            check(cache.put_head(kv_image({10, 11}, 4096)), "put_head locks head K/V");
+            check(cache.locked_bytes() == 6144 && ml.total == 6144, "head K/V counted in locked_bytes");
+            check(cache.put_head(kv_image({10, 12}, 3072)), "replacing head unlocks previous head");
+            check(cache.locked_bytes() == 5120 && ml.total == 5120, "replaced head updates locked_bytes");
+            // drop_superseded() unlocks superseded entry immediately.
+            check(cache.put(kv_image({4, 5, 6, 7}, 4096)), "superseding B unlocks old B and locks new B");
+            check(cache.locked_bytes() == 7168 && ml.total == 7168, "drop_superseded swaps lock cleanly");
+            // evict_oldest() unlocks evicted entry immediately.
+            check(cache.evict_oldest(), "evict_oldest drops remaining normal entry");
+            check(cache.locked_bytes() == 3072 && ml.total == 3072, "evict_oldest unlocks evicted entry");
+            // clear() unlocks head too, and destructor unlocks anything parked afterwards.
+            check(cache.clear() == 1 && cache.locked_bytes() == 0 && ml.total == 0 && ml.held.empty(),
+                  "clear unlocks every parked and head range");
+            check(cache.put(kv_image({20, 21}, 4096)) && cache.locked_bytes() == 4096, "park before destructor");
+        }
+        check(ml.total == 0 && ml.held.empty() && ml.lock_calls > 0 && ml.unlock_calls == ml.lock_calls,
+              "destructor unlocks remaining parked ranges");
+        mock = nullptr;
     }
     std::printf("conversation_cache_test: %d checks passed\n", checks);
 }

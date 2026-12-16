@@ -33,7 +33,7 @@ else
     SPECS=("$@")
 fi
 [ "${#SPECS[@]}" -ge 1 ] || { echo "no GEOMETRY:BUILD_DIR given" >&2; exit 1; }
-E="$HERE/engine"
+E="${XEWAY_ENGINE_SRC:-$HERE/engine}"   # XEWAY_ENGINE_SRC: another engine tree (a rebase's) for serve/, tools/, data/
 D="$HERE/release/$N"
 PY=${PYTHON:-python3}
 
@@ -79,6 +79,16 @@ for s in "${SPECS[@]}"; do
     done
     ln -s xestrata-engine "$ED/strata"
     if [ -n "$tp" ]; then install -m 755 "$tp/xestrata-engine" "$ED/xestrata-engine-tp2"; fi
+    # XeStrata 0.2.23 on: each build's SYCL device code is in shared libraries of its own (libxestrata_dev_*.so),
+    # compiled for that build's model shape, so each shape (and its tensor-parallel build) gets its own folder of them
+    shopt -s nullglob
+    dl=("$b"/libxestrata_dev_*.so)
+    if [ ${#dl[@]} -gt 0 ]; then mkdir -p "$ED/devlib" && cp -L "${dl[@]}" "$ED/devlib/"; fi
+    if [ -n "$tp" ]; then
+        dl=("$tp"/libxestrata_dev_*.so)
+        if [ ${#dl[@]} -gt 0 ]; then mkdir -p "$ED/devlib-tp2" && cp -L "${dl[@]}" "$ED/devlib-tp2/"; fi
+    fi
+    shopt -u nullglob
     GEOMS="$GEOMS $g"
 done
 
@@ -94,14 +104,19 @@ done
 shopt -u nullglob
 RP=$(mktemp --suffix=.cmake)
 trap 'rm -f "$RP"' EXIT
-echo 'file(RPATH_SET FILE "${F}" NEW_RPATH "$ORIGIN/lib")' > "$RP"
-for x in "$D"/engine*/xestrata-*; do
+echo 'file(RPATH_SET FILE "${F}" NEW_RPATH "${R}")' > "$RP"
+set_rpath() {   # set_rpath FILE RPATH
     if command -v patchelf >/dev/null; then      # patchelf can add an RPATH to a program that has none
-        patchelf --set-rpath '$ORIGIN/lib' "$x" || echo "warning: could not set the RPATH of $x" >&2
+        patchelf --set-rpath "$2" "$1" || echo "warning: could not set the RPATH of $1" >&2
     else
-        "${CMAKE:-cmake}" -DF="$x" -P "$RP" || echo "warning: could not set the RPATH of $x" >&2
+        "${CMAKE:-cmake}" -DF="$1" -DR="$2" -P "$RP" || echo "warning: could not set the RPATH of $1" >&2
     fi
+}
+for x in "$D"/engine*/xestrata-*; do
+    dev=devlib; case "$x" in *-tp2) dev=devlib-tp2 ;; esac
+    if [ -d "$(dirname "$x")/$dev" ]; then set_rpath "$x" "\$ORIGIN/$dev:\$ORIGIN/lib"; else set_rpath "$x" '$ORIGIN/lib'; fi
 done
+for x in "$D"/engine*/devlib*/*.so; do set_rpath "$x" '$ORIGIN:$ORIGIN/../lib'; done
 missing=$(for x in "$D"/engine*/xestrata-*; do ldd "$x" 2>/dev/null | grep 'not found' || true; done | sort -u)
 if [ -n "$missing" ]; then
     echo "warning: libraries not found for the engine programs:" >&2
@@ -136,7 +151,7 @@ VERSION=$(cat "$HERE/VERSION" 2>/dev/null || echo unknown)
     echo "xeway:        $VERSION"
     echo "engine:       $(sha256sum "$D/engine/xestrata-engine" | cut -c1-64)"
     echo "engine says:  $(LD_LIBRARY_PATH="$D/engine/lib" "$D/engine/xestrata-engine" --version 2>/dev/null | head -1)"
-    echo "source:       engine/ (XeStrata xe0.2.20-1 + XeMaya + XeWay patches)"
+    echo "source:       engine/ (XeStrata xe0.2.23-3 + XeMaya + XeWay patches)"
     echo "compiler:     $("$TC/bin/clang++" --version 2>/dev/null | head -1), free mode"
     # every shape the release runs, engine/'s first (xeway release_geometries, engine_dir)
     echo "geometry:    $GEOMS"

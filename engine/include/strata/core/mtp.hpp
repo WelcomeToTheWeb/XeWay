@@ -30,6 +30,8 @@
 #include "strata/core/session.hpp"
 #include "strata/kernels/gr.hpp"
 #include "strata/kernels/sampler.hpp"
+#include "strata/kernels/window_limits.hpp"
+#include "strata/spec/traversal_verify.hpp"
 
 #include "strata/core/gpu.hpp"
 
@@ -42,6 +44,9 @@
 namespace strata::core {
 
 class NativeHead;
+
+// Default-on native MTP optimizations; 0 keeps the previous path for comparison.
+bool mtp_kv_snap_enabled();
 
 class MtpDrafter {
 public:
@@ -100,6 +105,10 @@ public:
     static bool top2_env();
     int32_t top2(int j) const { return j >= 0 && j < (int) top2_.size() ? top2_[(size_t) j] : -1; }
     uint64_t vram_bytes() const { return vram_; }
+    /// Device bytes reclaimed when releasing this drafter (`keep_kv` keeps only the K/V state for saved sessions).
+    uint64_t releasable_vram_bytes(bool keep_kv) const {
+        return keep_kv && vram_ > kv_vram_bytes_ ? vram_ - kv_vram_bytes_ : vram_;
+    }
     /// The 512 routed experts moved from VRAM to pinned host memory, which the drafter's kernels read in place (the
     /// few a draft routes to): a card the expert cache would otherwise leave short (generate's cache sizing).  Fails,
     /// leaving them where they are, where this GPU's kernels cannot read host memory or none can be pinned.  The slot
@@ -166,6 +175,22 @@ public:
     bool draft_first(int T, const float* R_row, int32_t token, int64_t cell, int32_t* drafts, std::string& err,
                      float* probs = nullptr, const More& more = {}, int* n_drafts = nullptr);
 
+    /// Device-side single-sync draft chain submission: catches up only the accepted rows [0..a] (keeping rejected KV
+    /// rows uncommitted with zero rollback cost), submits `n_drafts` chained steps back-to-back on `stream()` with
+    /// zero intermediate host syncs, and writes [tokens[a], draft_0, ..., draft_{n-1}] directly into
+    /// `verify_tokens_device()` on device. Wait on `chain_event()` from the verify stream to submit verify + draft
+    /// together with one sync per cycle, then call `draft_chain_collect()`.
+    bool draft_chain_submit(int T, const int32_t* tokens, int64_t p, int a, int n_drafts, std::string& err);
+    bool draft_chain_collect(int32_t* drafts, float* probs, int* n_drafts, std::string& err);
+    /// Device buffer [0..max_t_-1] populated on device by the draft chain: slot 0 = anchor token, slots 1..n = drafts.
+    const int32_t* verify_tokens_device() const { return verify_ids_dev_; }
+    /// Event recorded at the end of `draft_chain_submit()` / `chain_launch()` for cross-stream GPU-to-GPU ordering.
+    strata::gpu::Event* chain_event() const { return ev_chain_; }
+    /// Committed KV cell horizon (draft cells at >= this horizon are uncommitted and overwritten with zero rollback).
+    int64_t committed_kv_cells() const { return committed_kv_cells_; }
+    /// Whether the 2-stage exact sketch LM head is active on this drafter.
+    bool sketch_active() const { return sketch_ != nullptr; }
+
     /// COUPLED DRAFT SAMPLING (core/coupled_draft.hpp; STRATA_SPEC_COUPLED=1, set up by bind()): the request's
     /// sampling.  A sampled request (temperature > 0, not greedy) then drafts by SAMPLING with the target's chain and
     /// the target's Philox draw for the verifying row, and `probs` is the draft's probability under that chain; a
@@ -175,6 +200,9 @@ public:
     /// window's commit (`tail`) and the window's pick at its last accepted row (`next`, the next window's row 0).
     void set_draft_history(const int32_t* tail, int64_t n_tail, int32_t next);
     bool coupled() const { return coupled_active_; }
+    /// Top-K draft distributions from the last coupled draft round (populated under XESTRATA_DRAFT_VERIFY=traversal).
+    const strata::spec::DraftDist* draft_dists() const { return draft_dists_; }
+    int n_draft_dists() const { return n_draft_dists_; }
 
     // ---- --pipeline-windows 2 (upstream 8ba583fe): the chain as one asynchronous launch (the round and its steps back
     // to back, no host wait), its first `n_force` steps fed the given tokens instead of their own picks (teacher
@@ -236,9 +264,13 @@ private:
     int coupled_j_ = 0;
     strata::kernels::SamplerParams *h_cparams_ = nullptr, *m_cparams_ = nullptr, *cparams_ = nullptr;
     int32_t *h_chist_ = nullptr, *m_chist_ = nullptr, *cring_ = nullptr, *dinv_ = nullptr;
+    strata::spec::DraftDeviceOut *h_cdist_ = nullptr, *m_cdist_ = nullptr;
+    strata::spec::DraftDist draft_dists_[strata::kernels::kVerifyNarrowT] = {};
+    int n_draft_dists_ = 0;
     void* cscratch_ = nullptr;
     const float* f32(const char* name) const;
     const uint16_t* bf16(const char* name) const;
+    const uint8_t* hc_q8(const char* name) const;
     const void* q8(const char* name) const;
     int q8_type(const char* name) const;   // the GGML type to read a q8 tensor with: Q8_0, or kNativeQ8Rows once rewritten
 
@@ -271,12 +303,14 @@ private:
     int hs_nb_[2] = {0, 0};
     float* hs_x_ = nullptr;
     int32_t* hs_ids_own_ = nullptr;
+    int32_t* ident_ = nullptr;   ///< XeWay R3b: qsa_split_attn_batch's ids (0..cap_-1 a row), carved and filled at bind
     bool hnorm_stream_ = false;
     void record_top2(int j);
     std::vector<int32_t> top2_, dvocab_host_;
     std::vector<float> lg_host_;
     int64_t n_vocab_ = 0;
     uint64_t vram_ = 0;
+    uint64_t kv_vram_bytes_ = 0;
     strata::gpu::Stream cs_ = nullptr;
     strata::gpu::Stream side_ = nullptr;   ///< the shared expert's branch of the draft graphs
     strata::gpu::Graph* prefill_exec_[9] = {};
@@ -288,6 +322,7 @@ private:
     int32_t *h_force_ = nullptr, *m_force_ = nullptr;   ///< the forced tokens (mapped), -1 = the step's own pick
     strata::gpu::Event* ev_chain_ = nullptr;
     strata::gpu::Event* ev_step_[8] = {};               ///< after each of the first n_early outputs
+    strata::gpu::Event* ev_draft_ = nullptr;            ///< draft(): after each launch, read by its wait (#78)
     int steps_seen_ = 0, chain_n_ = 0, chain_early_ = 0;
     int32_t chain_tok_[8] = {};
     float chain_prob_[8] = {};
@@ -304,10 +339,12 @@ private:
         std::string name, kind;
         int64_t rows = 0, cols = 0;
         uint64_t off = 0, bytes = 0;
+        uint64_t hc_q8_off = ~uint64_t{0};
         bool q8_rows = false;   // a Q8_0 matrix rewritten into kNativeQ8Rows' layout at load (the aligned read)
     };
     std::vector<Tensor> tensors_;
     uint8_t* dense_ = nullptr;
+    uint8_t* hc_q8_ = nullptr;   ///< Q8_0 (kNativeQ8Rows) copies of the 6 hyper-connection down/up matrices
     // a slot drafter borrows the immutable weights and the draft head; each still owns its state and scratch
     bool owns_weights_ = true;
     bool owns_draft_head_ = true;
@@ -324,22 +361,32 @@ private:
     int32_t *h_pos_ = nullptr, *m_pos_ = nullptr, *h_row_ = nullptr, *m_row_ = nullptr;
     int32_t *h_out_ = nullptr, *m_out_ = nullptr;
     float *h_prob_ = nullptr, *m_prob_ = nullptr;   // each draft's probability under the draft layer
-    // the draft head: the main head's rows for a token subset (rt/draft_vocab.bin), or the whole head
-    uint8_t* dhead_ = nullptr;   ///< subset_'s rows, ids and size, or null (the whole head)
+    // the draft head: the main head's rows for a token subset (rt/draft_vocab.bin), dynamic shortlist, or whole head
+    uint8_t* dhead_ = nullptr;   ///< subset_ or shortlist_ rows, ids and size, or null (the whole head)
     std::shared_ptr<DraftSubset> subset_;
+    std::shared_ptr<DraftShortlist> shortlist_;
+    /// The 2-stage exact sketch draft head (DraftHeadSketch), preferred on large vocabularies when measured faster.
+    std::shared_ptr<DraftHeadSketch> sketch_;
     /// The draft head at 2 bits (DraftHeadInt2), where this device drafts faster with it; shared with --batch-mtp's
     /// drafters as the head itself is.
     std::shared_ptr<DraftHeadInt2> int2_;
-    void setup_int2();
+    bool setup_shortlist();
+    bool setup_sketch(const uint8_t* host_rows);
+    void setup_int2(const uint8_t* host_rows = nullptr);
+    void setup_fast_head();
     int32_t* dvocab_ = nullptr;
     int64_t n_dvocab_ = 0;
     std::string rt_dir_;
     std::string vocab_file_ = "draft_vocab.bin";
     int64_t window_ = 0;        // attention over the last window_ cells (0 = every cell)
     int64_t prompt_len_ = 0;
+    int64_t committed_kv_cells_ = 0;
+    int eager_depth_ = 2;       // adaptive device-side burst depth for draft()
+    double ema_drafts_ = 2.0;   // EMA of steps kept by `more`
     float* probs_ = nullptr;
     // device
-    int32_t *tok_ = nullptr, *step_ = nullptr, *pos_ = nullptr, *row_ = nullptr, *ident_ = nullptr;
+    int32_t *tok_ = nullptr, *step_ = nullptr, *pos_ = nullptr, *row_ = nullptr;
+    int32_t* verify_ids_dev_ = nullptr;   ///< on-device verify pass token ID list [anchor, draft_0, ...]
     float *Rin_ = nullptr, *R_ = nullptr, *emb_ = nullptr, *en_ = nullptr, *e2_ = nullptr, *hn_ = nullptr, *h2_ = nullptr;
     float *mixed_ = nullptr, *inj_ = nullptr, *inj2_ = nullptr, *lo_ = nullptr, *rs_ = nullptr, *bo_ = nullptr;
     float* xn_ = nullptr;

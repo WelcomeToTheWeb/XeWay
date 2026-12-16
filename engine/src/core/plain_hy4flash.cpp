@@ -765,7 +765,7 @@ void PlainModel::record_hattn(const HBlock& b, int64_t l, int T, strata::gpu::St
                                     H * KW, KW, T, cs);
         if (h_check_ != nullptr && dprof_on_) {   // the per-head products on the same rows, compared
             k::hy4flash_q_split(d_q_, h_qn_, g_voT_, H, NOPE, P, R, T, cs);   // qn (g_voT_ as a throwaway qf)
-            k::native_quantize_q8_1_rows(h_qn_, g_xq_, (int) NOPE, H * T, cs);
+            k::quantize_q8_1(h_qn_, g_xq_, NOPE, H * T, k::Q81Rule::Decode, cs);
             for (int64_t h = 0; h < H; ++h)
                 k::native_mmvq(b.k_b.type, (const uint8_t*) b.k_b.data + h * kb,
                                g_xq_ + k::native_q8_1_rows_bytes((int) NOPE, h * T), g_absT_ + h * T * R, (int) NOPE,
@@ -788,7 +788,7 @@ void PlainModel::record_hattn(const HBlock& b, int64_t l, int T, strata::gpu::St
                              (long long) l, T, md, mx);
         }
     } else {
-        k::native_quantize_q8_1_rows(h_qn_, g_xq_, (int) NOPE, H * T, cs);
+        k::quantize_q8_1(h_qn_, g_xq_, NOPE, H * T, k::Q81Rule::Decode, cs);
         for (int64_t h = 0; h < H; ++h)
             k::native_mmvq(b.k_b.type, (const uint8_t*) b.k_b.data + h * kb,
                            g_xq_ + k::native_q8_1_rows_bytes((int) NOPE, h * T), g_absT_ + h * T * R, (int) NOPE,
@@ -864,7 +864,7 @@ void PlainModel::record_hattn(const HBlock& b, int64_t l, int T, strata::gpu::St
                                     H * VD, VD, T, cs);
         if (h_check_ != nullptr && dprof_on_) {
             k::hy4flash_heads_out(h_att_, g_latT_, H, R, P, T, cs);
-            k::native_quantize_q8_1_rows(g_latT_, g_xq_, (int) R, H * T, cs);
+            k::quantize_q8_1(g_latT_, g_xq_, R, H * T, k::Q81Rule::Decode, cs);
             for (int64_t h = 0; h < H; ++h)
                 k::native_mmvq(b.v_b.type, (const uint8_t*) b.v_b.data + h * vb,
                                g_xq_ + k::native_q8_1_rows_bytes((int) R, h * T), g_voT_ + h * T * VD, (int) R, (int) VD,
@@ -888,7 +888,7 @@ void PlainModel::record_hattn(const HBlock& b, int64_t l, int T, strata::gpu::St
         }
     } else {
         k::hy4flash_heads_out(h_att_, g_latT_, H, R, P, T, cs);
-        k::native_quantize_q8_1_rows(g_latT_, g_xq_, (int) R, H * T, cs);
+        k::quantize_q8_1(g_latT_, g_xq_, R, H * T, k::Q81Rule::Decode, cs);
         for (int64_t h = 0; h < H; ++h)
             k::native_mmvq(b.v_b.type, (const uint8_t*) b.v_b.data + h * vb,
                            g_xq_ + k::native_q8_1_rows_bytes((int) R, h * T), g_voT_ + h * T * VD, (int) R, (int) VD,

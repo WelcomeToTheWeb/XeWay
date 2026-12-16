@@ -7,6 +7,7 @@
 //   3. switched off: R unchanged without a pending write; with one, R is BITWISE the write the fused read folds
 //      (fused_gr_read with apply), which is what keeps a loaded-but-off vector identical to the stock engine.
 //   4. a layer without a direction is untouched.
+//   5. block-project: bo - s (bo.v) v on block_out (layer 0 and scaled layer), bitwise unchanged when off or unsteered.
 
 #include "strata/kernels/cvec.hpp"
 #include "strata/kernels/fused_gr.hpp"
@@ -212,6 +213,155 @@ int main() {
                     same = same && got[i] == R[i] + dir[(size_t) (kLayer * N + j)];
                 }
         check(same, "add is h + d in every stream (bitwise)");
+    }
+
+    // ---- 5. block-project (layer 0 + scaled layer + unsteered + switched off)
+    std::printf("block-project\n");
+    {
+        std::vector<float> bdir((size_t) (L * N), 0.0f), bs((size_t) L, 0.0f);
+        auto fill_unit = [&](int64_t l, float scale) {
+            double nrm = 0.0;
+            std::vector<float> v((size_t) N);
+            for (auto& x : v) { x = nd(rng); nrm += (double) x * x; }
+            nrm = std::sqrt(nrm);
+            for (int64_t j = 0; j < N; ++j) bdir[(size_t) (l * N + j)] = (float) (v[(size_t) j] / nrm);
+            bs[(size_t) l] = scale;
+        };
+        fill_unit(0, 1.0f);
+        fill_unit(kLayer, 2.0f);
+        if (!k::cvec_upload(bdir, bs, /*block-project*/ 2, 0, 47, N, HC, err)) {
+            std::fprintf(stderr, "%s\n", err.c_str());
+            return 2;
+        }
+        check(!k::cvec().covers(0) && !k::cvec().covers(kLayer) && k::cvec().covers_block_out(0) &&
+                  k::cvec().covers_block_out(kLayer) && !k::cvec().covers_block_out(kOff),
+              "block-project: covers() false, covers_block_out() steered only");
+        up(dbo, bo);
+        k::cvec_apply_block_out(dbo, 0, T, N, nullptr);
+        strata::parity::sync();
+        {
+            const auto got = down(dbo, bo.size());
+            double worst = 0.0, worst_dot = 0.0;
+            for (int64_t t = 0; t < T; ++t) {
+                const float* h = bo.data() + t * N;
+                const float* v = bdir.data();
+                double dot = 0.0;
+                for (int64_t j = 0; j < N; ++j) dot += (double) h[j] * v[j];
+                double after = 0.0;
+                for (int64_t j = 0; j < N; ++j) {
+                    const double g = got[(size_t) (t * N + j)];
+                    worst = std::fmax(worst, std::fabs(g - (h[j] - dot * v[j])));
+                    after += g * v[j];
+                }
+                worst_dot = std::fmax(worst_dot, std::fabs(after));
+            }
+            std::printf("    layer 0 (s = 1): max |err| %.3g, max |bo'.v| %.3g\n", worst, worst_dot);
+            check(worst < 1e-4, "block-project layer 0 matches bo - (bo.v) v");
+            check(worst_dot < 1e-3, "block-project layer 0 removes the direction");
+        }
+        up(dbo, bo);
+        k::cvec_apply_block_out(dbo, kLayer, T, N, nullptr);
+        strata::parity::sync();
+        {
+            const auto got = down(dbo, bo.size());
+            double worst = 0.0;
+            for (int64_t t = 0; t < T; ++t) {
+                const float* h = bo.data() + t * N;
+                const float* v = bdir.data() + kLayer * N;
+                double dot = 0.0;
+                for (int64_t j = 0; j < N; ++j) dot += (double) h[j] * v[j];
+                for (int64_t j = 0; j < N; ++j)
+                    worst = std::fmax(worst, std::fabs((double) got[(size_t) (t * N + j)] - (h[j] - 2.0 * dot * v[j])));
+            }
+            std::printf("    layer %lld (s = 2): max |err| %.3g\n", (long long) kLayer, worst);
+            check(worst < 1e-4, "block-project matches bo - s (bo.v) v (s = 2)");
+        }
+        up(dbo, bo);
+        k::cvec_apply_block_out(dbo, kOff, T, N, nullptr);
+        strata::parity::sync();
+        check(std::memcmp(down(dbo, bo.size()).data(), bo.data(), bo.size() * 4) == 0,
+              "block-project: unsteered layer is untouched");
+        k::cvec_set_enabled(false);
+        up(dbo, bo);
+        k::cvec_apply_block_out(dbo, 0, T, N, nullptr);
+        strata::parity::sync();
+        check(std::memcmp(down(dbo, bo.size()).data(), bo.data(), bo.size() * 4) == 0,
+              "block-project off: bo is bitwise unchanged");
+    }
+
+    // ---- 6. rank-2 split attn/ffn block-project (independent orthonormal bases per subblock)
+    std::printf("block-project (rank-2 split)\n");
+    {
+        constexpr int kRank = 2, kSubs = 2;
+        const size_t n_slots = (size_t) (L * kSubs);
+        std::vector<float> rdir(n_slots * kRank * (size_t) N, 0.0f);
+        std::vector<float> rs(n_slots * kRank, 0.0f);
+        auto fill_ortho_pair = [&](int64_t layer, int sub, float s0, float s1) {
+            std::vector<double> u0((size_t) N), u1((size_t) N);
+            double n0 = 0.0;
+            for (int64_t j = 0; j < N; ++j) { u0[(size_t) j] = nd(rng); n0 += u0[(size_t) j] * u0[(size_t) j]; }
+            n0 = std::sqrt(n0);
+            for (int64_t j = 0; j < N; ++j) u0[(size_t) j] /= n0;
+            double dot01 = 0.0;
+            for (int64_t j = 0; j < N; ++j) { u1[(size_t) j] = nd(rng); dot01 += u1[(size_t) j] * u0[(size_t) j]; }
+            double n1 = 0.0;
+            for (int64_t j = 0; j < N; ++j) { u1[(size_t) j] -= dot01 * u0[(size_t) j]; n1 += u1[(size_t) j] * u1[(size_t) j]; }
+            n1 = std::sqrt(n1);
+            for (int64_t j = 0; j < N; ++j) u1[(size_t) j] /= n1;
+            const size_t sl = (size_t) (layer * kSubs + sub);
+            for (int64_t j = 0; j < N; ++j) {
+                rdir[(sl * kRank + 0) * (size_t) N + (size_t) j] = (float) u0[(size_t) j];
+                rdir[(sl * kRank + 1) * (size_t) N + (size_t) j] = (float) u1[(size_t) j];
+            }
+            rs[sl * kRank + 0] = s0;
+            rs[sl * kRank + 1] = s1;
+        };
+        fill_ortho_pair(kLayer, 0, 1.75f, 1.50f);
+        fill_ortho_pair(kLayer, 1, 1.25f, 0.75f);
+        if (!k::cvec_upload(rdir, rs, /*block-project*/ 2, 4, 44, N, HC, err, kRank, kSubs)) {
+            std::fprintf(stderr, "%s\n", err.c_str());
+            return 2;
+        }
+        check(k::cvec().covers_block_out(kLayer, 0) && k::cvec().covers_block_out(kLayer, 1) &&
+                  !k::cvec().covers_block_out(kOff, 0) && !k::cvec().covers_block_out(kOff, 1),
+              "rank-2 split: covers_block_out(l, sub) steered only");
+        for (int sub = 0; sub < kSubs; ++sub) {
+            up(dbo, bo);
+            k::cvec_apply_block_out(dbo, kLayer, T, N, nullptr, sub);
+            strata::parity::sync();
+            const auto got = down(dbo, bo.size());
+            const size_t sl = (size_t) (kLayer * kSubs + sub);
+            const float* v0 = rdir.data() + (sl * kRank + 0) * (size_t) N;
+            const float* v1 = rdir.data() + (sl * kRank + 1) * (size_t) N;
+            const double s0 = rs[sl * kRank + 0], s1 = rs[sl * kRank + 1];
+            double worst = 0.0;
+            for (int64_t t = 0; t < T; ++t) {
+                const float* h = bo.data() + t * N;
+                double d0 = 0.0, d1 = 0.0;
+                for (int64_t j = 0; j < N; ++j) {
+                    d0 += (double) h[j] * v0[j];
+                    d1 += (double) h[j] * v1[j];
+                }
+                for (int64_t j = 0; j < N; ++j) {
+                    const double want = h[j] - s0 * d0 * v0[j] - s1 * d1 * v1[j];
+                    worst = std::fmax(worst, std::fabs((double) got[(size_t) (t * N + j)] - want));
+                }
+            }
+            std::printf("    subblock %d (s = %.2f, %.2f): max |err| %.3g\n", sub, s0, s1, worst);
+            check(worst < 1e-4, sub == 0 ? "rank-2 split subblock 0 (attn) matches reference"
+                                         : "rank-2 split subblock 1 (ffn) matches reference");
+        }
+        up(dbo, bo);
+        k::cvec_apply_block_out(dbo, kOff, T, N, nullptr, 1);
+        strata::parity::sync();
+        check(std::memcmp(down(dbo, bo.size()).data(), bo.data(), bo.size() * 4) == 0,
+              "rank-2 split: unsteered layer is untouched");
+        k::cvec_set_enabled(false);
+        up(dbo, bo);
+        k::cvec_apply_block_out(dbo, kLayer, T, N, nullptr, 0);
+        strata::parity::sync();
+        check(std::memcmp(down(dbo, bo.size()).data(), bo.data(), bo.size() * 4) == 0,
+              "rank-2 split off: bo is bitwise unchanged");
     }
 
     std::printf(g_fail ? "cvec_parity: %d FAILED\n" : "cvec_parity: all passed\n", g_fail);

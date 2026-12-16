@@ -27,12 +27,16 @@
 # (the MSVC CRT and Windows SDK xwin fetches, NuGet's packages) are kept in build/pkg-cache/windows/; it shares the
 # Ubuntu packages' compiler cache.
 #
-# Kept between builds: the compiler cache, build/pkg-ccache/<distro>/ (ccache, one per distribution as their
-# compilers differ; at most XESTRATA_CCACHE_MAX, default 30G), from which a package built after another of the same
-# distribution takes most of intel/llvm's and the engine's objects; and in build/pkg-cache/<distro>/, the packages apt
-# and dnf fetched and intel/llvm's finished toolchains, one per variant and what decides it (tools/package/reuse.sh).
-# XESTRATA_PKG_CLEAN=1 leaves out the second (a release's builds: .claude/skills/release/scripts/build-packages.sh):
-# the build tools are fetched and intel/llvm is built again.  Deleting a folder makes the next build start without it.
+# Kept between builds: the shared compiler cache named by XESTRATA_PKG_CCACHE_DIR (required; one host-side ccache
+# folder reused across host, package and cross builds, capped at XESTRATA_CCACHE_MAX, default 40G), from which a
+# package built after another takes most of intel/llvm's and the engine's objects; and in
+# ${XESTRATA_PKG_CACHE_DIR:-build/pkg-cache}/<distro>/, the packages apt
+# and dnf fetched, intel/llvm's finished toolchains, one per variant and what decides it, and the engine's device links'
+# outputs (devlink/common/, shared across variants and keyed per target family and toolchain) (tools/package/reuse.sh).
+# Every build uses the second too, a release's builds (.claude/skills/release/scripts/build-packages.sh) included:
+# the reuse is keyed per distribution and toolchain (tools/package/reuse.sh).  XESTRATA_PKG_CLEAN=1 is an explicit
+# opt-out that leaves it out, so the build tools are fetched and intel/llvm is built again.  Deleting a folder
+# makes the next build start without it.
 set -eu
 
 usage() {
@@ -74,12 +78,22 @@ out=build/pkg/$distro-$variant
 rm -rf "$out"
 mkdir -p "$out"
 
-cache=build/pkg-ccache/$distro
+# One persistent ccache for every build (host, packages, cross): the caller names its host-side folder in
+# XESTRATA_PKG_CCACHE_DIR.  XESTRATA_PKG_CACHE_DIR (optional; default: build/pkg-cache) lets multiple hosts share the
+# per-distribution package cache (apt/dnf, intel/llvm, devlink, xwin, nuget) over NFSv4 or a common directory.
+: "${XESTRATA_PKG_CCACHE_DIR:?set XESTRATA_PKG_CCACHE_DIR to the persistent host ccache folder}"
+case $XESTRATA_PKG_CCACHE_DIR in
+  /*) cache=$XESTRATA_PKG_CCACHE_DIR ;;
+  *) cache=$PWD/$XESTRATA_PKG_CCACHE_DIR ;;
+esac
+pkg_cache_root=${XESTRATA_PKG_CACHE_DIR:-build/pkg-cache}
+case $pkg_cache_root in
+  /*) ;;
+  *) pkg_cache_root=$PWD/$pkg_cache_root ;;
+esac
 script=container.sh
-downloads=build/pkg-cache/$distro
+downloads=$pkg_cache_root/$distro
 if [ "$distro" = windows ]; then
-  # built in Ubuntu 26.04 with the same compilers as its packages: their cache
-  cache=build/pkg-ccache/ubuntu26.04
   script=windows.sh
 fi
 [ "$variant" = gui ] && script=gui.sh
@@ -87,8 +101,11 @@ mkdir -p "$cache" "$downloads"
 
 echo "building $distro $variant from $rev in $image ..."
 git archive --format=tar "$rev" | podman run --rm -i --pull=missing \
-  -v "$PWD/$out:/out:Z" -v "$PWD/$cache:/ccache:Z" -v "$PWD/$downloads:/cache:Z" -e CCACHE_DIR=/ccache \
-  -e CCACHE_MAXSIZE="${XESTRATA_CCACHE_MAX:-30G}" \
+  -v "$PWD/$out:/out:Z" -v "$cache:/ccache:Z" -v "$downloads:/cache:Z" -e CCACHE_DIR=/ccache \
+  -e CCACHE_MAXSIZE="${XESTRATA_CCACHE_MAX:-40G}" \
+  -e CCACHE_COMPILERCHECK="${XESTRATA_CCACHE_COMPILERCHECK:-content}" \
+  -e CCACHE_BASEDIR="${XESTRATA_CCACHE_BASEDIR:-/src}" \
+  -e CCACHE_NOHASHDIR="${XESTRATA_CCACHE_NOHASHDIR:-1}" \
   -e XESTRATA_DISTRO="$distro" -e XESTRATA_VARIANT="$variant" -e XESTRATA_COMMIT="$rev" \
   -e XESTRATA_IMAGE="$image" -e XESTRATA_JOBS="${XESTRATA_JOBS:-}" \
   -e XESTRATA_PKG_CLEAN="${XESTRATA_PKG_CLEAN:-}" \

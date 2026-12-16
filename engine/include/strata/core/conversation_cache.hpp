@@ -6,13 +6,19 @@
 #pragma once
 
 #include "strata/core/conversation_buffer.hpp"
+#include "strata/core/state_freeze.hpp"
+#include "strata/platform/env.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <functional>
+#include <map>
 #include <memory>
+#include <optional>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -21,6 +27,23 @@
 #endif
 
 namespace strata::core {
+
+/// Page-locks a host memory range against OS reclaim/swap and unlocks it. `lock` returns the bytes actually locked
+/// (fewer than requested on partial success or refusal; the remainder stays pageable) and `unlock` releases the exact
+/// range previously locked.
+struct HostRangeLock {
+    size_t (*lock)(const void* p, size_t bytes);
+    void (*unlock)(const void* p, size_t bytes);
+};
+
+/// OS page-lock hook (`mlock` on Linux, dynamic working-set minimum + `VirtualLock` on Windows). Refusals and partial
+/// locks are non-fatal: unlocked ranges stay pageable and stop reasons are rate-limited in the log.
+extern const HostRangeLock kMlockRange;
+
+/// Dynamic ceiling on total page-locked bytes for a parked conversation tier, re-read on each park from current host
+/// memory (`sample_host_memory`, subtracting Linux CMA free pages) and the reserve floor (`max(reserve_bytes,
+/// ram_reserve_bytes())`), bounded by `budget`.
+size_t conversation_lock_cap(size_t budget, size_t already_locked, uint64_t reserve_bytes);
 
 /// upstream 8c71c492 (#5697): hands the memory this process freed back to the system where the C library keeps it in
 /// its heap (glibc: malloc_trim, every arena; freed pages inside the heap are released, not only its top).  MemAvailable,
@@ -41,6 +64,11 @@ struct ConversationImageKey {
     bool operator==(const ConversationImageKey&) const = default;
 };
 
+inline bool orphan_image_splice_enabled() {
+    const char* value = strata::env_get("ORPHAN_IMG_SPLICE");
+    return value == nullptr || std::strcmp(value, "0") != 0;
+}
+
 struct ConversationCheckpoint {
     std::vector<int32_t> ids;
     std::vector<ConversationImageKey> imgs;
@@ -49,6 +77,8 @@ struct ConversationCheckpoint {
     // STRATA_CKPT_VRAM_SLOTS: the tag of the device copy of `gdn` (0: none).  Set by conversation_checkpoint_save (and
     // the staged save), the only writers of a checkpoint's GDN bytes besides a whole copy, which keeps the tag.
     uint64_t dev_tag = 0;
+    AsyncSnapshotHandle frozen;
+    size_t frozen_bytes = 0;
     // A shared-prefix pin (the request key pin=N): this checkpoint is the read-only prefix many suffix queries branch
     // from, so retention never evicts it (conv_cache.hpp) and a parked conversation holding it stays parked.  A run-time
     // mark only: it is not in the session file, a request that pins the same prefix again sets it.
@@ -62,7 +92,7 @@ struct ConversationCheckpoint {
     size_t bytes() const {
         size_t n = ids.capacity() * sizeof(int32_t) + imgs.capacity() * sizeof(ConversationImageKey) +
                gdn.capacity() + ple.capacity() + tails.capacity() + dead.capacity() + block_pos.capacity() +
-               stage_parts.capacity() * sizeof(ConversationCheckpoint);
+               frozen_bytes + stage_parts.capacity() * sizeof(ConversationCheckpoint);
         for (const auto& part : stage_parts) n += part.bytes();
         return n;
     }
@@ -94,14 +124,30 @@ struct ConversationKvReuse {
     // The conversation the image was captured from: a park reuses it only for the prefix it shares with the
     // conversation then in the main session (a batch slot may have replaced that session's K/V since; upstream #1503).
     std::vector<int32_t> ids;
+    std::vector<ConversationImageKey> imgs{};
+    uint64_t loop_tag = 0;
     size_t bytes() const {
-        size_t n = kv.capacity() * sizeof(ConversationKv) + ids.capacity() * sizeof(int32_t);
+        size_t n = kv.capacity() * sizeof(ConversationKv) + ids.capacity() * sizeof(int32_t) +
+                   imgs.capacity() * sizeof(ConversationImageKey);
         for (const auto& layer : kv) n += layer.bytes();
         return n;
     }
 };
 
+// A branch that rewrites the prefix through a picture cannot supersede that picture's original KV.
+inline bool conversation_keeps_images(const ConversationCheckpoint& old, const std::vector<int32_t>& ids,
+                                      const std::vector<ConversationImageKey>& images) {
+    if (!orphan_image_splice_enabled() || old.imgs.empty()) return true;
+    const size_t through = (size_t) old.imgs.back().start + 1;
+    return old.imgs.size() <= images.size() && std::equal(old.imgs.begin(), old.imgs.end(), images.begin()) &&
+           through <= old.ids.size() && through <= ids.size() &&
+           std::equal(old.ids.data(), old.ids.data() + through, ids.data());
+}
+
+struct ConversationDiskOrigin;
+
 struct SavedConversation {
+    std::shared_ptr<const ConversationDiskOrigin> disk_origin; // runtime provenance only
     // Runtime compatibility only; NOT a model/weights identity or disk schema.
     std::array<int64_t, 18> geometry{};
     // The session's layer carve the image was captured from (a session file records it; restore requires the same).
@@ -110,6 +156,7 @@ struct SavedConversation {
     std::vector<ConversationCheckpoint> checkpoints;
     std::vector<ConversationKv> kv; // main layers followed by the draft layer
     bool cvec = true;
+    uint64_t loop_tag = 0; // flash_loop::state_tag (0 = no loop / pass-1 bypass)
     // STRATA_PARK_ASYNC: set while a background copy fills this image's K/V; its deleter waits for that copy, and as
     // one of the last members it runs before any buffer is freed (whichever copy of the image goes last)
     std::shared_ptr<void> pending;
@@ -174,6 +221,9 @@ inline bool conversation_covers(const ConversationCheckpoint& c, const std::vect
 
 class ConversationCache {
 public:
+    /// Sentinel index returned by best() when the match comes from the dedicated protected head snapshot.
+    static constexpr size_t kHeadIndex = SIZE_MAX - 1;
+
     struct Match {
         size_t index = 0;
         int64_t tokens = 0;
@@ -183,29 +233,60 @@ public:
 
     ConversationCache(size_t budget, size_t slots, int64_t min_tokens = 0)
         : budget_(budget), slots_(slots), min_tokens_(min_tokens) {}
+    ~ConversationCache() { clear(); }
+    ConversationCache(const ConversationCache&) = delete;
+    ConversationCache& operator=(const ConversationCache&) = delete;
     bool enabled() const { return budget_ != 0 && slots_ != 0; }
     /// `--conversation-cache-min-tokens`: whether a conversation of this length is worth one of `slots`.  Every
     /// parked conversation costs a whole slot whatever its length, so a client that interleaves short side requests
     /// with one long conversation spends the cache on the side requests and evicts the long one (oldest first) -
     /// exactly the reuse it wanted.  0 parks every conversation, whatever its size.
     bool wants(int64_t tokens) const { return min_tokens_ <= 0 || tokens >= min_tokens_; }
-    size_t bytes() const { return bytes_ + reuse_.bytes(); }
+    size_t bytes() const { return bytes_ + head_bytes() + reuse_.bytes(); }
     size_t size() const { return entries_.size(); }
     size_t evictions() const { return evictions_; }
+    bool has_head() const { return head_entry_.has_value(); }
+    const SavedConversation* head() const { return head_entry_ ? &*head_entry_ : nullptr; }
+    void clear_head() {
+        if (head_entry_) lock_image(*head_entry_, false);
+        head_entry_.reset();
+        head_serial_ = 0;
+    }
+
+    /// Page-locks parked K/V buffers while they stay parked, up to `cap` (or a callable `cap_of` re-read on each
+    /// park), and unlocks them immediately on restore, eviction, replacement, or clear.
+    void set_lock(const HostRangeLock* rl, size_t cap) {
+        unlock_all();
+        cap_of_ = [cap] { return cap; };
+        range_lock_ = rl;
+    }
+    template <class CapOf, class = std::enable_if_t<std::is_invocable_r_v<size_t, CapOf>>>
+    void set_lock(const HostRangeLock* rl, CapOf&& cap_of) {
+        unlock_all();
+        cap_of_ = std::forward<CapOf>(cap_of);
+        range_lock_ = rl;
+    }
+    /// Enables OS page locking (`kMlockRange`) with a per-park ceiling read from current host RAM and `reserve_bytes`.
+    void enable_default_lock(uint64_t reserve_bytes = uint64_t(2560) << 20);
+    /// Total bytes of parked K/V currently page-locked.
+    size_t locked_bytes() const { return locked_; }
     // the longest parked conversation, in tokens (--kv-grow keeps the K/V that long while it could be restored)
     int64_t longest_tokens() const {
         int64_t n = 0;
         for (const auto& e : entries_) n = std::max<int64_t>(n, (int64_t) e.live.ids.size());
+        if (head_entry_) n = std::max<int64_t>(n, (int64_t) head_entry_->live.ids.size());
         return n;
     }
 
     // Retain only the restored K/V buffers, not duplicate running checkpoints.
     // This optimization never evicts a parked conversation to make itself fit.
     // `ids`: the conversation the K/V belongs to (take_reuse_for refuses it for any other; none: never reused).
-    void retain(std::vector<ConversationKv>&& kv, int64_t tokens, std::vector<int32_t> ids = {}) {
+    void retain(std::vector<ConversationKv>&& kv, int64_t tokens, std::vector<int32_t> ids = {},
+                std::vector<ConversationImageKey> imgs = {}, uint64_t loop_tag = 0) {
         reuse_ = {};
-        ConversationKvReuse candidate{std::move(kv), tokens, tokens, std::move(ids)};
-        if (enabled() && candidate.bytes() <= budget_ - bytes_) reuse_ = std::move(candidate);
+        ConversationKvReuse candidate{std::move(kv), tokens, tokens, std::move(ids), std::move(imgs), loop_tag};
+        const size_t used = bytes_ + head_bytes();
+        if (enabled() && used <= budget_ && candidate.bytes() <= budget_ - used) reuse_ = std::move(candidate);
     }
     void limit_reuse(int64_t first_dirty) {
         reuse_.unchanged_tokens = std::min(reuse_.unchanged_tokens, first_dirty);
@@ -215,24 +296,35 @@ public:
     // The retained K/V for parking `live`: limited to the prefix `live` shares with the conversation it was captured
     // from, and nothing when they share none.  Without it a park after a batch slot gave its conversation back to the
     // main session wrote the restored conversation's K/V into the new one's image (upstream f8ff3420d, #1503).
-    ConversationKvReuse take_reuse_for(const std::vector<int32_t>& live) {
+    ConversationKvReuse take_reuse_for(const std::vector<int32_t>& live,
+                                       const std::vector<ConversationImageKey>& imgs = {}, uint64_t loop_tag = 0) {
         ConversationKvReuse r = std::exchange(reuse_, {});
+        if (r.loop_tag != loop_tag) return {};
         const size_t n = std::min(r.ids.size(), live.size());
         size_t same = 0;
         while (same < n && r.ids[same] == live[same]) ++same;
+        size_t im = 0;
+        while (im < imgs.size() && im < r.imgs.size() && imgs[im] == r.imgs[im]) ++im;
+        if (im < imgs.size()) same = std::min(same, (size_t) imgs[im].start);
+        if (im < r.imgs.size()) same = std::min(same, (size_t) r.imgs[im].start);
         r.unchanged_tokens = std::min(r.unchanged_tokens, (int64_t) same);
         if (r.unchanged_tokens <= 0) return {};
         return r;
     }
     /// A parked conversation holds this state already (its live tokens or one of its checkpoints start with `ids`,
     /// same pictures, same steering).  Read-only; no LRU effect.
-    bool holds(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images, bool cvec) const {
-        for (const auto& e : entries_) {
-            if (e.cvec != cvec) continue;
+    bool holds(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images, bool cvec,
+               uint64_t loop_tag = 0) const {
+        auto covers_entry = [&](const SavedConversation& e) {
+            if (e.cvec != cvec || e.loop_tag != loop_tag) return false;
             if (conversation_covers(e.live, ids, images)) return true;
             for (const auto& c : e.checkpoints)
                 if (conversation_covers(c, ids, images)) return true;
-        }
+            return false;
+        };
+        for (const auto& e : entries_)
+            if (covers_entry(e)) return true;
+        if (head_entry_ && covers_entry(*head_entry_)) return true;
         return false;
     }
     int64_t retained_tokens() const { return reuse_.kv.empty() ? 0 : reuse_.unchanged_tokens; }
@@ -243,13 +335,14 @@ public:
     }
 
     template<class Token>
-    Match best(const std::vector<Token>& prompt, const std::vector<ConversationImageKey>& images, bool cvec) const {
+    Match best(const std::vector<Token>& prompt, const std::vector<ConversationImageKey>& images, bool cvec,
+               uint64_t loop_tag = 0) const {
         Match best;
         // Ties prefer the most recently parked branch. The caller prefers its
         // already-active state when that offers the same prefix length.
         for (size_t i = entries_.size(); i-- > 0;) {
             const auto& e = entries_[i];
-            if (e.cvec != cvec) continue;
+            if (e.cvec != cvec || e.loop_tag != loop_tag) continue;
             auto consider = [&](const ConversationCheckpoint& c, bool live) {
                 const int64_t n = conversation_prefix(c, prompt, images);
                 if (n > best.tokens) best = {i, n, live, serials_[i]};
@@ -257,11 +350,20 @@ public:
             consider(e.live, true);
             for (const auto& c : e.checkpoints) consider(c, false);
         }
+        if (head_entry_ && head_entry_->cvec == cvec && head_entry_->loop_tag == loop_tag) {
+            auto consider_head = [&](const ConversationCheckpoint& c) {
+                const int64_t n = conversation_prefix(c, prompt, images);
+                if (n > best.tokens) best = {kHeadIndex, n, false, head_serial_};
+            };
+            consider_head(head_entry_->live);
+            for (const auto& c : head_entry_->checkpoints) consider_head(c);
+        }
         return best;
     }
 
     SavedConversation take(size_t index) {
         SavedConversation out = std::move(entries_.at(index));
+        lock_image(out, false);
         bytes_ -= out.bytes();
         erase(index);
         return out;
@@ -276,7 +378,11 @@ public:
     // shared prefix (pin=N): a borrow copies the checkpoints up to the match, and taking it instead keeps one
     // conversation holding the pin, as pin=N expects.
     bool borrows(const Match& m) const {
-        if (m.tokens <= 0 || m.live || m.index >= entries_.size() || serials_[m.index] != m.serial) return false;
+        if (m.tokens <= 0 || m.live) return false;
+        if (m.index == kHeadIndex) return head_entry_ && m.serial == head_serial_;
+        if (m.index >= entries_.size() || serials_[m.index] != m.serial) return false;
+        if (orphan_image_splice_enabled() && !entries_[m.index].live.imgs.empty() &&
+            entries_[m.index].live.imgs.back().start >= m.tokens) return true;
         size_t deepest = 0;
         for (const auto& c : entries_[m.index].checkpoints) {
             if (c.pinned && (int64_t) c.ids.size() <= m.tokens) return false;
@@ -292,6 +398,7 @@ public:
         return SIZE_MAX;
     }
     const SavedConversation* find(uint64_t serial) const {
+        if (head_entry_ && serial == head_serial_) return &*head_entry_;
         const size_t i = index_of(serial);
         return i == SIZE_MAX ? nullptr : &entries_[i];
     }
@@ -309,22 +416,45 @@ public:
     // with take() but still alive during the exchange; count it against RAM too.
     // `evicted`: receives the conversations pushed out (--conversation-save writes them, then frees them).
     bool make_room(size_t incoming, size_t held = 0, std::vector<SavedConversation>* evicted = nullptr) {
-        if (!enabled() || held > budget_ || incoming > budget_ - held) return false;
+        const size_t hb = head_bytes();
+        if (!enabled() || held > budget_ || hb > budget_ - held || incoming > budget_ - held - hb) return false;
         auto stays = [&](size_t i) { return entries_[i].pinned() || (guarded_ != 0 && serials_[i] == guarded_); };
         if (guarded_ != 0 && index_of(guarded_) != SIZE_MAX) {
-            // with everything else gone, would it fit beside the entries that stay (the guarded donor and any pinned
-            // shared prefix)?  If not, evict nothing
-            size_t kept = 0, kept_bytes = 0;
+            // with everything else gone, would it fit beside the entries that stay (the guarded donor, the protected
+            // head snapshot and any pinned shared prefix)?  If not, evict nothing
+            size_t kept = 0, kept_bytes = hb;
             for (size_t i = 0; i < entries_.size(); ++i)
                 if (stays(i)) { ++kept; kept_bytes += entries_[i].bytes(); }
             if (kept >= slots_ || kept_bytes > budget_ - held - incoming) { guard_blocked_ = true; return false; }
         }
         if (bytes() > budget_ - held - incoming) reuse_ = {};
-        while (!entries_.empty() && (entries_.size() >= slots_ || bytes_ > budget_ - held - incoming)) {
+        while (!entries_.empty() && (entries_.size() >= slots_ || bytes_ + hb > budget_ - held - incoming)) {
             // the oldest entry that does not hold a pinned shared prefix leaves; with only pinned ones left the new
             // image does not fit (the caller skips parking it - the pinned prefix is what the queries come back to)
             if (!drop_oldest(evicted)) return false;
         }
+        return true;
+    }
+
+    /// Candidate 8: park/replace a dedicated head snapshot (tools + system prompt) outside the normal LRU `slots_`.
+    /// Normal conversation rotation never evicts it, while `budget_` is still strictly enforced.
+    bool put_head(SavedConversation&& image, size_t held = 0, std::vector<SavedConversation>* evicted = nullptr) {
+        const size_t n = image.bytes();
+        if (!enabled() || held > budget_ || n > budget_ - held) return false;
+        if (bytes_ + reuse_.bytes() > budget_ - held - n) reuse_ = {};
+        if (bytes_ > budget_ - held - n) {
+            size_t fixed = 0;
+            for (size_t i = 0; i < entries_.size(); ++i)
+                if (entries_[i].pinned() || (guarded_ != 0 && serials_[i] == guarded_)) fixed += entries_[i].bytes();
+            if (fixed > budget_ - held - n) return false;
+        }
+        while (!entries_.empty() && bytes_ > budget_ - held - n) {
+            if (!drop_oldest(evicted)) return false;
+        }
+        if (head_entry_) lock_image(*head_entry_, false);
+        head_entry_ = std::move(image);
+        head_serial_ = next_serial_++;
+        lock_image(*head_entry_, true);
         return true;
     }
 
@@ -344,11 +474,14 @@ public:
     // #879 (upstream f332a855): every parked conversation (pinned ones too) and the retained K/V go - after
     // non-finite logits any of them may carry the poison.  Returns how many were parked.
     size_t clear() {
-        const size_t n = entries_.size();
+        const size_t n = entries_.size() + (head_entry_ ? 1u : 0u);
+        unlock_all();
         entries_.clear();
         serials_.clear();
         bytes_ = 0;
         reuse_ = {};
+        head_entry_.reset();
+        head_serial_ = 0;
         return n;
     }
 
@@ -362,17 +495,39 @@ public:
     // oldest-first eviction then pushed the parent conversation out after `slots` turns.  An entry without
     // checkpoints, or whose deepest checkpoint the outgoing chain does not hold (another conversation that only
     // shares the system prompt's root with it), is kept.  Returns how many were dropped.
+    // #6833: an entry whose LIVE tokens are a prefix of (or equal to) `ids` (same pictures, same steering, no pinned
+    // shared prefix) is superseded as well: the conversation only appends, so the longer snapshot serves every resume.
+    bool live_extended_by(const SavedConversation& e, const std::vector<int32_t>& ids,
+                          const std::vector<ConversationImageKey>& images) const {
+        const size_t n = e.live.ids.size();
+        if (n == 0 || n > ids.size() || e.pinned() || !std::equal(e.live.ids.begin(), e.live.ids.end(), ids.begin()))
+            return false;
+        size_t within = 0;
+        for (const auto& m : images) if (m.start < (int64_t) n) ++within;
+        if (within != e.live.imgs.size()) return false;
+        for (const auto& k : e.live.imgs) {
+            bool found = false;
+            for (const auto& m : images) if (m == k) { found = true; break; }
+            if (!found) return false;
+        }
+        return true;
+    }
     size_t drop_superseded(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images,
-                           const std::vector<ConversationCheckpoint>& checkpoints, bool cvec) {
+                           const std::vector<ConversationCheckpoint>& checkpoints, bool cvec,
+                           std::vector<size_t>* dropped_tokens = nullptr, uint64_t loop_tag = 0) {
         size_t dropped = 0;
         for (size_t i = 0; i < entries_.size();) {
             const auto& e = entries_[i];
             const ConversationCheckpoint* deepest = nullptr;
             for (const auto& c : e.checkpoints)
                 if (!c.reply && (!deepest || c.ids.size() > deepest->ids.size())) deepest = &c;
-            if (e.cvec == cvec && deepest && !deepest->ids.empty() &&
-                conversation_chain_holds(*deepest, ids, images, checkpoints) &&
-                !(guarded_ != 0 && serials_[i] == guarded_)) {
+            if (e.cvec == cvec && e.loop_tag == loop_tag && conversation_keeps_images(e.live, ids, images) &&
+                !(guarded_ != 0 && serials_[i] == guarded_) &&
+                ((deepest && !deepest->ids.empty() &&
+                  conversation_chain_holds(*deepest, ids, images, checkpoints)) ||
+                 live_extended_by(e, ids, images))) {
+                if (dropped_tokens) dropped_tokens->push_back(e.live.ids.size());
+                lock_image(e, false);
                 bytes_ -= e.bytes();
                 erase(i);
                 ++dropped;
@@ -389,13 +544,15 @@ public:
     // shared prefix again.  True when drop_superseded(ids, images, checkpoints, cvec) would drop an entry that has a checkpoint the
     // given chain does not hold.  Nothing is changed.
     bool supersedes_richer(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images,
-                           const std::vector<ConversationCheckpoint>& checkpoints, bool cvec) const {
+                           const std::vector<ConversationCheckpoint>& checkpoints, bool cvec,
+                           uint64_t loop_tag = 0) const {
         for (size_t i = 0; i < entries_.size(); ++i) {
             const auto& e = entries_[i];
             const ConversationCheckpoint* deepest = nullptr;
             for (const auto& c : e.checkpoints)
                 if (!c.reply && (!deepest || c.ids.size() > deepest->ids.size())) deepest = &c;
-            if (e.cvec != cvec || !deepest || deepest->ids.empty() ||
+            if (e.cvec != cvec || e.loop_tag != loop_tag || !conversation_keeps_images(e.live, ids, images) ||
+                !deepest || deepest->ids.empty() ||
                 !conversation_chain_holds(*deepest, ids, images, checkpoints) || (guarded_ != 0 && serials_[i] == guarded_))
                 continue;
             for (const auto& c : e.checkpoints)
@@ -410,18 +567,19 @@ public:
     /// park now would only rewrite what a turn from now drops: the prefix such an entry holds is this conversation's
     /// prefix, and the conversation only appends, so the copy stays usable for the reuse it was made for.
     size_t parked_prefix_tokens(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images,
-                                const std::vector<ConversationCheckpoint>& checkpoints, bool cvec) const {
+                                const std::vector<ConversationCheckpoint>& checkpoints, bool cvec,
+                                uint64_t loop_tag = 0) const {
         size_t longest = 0;
         for (const auto& e : entries_) {
-            if (e.cvec != cvec) continue;
+            if (e.cvec != cvec || e.loop_tag != loop_tag || !conversation_keeps_images(e.live, ids, images)) continue;
             const ConversationCheckpoint* deepest = nullptr;
             for (const auto& c : e.checkpoints)
                 if (!c.reply && (!deepest || c.ids.size() > deepest->ids.size())) deepest = &c;
-            if (!deepest || deepest->ids.empty()) continue;
-            bool holds = deepest->ids == ids && deepest->imgs == images;
+            bool holds = deepest && !deepest->ids.empty() && deepest->ids == ids && deepest->imgs == images;
             for (const auto& k : checkpoints)
-                if (!holds && k.ids == deepest->ids && k.imgs == deepest->imgs) holds = true;
+                if (deepest && !deepest->ids.empty() && !holds && k.ids == deepest->ids && k.imgs == deepest->imgs) holds = true;
             if (holds) longest = std::max(longest, deepest->ids.size());
+            else if (live_extended_by(e, ids, images)) longest = std::max(longest, e.live.ids.size());
         }
         return longest;
     }
@@ -429,36 +587,98 @@ public:
     bool put(SavedConversation&& image, size_t held = 0, std::vector<SavedConversation>* evicted = nullptr) {
         const size_t n = image.bytes();
         if (!enabled() || held > budget_ || n > budget_ - held) return false;   // make_room's refusal, first
-        drop_superseded(image.live.ids, image.live.imgs, image.checkpoints, image.cvec);
+        drop_superseded(image.live.ids, image.live.imgs, image.checkpoints, image.cvec, nullptr, image.loop_tag);
         if (!make_room(n, held, evicted)) return false;
         entries_.push_back(std::move(image));
         serials_.push_back(next_serial_++);
         bytes_ += n;
+        lock_image(entries_.back(), true);
         return true;
     }
 
 private:
-    // evict_oldest() without handing the memory back (make_room's loop)
+    template <class Fn>
+    static void each_kv_range(const SavedConversation& e, Fn fn) {
+        auto one = [&fn](const ConversationBuffer& b) {
+            if (b.empty()) return;
+            b.visit(0, b.size(), [&](const uint8_t* p, size_t n, size_t) { fn(p, n); return true; });
+        };
+        for (const auto& l : e.kv) { one(l.k); one(l.v); one(l.k_scale); one(l.v_scale); one(l.pooled); }
+    }
+    void lock_image(const SavedConversation& e, bool on) {
+        if (range_lock_ == nullptr) return;
+        if (on) {
+            const size_t cap = cap_of_ ? cap_of_() : 0;
+            each_kv_range(e, [&](const void* p, size_t n) {
+                if (locked_ >= cap || locked_ranges_.count(p) != 0) return;
+                const size_t ask = std::min(n, cap - locked_);
+                const size_t got = range_lock_->lock(p, ask);
+                if (got == 0) return;
+                locked_ranges_[p] = got;
+                locked_ += got;
+            });
+            return;
+        }
+        each_kv_range(e, [&](const void* p, size_t) {
+            const auto it = locked_ranges_.find(p);
+            if (it == locked_ranges_.end()) return;
+            range_lock_->unlock(p, it->second);
+            locked_ = locked_ > it->second ? locked_ - it->second : 0;
+            locked_ranges_.erase(it);
+        });
+    }
+    void unlock_all() {
+        if (range_lock_ == nullptr) return;
+        for (const auto& e : entries_) lock_image(e, false);
+        if (head_entry_) lock_image(*head_entry_, false);
+    }
+    // evict_oldest() without handing the memory back (make_room's loop):
+    // Cost-aware, starvation-preventing eviction scored by (tier, token_len / (age + 1)), breaking ties oldest-first.
     bool drop_oldest(std::vector<SavedConversation>* evicted = nullptr) {
-        // the oldest entry that holds no pinned shared prefix and is not the guarded (borrowed) donor
+        size_t victim = SIZE_MAX;
+        int victim_tier = 0;
+        double victim_score = 0.0;
         for (size_t i = 0; i < entries_.size(); ++i) {
             if (entries_[i].pinned() || (guarded_ != 0 && serials_[i] == guarded_)) continue;
-            bytes_ -= entries_[i].bytes();
-            if (evicted) evicted->push_back(std::move(entries_[i]));
-            erase(i);
-            ++evictions_;
-            return true;
+            int tier = 0;
+            for (const auto& c : entries_[i].checkpoints) {
+                if (!c.reply && !c.ids.empty()) {
+                    tier = 1;
+                    break;
+                }
+            }
+            const uint64_t age = next_serial_ > serials_[i] ? (next_serial_ - serials_[i]) : 0;
+            const double tok_len = (double) std::max<size_t>(1, entries_[i].live.ids.size());
+            const double score = tok_len / (double) (age + 1);
+            if (victim == SIZE_MAX || tier < victim_tier || (tier == victim_tier && score < victim_score)) {
+                victim = i;
+                victim_tier = tier;
+                victim_score = score;
+            }
         }
-        return false;
+        if (victim == SIZE_MAX) return false;
+        lock_image(entries_[victim], false);
+        bytes_ -= entries_[victim].bytes();
+        if (evicted) evicted->push_back(std::move(entries_[victim]));
+        erase(victim);
+        ++evictions_;
+        return true;
     }
     void erase(size_t index) {
         entries_.erase(entries_.begin() + (std::ptrdiff_t) index);
         serials_.erase(serials_.begin() + (std::ptrdiff_t) index);
     }
+    size_t head_bytes() const { return head_entry_ ? head_entry_->bytes() : 0; }
     size_t budget_ = 0, slots_ = 0, bytes_ = 0, evictions_ = 0, superseded_ = 0, borrowed_ = 0;
     int64_t min_tokens_ = 0;   // --conversation-cache-min-tokens: 0 parks every conversation, whatever its size
+    const HostRangeLock* range_lock_ = nullptr;
+    std::function<size_t()> cap_of_;
+    size_t locked_ = 0;
+    std::map<const void*, size_t> locked_ranges_;
     std::deque<SavedConversation> entries_; // least recently active first
     std::deque<uint64_t> serials_;          // entries_[i]'s identity, never reused
+    std::optional<SavedConversation> head_entry_;   // Candidate 8: protected tools+system head slot outside slots_
+    uint64_t head_serial_ = 0;
     uint64_t next_serial_ = 1, guarded_ = 0;
     bool guard_blocked_ = false;
     ConversationKvReuse reuse_;

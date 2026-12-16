@@ -175,7 +175,7 @@ EOF
     echo "clean: $ID removed"
     ;;
   *)
-    sed -n '4,26p' "$0" >&2
+    sed -n '4,22p' "$0" >&2
     exit 2
     ;;
 esac

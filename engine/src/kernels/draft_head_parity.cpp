@@ -230,7 +230,7 @@ int bench(int64_t rows, int n_in) {
     std::vector<int32_t> pick((std::size_t) kk);
     for (int i = 0; i < kk; ++i) pick[(std::size_t) i] = (int32_t) ((int64_t) i * (rows - 1) / kk);
     par::copy_in(d_ids, pick.data(), pick.size());
-    std::printf("  quantize the activations:  %.1f us a call\n", timed([&] { k::native_quantize_q8_1(d_x, d_xq, n_in, 1, s); }));
+    std::printf("  quantize the activations:  %.1f us a call\n", timed([&] { k::quantize_q8_1(d_x, d_xq, n_in, 1, k::Q81Rule::Decode, s); }));
     std::printf("  gather the %d rows:        %.1f us a call\n", kk, timed([&] {
         k::gather_rows(d_head, (int64_t) rb, d_ids, kk, d_cand, s);
     }));
@@ -241,7 +241,7 @@ int bench(int64_t rows, int n_in) {
         k::native_mmvq(k::kNativeQ6KRows, d_head, d_xq, d_y, n_in, (int) rows, 1, s);
     }));
     std::printf("  the draft head as a step:  %.1f us a call\n", timed([&] {
-        k::native_quantize_q8_1(d_x, d_xq, n_in, 1, s);
+        k::quantize_q8_1(d_x, d_xq, n_in, 1, k::Q81Rule::Decode, s);
         k::int2_gemv(d_w, d_x, d_y, n_in, rows, s);
         k::topk(d_y, rows, kk, d_ids, scratch, s);
         k::gather_rows(d_head, (int64_t) rb, d_ids, kk, d_cand, s);

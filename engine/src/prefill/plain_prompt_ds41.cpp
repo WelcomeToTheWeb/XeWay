@@ -346,7 +346,7 @@ bool PlainModel::prompt_chunks_ds41(const int32_t* tokens, int64_t n, int64_t po
             if (last() && c0 + T >= n) {   // the last token's logits, by the decode's head
                 k::ds41_hc_collapse(P.g_hs + (T - 1) * kHC * N, pp + (T - 1) * kHC, P.x, N, 1, cs);
                 k::native_qsa_rms_norm_weighted(P.x, out_norm_, P.hn, (int) N, 1, eps, cs);
-                k::native_quantize_q8_1(P.hn, xq_, head_.n_in, 1, cs);
+                k::quantize_q8_1(P.hn, xq_, head_.n_in, 1, k::Q81Rule::Decode, cs);
                 k::native_mmvq(head_.type, head_.data, xq_, logits_, head_.n_in, head_.n_out, 1, cs);
                 k::SamplerParams sp = sampler_;
                 sp.counter = (uint64_t) (p0 + T - 1);

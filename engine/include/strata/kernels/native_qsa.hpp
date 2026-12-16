@@ -30,9 +30,15 @@ void rms_norm_rows(const float* input, const float* gamma, int groups, float* ou
                    int n_rows, float epsilon, void* stream, bool pinned = false);
 
 // The same, writing the output also as q8_1 blocks (n_cols a multiple of 32) into x_q8_1, bit for bit
-// native_quantize_q8_1 of the output: one launch for the norm and the quantization of the next products.
+// quantize_q8_1 (Decode) of the output: one launch for the norm and the quantization of the next products.
 void native_qsa_rms_norm_weighted_q8_1(const float* input, const float* gamma, float* output, void* x_q8_1,
                                        int n_cols, int n_rows, float epsilon, void* stream);
+
+// Fused residual add and pinned RMSNorm: updates residual[i] += add[i] in place and writes
+// native_qsa_rms_norm_weighted(residual, gamma, output) (and optional q8_1 blocks when x_q8_1 is nonnull),
+// bit for bit identical to add_inplace followed by native_qsa_rms_norm_weighted[_q8_1].
+void native_qsa_add_rms_norm_weighted(float* residual, const float* add, const float* gamma, float* output,
+                                      int n_cols, int n_rows, float epsilon, void* stream, void* x_q8_1 = nullptr);
 
 // The same per row with gamma[n_cols * groups]: row r is normalized on its own and scaled by gamma's slice
 // r % groups (the MTP's hidden input, one row per hyper-connection stream: --mtp-hnorm stream).
@@ -44,6 +50,7 @@ void native_qsa_rms_norm_grouped(const float* input, const float* gamma, float* 
 // Exact output==attn is supported; all other spans must be disjoint.  out16: the output as FP16 there instead
 // (output unused; Qwen3.8-Flash-Next's prompt, whose o-projection reads FP16).
 void native_qsa_gate_apply(const float* attn, const float* q_full, float* output,
-                           int n_head, int head_dim, void* stream, uint16_t* out16 = nullptr);
+                           int n_head, int head_dim, void* stream, uint16_t* out16 = nullptr,
+                           bool gate_bf16 = false);
 
 } // namespace strata::kernels

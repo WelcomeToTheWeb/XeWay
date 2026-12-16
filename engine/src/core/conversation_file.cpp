@@ -803,9 +803,10 @@ bool has_stage_parts(const SavedConversation& s) {
     return false;
 }
 
-// header v1, little-endian: magic[8] version:u32 header_size:u32 model:u64 config:u64 payload:u64 reserved:u64[2]
-// header_hash:u64 (session_hash64 of bytes 0..55, seed 0)
-void header_bytes(uint8_t* h, const SessionFileIdentity& id, uint64_t payload) {
+// header v1, little-endian: magic[8] version:u32 header_size:u32 model:u64 config:u64 payload:u64 loop_tag:u64
+// reserved:u64 header_hash:u64 (session_hash64 of bytes 0..55, seed 0). loop_tag is 0 for non-loop sessions,
+// keeping v1 files bit-identical.
+void header_bytes(uint8_t* h, const SessionFileIdentity& id, uint64_t payload, uint64_t loop_tag) {
     std::memset(h, 0, kHeader);
     std::memcpy(h, kMagic, 8);
     const uint32_t version = kVersion, size = kHeader;
@@ -814,6 +815,7 @@ void header_bytes(uint8_t* h, const SessionFileIdentity& id, uint64_t payload) {
     std::memcpy(h + 16, &id.model, 8);
     std::memcpy(h + 24, &id.config, 8);
     std::memcpy(h + 32, &payload, 8);
+    std::memcpy(h + 40, &loop_tag, 8);
     const uint64_t hh = session_hash64(h, 56, 0);
     std::memcpy(h + 56, &hh, 8);
 }
@@ -937,9 +939,66 @@ std::vector<SessionModelFile> session_model_inputs(const SessionInputs& in) {
     for (size_t i = 0; i < in.native_head.size(); ++i) f.push_back({"native head " + std::to_string(i), in.native_head[i]});
     if (!in.embedding.empty()) f.push_back({"embedding", in.embedding});
     if (!in.ple.empty()) f.push_back({"ple", in.ple});
-    if (!in.mtp.empty()) f.push_back({"mtp", in.mtp});
+    // the drafter's files come from session_mtp_pack_files below, resolved like the loaders resolve them;
+    // nothing is listed here (a directory without dense.bin is an rt directory, not a missing pack file)
     if (!in.pack.empty()) f.push_back({"pack native_experts.txt", in.pack + "/native_experts.txt", true});
     for (const auto& [role, path] : in.experts) f.push_back({role, path});
+    return f;
+}
+
+std::vector<SessionModelFile> session_mtp_pack_files(const std::string& mtp, const std::string& draft_vocab,
+                                                     const std::string& mtp_gguf) {
+    std::vector<SessionModelFile> f;
+    if (mtp.empty()) return f;   // no drafter loaded (--draft-fallback none clears --mtp): nothing to hash
+    std::error_code ec;
+    if (!draft_vocab.empty()) f.push_back({"mtp draft_vocab", draft_vocab});   // --mtp-draft-vocab FILE, always the given file
+    if (std::filesystem::is_regular_file(mtp, ec)) {   // --mtp names the drafter's GGUF itself: that is the whole drafter.
+        f.insert(f.begin(), {"mtp gguf", mtp});
+        // its draft-head subset sits in the rt folder beside it (window.cpp reads <gguf dir>/rt/draft_vocab.bin)
+        if (draft_vocab.empty()) {
+            const std::string beside = (std::filesystem::path(mtp).parent_path() / "rt" / "draft_vocab.bin").string();
+            if (std::filesystem::is_regular_file(beside, ec)) f.push_back({"mtp draft_vocab.bin", beside});
+        }
+        return f;
+    }
+    // a directory.  The pack loader (mtp.cpp) reads dense.txt + dense.bin + experts.bin from it; when those are
+    // absent it is an rt directory (tools/mtp_rt.py, draft_vocab.bin only) and the Metal engine (window.cpp) opens the
+    // GGUF beside it instead - STRATA_METAL_MTP_GGUF, else <parent>/mtp-q2_0.gguf.  Hash what is opened, nothing else.
+    const bool pack_dir = std::filesystem::is_regular_file(mtp + "/dense.bin", ec) ||
+                          std::filesystem::is_regular_file(mtp + "/experts.bin", ec);
+    if (pack_dir) {
+        f.push_back({"mtp dense.txt", mtp + "/dense.txt"});
+        if (std::filesystem::is_regular_file(mtp + "/dense.bin", ec)) f.push_back({"mtp dense.bin", mtp + "/dense.bin"});
+        if (std::filesystem::is_regular_file(mtp + "/experts.bin", ec)) f.push_back({"mtp experts.bin", mtp + "/experts.bin"});
+        // the pack folder's own subset, when it has one
+        if (draft_vocab.empty() && std::filesystem::is_regular_file(mtp + "/draft_vocab.bin", ec))
+            f.push_back({"mtp draft_vocab.bin", mtp + "/draft_vocab.bin"});
+        return f;
+    }
+    if (mtp_gguf.empty() && !std::filesystem::is_regular_file(mtp + "/draft_vocab.bin", ec))
+        return f;   // neither a pack folder nor an rt folder: nothing is opened, and a name that resolves to no
+                    // drafter must not kill the fingerprint either
+    std::string gguf = mtp_gguf;
+    if (gguf.empty()) {   // the same path window.cpp resolves: strip trailing slashes, cut at the last '/'
+        std::string d = mtp;
+        while (!d.empty() && d.back() == '/') d.pop_back();
+        const size_t s = d.rfind('/');
+#if defined(_WIN32)
+        const size_t w = d.rfind('\\');
+        gguf = (w == std::string::npos ? std::string(".") : d.substr(0, w)) + "\\mtp-q2_0.gguf";
+        if (s != std::string::npos && (w == std::string::npos || s > w))
+            gguf = d.substr(0, s) + "/mtp-q2_0.gguf";
+#else
+        gguf = (s == std::string::npos ? std::string(".") : d.substr(0, s)) + "/mtp-q2_0.gguf";
+#endif
+    }
+    f.push_back({"mtp gguf", gguf});
+    // an rt directory: window.cpp reads the draft head's subset from <gguf dir>/rt/draft_vocab.bin beside the
+    // GGUF it opened (its own default when that is absent hashes as nothing); a --mtp-draft-vocab FILE above wins.
+    if (draft_vocab.empty()) {
+        const std::string beside = (std::filesystem::path(gguf).parent_path() / "rt" / "draft_vocab.bin").string();
+        if (std::filesystem::is_regular_file(beside, ec)) f.push_back({"mtp draft_vocab.bin", beside});
+    }
     return f;
 }
 
@@ -1072,7 +1131,7 @@ bool write_impl(const std::string& path, const SavedConversation& image, const s
     f.write_fault = injected(fault, "write");
     f.flush_fault = injected(fault, "file_flush");
     uint8_t h[kHeader];
-    header_bytes(h, id, payload);
+    header_bytes(h, id, payload, image.loop_tag);
     bool ok = f.write(h, kHeader);
     SessionHasher hash(0);
     Out out;
@@ -1203,14 +1262,14 @@ bool read_impl(const std::string& path, const SessionFileIdentity& id, SavedConv
     uint8_t h[kHeader];
     if (!f.read(h, kHeader)) { st.error = f.kind(); error = "session file: header read error: " + f.error(); return false; }
     uint32_t version = 0, hsize = 0;
-    uint64_t model = 0, config = 0, payload = 0, r0 = 0, r1 = 0, hh = 0;
+    uint64_t model = 0, config = 0, payload = 0, loop_tag = 0, r1 = 0, hh = 0;
     std::memcpy(&version, h + 8, 4); std::memcpy(&hsize, h + 12, 4);
     std::memcpy(&model, h + 16, 8); std::memcpy(&config, h + 24, 8); std::memcpy(&payload, h + 32, 8);
-    std::memcpy(&r0, h + 40, 8); std::memcpy(&r1, h + 48, 8); std::memcpy(&hh, h + 56, 8);
+    std::memcpy(&loop_tag, h + 40, 8); std::memcpy(&r1, h + 48, 8); std::memcpy(&hh, h + 56, 8);
     if (std::memcmp(h, kMagic, 8) != 0) { error = "session file: not an XeStrata session file (magic)"; return false; }
     if (hh != session_hash64(h, 56, 0)) { error = "session file: header checksum mismatch"; return false; }
     if (version != kVersion) { error = "session file: unsupported version " + std::to_string(version); return false; }
-    if (hsize != kHeader || r0 || r1) { error = "session file: invalid header fields"; return false; }
+    if (hsize != kHeader || r1) { error = "session file: invalid header fields"; return false; }
     if (model != id.model) { error = "session file: saved with another model (model fingerprint differs)"; return false; }
     if (config != id.config) { error = "session file: saved with another engine configuration (config fingerprint differs)"; return false; }
     if (payload > size || size - kHeader - kTrailer != payload) {
@@ -1227,6 +1286,7 @@ bool read_impl(const std::string& path, const SessionFileIdentity& id, SavedConv
         }
     }
     SavedConversation parsed;
+    parsed.loop_tag = loop_tag;
     In in{&f, SessionHasher(0), payload, error, limits};
     if (!get_payload(in, parsed)) { st.error = in.kind; return false; }
     if (in.left) { error = "session file: payload has " + std::to_string(in.left) + " unparsed bytes"; return false; }

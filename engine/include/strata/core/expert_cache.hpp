@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 Niko1221 and the Strata contributors
+// SPDX-FileCopyrightText: 2026 ArcHitecture contributors
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
 // include/strata/core/expert_cache.hpp - R4: the VRAM-resident expert tier.
@@ -33,6 +34,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "strata/core/vmm.hpp"
@@ -49,7 +51,7 @@ inline constexpr int32_t kNotResident = -1;
 /// **THE STATIC RESIDENCY PLAN, READ BACK FROM THE FILE `tools/make_profile.py` WROTE.**
 ///
 /// `profile.bin` is `STRP`, then `version, n_layers, n_expert, slots, n_ranked`, then `n_ranked` `(layer,
-/// expert)` pairs ranked by descending routing frequency, then a `n_layers x n_expert` frequency table.
+/// expert)` pairs ranked by descending routing frequency, then a `n_layers x n_expert` rank table. A `FREQ` trailer may supply a layer-major uint32 routing histogram.
 ///
 /// **WHY A PROFILE AND NOT THE COMPULSORY-MISS POLICY THIS ENGINE ALREADY HAD.**  Compulsory-miss fills with
 /// the first `S` DISTINCT experts the run happens to route, which on this workload is whatever the prompt
@@ -58,8 +60,7 @@ inline constexpr int32_t kNotResident = -1;
 /// 4 ms of drain.  The point of reading it from a file is that a profile built on ONE prompt can be scored on
 /// ANOTHER, which is the only way to know whether it transfers.
 ///
-/// The frequency table is not returned: it is the profile's own working, and the engine measures `h` by
-/// running rather than by re-deriving what the file claims.
+/// Only the ranking determines placement, including in files with a routing histogram.
 bool read_expert_profile(const std::string& path, int64_t n_layers, int64_t n_expert,
                          std::vector<std::pair<int32_t, int32_t>>& ranked, int64_t& slots, std::string& err);
 
@@ -76,10 +77,25 @@ std::vector<std::pair<int32_t, int32_t>> rank_learned_profile(int64_t n_layers, 
 
 /// #477: writes `ranked` in tools/make_profile.py's format, byte for byte: `STRP`, `1, n_layers, n_expert,
 /// n_ranked, n_ranked` (uint32), the pairs (uint16 layer, uint16 expert), then the n_layers x n_expert int32 table
-/// of each pair's rank (-1: not ranked).  Atomically: a `<path>.tmp` beside it, renamed over `path` once complete,
+/// of each pair's rank (-1: not ranked). With `heat`, append the optional `FREQ` histogram for offline use.
+/// Atomically: a `<path>.tmp` beside it, renamed over `path` once complete,
 /// so a reader (the next start) never sees half a file.  False with `err` when it could not be written.
 bool write_expert_profile(const std::string& path, int64_t n_layers, int64_t n_expert,
-                          const std::vector<std::pair<int32_t, int32_t>>& ranked, std::string& err);
+                          const std::vector<std::pair<int32_t, int32_t>>& ranked, std::string& err,
+                          const std::vector<double>* heat = nullptr);
+
+bool lend_prompt_refill_enabled();
+
+/// Whether `(layer, expert)` has a non-transient RAM copy in `source` so a temporarily borrowed VRAM slot can be
+/// refilled from RAM without disk I/O or data loss.
+bool expert_ram_backed(const class ExpertSource& source, int64_t layer, int64_t expert);
+
+/// One reserved slot and the index (layer * experts + expert) of the expert it displaced.
+using LendSlot = std::pair<int32_t, int32_t>;
+/// Keep the original per-layer slot budget. Replace only when a hotter, nonresident expert fits and has RAM backing.
+void plan_lend_refill(std::vector<LendSlot>& lent, const std::vector<int64_t>& routed,
+                      const std::vector<int64_t>& seen, const std::vector<int32_t>& resident, int64_t experts,
+                      const class ExpertCache& cache, const class ExpertSource& source);
 
 class ExpertCache {
 public:
@@ -107,9 +123,16 @@ public:
     void set_max_piece(uint64_t bytes) { piece_max_ = bytes; }
     /// The first slot of the last piece (0: one allocation): the slots from it to the end lie back to back.
     int64_t last_piece_first() const { return last_piece_first_; }
+    /// Before `open`/`open_sized`: skip the initial full-arena memset(0) when the caller will immediately check
+    /// VRAM with `zero_arena()` or fill the slots from a startup profile (leaving any unfilled slots zeroed via
+    /// `zero_slot`).  Default false, so existing callers keep a zeroed arena on return from `open`.
+    void set_skip_initial_zero(bool skip) { skip_initial_zero_ = skip; }
+    bool skip_initial_zero() const { return skip_initial_zero_; }
+    /// Zeroes a single slot (fail-safe for slots left unfilled when `set_skip_initial_zero(true)` was active).
+    bool zero_slot(int32_t slot);
     /// Zeroes the whole arena as its layout needs: one allocation (and a virtual-memory range) in one memset, the
-    /// pieces each their own - they are not adjacent, and `alloc_pieces` has already zeroed them as it took them.
-    /// `open` leaves the arena zeroed; this is for a caller that re-checks the free VRAM once the slots are written.
+    /// pieces each their own - they are not adjacent, and `alloc_pieces` has already zeroed them as it took them
+    /// unless `set_skip_initial_zero(true)` deferred zeroing.
     bool zero_arena();
     void close();
 
@@ -134,10 +157,29 @@ public:
     /// `slots()` after a shrink must hold no resident expert and no loan: the CALLER evicts them first.
     void set_segment_bytes(int64_t seg_bytes) { seg_req_ = seg_bytes > 0 ? seg_bytes : 0; }
     bool segmented() const { return !segs_.empty(); }
+    /// Tier 2 / Tier 3 segmented USM pieces (e.g. 256 MiB per piece, optional contiguous tail for prefill borrow).
+    void set_usm_elastic(uint64_t piece_bytes, uint64_t tail_min_bytes = 0) {
+        usm_piece_req_ = piece_bytes;
+        usm_tail_min_req_ = tail_min_bytes;
+    }
+    bool usm_elastic() const { return !usm_pieces_.empty(); }
+    uint64_t off_epoch() const { return off_epoch_; }
+    int64_t usm_piece0_end() const { return usm_pieces_.empty() ? 0 : usm_pieces_[0].hi; }
+    int64_t usm_freeable_bytes(int64_t slot_lo, int64_t slot_hi) const;
+    int64_t usm_unmapped_bytes(int64_t slot_lo, int64_t slot_hi) const;
+    int64_t usm_unmap_range(int64_t slot_lo, int64_t slot_hi);
+    int64_t usm_remap_range(int64_t slot_lo, int64_t slot_hi, int64_t max_bytes = INT64_MAX);
+    bool usm_slot_mapped(int64_t slot) const;
+    void collect_usm_borrow_pieces(int64_t first_slot,
+                                   std::vector<std::pair<uint8_t*, uint64_t>>& out) const;
+    /// Collects contiguous device memory spans covering `[first_slot, live_slots_)` across all ExpertCache layouts:
+    /// Tier 2/3 USM elastic pieces, set_max_piece / best-effort split pieces, Tier 1 VMM, and single contiguous arenas.
+    void collect_borrow_pieces(int64_t first_slot,
+                               std::vector<std::pair<uint8_t*, uint64_t>>& out) const;
     /// Segmented, and the runtime gives an unmapped segment's VRAM back to the device, as `open` saw it with its last
     /// segment: some keep it in the process until the whole range goes (ROCm 7.1 and 7.2's HIP did; 10.1's gives it
     /// back), and then `shrink` refuses - nothing it unmaps would reach another program.
-    bool elastic() const { return segmented() && returns_vram_; }
+    bool elastic() const { return (segmented() && returns_vram_) || usm_elastic(); }
     int64_t segment_bytes() const { return seg_; }
     /// Bytes of the arena backed by VRAM now (a whole number of segments; the arena when not segmented).
     int64_t mapped_bytes() const;
@@ -161,6 +203,8 @@ public:
     /// full - **it never evicts**, because eviction policy is a measured question (`R4.1`'s LFU-decay vs LRU
     /// sweep) and a placeholder policy would set the hit rate that everything downstream is then sized against.
     int32_t admit(int64_t layer, int64_t expert);
+    /// Update the bootstrap table used by single-token decode after a synchronous refill.
+    void replace_resident(int32_t out, int32_t in, int32_t slot);
 
     /// **R4.2g: GIVE EACH LAYER ITS OWN SLOTS.  ROUND 328 MEASURED WHY THE GLOBAL FORM CANNOT WORK.**
     ///
@@ -202,6 +246,14 @@ public:
     /// perf-review D-4: `fill_slot_blocking`'s copy on the same (legacy) stream, but queued: many slots are refilled
     /// with one `sync_queued` at the end instead of a wait per slot. Same ordering against earlier work, same bytes.
     bool fill_slot_queued(int32_t slot, const uint8_t* host_blob, std::string& err, int64_t bytes = 0);
+    struct BatchFill {
+        int32_t slot = -1;
+        const uint8_t* host_blob = nullptr;
+        int64_t bytes = 0;
+    };
+    /// Queues a batch of independent slot fills on the default stream through `gpu::copy_batch_async` (CUDA 13+
+    /// batched DMA where available, individual `copy_async` elsewhere); callers finish with `sync_queued`.
+    bool fill_slots_queued_batch(const std::vector<BatchFill>& items, std::string& err);
     bool sync_queued(std::string& err);
 
     /// Reads `slot` back to the host and compares it to `host_blob`, byte for byte.  **THE ONLY THING THAT SAYS
@@ -228,7 +280,14 @@ private:
     }
     /// Resolve a copy length against the selected slot, not the largest slot in a sized cache.
     bool slot_copy_size(int32_t slot, int64_t bytes, size_t& n, std::string& err) const;
+    struct UsmPiece {
+        void* ptr = nullptr;
+        int64_t lo = 0;
+        int64_t hi = 0;
+        uint64_t bytes = 0;
+    };
     bool open_segmented(uint64_t want, std::string& err);
+    bool open_usm_elastic(const std::vector<uint64_t>& size_off, std::string& err);
     bool open_pieces(const std::vector<uint64_t>& size_off, std::string& err);
     /// The piece allocations of `open_pieces` with the piece size given (not `piece_max_`).  `best_effort`: the first
     /// piece the device refuses ends the arena and the pieces before it stay (`fitted` out: the slots they cover);
@@ -237,8 +296,14 @@ private:
                       std::string& err);
     void start_tables(int64_t n_slots, int64_t n_layers, int64_t n_expert, int64_t blob_bytes);
     uint64_t piece_max_ = 0;              ///< set_max_piece
+    uint64_t usm_piece_req_ = 0;          ///< set_usm_elastic: target USM piece size in bytes
+    uint64_t usm_tail_min_req_ = 0;       ///< set_usm_elastic: contiguous tail bytes kept for prompt borrow
+    std::vector<UsmPiece> usm_pieces_;    ///< Tier 2/3 USM pieces (piece 0 owns base_)
+    uint64_t off_epoch_ = 0;              ///< incremented whenever USM piece reallocation updates off_
+    bool skip_initial_zero_ = false;      ///< set_skip_initial_zero
     bool alloc_refused_ = false;          ///< the last open()'s failure was the allocation, not the pre-check
     std::vector<void*> pieces_;           ///< the pieces after the first (base_), when allocated in pieces
+    std::vector<std::pair<int64_t, int64_t>> piece_ranges_;   ///< [lo, hi) slot ranges per piece in alloc_pieces
     std::vector<uint64_t> size_off_;      ///< in pieces: each slot's offset by size (off_ holds the addresses)
     int64_t last_piece_first_ = 0;
     void release_segmented();

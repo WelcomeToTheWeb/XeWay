@@ -134,7 +134,8 @@ bool measure_gpu_expert_ms(const strata::core::ExpertDispatch& d, int64_t layer,
     const auto& lay = sk::cpu::expert_layout();
     const auto& f = lay.fmt[(size_t) layer];
     const bool mixed = lay.mixed();
-    const sk::NativeExpertLayout L = sk::native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, f.up_type);
+    sk::NativeExpertLayout L = sk::native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, f.up_type, f.has_gate);
+    L.act = f.act;
     constexpr int kRing = 16, kCap = 8;
     const int64_t bytes = (int64_t) sk::cpu::expert_layout().blob_bytes(layer);
     const size_t scratch = mixed ? sk::bih3_r1q2_grouped_scratch_bytes(kCap, f.n_embd, f.n_ff)
@@ -318,7 +319,7 @@ double split_memory_rate(const strata::core::ExpertDispatch& d, const std::vecto
 
 void read_memory_rate_before(const strata::core::ExpertDispatch& d, int64_t n_layers) {
     if (d.src == nullptr || d.host_res == nullptr) return;
-    strata::core::Runtime::get().wait_preload();
+    const strata::core::Runtime::PausePreload pause_preload;
     for (int64_t layer = 0; layer < n_layers; ++layer) {
         const std::vector<const uint8_t*> blobs = split_blobs(d, layer);
         if (blobs.size() < 16) continue;
@@ -329,8 +330,9 @@ void read_memory_rate_before(const strata::core::ExpertDispatch& d, int64_t n_la
 
 bool measure_pcie_split(strata::core::ExpertDispatch& d, int64_t n_layers, strata::core::PcieSplitTimes& t, std::string& why) {
     // the kernels' preload builds on a core of its own: beside it the CPU's expert time read 2x and the memory's rate
-    // up to 3x low on an RX 9060 XT with a Ryzen 7 5700X, and the split then gave the CPU every missed expert
-    strata::core::Runtime::get().wait_preload();
+    // up to 3x low on an RX 9060 XT with a Ryzen 7 5700X, and the split then gave the CPU every missed expert.
+    // Pause preload around the probe instead of waiting for every module to finish JIT (issue #95).
+    const strata::core::Runtime::PausePreload pause_preload;
     int64_t layer = -1;
     if (!strata::core::measure_cpu_expert_ms(d, n_layers, t.c0, t.c, layer, why)) return false;
     t.layer = layer;

@@ -51,7 +51,8 @@ bool cpu_avx512_ok() {
         cpuid(0, 0);
         if (r[0] < 7) return false;
         cpuid(1, 0);
-        if (!((r[2] >> 27) & 1u)) return false;             // OSXSAVE
+        constexpr unsigned avx = (1u << 12) | (1u << 27) | (1u << 28) | (1u << 29);  // FMA, OSXSAVE, AVX, F16C
+        if ((r[2] & avx) != avx) return false;
 #if defined(_MSC_VER)
         const unsigned long long xcr0 = _xgetbv(0);
 #else
@@ -62,7 +63,9 @@ bool cpu_avx512_ok() {
         if ((xcr0 & 0xE6) != 0xE6) return false;          // the OS saves the AVX-512 state
         cpuid(7, 0);
         const unsigned ebx = r[1], ecx = r[2];
-        return ((ebx >> 16) & 1u) && ((ebx >> 30) & 1u) && ((ebx >> 31) & 1u) && ((ecx >> 11) & 1u) && ((ecx >> 1) & 1u);
+        constexpr unsigned zmm = (1u << 16) | (1u << 17) | (1u << 30) | (1u << 31);  // F, DQ, BW, VL
+        constexpr unsigned code = (1u << 1) | (1u << 11);                          // VBMI, VNNI
+        return (ebx & zmm) == zmm && (ecx & code) == code;
     }();
     return ok;
 }
@@ -353,7 +356,7 @@ void act_quant_any(const float* x, int n, ActQ& a) {
 #if !defined(STRATA_NATIVE_EXPERTS)
 // Without ggml-cpu no native pack loads (expert_layout_load refuses), so these are never reached.
 bool native_experts_available() noexcept { return false; }
-bool native_fmt(int, int, int64_t, int64_t, NativeFmt&, std::string& err, int) { err = "built without native experts"; return false; }
+bool native_fmt(int, int, int64_t, int64_t, NativeFmt&, std::string& err, int, bool) { err = "built without native experts"; return false; }
 void native_quant_act(const NativeFmt&, const float*, void*) { std::abort(); }
 void native_quant_h(const NativeFmt&, const float*, void*) { std::abort(); }
 int native_gu_mt_min(int) { return 1; }
@@ -363,8 +366,9 @@ bool native_row_to_float(int, const void*, float*, int64_t) { return false; }
 size_t native_row_bytes(int, int64_t) { return 0; }
 #endif
 
-bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n_expert, std::string& err) {
-    if (n_layers <= 0 || n_expert <= 0) { err = "expert layout: empty geometry"; return false; }
+bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n_expert, std::string& err,
+                        int64_t n_embd, int64_t n_ff) {
+    if (n_layers <= 0 || n_expert <= 0 || n_embd <= 0 || n_ff <= 0) { err = "expert layout: empty geometry"; return false; }
     ExpertLayout L;
     L.n_layers = n_layers;
     L.n_expert = n_expert;
@@ -414,7 +418,6 @@ bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n
     L.bytes.assign((size_t) n_layers, 0);
     L.max_blob = 0;
     int64_t expert_embd = 0, expert_ff = 0;   // v6: the header's own widths (the latent MoE), 0 when absent
-    bool gate_up = false;                     // xs3: gu_type may name two types
     std::string line;
     // the header's "<key>N": false where the key is there without a whole number after it (atoll read the digits up to
     // any other character, or 0 for none)
@@ -441,11 +444,9 @@ bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n
                 if (up || xs) {
                     const char* num = line.c_str() + (up ? sizeof up_tag : sizeof xs_tag) - 1;
                     const int v = (int) std::strtol(num, nullptr, 10);
-                    // xs2: xs1's lines with Hadamard-folded experts (hadamard.txt), what upstream's v5 says
-                    L.version = up ? v : v >= 2 ? 5 : 4;
-                    // xs3: a layer's gu_type may be "gate,up", its gate and up rows of different types
-                    if (!up && v == 3) L.version = 4;
-                    gate_up = !up && v == 3;
+                    // xs2: xs1's lines with Hadamard-folded experts (hadamard.txt), what upstream's v5 says;
+                    // xs3: xs1's lines allowing mixed gate,up types in column 2 (no Hadamard)
+                    L.version = up ? v : (v == 2 ? 5 : 4);
                     if (v > (up ? 6 : 3)) {
                         err = std::string("native_experts.txt is ") + (up ? "v" : "xs") + std::to_string(v) +
                               "; this engine reads upstream's v2-v6 and XeStrata's xs1-xs3 (repack with this "
@@ -470,15 +471,33 @@ bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n
         }
         std::istringstream ss(line);
         long long l = -1, gt = -1, ut = -1, dt = -1;
+        std::string gt_tok;
         unsigned long long off = 0, blob = 0, go = 0, uo = 0, dox = 0;
-        bool read = (bool) (ss >> l >> gt);
-        if (read && gate_up && ss.peek() == ',') {   // xs3: the up rows' own type
-            ss.get();
-            read = std::isdigit(ss.peek()) && (ss >> ut);   // right after the comma, not the next column
-        }
-        if (!read || !(ss >> dt >> off >> blob) || l < 0 || l >= n_layers) {
+        auto parse_i64 = [](const std::string& tok, long long& out) {
+            if (tok.empty()) return false;
+            char* end = nullptr;
+            errno = 0;
+            const long long val = std::strtoll(tok.c_str(), &end, 10);
+            if (end == tok.c_str() || *end != '\0' || errno != 0) return false;
+            out = val;
+            return true;
+        };
+        if (!(ss >> l >> gt_tok >> dt >> off >> blob) || l < 0 || l >= n_layers) {
             err = "native_experts.txt: a malformed line: " + line;
             return false;
+        }
+        const size_t gt_comma = gt_tok.find(',');
+        if (gt_comma == std::string::npos) {
+            if (!parse_i64(gt_tok, gt)) {
+                err = "native_experts.txt: a malformed line: " + line;
+                return false;
+            }
+            ut = gt;
+        } else {
+            if (sync_v6 || !parse_i64(gt_tok.substr(0, gt_comma), gt) || !parse_i64(gt_tok.substr(gt_comma + 1), ut)) {
+                err = "native_experts.txt: a malformed line: " + line;
+                return false;
+            }
         }
         NativeFmt f;
         if (sync_v6) {
@@ -488,10 +507,10 @@ bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n
             }
             float p2[3][4];
             for (int m = 0; m < 3; ++m) for (int q = 0; q < 4; ++q) p2[m][q] = tables[(size_t) l][m][q];
-            if (!native_r1q2_fmt((int) gt, (int) dt, expert_embd ? expert_embd : H,
-                                 expert_ff ? expert_ff : FF, p2, f, err)) return false;
-        } else if (!native_fmt((int) gt, (int) dt, expert_embd ? expert_embd : H,
-                               expert_ff ? expert_ff : FF, f, err, (int) ut)) return false;
+            if (!native_r1q2_fmt((int) gt, (int) dt, expert_embd ? expert_embd : n_embd,
+                                 expert_ff ? expert_ff : n_ff, p2, f, err)) return false;
+        } else if (!native_fmt((int) gt, (int) dt, expert_embd ? expert_embd : n_embd,
+                               expert_ff ? expert_ff : n_ff, f, err, (int) ut)) return false;
         if (f.bytes != blob) {
             err = "native_experts.txt: layer " + std::to_string(l) + " blob is " + std::to_string(blob) +
                   " B but its formats make " + std::to_string(f.bytes);

@@ -69,6 +69,7 @@ int main(int argc, char** argv) {
             auto& x = a[t]; x.R = R[t]; x.R_out = Ro[t]; x.apply = apply; x.bo_prev = bo[t]; x.inj_prev = ip[t]; x.w_norm = d_wn;
             x.w_inject = d_inj; x.lo = lo[t]; x.rs = rs[t]; x.inject_out = io[t]; x.mixed = mixed[t];
             x.q8_down = d_down; x.q8_up = d_up; x.q8_mixed = qm[t];
+            x.n_embd = N; x.hc_lr = LR;   // FusedGrArgs' run-time shape (unset falls back to Flash-Next's)
             // HCB_NOFOLD=1: mixed's q8_1 not written by the read (the 16-column up, the engine's plain Q8_0 read form)
             if (std::getenv("HCB_NOFOLD") && std::atoi(std::getenv("HCB_NOFOLD"))) x.q8_mixed = nullptr;
             if (bf) { x.q8_down = nullptr; x.q8_up = nullptr; x.q8_mixed = nullptr; x.w_down = d_wdown; x.w_up = d_wup; }

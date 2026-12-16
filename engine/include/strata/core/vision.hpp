@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace strata {
@@ -38,14 +39,32 @@ public:
     Vision(const Vision&) = delete;
     Vision& operator=(const Vision&) = delete;
 
-    /// Reads the mmproj GGUF and puts its weights on the current GPU (`dry`: the sizes only).
+    /// Reads the mmproj GGUF (or Inkling-2-Mini's vision tower: a .strata shard, or a .yskn container whose header
+    /// says inkling2_vision) and puts its weights on the current GPU (`dry`: the sizes only).
     bool open(const std::string& path, void* stream, std::string& err, bool dry = false);
-    /// Reads the mmproj GGUF for the CPU: the products' weights packed as int8 (XESTRATA_VISION_CPU_I8=0: in BF16),
+    /// Dynamic Vision Loan: reads the same files into host-staged FP16/F32 weight chunks with ZERO GPU allocations
+    /// (idle VRAM = 0).  Use `staged_block_sizes()`, `attach()`, `encode()`, and `detach()` around each image batch.
+    bool open_staged(const std::string& path, std::string& err);
+    /// Reads the same files for the CPU: the products' weights packed as int8 (XESTRATA_VISION_CPU_I8=0: in BF16),
     /// `threads` threads (the caller included) to run on.  The CPU must have AVX2 (kernels/cpu/expert_layout.hpp's
     /// cpu_avx2_ok).
     bool open_cpu(const std::string& path, int threads, std::string& err);
     /// Whether the CPU's products are int8 (the default; XESTRATA_VISION_CPU_I8=0: the BF16 ones), after open_cpu.
     bool cpu_i8() const { return i8_; }
+    bool staged() const { return staged_; }
+    bool attached() const { return attached_; }
+
+    /// Block sizes (staged weight chunks followed by activation scratch buffers for `patches` image patches) needed
+    /// to attach this staged encoder into one or more borrowed GPU spans.
+    std::vector<uint64_t> staged_block_sizes(int64_t patches) const;
+    /// Total 256-byte-aligned device bytes for all staged weight chunks and scratch buffers for `patches` patches.
+    uint64_t arena_bytes(int64_t patches) const;
+    /// Places staged weights and scratch for up to `patches` image patches into borrowed device `spans`, uploads
+    /// weights asynchronously onto `stream`, and synchronizes.  Performs zero GPU memory allocations.
+    bool attach(void* stream, const std::vector<std::pair<uint8_t*, uint64_t>>& spans, int64_t patches,
+                std::string& err);
+    /// Synchronizes `stream` and forgets all borrowed device pointers (idle VRAM = 0).
+    void detach();
 
     /// rgb [3][height][width] (host, -1 .. 1) -> the embeddings; the tokens in rows of the merged grid.
     VisionOut encode(const float* rgb, int64_t width, int64_t height);
@@ -76,14 +95,34 @@ private:
     struct Layer {
         Norm ln1, ln2;
         W qkv, o, up, down;
+        const float *ls1 = nullptr, *ls2 = nullptr;   // optional LayerScale gammas [C]
         int deepstack = -1;   // the DeepStack merger it feeds, -1 none
     };
     struct Merger {
         Norm norm;
         W fc1, fc2;
     };
+    // A tensor of Inkling-2-Mini's ViT where its reader holds it: the GGUF type (F16, BF16 or F32), the shape and the
+    // bytes, valid while build_inkling_vit runs
+    struct VitTensor {
+        int type = 0;
+        std::vector<int64_t> shape;
+        const void* data = nullptr;
+    };
     bool read(const std::string& path, std::string& err);
+    bool read_strata(const std::string& path, std::string& err);
+    bool read_yskn(const std::string& path, std::string& err);
+    bool read_rad(const std::string& path, std::string& err);
+    int64_t inkling_defaults();
+    void build_inkling_vit(const std::unordered_map<std::string, VitTensor>& tensors, int64_t layers,
+                           const std::string& path);
     W linear(const std::string& name);
+    W linear_concat3(const std::string& a, const std::string& b, const std::string& c);
+    W linear_from_f32(int64_t n, int64_t k, const float* w_f32, const float* b_f32);
+    const uint16_t* upload_f16_dev(const uint16_t* src, int64_t count);
+    const float* upload_f32_dev(const float* src, int64_t count);
+    const float* upload_f32(const float* src, int64_t count);
+    void collect_staged_bindings();
     Norm norm(const std::string& name);
     void layout(const float* rgb, int64_t width, int64_t height, std::vector<float>& patches, std::vector<int32_t>& yx,
                 std::vector<float>& pos) const;
@@ -97,6 +136,21 @@ private:
 
     void* s_ = nullptr;
     bool dry_ = false;
+    bool staged_ = false;
+    bool attached_ = false;
+    struct StagedRef {
+        size_t chunk = 0;
+        uint64_t off = 0;
+    };
+    struct StagedBinding {
+        const uint16_t** p16 = nullptr;
+        const float** pf32 = nullptr;
+        size_t chunk = 0;
+        uint64_t off = 0;
+    };
+    std::vector<std::vector<uint8_t>> staged_chunks_;
+    std::vector<StagedRef> staged_refs_;
+    std::vector<StagedBinding> staged_bindings_;
     // the CPU's: the pool, the patch embedding and the working rows
     std::unique_ptr<kernels::cpu::ExpertPool> pool_;
     int host_cpu_ = -1;
@@ -112,6 +166,13 @@ private:
     uint64_t weight_bytes_ = 0;
     int64_t C_ = 0, heads_ = 0, hd_ = 0, ffn_ = 0, patch_ = 16, merge_ = 2, out_dim_ = 0, grid_ = 0;
     float eps_ = 1e-6f;
+    bool has_cls_ = false;
+    bool neox_rope_ = true;
+    bool gelu_erf_mlp_ = false;
+    bool align_corners_ = true;
+    Norm pre_ln_;
+    std::vector<float> cls_emb_;          // class_embd + class_position_embd [C] when has_cls_
+    std::vector<std::vector<float>> owned_f32_;   // host-owned FP32 weights/biases (CPU / concatenated / .strata)
     const uint16_t* patch_w_ = nullptr;   // FP16 [C][3 * patch * patch], the two temporal kernels summed
     const float* patch_b_ = nullptr;
     std::vector<float> pos_;              // the learned position embeddings [grid * grid][C] (host)

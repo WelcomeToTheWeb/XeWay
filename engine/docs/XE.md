@@ -12,7 +12,7 @@ This document records how XeStrata's engine runs on Intel GPUs and how that was 
 How to use it is in the [XeStrata guide](XESTRATA.md) and the [details](DETAILS.md); how to build it, what setup does and the packages it needs, in [BUILD](BUILD.md).
 This guide comes from XeStrata (its Japanese original is in the [XeStrata repository](https://github.com/MistVVK/XeStrata)).
 
-XeStrata xe0.2.20-1 runs Strata's engine on Intel GPUs through Level Zero and SYCL; its version is the upstream version it has integrated and the count of XeStrata's releases on it, from 1, joined by a hyphen (xe0.2.20-1; on an upstream pre-release such as the beta, the deb and rpm packages take "~" for its "-": xe0.2.0-beta-1 is 0.2.0~beta-1, a version before the release 0.2.0-1, which upgrades it; releases before 2026-10-13 added a number from the second one on: xe0.1.40.2.1).
+XeStrata xe0.2.23-3 runs Strata's engine on Intel GPUs through Level Zero and SYCL; its version is the upstream version it has integrated and the count of XeStrata's releases on it, from 1, joined by a hyphen (xe0.2.20-1; on an upstream pre-release such as the beta, the deb and rpm packages take "~" for its "-": xe0.2.0-beta-1 is 0.2.0~beta-1, a version before the release 0.2.0-1, which upgrades it; releases before 2026-10-13 added a number from the second one on: xe0.1.40.2.1).
 It is ported from Strata 0.1.24 (`3ce2523c2823687de5372be3af58534f56cbf286`) and carries part of the changes up to 0.1.39 (`6f32ec07`)
 ([Integration through Strata 0.1.38](#integration-through-strata-0138)).
 The same SYCL code is compiled with intel/llvm for NVIDIA GPUs as well (the contrib-llvm build, [Build and run](BUILD.md#build-and-run)).
@@ -31,6 +31,53 @@ A smaller card is checked by making the B70 look like one.
 `XESTRATA_VRAM_LIMIT_MIB` caps the VRAM the engine sees, `XESTRATA_MAX_ALLOC_MIB` the largest allocation it assumes, and
 `XESTRATA_NO_XMX=1` takes the paths without the matrix engines.
 The processor's own graphics (a UHD 770 on the development machine) is a second, real configuration for checks.
+
+## Integration through XeStrata xe0.2.23-3 (XeWay, 2026-12-16)
+
+The changes of upstream XeStrata xe0.2.20-1 through xe0.2.23-3 (tag `xe0.2.23-3`, commit `1b96e5716`) are
+integrated: 1,687 commits, 813 files, +273,484 / -48,360 lines.  They sit on the `1.2.0` branch; `main` still
+serves xe0.2.20-1 as release xeway-1.1.4 until the merged engine is measured against it.  289 conflict hunks in 69
+files: `docs/*` resolved by hand so XeWay's own measurements stay (the 3x link-gap rule and the `--layer-split
+auto` paragraph in MULTIGPU.md), and the code by area.  Where both sides corrected the same call the result keeps
+both, most often as `if constexpr (kStrataBackend == Xe) ? upstream : ours` with a comment naming why each side
+has one.  New kernels came in with it: `iqr`, `iqr_moe` and their CPU reference, `mamba2`, `suzume`, `ernie5_5`,
+`twindex`, `yskn`, `shead`, `dfly2`, `dspark_ops`, `loop_ops` and `kv_i4r`; `fused_gdn`, `qsa_decode_attn`,
+`gemm_bf16`, `gemm_i8`, `moe_block`, `moe_shared`, `moe_window` and `hcq8` were rewritten upstream; the engine
+gained `--spill-scan`, `--spill-budget` and `--clear-hang`, and `mlock` when the kernel will not let an evictable
+page be made unevictable.
+
+What the merge broke and had to be re-derived, in case a later sync repeats it:
+
+- XeWay's own `Block` fields (the hyper-connection read's `hc_gate`, the MiniMax leading dense FFN's `dense_ffn`,
+  the shared expert's type and the MLA position block) came back a second time from upstream's side, so the struct
+  declared them twice, and the fields the two share were declared twice more.  A merge that keeps both sides of the
+  central header has to be grepped for doubled members before it is built.
+- The Flash-Next drafter lost its `ident_` row: upstream restructured `mtp.hpp` and the merge kept upstream's
+  member list next to XeWay's `mtp.cpp`, which still reads that member.
+- `native_quantize_q8_1` and its `_rows` form are now one `quantize_q8_1(x, dst, n, tokens, rule, stream)` that
+  takes the rounding rule as an argument (`Q81Rule::Decode` for a decode product, `Canon` for expert activations).
+  The six call sites in XeWay's model code and benches were rewritten onto it, not wrapped.
+- XeWay made `g_hc_scratch` per device (tensor parallelism loads the dense layers on the card that owns them);
+  upstream's new Q8_0 host loader still wrote the global, so the loader now takes this device's four slots.
+- `hc_q8_bench` reached into `FusedGrArgs`' private members and never set the run-time shape, which upstream now
+  reads: its `n_embd` and `hc_lr` come from the compiled geometry, and an unset pair falls back to Flash-Next's.
+- XeMaya's three MMQ patches (`STRATA_MMQ_DEC18_LUT`, `STRATA_MMQ_SKIP_ROWS`, and the 128-register rule that puts
+  the `dq3a` and `dq6` tiles in group-fused registers for type 18 and 23 with one sub-group) were written against
+  `iq_mmq.cpp`; upstream moved those bodies into `iq_mmq_kernels.hpp`, which fifteen translation units include, and
+  none of the three covers its new loop, so all three were re-ported onto it.  Upstream's `179b5bbed` also removed
+  the barrier the LUT fill relied on: the port fills the tables and then barriers once, for the whole work-group.
+  The 128-register rule measured 4289 -> 3747 us before that commit began preloading four B tiles per step on Xe2,
+  so it may spill now: time it with and without `-DSTRATA_MMQ_GRF256`.
+- Two decisions of XeWay's are in upstream's shape now, and go back on the bench list rather than being re-imposed:
+  the decode row products and the fused hyper-connection update follow upstream's kernels (+3% belonged to the
+  older unrolled ones), and `kLinkScaleMin` — upstream's is 4.0 in this release, XeWay's 3.0 (measured on this card
+  pair for the x4 link in 1.1.4) is kept for Xe.
+- `serve/test_monitor.py`'s MonitorI18n checked that the nine catalogs carry the old monitor page's keys.  XeWay
+  replaced that page with a redirect to the Monitor tab, so it checks the keys the page really uses instead.
+
+Both Flash-Next shapes and both Qwen4-35B-A3B shapes build clean for the geometry they were configured with
+(`build/rebase-1.2.0/build.sh <geometry> <targets>`); the engine's own tests and the A/B against 1.1.4 are still to
+run, because those use the cards production holds.
 
 ## Integration through Strata 0.2.20
 

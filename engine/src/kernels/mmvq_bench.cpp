@@ -158,7 +158,7 @@ int main(int argc, char** argv) {
             float* dx = static_cast<float*>(P::alloc_bytes(x.size() * 4));
             P::copy_bytes_in(dx, x.data(), x.size() * 4);
             xq[s] = P::alloc_bytes(k::native_q8_1_bytes(sh.n_in, T));
-            k::native_quantize_q8_1(dx, xq[s], sh.n_in, T, st);
+            k::quantize_q8_1(dx, xq[s], sh.n_in, T, k::Q81Rule::Decode, st);
             y[s] = static_cast<float*>(P::alloc_bytes((size_t) sh.n_out * T * 4));
             y2[s] = static_cast<float*>(P::alloc_bytes((size_t) sh.n_out * T * 4));
             k::native_mmvq(kType, w[s][0], xq[s], y[s], sh.n_in, sh.n_out, T, st);   // the layout's tuning

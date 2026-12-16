@@ -105,7 +105,7 @@ int main(int argc, char** argv) {
             float* dx = static_cast<float*>(P::alloc_bytes(x.size() * 4));
             P::copy_bytes_in(dx, x.data(), x.size() * 4);
             void* xq = P::alloc_bytes(k::native_q8_1_bytes(kEmbd, T));
-            k::native_quantize_q8_1(dx, xq, kEmbd, T, st);
+            k::quantize_q8_1(dx, xq, kEmbd, T, k::Q81Rule::Canon, st);
             void* scratch = P::alloc_bytes(k::native_expert_scratch_bytes(cap, n_ff));
             float* out = static_cast<float*>(P::alloc_bytes((size_t) cap * kEmbd * 4));
             // a routing a layer: each token's 8 distinct experts; groups = the distinct experts, entries by group

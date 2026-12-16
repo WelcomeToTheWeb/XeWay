@@ -9,6 +9,7 @@
 // The (value, index) argmax reductions are xor butterflies.  Their comparison is a total order (larger value, then
 // smaller index), and lane 0 of a butterfly combines the same lanes in the same order as CUDA's shuffle-down tree.
 #include "strata/kernels/sampler.hpp"
+#include "strata/core/gpu.hpp"
 #include "strata/core/runtime.hpp"
 #include "strata/core/coupled_draft.hpp"
 #include "strata/kernels/exact.hpp"
@@ -84,8 +85,13 @@ inline D gumbel_noise(uint64_t seed, uint64_t counter, uint32_t token) {
         const D u = ((D) (h >> 12) + 0.5) * (1.0 / 4503599627370496.0);   // (0, 1), never 0 or 1
         return -sycl::log(-sycl::log(u));
     } else {
-        const D u = ((D) (uint32_t) (h >> 41) + 0.5f) * (1.0f / 8388608.0f);
-        return -sycl::log(-sycl::log(u));
+        // Exact 64-bit dyadic uniform v = 1 - u in [2^-64, 1 - 2^-24] via 64-bit clz so the upper Gumbel tail
+        // -log(-log1p(-v)) retains full FP32 mantissa precision down to v = 2^-64 (G up to ~44.36) without FP64.
+        const uint64_t nz = h | 1ull;
+        const uint32_t lz = (uint32_t) sycl::clz(nz);
+        const uint32_t mant = (uint32_t) ((nz << lz) >> 40) & 0x7FFFFFu;
+        const float v = sycl::bit_cast<float>(((126u - lz) << 23) | mant);
+        return -sycl::log(-sycl::log1p(-v));
     }
 }
 
@@ -189,14 +195,29 @@ inline void block_argmax(const sycl::nd_item<1>& it, int n_vocab, float* sv, int
     }
 }
 
+template <typename D>
+inline D trav_uniform_dev(uint64_t seed, uint64_t pos, uint64_t key) {
+    uint64_t z = (seed ^ key) * 0x9e3779b97f4a7c15ull + pos + 0x9e3779b97f4a7c15ull;
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
+    z ^= z >> 31;
+    if constexpr (sizeof(D) == 8) {
+        return (D) (z >> 11) * (D) (1.0 / 9007199254740992.0);
+    } else {
+        return (D) (uint32_t) (z >> 40) * (1.0f / 16777216.0f);
+    }
+}
+
 // top_p, min_p, temperature and the pick over a row's top_k list (ids, logits in the selection order).  The inverse-CDF
 // pick is computed redundantly by every work-item; the Gumbel pick is drawn by the row's first warp, one candidate a
 // lane, and the warp's (value, index) argmax gives the row's pick (see below).
 template <typename D>
 inline int pick_from_list(const int* sel_ids, const float* sel_logit, int k, const SamplerParams& pp, int t,
                           const sycl::sub_group& sg, int tid, float* probability = nullptr,
-                          const int32_t* sub_to_id = nullptr) {
-    const float inv_t = pp.temperature > 0.0f ? 1.0f / pp.temperature : 0.0f;
+                          const int32_t* sub_to_id = nullptr, SampleCandidates* out_cands = nullptr,
+                          bool need_pick = true, spec::DraftDeviceOut* out_dist = nullptr, bool traversal_draw = false,
+                          int draft_j = 0, bool gate_qmax = false) {
+    float inv_t = pp.temperature > 0.0f ? 1.0f / pp.temperature : 0.0f;
     int n_keep = k;
     float mx = sel_logit[0];
     for (int i = 1; i < k; ++i) mx = sycl::fmax(mx, sel_logit[i]);
@@ -216,6 +237,162 @@ inline int pick_from_list(const int* sel_ids, const float* sel_logit, int k, con
         const float thresh = sel_logit[0] + sycl::log(pp.min_p);
         for (int i = 0; i < n_keep; ++i)
             if (sel_logit[i] < thresh) { n_keep = i; break; }
+    }
+    if (n_keep < 1) n_keep = 1;
+    if (pp.edt && pp.temperature > 0.0f && !pp.greedy) {
+        const float neg_inf = -std::numeric_limits<float>::infinity();
+        const float pos_inf = std::numeric_limits<float>::infinity();
+        auto is_fin = [&](float x) { return x > neg_inf && x < pos_inf && x == x; };
+        int n_fin = 0;
+        D z_max = (D) 0;
+        for (int i = 0; i < n_keep; ++i) {
+            const float raw = sel_logit[i];
+            if (is_fin(raw)) {
+                const D z = (D) raw;
+                z_max = (n_fin == 0) ? z : sycl::fmax(z_max, z);
+                ++n_fin;
+            }
+        }
+        D alpha = (D) 0;
+        if (n_fin >= 2) {
+            D sum_w = (D) 0;
+            for (int i = 0; i < n_keep; ++i) {
+                const float raw = sel_logit[i];
+                if (is_fin(raw)) sum_w += sycl::exp((D) raw - z_max);
+            }
+            if (sum_w > (D) 0) {
+                const D inv_sum = (D) 1 / sum_w;
+                D entropy = (D) 0;
+                for (int i = 0; i < n_keep; ++i) {
+                    const float raw = sel_logit[i];
+                    if (is_fin(raw)) {
+                        const D p_i = sycl::exp((D) raw - z_max) * inv_sum;
+                        if (p_i > (D) 0) entropy -= p_i * sycl::log(p_i);
+                    }
+                }
+                const D kref = sycl::fmax((D) pp.edt_kref, (D) 1.000001);
+                alpha = sycl::clamp(entropy / sycl::log(kref), (D) 0, (D) 1);
+            }
+        }
+        const float raw_t = (float) ((D) pp.edt_min + ((D) pp.edt_max - (D) pp.edt_min) * alpha);
+        inv_t = 1.0f / sycl::fmax(raw_t, 1.0e-6f);
+    }
+    if (out_cands != nullptr && tid == 0) {
+        const float neg_inf = -std::numeric_limits<float>::infinity();
+        int cnt = 0;
+        for (int i = 0; i < n_keep && cnt < SampleCandidates::kMaxCand; ++i) {
+            const float lv = sel_logit[i];
+            if (lv > neg_inf && lv == lv) {
+                out_cands[t].ids[cnt] = sub_to_id != nullptr ? sub_to_id[sel_ids[i]] : sel_ids[i];
+                out_cands[t].val[cnt] = lv * inv_t;
+                ++cnt;
+            }
+        }
+        if (cnt == 0) {
+            out_cands[t].ids[0] = sub_to_id != nullptr ? sub_to_id[sel_ids[0]] : sel_ids[0];
+            out_cands[t].val[0] = 0.0f;
+            cnt = 1;
+        }
+        out_cands[t].count = cnt;
+    }
+    if (!need_pick && !traversal_draw) return sel_ids[0];
+    if (out_dist != nullptr && traversal_draw) {
+        if (tid != 0) return sel_ids[0];
+        const float neg_inf = -std::numeric_limits<float>::infinity();
+        int32_t cand_sub[spec::kTravMaxK];
+        int32_t cand_id[spec::kTravMaxK];
+        float cand_val[spec::kTravMaxK];
+        int n = 0;
+        for (int i = 0; i < n_keep && n < spec::kTravMaxK; ++i) {
+            const float lv = sel_logit[i];
+            if (!(lv > neg_inf) || lv != lv) continue;
+            cand_sub[n] = sel_ids[i];
+            cand_id[n] = sub_to_id != nullptr ? sub_to_id[sel_ids[i]] : sel_ids[i];
+            cand_val[n] = lv * inv_t;
+            ++n;
+        }
+        if (n == 0) {
+            cand_sub[0] = sel_ids[0];
+            cand_id[0] = sub_to_id != nullptr ? sub_to_id[sel_ids[0]] : sel_ids[0];
+            cand_val[0] = 0.0f;
+            n = 1;
+        }
+        float top = cand_val[0];
+        for (int i = 1; i < n; ++i) top = sycl::fmax(top, cand_val[i]);
+        D w[spec::kTravMaxK];
+        D sum = (D) 0;
+        for (int i = 0; i < n; ++i) {
+            w[i] = sycl::exp((D) cand_val[i] - (D) top);
+            sum += w[i];
+        }
+        D q[spec::kTravMaxK];
+        int32_t q_sub[spec::kTravMaxK];
+        int32_t q_id[spec::kTravMaxK];
+        int cnt = 0;
+        D qsum = (D) 0;
+        if (sum > (D) 0) {
+            for (int i = 0; i < n; ++i) {
+                const D qi = w[i] / sum;
+                if (qi > (D) 0) {
+                    q_sub[cnt] = cand_sub[i];
+                    q_id[cnt] = cand_id[i];
+                    q[cnt] = qi;
+                    qsum += qi;
+                    ++cnt;
+                }
+            }
+        }
+        if (cnt == 0) {
+            q_sub[0] = cand_sub[0];
+            q_id[0] = cand_id[0];
+            q[0] = (D) 1;
+            qsum = (D) 1;
+            cnt = 1;
+        } else if (qsum > (D) 0 && qsum != (D) 1) {
+            for (int i = 0; i < cnt; ++i) q[i] /= qsum;
+        }
+        const uint64_t pos = pp.counter + (uint64_t) t;
+        const uint64_t base = pos - (uint64_t) draft_j;
+        const int32_t round = draft_j + 1;
+        const D u = trav_uniform_dev<D>(pp.seed, base, spec::kTravKeyDraft + (uint64_t) round);
+        D total = (D) 0;
+        for (int i = 0; i < cnt; ++i) total += q[i];
+        D c = u * total;
+        int sel = cnt - 1;
+        for (int i = 0; i < cnt; ++i) {
+            c -= q[i];
+            if (c < (D) 0) { sel = i; break; }
+        }
+        out_dist->seed = pp.seed;
+        out_dist->base = base;
+        out_dist->pos = pos;
+        out_dist->status = 1;
+        out_dist->round = round;
+        out_dist->x = q_id[sel];
+        out_dist->count = cnt;
+        out_dist->q_is_fp64 = (sizeof(D) == 8) ? 1 : 0;
+        out_dist->pad = 0;
+        for (int i = 0; i < spec::kTravMaxK; ++i) {
+            out_dist->ids[i] = i < cnt ? q_id[i] : -1;
+            if (i < cnt) {
+                if constexpr (sizeof(D) == 8) {
+                    out_dist->q_bits[i] = sycl::bit_cast<uint64_t>(q[i]);
+                } else {
+                    out_dist->q_bits[i] = (uint64_t) sycl::bit_cast<uint32_t>(q[i]);
+                }
+            } else {
+                out_dist->q_bits[i] = 0;
+            }
+        }
+        if (probability != nullptr) {
+            D confidence = q[sel];
+            if (gate_qmax) {
+                confidence = 0;
+                for (int i = 0; i < cnt; ++i) confidence = sycl::fmax(confidence, q[i]);
+            }
+            *probability = (float) confidence;
+        }
+        return q_sub[sel];
     }
     // a Gumbel pick draws over the top kGumbelK of the survivors only (the list is descending, so its first entries
     // are the most likely); every other pick walks the whole surviving list
@@ -253,7 +430,7 @@ inline int pick_from_list(const int* sel_ids, const float* sel_logit, int k, con
             if ((D) u < cum) { pick = sel_ids[i]; selected = i; break; }
         }
     }
-    if (probability) *probability = (float) (sycl::exp((D) scaled(selected) - (D) smx) / sum);
+    if (probability) *probability = (float) ((gate_qmax ? (D) 1 : sycl::exp((D) scaled(selected) - (D) smx)) / sum);
     return pick;
 }
 
@@ -266,7 +443,8 @@ namespace {
 template <int THREADS, typename D>
 sycl::event sample_launch(sycl::queue& q, const float* logits, int n_tokens, int n_vocab, const int* history,
                           int history_len, SamplerParams pp, bool greedy, size_t words, int* out,
-                          const SamplerParams* rows = nullptr, bool gumbel = false) {
+                          const SamplerParams* rows = nullptr, bool gumbel = false,
+                          SampleCandidates* out_cands = nullptr) {
     return q.submit([&](sycl::handler& h) {
         sycl::local_accessor<unsigned, 1> bits(sycl::range<1>(words), h);
         sycl::local_accessor<float, 1> sv(sycl::range<1>(THREADS / WARP), h);
@@ -274,7 +452,7 @@ sycl::event sample_launch(sycl::queue& q, const float* logits, int n_tokens, int
         sycl::local_accessor<int, 1> sel_ids(sycl::range<1>(KMAX), h);
         sycl::local_accessor<float, 1> sel_logit(sycl::range<1>(KMAX), h);
         h.parallel_for<SampleKernel<THREADS, D>>(sycl::nd_range<1>((size_t) n_tokens * THREADS, THREADS),
-                       [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP)]] {
+                       [=](sycl::nd_item<1> it) [[sycl::reqd_work_group_size(THREADS), sycl::reqd_sub_group_size(WARP)]] {
             const int t = (int) it.get_group(0);
             const int tid = (int) it.get_local_id(0);
             const sycl::sub_group sg = it.get_sub_group();
@@ -294,7 +472,15 @@ sycl::event sample_launch(sycl::queue& q, const float* logits, int n_tokens, int
                     return true;
                 }, wv, wi);
                 // a tie between two -inf candidates leaves wi == n_vocab, and the serial version answered 0
-                if (tid == 0) out[t] = (wi < n_vocab) ? wi : 0;
+                if (tid == 0) {
+                    const int id = (wi < n_vocab) ? wi : 0;
+                    if (out != nullptr) out[t] = id;
+                    if (out_cands != nullptr) {
+                        out_cands[t].count = 1;
+                        out_cands[t].ids[0] = id;
+                        out_cands[t].val[0] = 0.0f;
+                    }
+                }
                 return;
             }
 
@@ -314,8 +500,9 @@ sycl::event sample_launch(sycl::queue& q, const float* logits, int n_tokens, int
                 sycl::group_barrier(it.get_group());
             }
 
-            const int pick = pick_from_list<D>(&sel_ids[0], &sel_logit[0], k, row, draw_row, sg, tid, nullptr, nullptr);
-            if (tid == 0) out[t] = pick;
+            const int pick = pick_from_list<D>(&sel_ids[0], &sel_logit[0], k, row, draw_row, sg, tid, nullptr, nullptr,
+                                               out_cands, out != nullptr);
+            if (tid == 0 && out != nullptr) out[t] = pick;
         });
     });
 }
@@ -368,7 +555,7 @@ sycl::event split_stage1(sycl::queue& q, const float* logits, int n_tokens, int 
         sycl::local_accessor<float, 1> sv(sycl::range<1>(SPLIT_T / WARP), h);
         sycl::local_accessor<int, 1> si(sycl::range<1>(SPLIT_T / WARP + 1), h);
         h.parallel_for(sycl::nd_range<2>({(size_t) n_tokens, (size_t) nb * SPLIT_T}, {1, (size_t) SPLIT_T}),
-                       [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(WARP)]] {
+                       [=](sycl::nd_item<2> it) [[sycl::reqd_work_group_size(1, SPLIT_T), sycl::reqd_sub_group_size(WARP)]] {
             const int t = (int) it.get_group(0), j = (int) it.get_group(1), tid = (int) it.get_local_id(1);
             // XeWay: a batch window's rows each with its own parameters (sample_token_rows; a row whose
             // penalty_last_n is negative keeps the window's argmax: nothing to list); its masks are its own (row 0)
@@ -433,6 +620,8 @@ sycl::event split_stage2(sycl::queue& q, int n_tokens, int n_vocab, SamplerParam
                          const int* li, int* out, const SamplerParams* device_params = nullptr,
                          const int32_t* step_rec = nullptr, const int32_t* sub_to_id = nullptr,
                          int32_t* ring_out = nullptr, float* probability = nullptr,
+                         SampleCandidates* out_cands = nullptr, spec::DraftDeviceOut* out_dist = nullptr,
+                         bool traversal_draw = false, int draft_j = 0, bool gate_qmax = false,
                          const SamplerParams* rows = nullptr, bool gumbel = false) {
     const int m = nb * k;
     return q.submit([&](sycl::handler& h) {
@@ -444,7 +633,7 @@ sycl::event split_stage2(sycl::queue& q, int n_tokens, int n_vocab, SamplerParam
         sycl::local_accessor<int, 1> sel_ids(sycl::range<1>(KMAX), h);
         sycl::local_accessor<float, 1> sel_logit(sycl::range<1>(KMAX), h);
         h.parallel_for(sycl::nd_range<2>({(size_t) n_tokens, (size_t) SPLIT_T}, {1, (size_t) SPLIT_T}),
-                       [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(WARP)]] {
+                       [=](sycl::nd_item<2> it) [[sycl::reqd_work_group_size(1, SPLIT_T), sycl::reqd_sub_group_size(WARP)]] {
             const int t = (int) it.get_group(0), tid = (int) it.get_local_id(1);
             const sycl::sub_group sg = it.get_sub_group();
             if (rows && rows[t].penalty_last_n < 0) return;   // (as stage 1: the window's argmax stays)
@@ -479,11 +668,13 @@ sycl::event split_stage2(sycl::queue& q, int n_tokens, int n_vocab, SamplerParam
                 }
             }
             float prob = 0;
+            const bool need_pick = out != nullptr || ring_out != nullptr || probability != nullptr;
             const int pick = pick_from_list<D>(&sel_ids[0], &sel_logit[0], keep, chain, rows ? 0 : t, sg, tid, &prob,
-                                               sub_to_id);
+                                               sub_to_id, out_cands, need_pick, out_dist, traversal_draw, draft_j,
+                                               gate_qmax);
             if (tid == 0) {
                 const int id = sub_to_id ? sub_to_id[pick] : pick;
-                out[t] = id;
+                if (out != nullptr) out[t] = id;
                 if (ring_out) *ring_out = id;
                 if (probability) *probability = prob;
             }
@@ -574,6 +765,79 @@ void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* hi
                                                                       : sample_launch<256, float>);
     // the sampled path split over the GPU; STRATA_OLD_SAMPLER=1: the one-group kernel (A/B and reference)
     static const bool old_sampler = strata::env_get("OLD_SAMPLER") != nullptr;
+    // Multi-block parallel greedy argmax when there are no penalties/biases/masks: saturates all compute units
+    // instead of scanning 100K+ vocab logits on a single work-group. Lowest index wins ties (matching argmax_step).
+    constexpr int kGreedyBlocks = 64;
+    constexpr int kGreedyWg = 256;
+    if (greedy && !old_sampler && n_vocab >= 4096 && history == nullptr && pp.logit_bias == nullptr &&
+        pp.allowed == nullptr) {
+        const size_t need = (size_t) n_tokens * kGreedyBlocks * (sizeof(float) + sizeof(int));
+        if (void* scratch = split_scratch(q, need)) {
+            auto* bv = static_cast<float*>(scratch);
+            auto* bi = reinterpret_cast<int*>(bv + (size_t) n_tokens * kGreedyBlocks);
+            q.submit([&](sycl::handler& h) {
+                constexpr int kNw = kGreedyWg / WARP;
+                sycl::local_accessor<float, 1> sv(sycl::range<1>(kNw), h);
+                sycl::local_accessor<int, 1> si(sycl::range<1>(kNw), h);
+                h.parallel_for(
+                    sycl::nd_range<2>({(size_t) n_tokens, (size_t) kGreedyBlocks * kGreedyWg}, {1, kGreedyWg}),
+                    [=](sycl::nd_item<2> it) [[sycl::reqd_work_group_size(1, kGreedyWg), sycl::reqd_sub_group_size(WARP)]] {
+                        const int t = (int) it.get_group(0);
+                        const int blk = (int) it.get_group(1);
+                        const int tid = (int) it.get_local_id(1);
+                        const int gid = blk * kGreedyWg + tid;
+                        const int stride = kGreedyBlocks * kGreedyWg;
+                        const float* row = logits + (size_t) t * (size_t) n_vocab;
+                        float best_v = -std::numeric_limits<float>::infinity();
+                        int best_i = n_vocab;
+                        for (int v = gid; v < n_vocab; v += stride) {
+                            const float s = row[v];
+                            if (s > best_v || (s == best_v && v < best_i)) { best_v = s; best_i = v; }
+                        }
+                        const sycl::sub_group sg = it.get_sub_group();
+                        argmax_step(sg, best_v, best_i);
+                        const int warp = tid >> 5, lane = tid & 31;
+                        if (lane == 0) { sv[warp] = best_v; si[warp] = best_i; }
+                        sycl::group_barrier(it.get_group());
+                        if (warp == 0) {
+                            float wv = lane < kNw ? sv[lane] : -std::numeric_limits<float>::infinity();
+                            int wi = lane < kNw ? si[lane] : n_vocab;
+                            argmax_step(sg, wv, wi);
+                            if (lane == 0) {
+                                bv[(size_t) t * kGreedyBlocks + (size_t) blk] = wv;
+                                bi[(size_t) t * kGreedyBlocks + (size_t) blk] = wi;
+                            }
+                        }
+                    });
+            });
+            const auto e = q.submit([&](sycl::handler& h) {
+                constexpr int kNw = kGreedyBlocks / WARP;
+                sycl::local_accessor<float, 1> sv(sycl::range<1>(kNw), h);
+                sycl::local_accessor<int, 1> si(sycl::range<1>(kNw), h);
+                h.parallel_for(
+                    sycl::nd_range<2>({(size_t) n_tokens, kGreedyBlocks}, {1, kGreedyBlocks}),
+                    [=](sycl::nd_item<2> it) [[sycl::reqd_work_group_size(1, kGreedyBlocks), sycl::reqd_sub_group_size(WARP)]] {
+                        const int t = (int) it.get_group(0);
+                        const int tid = (int) it.get_local_id(1);
+                        float wv = bv[(size_t) t * kGreedyBlocks + (size_t) tid];
+                        int wi = bi[(size_t) t * kGreedyBlocks + (size_t) tid];
+                        const sycl::sub_group sg = it.get_sub_group();
+                        argmax_step(sg, wv, wi);
+                        const int warp = tid >> 5, lane = tid & 31;
+                        if (lane == 0) { sv[warp] = wv; si[warp] = wi; }
+                        sycl::group_barrier(it.get_group());
+                        if (warp == 0) {
+                            float fv = lane < kNw ? sv[lane] : -std::numeric_limits<float>::infinity();
+                            int fi = lane < kNw ? si[lane] : n_vocab;
+                            argmax_step(sg, fv, fi);
+                            if (lane == 0) out[t] = fi < n_vocab ? fi : 0;
+                        }
+                    });
+            });
+            if (!stream) core::Runtime::get().wait(e, "sample_tokens");
+            return;
+        }
+    }
     int k = (pp.top_k > 0 && pp.top_k < KMAX) ? pp.top_k : KMAX;
     if (k > n_vocab) k = n_vocab;
     const int nb = (n_vocab + SPLIT_BL - 1) / SPLIT_BL;
@@ -589,7 +853,8 @@ void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* hi
             return;
         }
     }
-    const auto e = launch(q, logits, n_tokens, n_vocab, history, history_len, pp, greedy, words, out, nullptr, false);
+    const auto e = launch(q, logits, n_tokens, n_vocab, history, history_len, pp, greedy, words, out, nullptr, false,
+                          nullptr);
     if (!stream) core::Runtime::get().wait(e, "sample_tokens");
 }
 
@@ -614,9 +879,9 @@ void sample_token_rows(const float* logits, int n_tokens, int n_vocab, const int
                 const bool gum = gumbel_active();
                 const auto e = xe::has_fp64(q)
                     ? split_stage2<double>(q, n_tokens, n_vocab, SamplerParams{}, k, nb, lv, li, out, nullptr, nullptr,
-                                           nullptr, nullptr, nullptr, params, gum)
+                                           nullptr, nullptr, nullptr, nullptr, nullptr, false, 0, false, params, gum)
                     : split_stage2<float>(q, n_tokens, n_vocab, SamplerParams{}, k, nb, lv, li, out, nullptr, nullptr,
-                                          nullptr, nullptr, nullptr, params, gum);
+                                          nullptr, nullptr, nullptr, nullptr, nullptr, false, 0, false, params, gum);
                 if (!stream) core::Runtime::get().wait(e, "sample_token_rows");
                 return;
             }
@@ -631,17 +896,62 @@ void sample_token_rows(const float* logits, int n_tokens, int n_vocab, const int
                       : (wg == 1024 ? sample_launch<1024, float> : wg == 512 ? sample_launch<512, float>
                                                                       : sample_launch<256, float>);
     const auto e = launch(q, logits, n_tokens, n_vocab, history, history_len, SamplerParams{}, false, words, out,
-                          params, gumbel_active());
+                          params, gumbel_active(), nullptr);
     if (!stream) core::Runtime::get().wait(e, "sample_token_rows");
 }
 
+
+void sample_candidates(const float* logits, int n_tokens, int n_vocab, const int* history, int history_len,
+                       const SamplerParams& p_in, SampleCandidates* out_cands, int* out, void* stream) {
+    if (n_tokens <= 0 || n_vocab <= 0 || out_cands == nullptr) return;
+    SamplerParams p = p_in;
+    p.gumbel = false;   // traversal verification operates over the full surviving top-k/top-p/min-p target law
+    if (p.penalty_last_n > 0 && (history == nullptr || history_len <= 0))
+        throw core::DeviceError("sample_candidates: penalty_last_n " + std::to_string(p.penalty_last_n) +
+                                " needs a history (len " + std::to_string(history_len) + ")");
+    auto& q = core::Runtime::get().stream(stream);
+    const size_t words = (history != nullptr && history_len > 0 && p.penalty_last_n > 0)
+                             ? (size_t) ((n_vocab + 31) / 32) : 1;
+    const bool greedy = p.greedy || p.temperature <= 0.0f;
+    static const bool old_sampler = strata::env_get("OLD_SAMPLER") != nullptr;
+    int k = (p.top_k > 0 && p.top_k < KMAX) ? p.top_k : KMAX;
+    if (k > n_vocab) k = n_vocab;
+    const int nb = (n_vocab + SPLIT_BL - 1) / SPLIT_BL;
+    if (!greedy && !old_sampler && nb * k <= SPLIT_MAX) {
+        const size_t lists = (size_t) n_tokens * nb * k;
+        if (void* scratch = split_scratch(q, lists * 8)) {
+            auto* lv = static_cast<float*>(scratch);
+            auto* li = reinterpret_cast<int*>(lv + lists);
+            split_stage1(q, logits, n_tokens, n_vocab, history, history_len, p, k, nb, lv, li);
+            const auto e = xe::has_fp64(q)
+                               ? split_stage2<double>(q, n_tokens, n_vocab, p, k, nb, lv, li, out, nullptr, nullptr,
+                                                      nullptr, nullptr, nullptr, out_cands)
+                               : split_stage2<float>(q, n_tokens, n_vocab, p, k, nb, lv, li, out, nullptr, nullptr,
+                                                     nullptr, nullptr, nullptr, out_cands);
+            if (!stream) core::Runtime::get().wait(e, "sample_candidates");
+            return;
+        }
+    }
+    const int wg = xe::has_fp64(q) ? xe::work_group_upto_1024<SampleKernelDouble>(q)
+                                   : xe::work_group_upto_1024<SampleKernelFloat>(q);
+    auto launch = xe::has_fp64(q)
+                      ? (wg == 1024 ? sample_launch<1024, double> : wg == 512 ? sample_launch<512, double>
+                                                                       : sample_launch<256, double>)
+                      : (wg == 1024 ? sample_launch<1024, float> : wg == 512 ? sample_launch<512, float>
+                                                                      : sample_launch<256, float>);
+    const auto e = launch(q, logits, n_tokens, n_vocab, history, history_len, p, greedy, words, out, nullptr, false,
+                          out_cands);
+    if (!stream) core::Runtime::get().wait(e, "sample_candidates");
+}
 
 namespace {
 // coupled draft sampling's penalties over one row of `nv` logits: the counts of the ring's window (draft j's) in
 // `counts` (nv ints of scratch), then each logit penalized in place
 void coupled_penalize(sycl::queue& q, float* logits, int nv, const int32_t* id_to_sub, int id_vocab,
-                      const SamplerParams* params, const int32_t* ring, int cap, int j, int32_t* counts) {
-    q.memset(counts, 0, (size_t) nv * sizeof(int32_t));
+                      const SamplerParams* params, const int32_t* ring, int cap, int j, int32_t* counts, void* stream) {
+    if (!strata::gpu::memset_async(counts, 0, (size_t) nv * sizeof(int32_t), stream)) {
+        throw core::DeviceError("coupled_draft_sample: zero counts: " + std::string(strata::gpu::last_error()));
+    }
     q.parallel_for(sycl::range<1>((size_t) cap), [=](sycl::id<1> i) {
         const int h = core::coupled_hist_len(params->penalty_last_n, cap);
         if ((int) i[0] >= h) return;
@@ -657,6 +967,7 @@ void coupled_penalize(sycl::queue& q, float* logits, int nv, const int32_t* id_t
     });
 }
 }  // namespace
+
 
 size_t coupled_draft_scratch_bytes(int nv) {
     if (nv <= 0) return 0;
@@ -680,17 +991,19 @@ void coupled_draft_stage(const SamplerParams* mapped_params, const int32_t* mapp
 
 void coupled_draft_sample(float* logits, int nv, const int32_t* sub_to_id, const int32_t* id_to_sub, int id_vocab,
                           const SamplerParams* params, int32_t* ring, int cap, int j, const int32_t* step_rec,
-                          void* scratch, int32_t* out_id, float* out_prob, void* stream) {
+                          void* scratch, int32_t* out_id, float* out_prob, void* stream,
+                          spec::DraftDeviceOut* out_dist, bool traversal_draw, bool gate_qmax) {
     auto& q = core::Runtime::get().stream(stream);
     const int nb = (nv + SPLIT_BL - 1) / SPLIT_BL;
     const int k = sycl::min(nv, KMAX);
     auto* lv = static_cast<float*>(scratch);
     auto* li = reinterpret_cast<int32_t*>(lv + (size_t) nb * KMAX);
-    coupled_penalize(q, logits, nv, id_to_sub, id_vocab, params, ring, cap, j, li + (size_t) nb * KMAX);
+    coupled_penalize(q, logits, nv, id_to_sub, id_vocab, params, ring, cap, j, li + (size_t) nb * KMAX, stream);
     SamplerParams unpenalized;
     split_stage1(q, logits, 1, nv, nullptr, 0, unpenalized, k, nb, lv, li);
     const auto launch = xe::has_fp64(q) ? split_stage2<double> : split_stage2<float>;
-    launch(q, 1, nv, unpenalized, k, nb, lv, li, out_id, params, step_rec, sub_to_id, ring + cap + j, out_prob, nullptr, false);
+    launch(q, 1, nv, unpenalized, k, nb, lv, li, out_id, params, step_rec, sub_to_id, ring + cap + j, out_prob,
+           nullptr, out_dist, traversal_draw, j, gate_qmax, nullptr, false);
 }
 
 int coupled_draft_blocks(int nv) { return nv <= 0 ? 0 : (nv + SPLIT_BL - 1) / SPLIT_BL; }
@@ -707,7 +1020,7 @@ void coupled_draft_lists_local(float* logits, int nv, const int32_t* sub_to_id, 
     const int nb = (nv + SPLIT_BL - 1) / SPLIT_BL;
     auto* lv = static_cast<float*>(scratch);
     auto* li = reinterpret_cast<int32_t*>(lv + (size_t) nb * KMAX);
-    coupled_penalize(q, logits, nv, id_to_sub, id_vocab, params, ring, cap, j, li + (size_t) nb * KMAX);
+    coupled_penalize(q, logits, nv, id_to_sub, id_vocab, params, ring, cap, j, li + (size_t) nb * KMAX, stream);
     SamplerParams unpenalized;
     split_stage1(q, logits, 1, nv, nullptr, 0, unpenalized, KMAX, nb, lv, li);
     const int nt = (nb0 + nb1) * KMAX;
@@ -734,7 +1047,7 @@ void coupled_draft_pick_merged(float* x, int nb_total, int id_vocab, const Sampl
     SamplerParams unpenalized;
     const auto launch = xe::has_fp64(q) ? split_stage2<double> : split_stage2<float>;
     launch(q, 1, id_vocab, unpenalized, KMAX, nb_total, x, li, out_id, params, step_rec, nullptr, ring + cap + j,
-           out_prob, nullptr, false);
+           out_prob, nullptr, nullptr, false, 0, false, nullptr, false);
 }
 
 }  // namespace strata::kernels

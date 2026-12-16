@@ -2,13 +2,15 @@
 # SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 # SPDX-License-Identifier: LGPL-3.0-or-later
 # tools/package/reuse.sh - sourced by container.sh and windows.sh: what a build on this PC keeps in /cache (build.sh's
-# build/pkg-cache/<distro>/) for the next one, unless XESTRATA_PKG_CLEAN=1 (a release's builds: every one from nothing).
+# build/pkg-cache/<distro>/) for the next one, releases included, unless XESTRATA_PKG_CLEAN=1 asks for one from nothing.
 #
 # - the packages apt and dnf fetch (pkg_cache), which they check as they always do;
 # - intel/llvm's toolchains (llvm_restore, llvm_keep), one per name and key: the key hashes what decides the
 #   toolchain (intel_llvm_build.py with its TAG, the patches, the base image, the build's settings and the GPU makers'
 #   packages it builds against), so a change to any of them builds it again.  intel_llvm_build.py takes a restored
-#   install as its own finished build (XESTRATA.json).
+#   install as its own finished build (XESTRATA.json);
+# - the engine's SYCL device links' outputs (/cache/devlink/common, container.sh's STRATA_DEVICE_LINK_CACHE), one
+#   per link, target family and toolchain key: cmake/StrataDeviceLinkCache.cmake hashes the objects, command and tools.
 #
 # And the build's times, step by step (lap), for its log and BUILDINFO.
 reuse=1
@@ -28,7 +30,7 @@ pkg_cache() {
     ubuntu*)
       rm -f /etc/apt/apt.conf.d/docker-clean        # the image's: it deletes every package once installed
       mkdir -p /cache/apt/archives/partial
-      echo 'Dir::Cache::Archives "/cache/apt/archives";' > /etc/apt/apt.conf.d/90xestrata-cache ;;
+      printf '%s\n' 'Dir::Cache::Archives "/cache/apt/archives";' 'DPkg::Lock::Timeout "300";' > /etc/apt/apt.conf.d/90xestrata-cache ;;
     fedora*)
       mkdir -p /cache/dnf
       # dnf5 run as root keeps its packages in system_cachedir
@@ -65,7 +67,7 @@ llvm_restore() {
 llvm_keep() {
   [ "$reuse" = 1 ] && [ -z "$llvm_reused" ] || return 0
   mkdir -p /cache/intel-llvm
-  tar -cf "/cache/intel-llvm/$1-$3.tar.part" -C "$2" --exclude=./src --exclude=./build --exclude=./rocm-device-libs .
+  tar -cf "/cache/intel-llvm/$1-$3.tar.part.$$" -C "$2" --exclude=./src --exclude=./build --exclude=./rocm-device-libs .
   find /cache/intel-llvm -maxdepth 1 -name "$1-*.tar" ! -name "$1-$3.tar" -delete
-  mv "/cache/intel-llvm/$1-$3.tar.part" "/cache/intel-llvm/$1-$3.tar"
+  mv "/cache/intel-llvm/$1-$3.tar.part.$$" "/cache/intel-llvm/$1-$3.tar"
 }

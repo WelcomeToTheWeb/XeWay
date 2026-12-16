@@ -9,6 +9,7 @@
 // the GPU takes no form of the scan.
 #include "gdn_chunk.hpp"
 #include "strata/kernels/f16_bits.hpp"
+#include "strata/platform/env.hpp"
 #include "strata/prefill/kernels.hpp"
 #include "../kernels/parity_device.hpp"
 
@@ -160,9 +161,9 @@ Out run(const Inputs& in, int form) {
 }  // namespace
 
 int main() {
-    // the scan is opt-in (kernels.cpp): the parity runs when it is enabled, else CTest skips it
-    const char* enabled = std::getenv("XESTRATA_GDN_CHUNKED");
-    long scan = 0;
+    // the scan is timed a device (kernels.cpp): the parity runs unless it is switched off (XESTRATA_GDN_CHUNKED=0)
+    const char* enabled = strata::env_get("GDN_CHUNKED");
+    long scan = 1;
     if (enabled != nullptr) {
         char* end = nullptr;
         scan = std::strtol(enabled, &end, 10);
@@ -171,8 +172,8 @@ int main() {
             return 77;
         }
     }
-    if (scan != 1) {
-        std::printf("the chunked DeltaNet scan is opt-in (XESTRATA_GDN_CHUNKED=1): skipped\n");
+    if (scan == 0) {
+        std::printf("the chunked DeltaNet scan is switched off (XESTRATA_GDN_CHUNKED=0): skipped\n");
         return 77;
     }
     // the token-by-token kernels for the comparison: gdn_recurrence must not choose the scan itself

@@ -32,8 +32,8 @@ import uuid
 from typing import Any
 from urllib.parse import unquote
 
-from serve.frontend import (cut_arguments, declared_parameters, Event, _late_system_to_user, _parts_of,
-                            effort_kwargs, file_item)
+from serve.frontend import (cut_arguments, declared_parameters, Event, _late_system_to_user, _name_tool_results,
+                            _parts_of, effort_kwargs, file_item)
 from serve.structured import jsonschema_modules
 from serve import search as search_api
 
@@ -86,7 +86,10 @@ def _content(content, param):
             if not part.get("image_url"):
                 raise ResponsesError("only images given as image_url (a data: or http(s) URL) are supported; "
                                      "this server keeps no files", f"{param}[{j}]", "unsupported_parameter")
-            parts.append({"type": "input_image", "image_url": part["image_url"]})
+            img_part = {"type": "input_image", "image_url": part["image_url"]}
+            if part.get("detail") is not None:
+                img_part["detail"] = part["detail"]
+            parts.append(img_part)
         elif kind == "input_file":                   # read into text and page images by Service.expand_files
             try:
                 file_item(part, f"{param}[{j}]")
@@ -327,9 +330,8 @@ def drop_oldest(messages: list[dict]) -> list[dict] | None:
 def _order_tool_results(messages):
     """The template places tool results by position: each run of tool messages is put in the order of the calls of
     the model's turn before it (a client may send the results in the order they finished), then the private call
-    ids are dropped.  The turn is every assistant message right before the run: a reasoning or a message between two
-    calls starts a new one.  As on Chat (_order_chat_tool_results), only a run whose results all name one of those
-    calls, each once, is reordered; anything else keeps the order received."""
+    ids are dropped (Inkling: after each result has been given the name of its call, #7051)."""
+    _name_tool_results(messages)
     i = 0
     while i < len(messages):
         if messages[i]["role"] != "tool":
@@ -738,7 +740,7 @@ class Assembler:
     answer is the `response` of the last event, so both modes are the same items."""
 
     def __init__(self, req: dict, model: str, prompt_tokens: int, names: dict, encrypted: bool,
-                 json_mode: bool = False):
+                 json_mode: bool = False, response_id: str | None = None):
         self.names, self.encrypted, self.json_mode = names, encrypted, json_mode
         self.prompt_tokens = prompt_tokens
         self.seq = 0
@@ -754,7 +756,8 @@ class Assembler:
         self.spell = None                            # text -> its tokens' logprobs entries (include asks for them)
         self.sources: list[dict] = []                # the web search's results (serve/search.py): url_citation
         self.response = {
-            "id": new_id("resp"), "object": "response", "created_at": int(time.time()), "status": "in_progress",
+            "id": response_id or new_id("resp"), "object": "response",
+            "created_at": int(time.time()), "status": "in_progress",
             "background": False, "error": None, "incomplete_details": None,
             "instructions": req.get("instructions"), "max_output_tokens": req.get("max_output_tokens"),
             "model": model, "output": [], "parallel_tool_calls": req.get("parallel_tool_calls", True),
@@ -977,7 +980,7 @@ class Assembler:
             raw = x.get("arguments")
             args: dict = raw if isinstance(raw, dict) else {}
             item: dict = {"id": new_id("ig"), "type": "image_generation_call", "status": "in_progress", "result": None,
-                    "revised_prompt": args.get("prompt")}
+                          "revised_prompt": args.get("prompt")}
             out += self._open(item)
             at = self.index
             if x.get("id") is not None:

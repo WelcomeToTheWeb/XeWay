@@ -345,6 +345,7 @@ let ``an install passes the choices to setup and follows its run`` () =
     for part in
         [ [ "--setup"; "--yes"; "--no-start" ]
           [ "--family"; "qwen"; "--model"; m.Id ]
+          [ "--context"; "auto" ]
           [ "--data-dir"; d.DataDir ]
           [ "--port"; "8100" ]
           [ "--vram-reserve-mib"; "512" ]
@@ -400,6 +401,10 @@ let ``an option is shown where setup asks it, with the family's choices`` () =
     choose w lv "qwen" |> ignore
     let contexts = fieldOf<ComboBox> w "Context: how much text the model sees at once (longer takes more VRAM)"
     let kv = optionField<ComboBox> w "kv"
+    let rope = optionField<ComboBox> w "rope-scaling"
+    Assert.Equal(box (Views.contextLabel 0), contexts.SelectedItem)
+    Assert.True(visible kv, "the KV cache not asked at Auto")
+    Assert.False(visible rope, "RoPE scaling shown at Auto")
     contexts.SelectedItem <- Views.contextLabel 8192
     pump ()
     Assert.False(visible kv, "the KV cache asked at 8K")
@@ -504,12 +509,13 @@ let ``a start with options passes them`` () =
     (optionField<TextBox> w "api-key").Text <- "k1"
     pick w "host" "0.0.0.0"
     pick w "script-guard" "ja"
+    pick w "context-compress" "tool"
     pick w "ple-io" "ram"
     click w "Start"
     let args = setup.Last.Args
     for part in
         [ [ "--port"; "8200" ]; [ "--host"; "0.0.0.0" ]; [ "--api-key"; "k1" ]; [ "--script-guard"; "ja" ]
-          [ "--ple-io"; "ram" ] ] do
+          [ "--context-compress"; "tool" ]; [ "--ple-io"; "ram" ] ] do
         Assert.True(contains part args, sprintf "%A not in %A" part args)
 
 /// The options left as they are pass nothing: setup keeps what was set before.
@@ -521,7 +527,7 @@ let ``a start with the options untouched passes none of them`` () =
     click w "Start with options ..."
     click w "Start"
     let args = setup.Last.Args
-    for name in [ "--script-guard"; "--ple-io"; "--port"; "--host" ] do
+    for name in [ "--script-guard"; "--context-compress"; "--ple-io"; "--port"; "--host" ] do
         Assert.DoesNotContain(name, args)
 
 [<AvaloniaFact>]

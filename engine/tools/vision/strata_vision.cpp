@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 Niko1221 and the Strata contributors
+// SPDX-FileCopyrightText: 2026 ArcHitecture contributors
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
 // tools/vision/strata_vision.cpp - the chat's picture reader: the vision encoder the image engine shares
@@ -6,11 +7,13 @@
 // the CPU without (int8 products by default, BF16 with XESTRATA_VISION_CPU_I8=0, on --threads threads, default one a
 // core).  The protocol is the one llama.cpp's mtmd reader spoke before it, so serve and the engines do not change:
 //
-//   xestrata-vision --mmproj <mmproj.gguf> [--model <text model, for a config that names it: not read>]
+//   xestrata-vision --mmproj <mmproj.gguf> [--model <text model, GGUF embedding_length checked if present>]
 //                   [--gpu] [--gpu-pci ADDR] [--threads N] [--max-tokens N] [--min-tokens N]
+//   xestrata-vision --selftest [--gpu] [--gpu-pci ADDR] [--threads N]
 //
 // Resident: prints "READY <n_embd>", then per stdin line
-//   ENC <image path> <output path>   ->  "OK <n_tokens> <nx> <ny> <ms>"  or  "ERR <message>"
+//   ENC <image path> <output path>                    ->  "OK <n_tokens> <nx> <ny> <ms>"  or  "ERR <message>"
+//   ENCB <max> <min> <image path> <output path>       ->  same, with per-image budget (max <= startup --max-tokens)
 //   QUIT
 // The output file is  int32 {0x31455653 'SVE1', n_tokens, nx, ny, n_embd}  then float32 [n_tokens][n_embd], row i at
 // grid position (x = i % nx, y = i / nx): the format the engines' GENI reads.
@@ -18,8 +21,10 @@
 // The picture becomes the tokens mtmd's qwen3vl reader makes of it (the same grid, so the prompt's pads and the
 // answers stay as they were): the sides to a multiple of patch * merge (32), the aspect kept, between --min-tokens
 // and --max-tokens, Pillow's bicubic, RGB in -1 .. 1 (the mmproj's image mean and deviation of 0.5).
+#include "strata/artifact/gguf_reader.hpp"
 #include "strata/core/runtime.hpp"
 #include "strata/core/vision.hpp"
+#include "strata/kernels/f16_bits.hpp"
 #include "strata/kernels/cpu/bf16_gemm.hpp"
 #include "strata/kernels/cpu/i8_gemm.hpp"
 #include "strata/image/img_crop.hpp"
@@ -30,11 +35,13 @@
 #include "strata/prefill/gemm.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <string>
 #include <thread>
 #include <vector>
@@ -67,6 +74,19 @@ Size reader_size(int64_t width, int64_t height, int64_t align, int64_t min_token
         w = ceil_by((double) width * beta);
     }
     return {w, h};
+}
+
+// Near-square token grid whose area is at least `target` image tokens (exact whenever `target` has a factor within 4x
+// of sqrt(target), e.g. 1152 = 36*32, 4608 = 72*64, 9216 = 96*96).  Used for GPU warm-up so Vision::grow() reserves
+// enough work-buffer rows for the full rejection boundary (max_tokens + max_tokens / 8) before READY.
+Size warm_grid(int64_t target, int64_t align) {
+    const int64_t t = std::max<int64_t>(1, target);
+    const int64_t root = std::max<int64_t>(1, (int64_t) std::floor(std::sqrt((double) t)));
+    for (int64_t h = root; h >= std::max<int64_t>(1, root / 4); --h)
+        if (t % h == 0) return {(t / h) * align, h * align};
+    const int64_t h = std::max<int64_t>(1, (int64_t) std::ceil(std::sqrt((double) t)));
+    const int64_t w = (t + h - 1) / h;
+    return {w * align, h * align};
 }
 
 // The picture's planes [3][h][w] in -1 .. 1, the pixels mtmd's qwen3vl preprocessing makes of the same file: its
@@ -102,12 +122,311 @@ bool parse_enc(const std::string& line, std::string& img, std::string& out) {
     return !img.empty() && !out.empty();
 }
 
+bool parse_nonneg_int64(const std::string& s, int64_t& out) {
+    if (s.empty()) return false;
+    char* end = nullptr;
+    errno = 0;
+    const long long v = std::strtoll(s.c_str(), &end, 10);
+    if (errno != 0 || end != s.c_str() + s.size() || v < 0) return false;
+    out = (int64_t) v;
+    return true;
+}
+
+// "ENCB <max> <min> <image> <out>": per-image token budget (max > 0, 0 <= min <= max; downward-only from startup max).
+bool parse_encb(const std::string& line, int64_t& req_max, int64_t& req_min, std::string& img, std::string& out) {
+    if (line.rfind("ENCB ", 0) != 0) return false;
+    const std::string rest = line.substr(5);
+    const size_t sp1 = rest.find(' ');
+    if (sp1 == std::string::npos || sp1 == 0) return false;
+    const size_t sp2 = rest.find(' ', sp1 + 1);
+    if (sp2 == std::string::npos || sp2 == sp1 + 1) return false;
+    if (!parse_nonneg_int64(rest.substr(0, sp1), req_max) ||
+        !parse_nonneg_int64(rest.substr(sp1 + 1, sp2 - sp1 - 1), req_min))
+        return false;
+    if (req_max <= 0 || req_min > req_max) return false;
+    const std::string paths = rest.substr(sp2 + 1);
+    const size_t sp3 = paths.rfind(' ');
+    if (sp3 == std::string::npos || sp3 == 0) return false;
+    img = paths.substr(0, sp3);
+    out = paths.substr(sp3 + 1);
+    return !img.empty() && !out.empty();
+}
+
+// Header-only check of a text GGUF: when the file exists with a GGUF magic and "<arch>.embedding_length" is present,
+// it must match the mmproj projection dimension. Non-GGUF or absent paths are skipped so non-GGUF formats and legacy
+// configs keep working.
+bool verify_text_model_embd(const std::string& model_path, int64_t expected_embd, std::string& err) {
+    if (model_path.empty()) return true;
+    std::FILE* f = std::fopen(model_path.c_str(), "rb");
+    if (f == nullptr) return true;
+    char magic[4]{};
+    const size_t n = std::fread(magic, 1, 4, f);
+    std::fclose(f);
+    if (n != 4 || std::memcmp(magic, "GGUF", 4) != 0) return true;
+    try {
+        const strata::GgufFile g(model_path);
+        const strata::MetaValue* a = g.get("general.architecture");
+        if (a == nullptr || a->s.empty()) return true;
+        const strata::MetaValue* e = g.get(a->s + ".embedding_length");
+        if (e == nullptr || !e->is_num()) return true;
+        const auto got = (int64_t) e->u;
+        if (got != expected_embd) {
+            err = "text model embedding_length " + std::to_string(got) + " != mmproj projection_dim " +
+                  std::to_string(expected_embd);
+            return false;
+        }
+        return true;
+    } catch (const std::exception& ex) {
+        err = std::string("cannot read model header: ") + ex.what();
+        return false;
+    }
+}
+
+// Deterministic synthetic mini Qwen3-VL mmproj GGUF (F32 / F16 / Q8_0 mixed) for --selftest.
+struct SynthGgufWriter {
+    std::vector<uint8_t> buf;
+    void u32(uint32_t v) { put(&v, 4); }
+    void u64(uint64_t v) { put(&v, 8); }
+    void str(const std::string& s) {
+        u64(s.size());
+        put(s.data(), s.size());
+    }
+    void put(const void* p, size_t n) {
+        const auto* b = reinterpret_cast<const uint8_t*>(p);
+        buf.insert(buf.end(), b, b + n);
+    }
+};
+
+std::vector<uint8_t> build_synth_mmproj_gguf(int64_t proj_dim) {
+    constexpr int64_t kPatch = 16, kMerge = 2, kEmbd = 64, kFfn = 128, kLayers = 2, kHeads = 4, kPosN = 6;
+    uint32_t rng_state = 1u;
+    auto rnd = [&](size_t n, float scale, float offset) {
+        std::vector<float> v(n);
+        for (float& x : v) {
+            rng_state = rng_state * 1664525u + 1013904223u;
+            const float u = (float) (rng_state >> 8) / (float) (1u << 23) - 1.0f;
+            x = offset + scale * u;
+        }
+        return v;
+    };
+    auto encode = [](const std::vector<float>& v, uint32_t type) {
+        std::vector<uint8_t> d;
+        if (type == 0u) {
+            d.resize(v.size() * 4);
+            std::memcpy(d.data(), v.data(), d.size());
+        } else if (type == 1u) {
+            d.resize(v.size() * 2);
+            for (size_t i = 0; i < v.size(); ++i) {
+                const uint16_t h = strata::kernels::f16_from_f32(v[i]);
+                std::memcpy(d.data() + i * 2, &h, 2);
+            }
+        } else {
+            const size_t nb = v.size() / 32;
+            d.resize(nb * 34);
+            for (size_t b = 0; b < nb; ++b) {
+                float amax = 0.0f;
+                for (size_t j = 0; j < 32; ++j) amax = std::max(amax, std::fabs(v[b * 32 + j]));
+                const float dd = amax / 127.0f;
+                const float inv_d = dd != 0.0f ? 1.0f / dd : 0.0f;
+                const uint16_t h = strata::kernels::f16_from_f32(dd);
+                std::memcpy(d.data() + b * 34, &h, 2);
+                for (size_t j = 0; j < 32; ++j)
+                    d[b * 34 + 2 + j] = (uint8_t) (int8_t) std::lround(v[b * 32 + j] * inv_d);
+            }
+        }
+        return d;
+    };
+    struct TensorSpec {
+        std::string name;
+        std::vector<uint64_t> shape;
+        uint32_t type = 0;
+        std::vector<uint8_t> data;
+    };
+    std::vector<TensorSpec> ts;
+    auto add = [&](const std::string& name, std::vector<uint64_t> shape, uint32_t type, float scale, float offset) {
+        size_t n = 1;
+        for (uint64_t d : shape) n *= (size_t) d;
+        ts.push_back({name, std::move(shape), type, encode(rnd(n, scale, offset), type)});
+    };
+    const auto E = (uint64_t) kEmbd, P = (uint64_t) kPatch, F = (uint64_t) kFfn;
+    const uint64_t E4 = E * (uint64_t) kMerge * (uint64_t) kMerge;
+    const float pw = 2.0f / std::sqrt((float) (3 * P * P));
+    add("v.patch_embd.weight", {P, P, 3, E}, 1u, pw, 0.0f);
+    add("v.patch_embd.weight.1", {P, P, 3, E}, 1u, pw, 0.0f);
+    add("v.patch_embd.bias", {E}, 0u, 0.05f, 0.0f);
+    add("v.position_embd.weight", {E, (uint64_t) (kPosN * kPosN)}, 0u, 0.5f, 0.0f);
+    for (int64_t l = 0; l < kLayers; ++l) {
+        const std::string b = "v.blk." + std::to_string(l) + ".";
+        const uint32_t tq = (l % 2 == 0) ? 8u : 1u;
+        const uint32_t to = (l % 2 == 0) ? 1u : 8u;
+        const uint32_t tu = (l % 2 == 0) ? 8u : 0u;
+        const uint32_t td = (l % 2 == 0) ? 0u : 8u;
+        add(b + "ln1.weight", {E}, 0u, 0.1f, 1.0f);
+        add(b + "ln1.bias", {E}, 0u, 0.05f, 0.0f);
+        add(b + "attn_qkv.weight", {E, 3 * E}, tq, 1.5f / std::sqrt((float) E), 0.0f);
+        add(b + "attn_qkv.bias", {3 * E}, 0u, 0.05f, 0.0f);
+        add(b + "attn_out.weight", {E, E}, to, 1.5f / std::sqrt((float) E), 0.0f);
+        add(b + "attn_out.bias", {E}, 0u, 0.05f, 0.0f);
+        add(b + "ln2.weight", {E}, 0u, 0.1f, 1.0f);
+        add(b + "ln2.bias", {E}, 0u, 0.05f, 0.0f);
+        add(b + "ffn_up.weight", {E, F}, tu, 1.5f / std::sqrt((float) E), 0.0f);
+        add(b + "ffn_up.bias", {F}, 0u, 0.05f, 0.0f);
+        add(b + "ffn_down.weight", {F, E}, td, 1.5f / std::sqrt((float) F), 0.0f);
+        add(b + "ffn_down.bias", {E}, 0u, 0.05f, 0.0f);
+    }
+    add("v.post_ln.weight", {E}, 0u, 0.1f, 1.0f);
+    add("v.post_ln.bias", {E}, 0u, 0.05f, 0.0f);
+    add("mm.0.weight", {E4, E4}, 8u, 1.5f / std::sqrt((float) E4), 0.0f);
+    add("mm.0.bias", {E4}, 0u, 0.05f, 0.0f);
+    add("mm.2.weight", {E4, (uint64_t) proj_dim}, 1u, 1.5f / std::sqrt((float) E4), 0.0f);
+    add("mm.2.bias", {(uint64_t) proj_dim}, 0u, 0.05f, 0.0f);
+
+    SynthGgufWriter w;
+    auto kv_u32 = [&](const char* k, uint32_t v) { w.str(k); w.u32(4u); w.u32(v); };
+    auto kv_f32 = [&](const char* k, float v) { w.str(k); w.u32(6u); w.put(&v, 4); };
+    auto kv_str = [&](const char* k, const char* v) { w.str(k); w.u32(8u); w.str(v); };
+    auto kv_bool = [&](const char* k, bool v) { w.str(k); w.u32(7u); const uint8_t b = v ? 1u : 0u; w.put(&b, 1); };
+    auto kv_arr_f32 = [&](const char* k, float a, float b2, float c2) {
+        w.str(k); w.u32(9u); w.u32(6u); w.u64(3u);
+        w.put(&a, 4); w.put(&b2, 4); w.put(&c2, 4);
+    };
+    auto kv_arr_bool = [&](const char* k, int64_t n) {
+        w.str(k); w.u32(9u); w.u32(7u); w.u64((uint64_t) n);
+        for (int64_t i = 0; i < n; ++i) {
+            const uint8_t b = 0u;
+            w.put(&b, 1);
+        }
+    };
+    w.u32(0x46554747u);
+    w.u32(3u);
+    w.u64(ts.size());
+    w.u64(14u);
+    kv_str("general.architecture", "clip");
+    kv_str("clip.projector_type", "qwen3vl_merger");
+    kv_u32("clip.vision.patch_size", (uint32_t) kPatch);
+    kv_u32("clip.vision.spatial_merge_size", (uint32_t) kMerge);
+    kv_u32("clip.vision.embedding_length", (uint32_t) kEmbd);
+    kv_u32("clip.vision.feed_forward_length", (uint32_t) kFfn);
+    kv_u32("clip.vision.block_count", (uint32_t) kLayers);
+    kv_u32("clip.vision.attention.head_count", (uint32_t) kHeads);
+    kv_u32("clip.vision.projection_dim", (uint32_t) proj_dim);
+    kv_f32("clip.vision.attention.layer_norm_epsilon", 1e-6f);
+    kv_arr_f32("clip.vision.image_mean", 0.5f, 0.5f, 0.5f);
+    kv_arr_f32("clip.vision.image_std", 0.5f, 0.5f, 0.5f);
+    kv_bool("clip.use_gelu", true);
+    kv_arr_bool("clip.vision.is_deepstack_layers", kLayers);
+
+    uint64_t off = 0;
+    std::vector<uint64_t> offs;
+    offs.reserve(ts.size());
+    for (const auto& t : ts) {
+        offs.push_back(off);
+        off += (t.data.size() + 31u) / 32u * 32u;
+    }
+    for (size_t i = 0; i < ts.size(); ++i) {
+        w.str(ts[i].name);
+        w.u32((uint32_t) ts[i].shape.size());
+        for (uint64_t d : ts[i].shape) w.u64(d);
+        w.u32(ts[i].type);
+        w.u64(offs[i]);
+    }
+    while (w.buf.size() % 32u != 0u) w.buf.push_back(0u);
+    for (const auto& t : ts) {
+        w.put(t.data.data(), t.data.size());
+        while (w.buf.size() % 32u != 0u) w.buf.push_back(0u);
+    }
+    return w.buf;
+}
+
+int run_selftest(bool gpu, int threads) {
+    constexpr int64_t kProj = 48, kSide = 64;
+    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    const std::filesystem::path tmp_path =
+        std::filesystem::temp_directory_path() / ("xestrata-vision-selftest-" + std::to_string(stamp) + ".gguf");
+    struct Cleanup {
+        std::filesystem::path p;
+        ~Cleanup() {
+            std::error_code ec;
+            std::filesystem::remove(p, ec);
+        }
+    } cleanup{tmp_path};
+
+    const std::vector<uint8_t> bytes = build_synth_mmproj_gguf(kProj);
+    {
+        std::FILE* f = std::fopen(tmp_path.string().c_str(), "wb");
+        if (f == nullptr) {
+            std::fprintf(stderr, "xestrata-vision selftest: cannot create %s\n", tmp_path.string().c_str());
+            return 1;
+        }
+        const bool ok = std::fwrite(bytes.data(), 1, bytes.size(), f) == bytes.size();
+        std::fclose(f);
+        if (!ok) {
+            std::fprintf(stderr, "xestrata-vision selftest: short write to %s\n", tmp_path.string().c_str());
+            return 1;
+        }
+    }
+
+    struct GemmDone {
+        bool on = false;
+        ~GemmDone() {
+            if (on) strata::prefill::Gemm::finish();
+        }
+    } gemm_done;
+    void* stream = nullptr;
+    if (gpu) {
+        stream = strata::core::Runtime::get().create_stream();
+        strata::prefill::Gemm::prepare();
+        strata::prefill::Gemm::settle();
+        gemm_done.on = true;
+    }
+    strata::core::Vision vision;
+    std::string err;
+    if (!(gpu ? vision.open(tmp_path.string(), stream, err) : vision.open_cpu(tmp_path.string(), threads, err))) {
+        std::fprintf(stderr, "xestrata-vision selftest: load failed: %s\n", err.c_str());
+        return 1;
+    }
+    if (vision.dim() != kProj) {
+        std::fprintf(stderr, "xestrata-vision selftest: expected dim %lld, got %lld\n", (long long) kProj,
+                     (long long) vision.dim());
+        return 1;
+    }
+    std::vector<float> rgb((size_t) (3 * kSide * kSide));
+    for (size_t i = 0; i < rgb.size(); ++i) rgb[i] = -1.0f + 2.0f * (float) (i % 97u) / 96.0f;
+    const strata::core::VisionOut out1 = vision.encode(rgb.data(), kSide, kSide);
+    const strata::core::VisionOut out2 = vision.encode(rgb.data(), kSide, kSide);
+    if (out1.rows != 4 || out1.grid_w != 2 || out1.grid_h != 2 || out1.dim != kProj ||
+        out1.main.size() != (size_t) (out1.rows * out1.dim)) {
+        std::fprintf(stderr, "xestrata-vision selftest: bad output shape (%lld x %lld, grid %lld x %lld)\n",
+                     (long long) out1.rows, (long long) out1.dim, (long long) out1.grid_w, (long long) out1.grid_h);
+        return 1;
+    }
+    bool nonzero = false;
+    for (size_t i = 0; i < out1.main.size(); ++i) {
+        if (!std::isfinite(out1.main[i])) {
+            std::fprintf(stderr, "xestrata-vision selftest: non-finite output at %zu\n", i);
+            return 1;
+        }
+        if (out1.main[i] != 0.0f) nonzero = true;
+        if (out1.main[i] != out2.main[i]) {
+            std::fprintf(stderr, "xestrata-vision selftest: non-deterministic output at %zu\n", i);
+            return 1;
+        }
+    }
+    if (!nonzero) {
+        std::fprintf(stderr, "xestrata-vision selftest: all-zero output\n");
+        return 1;
+    }
+    std::printf("xestrata-vision: selftest PASS (%s, rows=%lld, dim=%lld)\n", gpu ? "gpu" : "cpu",
+                (long long) out1.rows, (long long) out1.dim);
+    return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     std::string mmproj, model, gpu_pci;
     int64_t max_tokens = 0, min_tokens = 0;
-    bool gpu = false;
+    bool gpu = false, selftest = false;
     int threads = 0;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -119,23 +438,23 @@ int main(int argc, char** argv) {
             return argv[++i];
         };
         if (a == "--mmproj") mmproj = next();
-        else if (a == "--model") model = next();   // the configs name it (mtmd's reader read its vocabulary); not read
+        else if (a == "--model") model = next();
         else if (a == "--gpu") gpu = true;
         else if (a == "--gpu-pci") gpu_pci = next();
         else if (a == "--threads") threads = (int) std::strtol(next().c_str(), nullptr, 10);
         else if (a == "--max-tokens") max_tokens = std::strtoll(next().c_str(), nullptr, 10);
         else if (a == "--min-tokens") min_tokens = std::strtoll(next().c_str(), nullptr, 10);
+        else if (a == "--selftest") selftest = true;
         else {
             std::fprintf(stderr, "unknown argument %s\n", a.c_str());
             return 2;
         }
     }
-    if (mmproj.empty()) {
+    if (!selftest && mmproj.empty()) {
         std::fprintf(stderr, "usage: xestrata-vision --mmproj <mmproj.gguf> [--model <model.gguf>] [--gpu] "
-                             "[--gpu-pci ADDR] [--threads N] [--max-tokens N] [--min-tokens N]\n");
+                             "[--gpu-pci ADDR] [--threads N] [--max-tokens N] [--min-tokens N] | --selftest\n");
         return 2;
     }
-    (void) model;
     // on the CPU without --threads: one per core (hardware threads over two, as mtmd's reader took them)
     if (threads <= 0) threads = (int) std::max(1u, std::thread::hardware_concurrency() / 2);
     // the ViT's attention in 16 bits unless the environment names a choice: the rows come out closer to the FP32
@@ -156,6 +475,7 @@ int main(int argc, char** argv) {
         setenv("XESTRATA_GPU_PCI", gpu_pci.c_str(), 1);
 #endif
     }
+    if (selftest) return run_selftest(gpu, threads);
 
     // the products' library loaded on a thread of its own while the encoder opens (as the image engine starts), and not
     // still loading when the process ends (the GPU's; the CPU opens no device)
@@ -180,6 +500,11 @@ int main(int argc, char** argv) {
         std::fflush(stdout);
         return 1;
     }
+    if (!verify_text_model_embd(model, vision.dim(), err)) {
+        std::printf("ERR %s\n", err.c_str());
+        std::fflush(stdout);
+        return 1;
+    }
     std::fprintf(stderr, "xestrata-vision: model files loaded in %.1f s (weights %.2f GB)\n",
                  std::chrono::duration<double>(std::chrono::steady_clock::now() - load_t0).count(),
                  (double) vision.weight_bytes() / 1e9);
@@ -189,27 +514,25 @@ int main(int argc, char** argv) {
                      vision.cpu_i8() ? strata::kernels::cpu::i8_gemm_isa_name(strata::kernels::cpu::i8_gemm_isa())
                                      : strata::kernels::cpu::bf16_gemm_isa_name(strata::kernels::cpu::bf16_gemm_isa()));
     const int64_t align = vision.patch() * vision.merge();
-    // Warm up at the largest picture (well above any cap; the reader's size rule brings it to --max-tokens) before
-    // READY: the encoder's work buffers are allocated now, not at the first real picture, and the server starts this
-    // process before the engine so that the engine sizes its expert cache from what is really left.  The CPU's
-    // buffers are the host's, so it only counts the tokens such a picture becomes (an encode there takes seconds).
+    // Warm up at the rejection boundary (max_tokens + max_tokens / 8 rows; 2048x2048 when max_tokens == 0) before
+    // READY: the encoder's GPU work buffers are sized up front so no accepted picture triggers a reallocation after the
+    // text engine has claimed VRAM.  The CPU's buffers are host memory, so it only verifies the size rule.
+    const Size check_sz = reader_size(2048, 2048, align, min_tokens, max_tokens);
+    const int64_t check_tokens = (check_sz.w / align) * (check_sz.h / align);
     int64_t warm_tokens = 0, n_embd = 0;
     if (!gpu) {
-        const Size sz = reader_size(2048, 2048, align, min_tokens, max_tokens);
-        warm_tokens = (sz.w / align) * (sz.h / align);
+        warm_tokens = check_tokens;
         n_embd = vision.dim();
-        if (max_tokens > 0 && warm_tokens > max_tokens + max_tokens / 8)
+        if (max_tokens > 0 && check_tokens > max_tokens + max_tokens / 8)
             std::fprintf(stderr, "xestrata-vision: WARNING a 2048 x 2048 picture becomes %lld image tokens, over the "
                                  "limit of %lld (--max-tokens): pictures over it are refused\n",
-                         (long long) warm_tokens, (long long) max_tokens);
+                         (long long) check_tokens, (long long) max_tokens);
     } else {
         const auto warm_t0 = std::chrono::steady_clock::now();
-        const int64_t side = 2048;
-        std::vector<uint8_t> gray((size_t) (side * side * 4), 128);
-        const Size sz = reader_size(side, side, align, min_tokens, max_tokens);
+        const Size warm_sz = max_tokens > 0 ? warm_grid(max_tokens + max_tokens / 8, align) : check_sz;
         try {
-            const auto rgb = picture_planes(gray, side, side, sz);
-            const strata::core::VisionOut out = vision.encode(rgb.data(), sz.w, sz.h);
+            const std::vector<float> rgb((size_t) (3 * warm_sz.w * warm_sz.h), 0.f);
+            const strata::core::VisionOut out = vision.encode(rgb.data(), warm_sz.w, warm_sz.h);
             warm_tokens = out.rows;
             n_embd = out.dim;
         } catch (const std::exception& e) {
@@ -221,10 +544,10 @@ int main(int argc, char** argv) {
                      std::chrono::duration<double>(std::chrono::steady_clock::now() - warm_t0).count());
         // I7 (#3690): a picture that became 93,700 image tokens under --max-tokens 1024: the evidence line the
         // report asks for
-        if (max_tokens > 0 && warm_tokens > max_tokens + max_tokens / 8)
-            std::fprintf(stderr, "xestrata-vision: WARNING the warm-up picture became %lld image tokens, over the limit "
-                                 "of %lld (--max-tokens): pictures over it are refused\n", (long long) warm_tokens,
-                         (long long) max_tokens);
+        if (max_tokens > 0 && check_tokens > max_tokens + max_tokens / 8)
+            std::fprintf(stderr, "xestrata-vision: WARNING a 2048 x 2048 picture became %lld image tokens, over the "
+                                 "limit of %lld (--max-tokens): pictures over it are refused\n",
+                         (long long) check_tokens, (long long) max_tokens);
     }
     if (warm_tokens <= 0 || n_embd <= 0) {
         std::printf("ERR the warm-up encode failed\n");
@@ -239,8 +562,16 @@ int main(int argc, char** argv) {
         while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
         if (line == "QUIT") break;
         std::string img, out_path;
-        if (!parse_enc(line, img, out_path)) {
-            std::printf("ERR expected: ENC <image> <output>\n");
+        int64_t eff_max = max_tokens, eff_min = min_tokens;
+        if (parse_encb(line, eff_max, eff_min, img, out_path)) {
+            if (max_tokens > 0 && eff_max > max_tokens) {
+                std::printf("ERR ENCB max_tokens (%lld) exceeds startup --max-tokens (%lld)\n",
+                            (long long) eff_max, (long long) max_tokens);
+                std::fflush(stdout);
+                continue;
+            }
+        } else if (!parse_enc(line, img, out_path)) {
+            std::printf("ERR expected: ENC <image> <output> or ENCB <max> <min> <image> <output>\n");
             std::fflush(stdout);
             continue;
         }
@@ -252,7 +583,7 @@ int main(int argc, char** argv) {
             std::fflush(stdout);
             continue;
         }
-        const Size sz = reader_size(w, h, align, min_tokens, max_tokens);
+        const Size sz = reader_size(w, h, align, eff_min, eff_max);
         strata::core::VisionOut out;
         try {
             const std::vector<float> rgb = picture_planes(rgba, w, h, sz);
@@ -270,9 +601,9 @@ int main(int argc, char** argv) {
         }
         // never silently produce many times the budget (I7, #3690): over the limit (a rounding margin of an eighth)
         // the picture is refused, as mtmd's reader refused it
-        if (max_tokens > 0 && n > max_tokens + max_tokens / 8) {
+        if (eff_max > 0 && n > eff_max + eff_max / 8) {
             std::printf("ERR the picture became %lld image tokens, over the limit of %lld (vision.max_tokens); send a "
-                        "smaller picture or raise the limit\n", (long long) n, (long long) max_tokens);
+                        "smaller picture or raise the limit\n", (long long) n, (long long) eff_max);
             std::fflush(stdout);
             continue;
         }

@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 Niko1221 and the Strata contributors
+// SPDX-FileCopyrightText: 2026 ArcHitecture contributors
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-FileCopyrightText: 2023-2026 The ggml authors
 // SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
@@ -58,7 +59,15 @@ inline Int2 grid_pair(const uint64_t* grid, int index) {
     return {(int) (uint32_t) g, (int) (uint32_t) (g >> 32)};
 }
 // four sign bits as a 0xFF byte mask each
-inline uint32_t sign_mask(uint32_t nib) { return (((nib & 0xF) * 0x00204081u) & 0x01010101u) * 0xFFu; }
+inline constexpr uint32_t sign_mask(uint32_t nib) { return (((nib & 0xF) * 0x00204081u) & 0x01010101u) * 0xFFu; }
+
+// Each nibble of an IQ2_S sign byte addresses the same table.
+inline constexpr uint32_t iq2s_sign_masks[16] = {
+    sign_mask(0), sign_mask(1), sign_mask(2), sign_mask(3),
+    sign_mask(4), sign_mask(5), sign_mask(6), sign_mask(7),
+    sign_mask(8), sign_mask(9), sign_mask(10), sign_mask(11),
+    sign_mask(12), sign_mask(13), sign_mask(14), sign_mask(15),
+};
 
 // Q2_0's four 2-bit codes of a byte (the lowest first) as four signed bytes code - 1: the bytes CUDA's __byte_perm
 // table 0x020100FF gives.  The codes are spread to the low bits of the four bytes with two shift-and-mask steps, and
@@ -69,6 +78,24 @@ inline uint32_t q2_0_bytes(uint32_t b) {
     uint32_t t = (b | (b << 12)) & 0x000F000Fu;
     t = (t | (t << 6)) & 0x03030303u;
     return ((t | 0x80808080u) - 0x01010101u) ^ 0x80808080u;
+}
+
+// IQ4_NL's 16 codebook values as bytes, byte-parallel through a 4-level bit-select tree (register-only, no constant
+// table loads on targets without hardware byte-permute): four nibbles (0..15, one per byte) in -> four int8 out.
+inline uint32_t iq4nl_lut4(uint32_t q) {
+    constexpr uint32_t kTab[16] = {
+        0x81818181u, 0x98989898u, 0xadadadadu, 0xbfbfbfbfu, 0xcfcfcfcfu, 0xddddddddu, 0xeaeaeaeau, 0xf6f6f6f6u,
+        0x01010101u, 0x0d0d0d0du, 0x19191919u, 0x26262626u, 0x35353535u, 0x45454545u, 0x59595959u, 0x71717171u,
+    };
+    const uint32_t m0 = (q & 0x01010101u) * 0xFFu;
+    const uint32_t m1 = ((q >> 1) & 0x01010101u) * 0xFFu;
+    const uint32_t m2 = ((q >> 2) & 0x01010101u) * 0xFFu;
+    const uint32_t m3 = ((q >> 3) & 0x01010101u) * 0xFFu;
+    uint32_t a[8], b[4], c[2];
+    for (size_t i = 0; i < 8; ++i) a[i] = sycl::bitselect(kTab[2u * i], kTab[2u * i + 1u], m0);
+    for (size_t i = 0; i < 4; ++i) b[i] = sycl::bitselect(a[2u * i], a[2u * i + 1u], m1);
+    for (size_t i = 0; i < 2; ++i) c[i] = sycl::bitselect(b[2u * i], b[2u * i + 1u], m2);
+    return sycl::bitselect(c[0], c[1], m3);
 }
 
 // IQ1_M's FP16 block scale, its four nibbles spread over the tops of the four scale words.

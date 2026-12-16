@@ -546,7 +546,7 @@ void PlainModel::record_dattn(const DBlock& b, int64_t l, int T, strata::gpu::St
     // the grouped low-rank output: each group's rows of every token through its o_a, then o_b
     const size_t ab = k::native_mmvq_weight_bytes(file_type(b.o_a.type), (int) GI, (int) OL);
     k::glm5_transpose_abd(d_att_, d_attT_, T, G, GI, cs);
-    k::native_quantize_q8_1_rows(d_attT_, g_xq_, (int) GI, G * T, cs);
+    k::quantize_q8_1(d_attT_, g_xq_, GI, G * T, k::Q81Rule::Decode, cs);
     for (int64_t g = 0; g < G; ++g)
         k::native_mmvq(b.o_a.type, (const uint8_t*) b.o_a.data + (size_t) g * ab,
                        g_xq_ + k::native_q8_1_rows_bytes((int) GI, g * T), d_oaT_ + (size_t) (g * T * OL), (int) GI,
