@@ -1,6 +1,6 @@
 # XeWay model families
 
-Everything XeWay 1.0 can run: each family, each model (whose build of it) and every quant on Hugging Face, with what
+Everything XeWay can run: each family, each model (whose build of it) and every quant on Hugging Face, with what
 it needs and whether it fits, plus how fast the models ran on the reference machine.
 
 In the terminal UI the same catalog is **3 Models** (Families › Models › Quants, each quant marked for *your*
@@ -342,7 +342,7 @@ The original model, the four GSQ-RCO sizes; reads pictures.
 | UD-IQ2_XS | 75.8 GB | 43.8 GiB | ~ 256K × 1 | ✓ 128K × 4 | 2-bit i-quant: 75.8 GB |
 | UD-Q2_K_XL | 79.6 GB | 47.3 GiB | ~ 256K × 1 | ✓ 128K × 4 | 2-3-bit: 79.6 GB |
 | UD-IQ3_XXS | 83.6 GB | 51.1 GiB | ~ 256K × 1 | ✓ 128K × 4 | 3-bit i-quant: 83.6 GB |
-| UD-Q3_K_XL | 89.5 GB | 56.5 GiB | ~ 256K × 1 | ~ 128K × 4 | 3-bit: 89.5 GB |
+| UD-Q3_K_XL | 89.5 GB | 56.5 GiB | ~ 256K × 1 | ~ 128K × 4 | 3-bit: 89.5 GB; measured below (closest to UD-IQ4_XS of the 3-bit sizes) |
 | UD-IQ4_XS | 93.7 GB | 60.4 GiB | ~ 256K × 1 | ~ 128K × 4 | ~4-bit i-quant: 93.7 GB |
 | UD-Q4_K_XL | 111.3 GB | 76.9 GiB | ~ 256K × 1 | ~ 128K × 4 | 4-bit, EXPERIMENTAL: 77 GB of experts |
 | UD-Q5_K_XL | 158.3 GB | 120.6 GiB | ✗ needs 104.5 GiB of RAM, 83.7 usable | ~ 128K × 4 | untested size |
@@ -390,9 +390,16 @@ for the experts, depending on context and the number of chats. Fast NVMe storage
 | Swift 1.5 IQ3_XXS, **1 card**, 64K × 1, 18 GiB RAM budget | 74–81 tok/s | 0.7K tok/s (1K prompt) · 1.7K tok/s (32K–58K) | |
 | Swift 1.5 IQ3_XXS, **1 card**, 128K × 1, 20 GiB RAM budget | 71–79 tok/s (73–79 at 124K) | ~1.6K tok/s (a 124K prompt in 77 s) | |
 | Production traffic, 2 cards, sampled | about 84 tok/s (69% of drafts accepted, 2.34 tokens per check) | — | |
+| Unsloth UD-Q3_K_XL, 2 cards (layer split 28), 256K × 2, sampled, ~100K-token chats | 77–80 tok/s; 41 tok/s each with two chats at once | ~2,100 tok/s (28–36K fresh) · ~790 ms to the first token on a short turn | vs UD-IQ4_XS: KL 0.044, top-1 93.1% (UD-IQ3_XXS: 0.090, 89.6%) |
 
 A follow-up message in a long chat reuses the conversation cache: on a 124K-token chat it read 248 new tokens in
 0.63 s. Image generation beside it (Qwen-Image-2.1-Turbo, below) did not measurably slow decoding.
+
+**Two cards: where the layers split matters.** Let the engine choose it (`xeway set ID layout split:auto`, the
+default for new configs since 1.1.4): it measures each card's speed, free memory and link at start. With the second
+B70 on a PCIe x4 link, UD-Q3_K_XL at 256K ran fastest at 28 (the engine's choice) against the old fixed 24: decode
+about 12% faster, long prompts 36% faster, short turns 25% faster. The best split moves with the quant, the context
+and the link, so a number measured on another machine is not a default.
 
 ## Hy4-Flash (Maya)
 
@@ -481,7 +488,7 @@ pictures.
 
 ## GLM-5.3-Flash (experimental)
 
-Runs on the `xeway-1.0` engine with a hand-written config (it is not in the setup wizard yet). Tested with
+Runs on the release's `engine/` (Flash-Next's) with a hand-written config (it is not in the setup wizard yet). Tested with
 peasantsmith's Maya-S v2 (96.5 GB) on 2 cards (layer split 31) with 48 GB of RAM: decode 13.3 tok/s, prefill
 152 tok/s at 23K, quality 20/24, tools 40/40. About 9× slower than Flash-Next on that machine; more RAM should help,
 since about 38 GiB of experts are read through the file cache.

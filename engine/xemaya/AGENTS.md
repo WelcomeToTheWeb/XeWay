@@ -2,6 +2,11 @@
 SPDX-FileCopyrightText: 2026 Jumbomuffin777 and the XeMaya contributors
 SPDX-License-Identifier: LGPL-3.0-or-later
 -->
+
+> **In XeWay:** this file comes from upstream XeMaya. The host, cards (B65, B60), lease and preflight tools and
+> the production rules below describe that project's machine, not this checkout's. This machine's facts:
+> `LOCAL.md` in the XeWay root; the repository's rules: the root `AGENTS.md`.
+
 # XeMaya: notes for coding agents
 
 Read this, then `PLAN.md` and `STATUS.md` (same folder). The repository's root `AGENTS.md` is XeStrata's and still

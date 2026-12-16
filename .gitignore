@@ -47,3 +47,6 @@ __pycache__/
 *.token
 credentials*
 .netrc
+
+# ---- this machine's facts (AGENTS.md: LOCAL.md) ----
+/LOCAL.md

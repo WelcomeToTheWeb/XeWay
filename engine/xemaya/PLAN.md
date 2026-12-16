@@ -1,5 +1,9 @@
 # XeMaya plan
 
+> **In XeWay:** this file comes from upstream XeMaya. The host, cards (B65, B60), lease and preflight tools and
+> the production rules below describe that project's machine, not this checkout's. This machine's facts:
+> `LOCAL.md` in the XeWay root; the repository's rules: the root `AGENTS.md`.
+
 XeMaya is an Intel Arc-first native inference engine for GLM-5.3-Flash, DeepSeek-V4.1-Flash, MiniMax-M3.1-Flash and
 Qwen3.8-Flash-Next.
 It is not a CUDA compatibility layer and not a llama.cpp wrapper.

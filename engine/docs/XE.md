@@ -289,7 +289,7 @@ The main ones:
   UD-Q4_K_XL decode +7%). setup offers UD-Q5_K_XL, UD-Q6_K_XL and Q8_0 as well (experimental).
 - The commit graph does every GDN and QSA layer in one launch (`XESTRATA_COMMIT_BATCH`, on by default).
 - The layer split's automatic placement (among near ties, the one that leaves the tightest card the most room; a slow
-  link's miss cost only from a 4x gap), and the VRAM check at start covers the later cards too.
+  link's miss cost only from a 4x gap - 3x since XeWay 1.1.4, [MULTIGPU](MULTIGPU.md)), and the VRAM check at start covers the later cards too.
 - The 16384-token prompt chunk only where the RAM covers its loan. The arena's MADV_HUGEPAGE is not asked for when
   free 2 MiB blocks cover less than half of it (#2126).
 - serve: a long read gives way to a short request at its next chunk (#656), opencode's `<env>` block moved into the
