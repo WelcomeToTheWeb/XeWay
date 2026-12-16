@@ -81,7 +81,9 @@ The start-up log names the GPUs by these numbers, as `CUDA0`, `CUDA1` (upstream'
 
 From these it works out how many experts each GPU holds and, filling the caches in the order of `--expert-profile`,
 predicts the time of one window for every placement; the shortest wins.
-An expert no cache holds costs more on a GPU whose link is slower than 20 GB/s (upstream 0391e478).
+An expert no cache holds costs more on a GPU whose link is 3 times or more slower than the fastest GPU's (upstream
+0391e478 and #2007; `XESTRATA_SPLIT_LINK_MIN` sets the gap, XeWay's default 3 instead of upstream's 4: two B70s on x16 +
+x4, a gap of 3.88, got K=25 unscaled where K=28 decodes 2.7% and reads prompts ~20% faster).
 The log shows the choice (`layer split auto: K=...`); from there on it runs as if those split points were given.
 
 - When the choice gives a GPU only one or two layers, it chooses again among the placements that give every GPU three or more (upstream 1c6c82ef).

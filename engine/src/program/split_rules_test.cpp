@@ -82,12 +82,17 @@ int main() {
         CHECK(!floors_exceed_minimum(share_floors({0, 0}, L)));
         CHECK(!below_floors({}, 48, {}));
     }
-    {   // upstream becf4a3d9a: PCIe 4.0 x2 (3.6 GB/s) beside x8 (14.1 GB/s) is a gap of 3.92: unscaled by default,
-        // scaled from XESTRATA_SPLIT_LINK_MIN=3
+    {   // upstream becf4a3d9a: PCIe 4.0 x2 (3.6 GB/s) beside x8 (14.1 GB/s) is a gap of 3.92, and the B70 pair's x4 beside
+        // x16 (6.9 / 26.8) 3.88: both scaled by default (kLinkScaleMin 3); XESTRATA_SPLIT_LINK_MIN=4 is the old rule
         const std::vector<double> x2x8 = link_miss_scale({3.6, 14.1});
-        CHECK(x2x8[0] == 1.0 && x2x8[1] == 1.0);
-        const std::vector<double> x2x8s = link_miss_scale({14.1, 3.6}, 3.0);
-        CHECK(x2x8s[0] == 1.0 && x2x8s[1] > 3.9 && x2x8s[1] < 3.93);
+        CHECK(x2x8[0] > 3.9 && x2x8[0] < 3.93 && x2x8[1] == 1.0);
+        const std::vector<double> x4x16 = link_miss_scale({26.8, 6.9});
+        CHECK(x4x16[0] == 1.0 && x4x16[1] > 3.88 && x4x16[1] < 3.89);
+        const std::vector<double> x2x8s = link_miss_scale({14.1, 3.6}, 4.0);
+        CHECK(x2x8s[0] == 1.0 && x2x8s[1] == 1.0);
+        // a symmetric pair and a moderate gap (x16 against x8) stay unscaled
+        const std::vector<double> sym = link_miss_scale({6.9, 7.1}), x8x16 = link_miss_scale({26.8, 13.4});
+        CHECK(sym[0] == 1.0 && sym[1] == 1.0 && x8x16[0] == 1.0 && x8x16[1] == 1.0);
         // the variable's text: unset / empty / not a number / below 1 keep the default
         CHECK(link_scale_min_resolve(nullptr) == kLinkScaleMin && link_scale_min_resolve("") == kLinkScaleMin);
         CHECK(link_scale_min_resolve("banana") == kLinkScaleMin && link_scale_min_resolve("0.5") == kLinkScaleMin);

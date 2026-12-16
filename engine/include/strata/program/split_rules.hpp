@@ -136,13 +136,17 @@ inline size_t pick_with_headroom(const std::vector<Placement>& c, double tol) {
 // So the scale is now relative to the stage with the fastest link (a symmetric rig keeps the fitted formula, whatever
 // its link speed) and applies only from kLinkScaleMin on (a narrow riser or a chipset x1/x4 slot against an x16 one);
 // below that the probe's noise and the formula's fit are the larger effects.
-
-constexpr double kLinkScaleMin = 4.0;
+// XeWay: 4 -> 3.  Two rigs sat just under 4 and lost with the miss term unscaled: upstream's 2x RTX 5090 on x8 + x2
+// (14.1 / 3.6 GB/s, 3.92: auto K=24 read a 4K prompt slower than the x8 card alone) and two B70s on x16 + x4 (26.8 / 6.9
+// GB/s, 3.88; Flash-Next UD-Q3_K_XL, 262K): auto K=25, and K=28 - what the scale at 3 chooses - measured decode
+// x1.027 over auto's 25 and x1.12 over 24, 14 long prompt reads 232.6 s at 24 -> 149.9 s at 28, short-turn prompts
+// 1054 -> 787 ms (2 rounds each step; at 30 both got worse again).  A symmetric rig still scales nothing (its gap is ~1).
+constexpr double kLinkScaleMin = 3.0;
 
 /// XESTRATA_SPLIT_LINK_MIN (opt-in, upstream becf4a3d9a): the gap (the fastest stage's link / this stage's) from which the
 /// miss term is scaled; unset, empty or anything that is not a number >= 1 keeps kLinkScaleMin.  Upstream's 2x RTX 5090 on
 /// a PCIe 4.0 x8 + x2 board (14.1 and 3.6 GB/s probed, a gap of 3.92): auto K=24 read a 4K prompt in 5,950 ms against
-/// 4,270 on the x8 card alone; with the gap read as 3 the split puts fewer layers on the x2 card.
+/// 4,270 on the x8 card alone; with the gap read as 3 (XeWay's default since) the split puts fewer layers on the x2 card.
 inline double link_scale_min_resolve(const char* env) {
     if (env == nullptr || env[0] == '\0') return kLinkScaleMin;
     char* end = nullptr;
