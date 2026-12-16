@@ -31,7 +31,7 @@ Version **1.1.4** · Linux · Intel Arc (Battlemage and Alchemist) · [model lis
   each on its own port.
 - **A terminal UI.** Pick a model, a size, a context length and a number of parallel chats. XeWay checks what fits,
   then downloads, verifies, prepares and starts it. Live GPU load, VRAM, temperatures and power are shown too.
-- **A web page.** Each server has a chat page and a monitoring dashboard at its own address.
+- **A web page.** Each server has a page of its own: images, tools, video and translation where the model and the machine allow, with a monitor and the model's card.
 
 ## Screenshots
 
@@ -58,12 +58,7 @@ KV cache, with the VRAM the KV will take and whether everything still fits, befo
 | --- | --- |
 | ![Setup step 4: card layouts, tensor parallel among them](docs/screenshots/tui-setup-cards.png) | ![Setup step 5: context, chats and the fit check](docs/screenshots/tui-setup-fit.png) |
 
-**Web page: Chat.** Every server has a chat page at its own address (or one address for all of them through the
-router). Each answer ends with its token count, speed and context use.
-
-![The chat page: a Python answer](docs/screenshots/web-chat.png)
-
-**Web page: Monitor.** Shown here with three chats decoding at once. Overview gives each slot's state and speed,
+**Web page: Monitor.** Shown here with three requests decoding at once. Overview gives each slot's state and speed,
 throughput stacked by slot, prompt-cache reuse, MTP draft acceptance and power. XPUs gives one panel per card, with
 the layers it holds, its memory bandwidth, PCIe traffic and the engine's settings.
 
@@ -197,16 +192,16 @@ print(reply.choices[0].message.content)
 ```
 
 Any OpenAI- or Anthropic-compatible app works the same way: point its base URL at the server. Open
-`http://127.0.0.1:<port>/` in a browser for the chat page, or `/dashboard` for live monitoring.
+`http://127.0.0.1:<port>/` in a browser for that server's page, or `/dashboard` for live monitoring.
 
 **One address for every model.** `xeway router on` (or `o` on the UI's Running screen) puts a router on port 32123
 (`xeway router on PORT local|network` picks another). A request goes to the running model its `"model"` field names:
-the model's id, one of its aliases, or the name the UI shows. `GET /v1/models` lists every running model, the chat
+the model's id, one of its aliases, or the name the UI shows. `GET /v1/models` lists every running model, the web
 page gets a model picker, and its Monitor lists every running model (state, speed, busy chats, cards) and names the model
 on each card. The server set to the router's port moves to a port of its own on this machine (1000 higher)
 at its next start; servers on other ports keep answering there too. The router holds no key: an API key goes to the
 model's server, which checks it as before. A name no running model answers to goes to the default model (the one
-picked in the chat page, else the oldest running), as a lone server would take it; the router's log says so.
+picked on the web page or in the UI, else the oldest running), as a lone server would take it; the router's log says so.
 `xeway router off` turns it off.
 
 ## Everyday commands

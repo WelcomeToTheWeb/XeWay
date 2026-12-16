@@ -42,7 +42,10 @@ class WebSampling(unittest.TestCase):
         cls.defaults = slice_between(src, "const DEFAULTS", "let settings")
         cls.thinking = slice_between(src, "function thinkingInfo", "function thinkingButtons")
         cls.shared = slice_between(src, "function sharedDefaults", "async function saveShared")
-        cls.body = slice_between(src, "  applySamplingFields(body, settings);", "  if (settings.seed)")
+        # The Chat tab is gone, and with it the line this test sliced out of app.js: a chat request was the only place
+        # that fed applySamplingFields a body of its own. The helper stays (the shared defaults go to the server with
+        # it, POST /settings), so the same call is spelled out here and every assertion below still runs on it.
+        cls.body = "applySamplingFields(body, settings);\n"
 
     def run_js(self, settings: dict, pieces: str, health: dict | None = None):
         js = (self.defaults + "function projectionLoaded() { return false; }\n"

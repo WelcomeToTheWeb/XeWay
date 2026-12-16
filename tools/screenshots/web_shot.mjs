@@ -39,19 +39,8 @@ await cdp("Page.enable");
 await cdp("Emulation.setDeviceMetricsOverride", { width: W, height: H, deviceScaleFactor: 1, mobile: false });
 await cdp("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: process.env.SCHEME || "dark" }] });
 await cdp("Page.navigate", { url: BASE + "/" }); await sleep(4000);
-// chat
-await js(`(() => { const t = document.getElementById("input"); t.focus(); return true; })()`);
-await cdp("Input.insertText", { text: process.env.PROMPT || "Write a Python function that checks whether a number is prime, and explain how it works in a few sentences." });
-await sleep(300);
-await js(`document.getElementById("send-btn").click()`);
-for (let i = 0; i < 90; i++) {           // until the answer stops growing
-  await sleep(1000);
-  const busy = await js(`!!document.querySelector(".streaming, [data-streaming='true'], .is-streaming") || document.getElementById("send-btn").classList.contains("stop") || /stop/i.test(document.getElementById("send-btn").getAttribute("aria-label")||"")`);
-  if (i > 4 && !busy) break;
-}
-await sleep(1500);
-await js(`(() => { const u = [...document.querySelectorAll("[class*=user], .msg-user, .message.user")].pop(); if (u) u.scrollIntoView({block: "start"}); return !!u; })()`);
-await sleep(800); await shot("web-chat.png");
+// the Monitor shots: three requests decoding at once, asked over the API
+
 const ask = q => fetch(BASE + "/v1/chat/completions", { method: "POST", headers: { "Content-Type": "application/json" },
   body: JSON.stringify({ model: MODEL, max_tokens: 2500, messages: [{ role: "user", content: q }] }) }).catch(() => {});
 const bg = ["Write a long, detailed guide to brewing coffee at home.", "Explain in depth how GPUs run neural networks.",

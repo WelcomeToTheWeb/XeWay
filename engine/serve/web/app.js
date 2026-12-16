@@ -1,13 +1,10 @@
 // SPDX-FileCopyrightText: 2026 Niko1221 and the Strata contributors
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
-// serve/web/app.js - the Strata web app: Chat, Monitor, About. No framework, no network beyond this server.
+// serve/web/app.js - the Strata web app: Images, Tools, Video, Translate, Monitor, About. No framework, no network beyond this server.
 // The Monitor tab rebuilds PR #22's dashboard idea (code-martin) on the server's own /metrics.
-/* global tr, StrataI18n, StrataMath, StrataMermaid, StrataPreview, node, panel, msgActions, saveChat, stillWriting, initChats, setChatList,
-          clearUndo, syncActions, closePanel, renderSidebar, renderParent, renderUndoBar, setSidebar, sidebarOpen, chatId,
-          chat, saveChatOf, resumeReplies, chatName, openChat, StrataSegments */
-/* exported pending */   // read by chats-ui.js (the history's buttons wait for it)
-// serve/web/i18n.js, math.js, preview.js, segments.js and chats-ui.js, loaded before this file
+/* global tr, StrataI18n */   // i18n.js, loaded before this file
+// serve/web/i18n.js, math.js, math-adapter.js, preview.js and mermaid-view.js, loaded before this file
 "use strict";
 
 const $ = (id) => document.getElementById(id);
@@ -76,8 +73,6 @@ function setTheme(t, save) {
   document.documentElement.dataset.theme = t;
   if (save) try { localStorage.setItem("xestrata.theme", t); } catch (e) { /* ignore */ }
   $("dark-toggle").setAttribute("aria-checked", String(t === "dark"));
-  refreshPreviews();                                  // the preview frames carry the page's colours
-  queueMicrotask(redrawCharts);                       // the charts too (after this script set the chat up)
 }
 const flipTheme = () => setTheme(document.documentElement.dataset.theme === "dark" ? "light" : "dark", true);
 $("dark-toggle").onclick = flipTheme;
@@ -127,18 +122,18 @@ function xewayWords() {
   return xeway.version && xeway.release && xeway.version !== xeway.release.replace(/^xeway-/, "") ? `${xeway.version} · ${rel}`
                                                                                                     : rel || xeway.version;
 }
-let tab = "chat";
+let tab = "images";   // the page opens on Images: the Chat tab is gone
 let aboutSub = "overview";   // About's own tabs: overview, terms (the models' terms), licenses (the software's)
 let noteShown = false;
 function showTab(name) {
   const [main, sub] = String(name || "").split("/");
-  tab = ["chat", "images", "tools", "video", "translate", "monitor", "about"].includes(main) ? main : "chat";
+  tab = ["images", "tools", "video", "translate", "monitor", "about"].includes(main) ? main : "images";
   if (tab === "about") aboutSub = ["terms", "licenses"].includes(sub) ? sub : "overview";
   // XeWay: the Monitor's parts (#monitor/xpus, #monitor/requests; /dashboard and /api-monitor send the browser there)
   if (tab === "monitor") monSub = ["xpus", "requests"].includes(sub) ? sub : "overview";
   for (const b of document.querySelectorAll(".st-header .st-tab")) b.setAttribute("aria-selected", String(b.dataset.tab === tab));
   fitHeader();                                       // on a phone the open tab shows its name: the row's room changes
-  for (const v of ["chat", "images", "tools", "video", "translate", "monitor", "about"]) $(`view-${v}`).hidden = v !== tab;
+  for (const v of ["images", "tools", "video", "translate", "monitor", "about"]) $(`view-${v}`).hidden = v !== tab;
   if (tab === "images") {
     $("img-prompt").focus();
     if (health.image_note && !noteShown) {   // once a page load: setup lowered the image model's size for the RAM
@@ -148,8 +143,7 @@ function showTab(name) {
   }
   const where = tab === "about" && aboutSub !== "overview" ? `about/${aboutSub}`             // #about/terms opens that tab
               : tab === "monitor" && monSub !== "overview" ? `monitor/${monSub}` : tab;
-  if (location.hash.slice(1) !== where) history.replaceState(null, "", tab === "chat" ? location.pathname : `#${where}`);
-  if (tab === "chat") $("input").focus();
+  if (location.hash.slice(1) !== where) history.replaceState(null, "", `#${where}`);
   if (tab === "monitor") { loadMcp(); showMonSub(); }
   if (tab === "about") { loadConfig(); loadUpdate(); showAboutSub(); }
   if (tab === "video") vidJobs();
@@ -181,26 +175,10 @@ $("api-key").oninput = () => saveApiKey();
 $("api-key").onchange = () => saveApiKey(true);
 
 let health = {model: "xestrata", images: false, max_context: 0};
-// the texts that depend on what this server offers: the empty chat's line and the attach button's hint
-function renderEmptyChat() {
-  $("attach-btn").title = health.images ? tr("composer.attachPictures", "Attach a text file or a picture (or drop it here)")
-                                        : tr("composer.attach", "Attach a text file (or drop it here)");
-  // with the chat's web search on, the search words go to the search engine and the pages it reads are fetched
-  const searching = health.web_search && ($("chat-search").value || store.get("chat_search", "on")) !== "off";
-  // before /health has answered, health.model is the placeholder: say "The model" rather than the engine's name
-  const model = health.model_label || (health.model && health.model !== "xestrata" ? health.model
-                                                                                     : tr("chat.theModel", "The model"));
-  $("chat-empty-sub").textContent = searching
-    ? tr("chat.emptyModelSearch", "{model} runs on this PC. With web search on, the search words go to the search engine and the pages it reads are fetched; nothing else leaves it.", {model})
-    : tr("chat.emptyModel", "{model} runs on this PC. Nothing leaves it.", {model});
-}
 async function loadHealth() {
   for (;;) {
     try {
       health = await (await fetch("health")).json();
-      renderEmptyChat();
-      paintCtxRing();                    // the model's context is known now
-      $("tab-btn-chat").hidden = !!(health.image_only || health.llm === false);
       $("tab-btn-images").hidden = !health.image_generation;
       $("img-note").hidden = !health.image_note;
       $("img-note").textContent = health.image_note || "";
@@ -213,10 +191,9 @@ async function loadHealth() {
       imgModels();
       thinkingButtons();
       if (["#images", "#tools"].includes(location.hash) && health.image_generation) showTab(location.hash.slice(1));
-      else if (health.image_only || health.llm === false) showTab(!$("tab-btn-images").hidden ? "images" : "tools");
       $("tab-btn-translate").hidden = !health.translation;
       if (location.hash === "#translate" && health.translation) showTab("translate");
-      return;                            // the callers wait for the real health, e.g. to read kept replies
+      return;                            // the callers wait for the real health
     } catch (e) {
       await new Promise((ok) => setTimeout(ok, 2000));
     }
@@ -286,8 +263,6 @@ let metricsEpoch = 0;
 // poll agrees, or until the first poll that started after the POST arrives. (PR #3550 by sakuumomo)
 let metricsHold = null;
 let reqShowAll = false;   // the Monitor's request table: the last 12, or every one the server keeps (issue #35)
-// /metrics live.loading: the model is loading again ("after_image": an image job unloaded it), which a request waits for
-let modelLoading = null;
 function metricsAgree(live, state) {
   const s = (live && live.state) || "";
   if (state === "unloaded") return s === "unloaded";
@@ -310,8 +285,6 @@ async function poll() {
       lastMetrics = m;
       metricsFailures = 0;
       render(lastMetrics);
-      const loading = (m.live && m.live.loading) || null;
-      if (loading !== modelLoading) { modelLoading = loading; if (busy) setBusy(true); }
     } else {
       throw new Error(`HTTP ${r.status}`);
     }
@@ -337,9 +310,9 @@ function setPill(state, text, force = false, lanes = []) {
 let lastPillText = null;
 // What runs at once, for the pill: the text model's turn (its tok/s, or how much of the prompt is read), the requests
 // waiting for it, an image job (its step). Each is [icon, value, its sentence]; none: the pill says Idle or Unloaded.
-function pillLanes(live, localLoad) {
+function pillLanes(live) {   // the lanes are the model's, the image job's and the video job's
   const lanes = [];
-  if (modelOp === "load" || localLoad) lanes.push(["chat", "…", tr("model.loading", "Loading…")]);
+  if (modelOp === "load") lanes.push(["chat", "…", tr("model.loading", "Loading…")]);
   else if (modelOp === "unload") lanes.push(["chat", "…", tr("model.unloading", "Unloading…")]);
   else if (live.state === "reading") {
     const pct = live.prompt_total ? Math.round((100 * live.prompt_read) / live.prompt_total) : null;
@@ -359,8 +332,7 @@ function pillLanes(live, localLoad) {
   }
   return lanes;
 }
-// the pill's list (a tap on it): each thing that runs on a row, the answers this page writes (a click opens the chat),
-// and the Monitor for the rest
+// the pill's list (a tap on it): each thing that runs on a row, and the Monitor for the rest
 let pillLive = null;
 function renderPillPop() {
   const pop = $("pill-pop");
@@ -369,10 +341,6 @@ function renderPillPop() {
   const row = (name, html) => `<div class="pill-pop__row">${icon(name, "st-icon")}<span>${html}</span></div>`;
   let html = lanes.length ? lanes.map(([name, , sentence]) => row(name, esc(sentence) + (name === "image" ? ` <span class="muted">· ${esc(imageWhere())}</span>` : ""))).join("")
                           : row("chat", esc(idle));
-  if (replies.size) {
-    const items = [...replies.keys()].map((id) => `<li><button type="button" data-pill-chat="${esc(id)}">${esc(chatName(id))}</button></li>`).join("");
-    html += row("edit", `<b>${esc(tr("pill.thisPage", "Answers this page is writing"))}</b><ul class="pill-pop__chats">${items}</ul>`);
-  }
   html += `<div class="pill-pop__foot"><button type="button" class="st-btn st-btn--secondary" data-pill-monitor>${esc(tr("pill.monitor", "Details in Monitor"))}</button></div>`;
   if (pop.innerHTML !== html) pop.innerHTML = html;
 }
@@ -391,8 +359,6 @@ function openPill(open) {
 $("pill").onclick = (e) => { e.stopPropagation(); openPill($("pill-pop").hidden); };
 $("pill-pop").addEventListener("click", (e) => {
   e.stopPropagation();
-  const c = e.target.closest("[data-pill-chat]");
-  if (c) { openPill(false); showTab("chat"); if (c.dataset.pillChat !== "single") openChat(c.dataset.pillChat); return; }
   if (e.target.closest("[data-pill-monitor]")) { openPill(false); showTab("monitor"); }
 });
 document.addEventListener("click", () => { if (!$("pill-pop").hidden) openPill(false); });
@@ -424,9 +390,9 @@ const imageBeside = () => imageGpu() === "separate" || imageGpu() === "helper";
 // an image job holds the text model's Load / Unload, unless it runs on a card of its own: on the text model's card it has
 // the GPU's turn, on the helper card the engine's helper
 const imageHoldsModel = () => imageGpu() !== "separate";
-function pageBusy() { return replies.size > 0 || (imageBusy && imageHoldsModel()); }
+function pageBusy() { return imageBusy && imageHoldsModel(); }   // this page's own image job (its chat replies were busy too)
 // live.image (the image engine's job, on the metrics) is the job a refresh can see. imageBusy is this page's POST before
-// that job is published. On a shared card a chat phase already on the metrics wins, because Stop still stops that reply.
+// that job is published. A model turn already on the metrics wins on a shared card: it can still be stopped.
 function imageLive(live) {
   if (live && live.image) return true;
   const state = live && live.state;
@@ -570,22 +536,19 @@ function renderDisk(d) {
 function render(m) {
   const live = m.live || {}, hw = m.hardware || {}, st = m.hardware_static || {}, eng = m.engine || {}, h = m.history || {};
   renderDisk(m.disk);
-  const last = (m.requests || []).find((r) => r.kind !== "image");   // the chat's last request (image jobs aside)
-  // the header pill. modelOp and a local load win over "N queued": with parallel requests, queued stays up through
-  // ensure_loaded(), and metrics stay "unloaded" until the engine is READY. An image job runs beside an unloaded text
-  // model (it has its own engine), so only a chat turn here counts as a load.
-  const localLoad = live.state === "unloaded" && replies.size > 0;
+  const last = (m.requests || []).find((r) => r.kind !== "image");   // the text model's last request (image jobs aside)
+  // the header pill. modelOp wins over "N queued": with parallel requests, queued stays up through ensure_loaded(),
+  // and metrics stay "unloaded" until the engine is READY. An image job runs beside an unloaded text model,
+  // on an engine of its own.
   // everything that runs at once, side by side: the text model's turn, the requests waiting, an image job (pillLanes);
   // the dot's colour is the busiest of them
-  const lanes = pillLanes(live, localLoad);
+  const lanes = pillLanes(live);
   const idle = live.state === "unloaded" ? tr("pill.unloaded", "Unloaded") : tr("pill.idle", "Idle");
   const state = lanes.some((l) => l[0] === "image") || live.state === "generating" ? "generating"
               : live.state === "reading" ? "reading" : live.queued > 0 ? "queued" : "idle";
   setPill(state, lanes.length ? lanes.map((l) => l[2]).join(" · ") : idle, false, lanes.map((l) => [l[0], l[1]]));
   pillLive = {lanes, idle};
   renderPillPop();
-  chatVideoNote(live.video);
-  chatVisionDetail(eng.vision);
   modelButton(live);
   // issue #10: an engine that stopped in a request says why once (the server starts it again for the next one)
   const fail = m.engine_failure;
@@ -794,7 +757,7 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept, fail)
   const beside = imageBeside() && !(live.image && live.image.on_text);
   const image = beside ? null : live.image;
   const imageNow = !beside && imageLive(live);
-  const starting = modelOp === "load" || (replies.size > 0 && live.state === "unloaded");
+  const starting = modelOp === "load";
   const on = !modelOp && live.queued > 0 ? "queued" : image ? "generating" : live.state;
   for (const b of document.querySelectorAll("#state-badges .st-badge")) {
     const lit = (b.dataset.s === on || (!image && b.dataset.s === live.state)) && !(starting && b.dataset.s === "unloaded");
@@ -806,7 +769,7 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept, fail)
   if (image) {
     [label, detail, pct] = imageState(image);
     delete prog.dataset.tone;
-  } else if (modelOp === "load" || (replies.size > 0 && live.state === "unloaded")) {
+  } else if (modelOp === "load") {
     label = tr("mon.loading", "Loading");
     delete prog.dataset.tone;
     detail = tr("mon.loadingDetail", "The model is loading.");
@@ -1202,7 +1165,6 @@ async function loadSkills() {
   } catch (e) { return; /* an older server: no skills */ }
   renderSkills();
 }
-const userSkillsOn = () => (skillsInfo.skills || []).some((s) => !s.builtin && s.on);
 async function skillsPost(body) {
   const r = await fetch("skills", {method: "POST", headers: headers(true), body: JSON.stringify(body)});
   const j = await r.json().catch(() => ({}));
@@ -1435,171 +1397,13 @@ $("cfg-save").addEventListener("click", () => {
   saveConfig(globalSet, set);
 });
 
-// ------------------------------------------------------------------ Markdown (escaped first, then formatted)
-// Bold and italic with * or _, and ~~strike~~. Bold first, its content may hold a single * (so **a *b* c** nests);
-// _ only at a word's edge, so snake_case stays as written.
-function emphasis(s) {
-  // as CommonMark: a marker opens only before a non-space and closes only after one, so 2 * 3 * 4 stays as written
-  return s
-    .replace(/\*\*(?![*\s])((?:[^*\n]|\*(?!\*))*?[^*\s])\*\*/g, "<strong>$1</strong>")
-    .replace(/(^|[^\w])__(?![_\s])([^_\n]*?[^_\s])__(?!\w)/g, "$1<strong>$2</strong>")
-    .replace(/(^|[^*\w])\*(?![*\s])([^*\n]*?[^*\s])\*(?![*\w])/g, "$1<em>$2</em>")
-    .replace(/(^|[^\w])_(?![_\s])([^_\n]*?[^_\s])_(?!\w)/g, "$1<em>$2</em>")
-    .replace(/~~(?![~\s])([^~\n]*?[^~\s])~~/g, "<del>$1</del>");
-}
-function inline(s) {
-  const codes = [], links = [];
-  // the text's own NUL and SOH go first: they would read as the markers below
-  // eslint-disable-next-line no-control-regex
-  s = s.replace(/[\u0000\u0001]/g, "").replace(/`([^`\n]+)`/g, (_, c) => { codes.push(c); return `\u0000${codes.length - 1}\u0000`; });
-  // links are set aside before the emphasis, so an _ or * in a URL stays in it; their text is formatted on its own
-  s = emphasis(esc(s).replace(/\[([^\]\n]+)\]\((https?:\/\/[^)\s]+)\)/g, (_, t, u) => {
-    links.push([t, u]);
-    return `\u0001${links.length - 1}\u0001`;
-  }));
-  // the NUL and SOH around a stashed code span and link are the markers set above
-  // eslint-disable-next-line no-control-regex
-  s = s.replace(/\u0001(\d+)\u0001/g, (_, i) => `<a href="${links[+i][1]}" target="_blank" rel="noopener noreferrer">${emphasis(links[+i][0])}</a>`);
-  // eslint-disable-next-line no-control-regex
-  return s.replace(/\u0000(\d+)\u0000/g, (_, i) => `<code class="inline">${esc(codes[+i])}</code>`);
-}
-// An ```svg or ```html block that is complete gets a Preview button (serve/web/preview.js): the block's own code in a sandboxed
-// frame, built when it is first opened and again when the theme changes. The state lives on the box (data-preview), so it
-// resets if the answer is rebuilt. A page (html) can also be run WITH scripts, after a warning, one block at a time.
-function pageTheme() {
-  const root = document.documentElement;
-  return {dark: root.dataset.theme === "dark", ink: getComputedStyle(root).getPropertyValue("--st-ink").trim()};
-}
-function fillPreview(fr, scripts, blank) {
-  const box = fr.closest(".st-code");
-  const doc = blank ? null : StrataPreview.previewDoc(fr.dataset.lang, box.querySelector("pre").textContent, scripts, pageTheme(), window);
-  const nf = StrataPreview.makeFrame(doc, {scripts, title: fr.title, lang: fr.dataset.lang});
-  fr.replaceWith(nf);
-  box.classList.toggle("st-code--run", !!(doc && scripts));
-  const rb = box.querySelector("[data-preview-scripts]");
-  if (rb) {
-    rb.setAttribute("aria-pressed", String(!!(doc && scripts)));
-    rb.setAttribute("aria-label", doc && scripts ? tr("preview.stopScripts", "Stop scripts") : tr("preview.runScripts", "Run scripts"));
-  }
-}
-function refreshPreviews() { for (const fr of document.querySelectorAll("iframe[data-opened]")) fillPreview(fr, fr.dataset.scripts === "1"); }
-function codeBlock(lang, code, complete) {
-  const ok = complete && StrataPreview.canPreview(lang || "", code);
-  const kind = ok ? StrataPreview.kindOf(lang) : null;
-  const label = kind === "svg" ? tr("preview.showSvg", "Preview the picture") : tr("preview.showPage", "Preview the page");
-  const head = `<div class="st-code__head"><span>${esc(lang || tr("code.label", "code"))}</span><span class="st-code__btns">` +
-    (kind === "page" ? `<button class="st-btn st-btn--icon" data-preview-scripts aria-label="${esc(tr("preview.runScripts", "Run scripts"))}" aria-pressed="false" title="${esc(tr("preview.runScripts", "Run scripts"))}">${icon("warning")}</button>` : "") +
-    (ok ? `<button class="st-btn st-btn--icon" data-preview-toggle data-preview-label="${esc(label)}" aria-label="${esc(label)}" title="${esc(label)}" aria-pressed="false">${icon("image")}</button>` : "") +
-    `<button class="st-btn st-btn--icon" data-code-copy aria-label="${esc(tr("code.copy", "Copy code"))}">${icon("copy")}</button></span></div>`;
-  const prev = ok ? `<div class="st-code__preview"><iframe sandbox="" title="${esc(kind === "svg" ? tr("preview.titleSvg", "Picture preview") : tr("preview.titlePage", "Page preview"))}" data-lang="${esc(lang)}"></iframe></div>` : "";
-  // a finished ```mermaid block: drawn as its chart (mermaid-view.js), its code a click away
-  const chart = complete && /^mermaid$/i.test(lang || "");
-  const head2 = chart ? head.replace(`<button class="st-btn st-btn--icon" data-code-copy`,
-    `<button class="st-btn st-btn--icon" data-chart-code aria-pressed="false" aria-label="${esc(tr("preview.showCode", "Show the code"))}" title="${esc(tr("preview.showCode", "Show the code"))}">${icon("edit")}</button><button class="st-btn st-btn--icon" data-code-copy`) : head;
-  return `<div class="st-code"${chart ? " data-mermaid" : ""}>${head2}<pre><code>${esc(code)}</code></pre>${prev}</div>`;
-}
-function blocks(text) {
-  const out = [], lines = text.split("\n");
-  // lists: a stack of the open ones, the outermost first; an item indented 2 or more columns past its list's starts a
-  // list inside the last item, a shallower one goes back out to the list it lines up with
-  let para = [], lists = [];
-  const flushPara = () => { if (para.length) out.push(`<p>${para.map(inline).join("<br>")}</p>`); para = []; };
-  const item = (t) => {
-    const m = t.match(/^\[([ xX])\]\s+(.*)$/);   // a task item: - [ ] or - [x]
-    return m ? `<input type="checkbox" disabled${m[1] === " " ? "" : " checked"}> ${inline(m[2])}` : inline(t);
-  };
-  const listHtml = (L) => `<${L.tag}>${L.items.map((it) => `<li>${item(it.text)}${it.subs.map(listHtml).join("")}</li>`).join("")}</${L.tag}>`;
-  const flushList = () => { if (lists.length) out.push(listHtml(lists[0])); lists = []; };
-  const addItem = (indent, tag, text) => {
-    const top = lists[lists.length - 1];
-    if (top && indent >= top.indent + 2) {                 // deeper: inside the last item
-      const sub = {tag, indent, items: []};
-      top.items[top.items.length - 1].subs.push(sub);
-      lists.push(sub);
-    } else {
-      while (lists.length > 1 && indent < lists[lists.length - 1].indent) lists.pop();
-      const cur = lists[lists.length - 1];
-      if (!cur || cur.tag !== tag) {                        // a new list, or the other kind at the same depth
-        const sub = {tag, indent, items: []};
-        if (lists.length > 1) {
-          lists.pop();
-          const parent = lists[lists.length - 1];
-          parent.items[parent.items.length - 1].subs.push(sub);
-        } else flushList();
-        lists.push(sub);
-      }
-    }
-    lists[lists.length - 1].items.push({text, subs: []});
-  };
-  // a table row's cells: split on |, but not on an escaped \| or one inside a `code span`
-  const cells = (row) => {
-    const r = row.trim().replace(/^\|/, "").replace(/(?<!\\)\|$/, "");
-    const got = [];
-    let cur = "", tick = false;
-    for (let k = 0; k < r.length; k++) {
-      const c = r[k];
-      if (c === "\\" && r[k + 1] === "|") { cur += "|"; k++; continue; }
-      if (c === "`" && (tick || r.indexOf("`", k + 1) >= 0)) tick = !tick;
-      if (c === "|" && !tick) { got.push(cur); cur = ""; continue; }
-      cur += c;
-    }
-    got.push(cur);
-    return got.map((c) => inline(c.trim()));
-  };
-  for (let i = 0; i < lines.length; i++) {
-    const l = lines[i];
-    let m;
-    if (!l.trim()) { flushPara(); flushList(); continue; }
-    if ((m = l.match(/^(#{1,6})\s+(.*)$/))) { flushPara(); flushList(); out.push(`<${m[1].length <= 2 ? "h3" : "h4"}>${inline(m[2])}</${m[1].length <= 2 ? "h3" : "h4"}>`); continue; }
-    if (/^\s*([-*_])(?:\s*\1){2,}\s*$/.test(l)) { flushPara(); flushList(); out.push("<hr>"); continue; }
-    if ((m = l.match(/^>\s?(.*)$/))) { flushPara(); flushList(); out.push(`<blockquote>${inline(m[1])}</blockquote>`); continue; }
-    if (/^\s*\|.*\|\s*$/.test(l) && i + 1 < lines.length && /^\s*\|?[\s:-]+\|[\s|:-]*$/.test(lines[i + 1])) {
-      flushPara(); flushList();
-      let html = `<table><thead><tr>${cells(l).map((c) => `<th>${c}</th>`).join("")}</tr></thead><tbody>`;
-      i += 2;
-      while (i < lines.length && /^\s*\|.*\|\s*$/.test(lines[i])) html += `<tr>${cells(lines[i++]).map((c) => `<td>${c}</td>`).join("")}</tr>`;
-      i--;
-      out.push(html + "</tbody></table>");
-      continue;
-    }
-    if ((m = l.match(/^(\s*)(?:[-*+]|(\d+)[.)])\s+(.*)$/))) {
-      flushPara();
-      addItem(m[1].replace(/\t/g, "    ").length, m[2] ? "ol" : "ul", m[3]);
-      continue;
-    }
-    if (lists.length && /^\s{2,}\S/.test(l)) {          // a wrapped line of the last item
-      const L = lists[lists.length - 1];
-      L.items[L.items.length - 1].text += " " + l.trim();
-      continue;
-    }
-    flushList();
-    para.push(l);
-  }
-  flushPara(); flushList();
-  return out.join("");
-}
-function markdown(text) {
-  let html = "", rest = text;
-  for (;;) {
-    const m = rest.match(/(^|\n)```([^\n`]*)\n/);
-    if (!m) { html += blocks(rest); break; }
-    html += blocks(rest.slice(0, m.index));
-    rest = rest.slice(m.index + m[0].length);
-    const end = rest.match(/(^|\n)```[ \t]*(\n|$)/);
-    if (!end) { html += codeBlock(m[2].trim(), rest, false); break; }  // still streaming: no preview of a half-written block
-    html += codeBlock(m[2].trim(), rest.slice(0, end.index), true);
-    rest = rest.slice(end.index + end[0].length);
-  }
-  return html;
-}
-
-// ------------------------------------------------------------------ Chat
+// ------------------------------------------------------------------ the sampling the server is told to use
 // The sampling shown until the user changes it is the model card's thinking set. Untouched, the page sends NO sampling
 // fields: the server picks the card's set for the request's thinking state (thinking 1.0 / 0.95 / 20, not thinking
 // 0.7 / 0.8 / 20 with a presence penalty). Before 0.1.45 the page sent 0.6 itself; a stored 0.6 with the other two
 // values untouched counts as "not set" too.
 const DEFAULTS = {thinking: "", samplingMode: "", temperature: 1.0, thinking_temperature: "", top_p: 0.95, top_k: 20, min_p: "", max: "", seed: "", show: true, esp: true,
-                  mcp: true, math: true, chatList: true, chatEdit: true, whileBusy: "queue", segments: true, segmentLimit: "",
+                  mcp: true, math: true,
                   script: "", scriptContext: true, scriptSoft: "", compress: ""};
 const OLD_DEFAULT_TEMPERATURE = 0.6;
 // the script guard (serve/script_guard.py): "" defaults to "auto" (soft suppression for detected CJK prose, no hard bans)
@@ -1647,1436 +1451,19 @@ function applySamplingFields(target, s) {
   }
 }
 let settings = {...DEFAULTS, ...store.get("sampling", {})};
-if (settings.whileBusy === "wait") settings.whileBusy = "queue";   // "wait" (Send off while it answered) is no more
 // before the model's own levels (thinking_v 2) "high" was every model's default and saved as it: the default again
 if (settings.thinking_v !== 2 && settings.thinking === "high") settings.thinking = "";
-// the math, the saved-chats list and the edit controls were off by default before defaults_v 2, and saved so: on once
-if (settings.defaults_v !== 2) settings.math = settings.chatList = settings.chatEdit = true;
+// the math switch was off by default before defaults_v 2, and saved as it was: on once
 if (samplingUntouched(settings)) settings.temperature = DEFAULTS.temperature;
 if (!settings.samplingMode) settings.samplingMode = resolveSamplingMode(settings);
-let messages = store.get("chat", []);   // the open chat's messages (chats-ui.js: with the saved-chats list on, also that chat's own)
-let attachments = [];                 // {name, url}
-let busy = null;                      // the open chat's answer being written: {controller, msg, cut, cutAfterTool, rid, home}
-// every chat's answer being written, by chat (generateReply's home.id): another chat can be opened or started meanwhile
-const replies = new Map();
-let imageAlways = store.get("chat_image_always", false) === true;   // the image switch (paintImageSwitch)
-// the messages sent while an answer is written, by chat (generateReply's home.id): [{text, images, files, mode}], the first
-// sent first; `pending` is the open chat's, null when it has none (the history's buttons wait for it)
-const queues = new Map();
-let pending = null;
-const chatKey = () => (chat ? chat.id : "single");
-function queueOf(id = chatKey()) {
-  let q = queues.get(id);
-  if (!q) { q = []; queues.set(id, q); }
-  return q;
-}
-function syncPending() { pending = queueOf().length ? queueOf() : null; }
-function timeStr(t) { return new Date(t).toLocaleTimeString([], {hour: "2-digit", minute: "2-digit"}); }
 
-function msgEl(m, i) {
-  const el = document.createElement("div");
-  el.className = `st-msg st-msg--${m.role}`;
-  el.dataset.i = i;
-  if (m.role === "user" && m.segment && m.segment.k > 1) {
-    const d = document.createElement("div");
-    d.className = "segment-divider";
-    d.textContent = tr("chat.segment", "Segment {k}: the model reads the earlier ones back when it needs them", {k: m.segment.k});
-    el.appendChild(d);
-  }
-  if (m.role === "user") {
-    if (m.files && m.files.length) {
-      const wrap = document.createElement("div");
-      wrap.className = "msg-images";
-      for (const f of m.files) wrap.appendChild(attachChip(f, "attach"));
-      el.appendChild(wrap);
-    }
-    if (m.images && m.images.length) {
-      const wrap = document.createElement("div");
-      wrap.className = "msg-images";
-      for (const im of m.images) {
-        if (!im.url) { wrap.appendChild(attachChip(im, "image")); continue; }
-        const img = document.createElement("img");
-        img.src = im.url; img.alt = im.name || tr("chat.image", "image"); img.title = img.alt;
-        img.className = "msg-image"; img.tabIndex = 0;
-        img.onclick = () => previewAttachment({kind: "image", ...im});
-        img.onkeydown = (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); img.onclick(); } };
-        const frame = document.createElement("span");   // where the marks show (paintMarks)
-        frame.className = "msg-image-wrap";
-        frame.appendChild(img);
-        wrap.appendChild(frame);
-      }
-      el.appendChild(wrap);
-    }
-    const b = document.createElement("div");
-    b.className = "st-bubble";
-    b.textContent = m.text;
-    el.appendChild(b);
-    const meta = document.createElement("div");
-    meta.className = "st-msg__meta";
-    meta.textContent = `${tr("chat.you", "You")} · ${timeStr(m.time)}`;
-    el.appendChild(meta);
-  } else {
-    el.innerHTML = `<details class="st-collapse think" hidden><summary>${icon("thinking", "st-icon st-icon--sm")}<span class="think-title"></span>` +
-      `${icon("chevron", "st-icon st-icon--sm st-chev")}</summary><div class="st-collapse__body thinking"></div></details>` +
-      `<div class="st-bubble"></div><div class="st-msg__meta"><span class="meta-text"></span>` +
-      `<button class="st-btn st-btn--icon" data-msg-copy aria-label="${esc(tr("chat.copyAnswer", "Copy the answer"))}" title="${esc(tr("chat.copy", "Copy"))}">${icon("copy")}</button></div>`;
-    updateAssistant(el, m, false);
-  }
-  const actions = msgActions(m, i);                 // edit / regenerate / rewind (chats-ui.js), when switched on
-  if (actions) el.appendChild(actions);
-  return el;
-}
-// One MCP tool call in the answer: a compact block (name, state, a one-line preview) that opens to the arguments and
-// the result as the model read it.  Its body is built only while open: a result can be 20,000 characters.
-const TOOL_STATE = {writing: ["st-badge--reading", () => tr("tool.writing", "Writing")], running: ["st-badge--generating", () => tr("tool.running", "Running")],
-                    done: ["", () => tr("tool.done", "Done")], error: ["st-badge--error", () => tr("tool.error", "Error")],
-                    skipped: ["st-badge--queued", () => tr("tool.skipped", "Not run")]};
-function toolHtml(t, k) {
-  const [cls, labelOf] = TOOL_STATE[t.state] || ["", () => t.state];
-  const label = labelOf();
-  const args = t.arguments == null ? "" : JSON.stringify(t.arguments, null, 2);
-  let toolArgs = t.arguments;
-  if (typeof toolArgs === "string") { try { toolArgs = JSON.parse(toolArgs); } catch (e) { toolArgs = null; } }
-  const preview = t.result != null ? t.result : args.replace(/\s+/g, " ");
-  let body = "";
-  if (t.open) {
-    body = `<div class="tool-call__label">${esc(tr("tool.arguments", "Arguments"))}</div><pre class="tool-call__pre">${esc(args || tr("tool.beingWritten", "(being written)"))}</pre>`;
-    if (t.result != null) {
-      body += `<div class="tool-call__label">${esc(t.ok ? tr("tool.result", "Result") : tr("tool.error", "Error"))}${t.chars ? ` · ${esc(tr("tool.chars", "{n} characters", {n: fmt(t.chars)}))}` : ""}` +
-              `${t.truncated ? esc(tr("tool.cut", ", cut for the model")) : ""}</div><pre class="tool-call__pre">${esc(t.result)}</pre>`;
-    }
-  }
-  return `<details class="st-collapse tool-call" data-tool="${k}" data-state="${esc(t.state)}"${t.open ? " open" : ""}>` +
-    `<summary>${icon("tool", "st-icon st-icon--sm")}<span class="tool-call__name" title="${esc(t.name || "")}">${esc(t.tool || t.name || "tool")}</span>` +
-    (t.server ? `<span class="muted small">${esc(t.server)}</span>` : "") +
-    `<span class="tool-call__preview muted">${esc(preview.slice(0, 200))}</span>` +
-    `<span class="st-badge ${cls}">${esc(label)}</span>${t.ms != null && t.state !== "skipped" ? `<span class="muted small">${fmt(t.ms / 1000, 1)} s</span>` : ""}` +
-    `${icon("chevron", "st-icon st-icon--sm st-chev")}</summary><div class="st-collapse__body">${body}</div></details>` +
-    // the images an image tool made, under its block (the server keeps them: /v1/images/files/). Their addresses are
-    // strings; an MCP server's picture ({url: "tool-media/..."}, mcp.image_results) is drawn by toolImages below
-    imageToolHtml(t, k) +
-    // train_lora: the LoRA training panel opens here (ltwHydrate mounts it)
-    (t.tool === "train_lora" && t.state === "done" ? `<div class="ltw" data-ltw="${k}" data-ltw-requested="${esc((toolArgs || {}).model || "")}"></div>` : "");
-}
-// a generate_image call with a layout (MOSS-Image's boxes) also gets a button that opens it in the Images tab
-function imageToolHtml(t, k) {
-  const urls = (t.images || []).filter((u) => typeof u === "string");
-  const a = t.arguments, layout = t.tool === "generate_image" && a && (typeof a === "string" ? a.includes('"layout"') : a.layout);
-  const open = layout && t.state === "done" ? `<button type="button" class="st-btn" data-tool-layout="${k}">${esc(tr("img.layoutToImages", "Open the layout in Images"))}</button>` : "";
-  const src = (u) => (t.copies && t.copies[u]) || u.replace(/^\//, "");   // the chat's own copy (keepToolCopies) first
-  return urls.length || open ? `<div class="msg-images tool-images">${urls.map((u) =>
-    `<a href="${esc(src(u))}" target="_blank" rel="noopener" data-gen-image="${esc(u)}"><img src="${esc(src(u))}" alt="${esc(t.tool || "image")}"></a>`).join("")}${open}</div>` : "";
-}
-// The images an answer's tools made, copied into the chat once it is written: the server keeps only its newest files
-// (images' keep_files, the MCP media folder), and a saved chat should still show them. Data URLs, as the pictures sent.
-async function keepToolCopies(m) {
-  const want = (m.tools || []).flatMap((t) => (t.images || []).map((im) => [t, typeof im === "string" ? im : im.url]))
-    .filter(([t, u]) => typeof u === "string" && !(t.copies && t.copies[u]) && (u.startsWith("/v1/images/files/") || safeToolMedia(u)));
-  for (const [t, u] of want) {
-    try {
-      const r = await fetch(u.replace(/^\//, ""), {headers: headers()});
-      if (!r.ok) continue;
-      const blob = await r.blob();
-      const url = await new Promise((ok, no) => { const fr = new FileReader(); fr.onload = () => ok(fr.result); fr.onerror = no; fr.readAsDataURL(blob); });
-      t.copies = {...t.copies, [u]: url};
-    } catch (e) { /* the server's file stays the only one */ }
-  }
-  return want.length > 0;
-}
-// Raster tool results are same-origin cached files; credentials stay in request headers.
-const mediaBlobs = new Map();
-let mediaEpoch = 0;
-function clearToolMedia() {
-  mediaEpoch++;
-  for (const pending of mediaBlobs.values()) pending.then((url) => URL.revokeObjectURL(url), () => {});
-  mediaBlobs.clear();
-}
-window.addEventListener("pagehide", clearToolMedia);
-window.addEventListener("pageshow", (event) => { if (event.persisted) hydrateToolImages(document); });
-function safeToolMedia(url) { return typeof url === "string" && /^tool-media\/[0-9a-f]{64}\.(png|jpg|webp)$/.test(url); }
-function toolImages(t) {
-  return (t.images || []).filter((im) => safeToolMedia(im.url)).map((im) =>
-    `<figure class="tool-image"><img data-tool-image="${esc(im.url)}"${t.copies && t.copies[im.url] ? ` data-copy="${esc(t.copies[im.url])}"` : ""} alt="Tool image" loading="lazy">` +
-    `<figcaption><a class="st-btn" data-tool-download="${esc(im.url)}" download="${esc(im.name || "generated-image.png")}">Download image</a></figcaption></figure>`).join("");
-}
-function hydrateToolImages(root) {
-  root.querySelectorAll("[data-tool-image]").forEach((img) => {
-    const url = img.dataset.toolImage, epoch = mediaEpoch;
-    if (!safeToolMedia(url)) return;
-    if (img.dataset.copy) { img.src = img.dataset.copy; img.closest("figure").querySelector("[data-tool-download]").href = img.dataset.copy; return; }
-    if (!mediaBlobs.has(url)) mediaBlobs.set(url, fetch(url, {headers: headers()}).then((r) => {
-      if (!r.ok) throw new Error("Image unavailable");
-      return r.blob();
-    }).then((b) => URL.createObjectURL(b)).catch((e) => {if (epoch === mediaEpoch) mediaBlobs.delete(url); throw e;}));
-    mediaBlobs.get(url).then((blob) => {
-      if (epoch !== mediaEpoch || !img.isConnected) return;
-      img.src = blob;
-      const a = img.closest("figure").querySelector("[data-tool-download]");
-      a.href = blob;
-    }).catch(() => { img.alt = "Image unavailable; try refreshing"; });
-  });
-}
-// the answer's text with the tool blocks where the model called them
-// math (opt-in, serve/web/math.js): formulas become placeholders before the Markdown runs and are drawn after it
-function answerMarkdown(text) {
-  return settings.math ? StrataMath.markdown(text, markdown) : markdown(text);
-}
-function answerHtml(m) {
-  if (!m.tools || !m.tools.length) return answerMarkdown(m.text || "");
-  let html = "", pos = 0;
-  m.tools.forEach((t, k) => {
-    const at = Math.min(Math.max(t.at || 0, pos), m.text.length);
-    if (at > pos) html += answerMarkdown(m.text.slice(pos, at));
-    pos = at;
-    html += toolHtml(t, k) + toolImages(t);
-  });
-  return html + answerMarkdown(m.text.slice(pos)) + sourcesHtml(m.tools);
-}
-// the pages the web search found for this answer, once each, as links
-function sourcesHtml(tools) {
-  const seen = new Set(), links = [];
-  for (const t of tools) for (const s of t.sources || []) {
-    if (seen.has(s.url) || !/^https?:\/\//.test(s.url)) continue;
-    seen.add(s.url);
-    links.push(`<li><a href="${esc(s.url)}" target="_blank" rel="noopener noreferrer">${esc(s.title || s.url)}</a></li>`);
-  }
-  return links.length ? `<div class="msg-sources"><span class="muted small">${esc(tr("chatSearch.sources", "Sources"))}</span><ol>${links.join("")}</ol></div>` : "";
-}
-// every answer's charts drawn again (the theme's colors)
-function redrawCharts() {
-  for (const el of document.querySelectorAll("#chat .st-msg--assistant")) {
-    const m = messages[+el.dataset.i];
-    if (m) StrataMermaid.hydrate(el.querySelector(".st-bubble"), planSteps(m));
-  }
-}
-// the plan's boxes by their ids (combine-tools: a tool call's `step`) -> how each goes: running, done or error
-function planSteps(m) {
-  const out = new Map();
-  for (const t of m.tools || []) {
-    let a = t.arguments;
-    if (typeof a === "string") { try { a = JSON.parse(a); } catch (e) { a = null; } }
-    const id = a && typeof a.step === "string" ? a.step.trim() : "";
-    if (!id) continue;
-    out.set(id, t.state === "done" ? "done" : t.state === "error" ? "error" : t.state === "skipped" ? "waiting" : "running");
-  }
-  return out;
-}
-// a tool event from the stream (the `strata_mcp` field of a chunk)
-function onTool(m, x) {
-  if (x.event === "limit") { m.limit = x.max_rounds; return; }
-  m.tools = m.tools || [];
-  let t = m.tools.find((y) => y.id === x.id);
-  if (!t) { t = {id: x.id, name: x.name, at: m.text.length, rat: m.reasoning.length, state: "writing"}; m.tools.push(t); }
-  if (x.event === "call") {
-    Object.assign(t, {name: x.name, server: x.server, tool: x.tool, arguments: x.arguments, round: x.round, state: "running"});
-  } else if (x.event === "result") {
-    Object.assign(t, {result: x.text, ok: x.ok, chars: x.chars, truncated: x.truncated, ms: x.ms, images: x.images || [], vision: x.vision === true,
-                      state: x.skipped ? "skipped" : x.ok ? "done" : "error"});
-    if (x.sources) t.sources = x.sources;              // a web search's results: listed under the answer
-  }
-}
-function updateAssistant(el, m, streaming) {
-  const det = el.querySelector("details.think");
-  if (m.reasoning) {
-    det.hidden = false;
-    const thinkingNow = streaming && !m.text;
-    el.querySelector(".think-title").textContent = thinkingNow ? tr("think.now", "Thinking…") :
-      m.thinkSecs != null ? tr("think.for", "Thought for {s} s", {s: fmt(m.thinkSecs, 1)}) : tr("think.done", "Thoughts");
-    const body = el.querySelector(".thinking");
-    if (det.open || thinkingNow) body.textContent = m.reasoning;
-    else body.dataset.pending = "1";
-    // open while it streams (if wanted), closed once the answer starts - unless the user toggled it themselves
-    if (thinkingNow && settings.show && !det.dataset.touched && !det.open) { det._auto = true; det.open = true; }
-    if (!thinkingNow && det.open && !det.dataset.touched) { det._auto = true; det.open = false; }
-  }
-  const bubble = el.querySelector(".st-bubble");
-  if (m.error) {
-    bubble.innerHTML = `<div class="msg-error"></div>`;
-    bubble.firstChild.textContent = m.error;
-  } else if (!m.text && streaming && !(m.tools && m.tools.length)) {
-    bubble.innerHTML = m.reasoning ? `<span class="muted cursor">Writing</span>` : `<span class="cursor"></span>`;
-  } else {
-    bubble.innerHTML = answerHtml(m);
-    if (settings.math) StrataMath.hydrate(bubble);
-    StrataMermaid.hydrate(bubble, planSteps(m));
-    hydrateToolImages(bubble);
-    ltwHydrate(bubble);
-    if (!streaming) paintMarks();
-    if (streaming) bubble.classList.add("cursor"); else bubble.classList.remove("cursor");
-  }
-  el.querySelector(".meta-text").textContent = m.meta || (streaming ? "" : m.stopped ? tr("chat.stopped", "Stopped") : "");
-  el.querySelector("[data-msg-copy]").hidden = streaming || !m.text;
-}
-// The open chat's context in the message box: the tokens its last answer left in use (prompt and answer: settleTurn's
-// `used`) against its segment's limit (segments on), else the model's context; hidden until an answer has said it
-function paintCtxRing() {
-  const ring = $("ctx-ring");
-  let used = 0;
-  for (let i = messages.length - 1; i >= 0 && !used; i--) used = (messages[i].role === "assistant" && messages[i].used) || 0;
-  const seg = segmentNow(), limit = (seg && seg.limit) || health.max_context || 0;
-  ring.hidden = !used || !limit;
-  if (ring.hidden) return;
-  const frac = Math.min(1, used / limit), c = 2 * Math.PI * 15;
-  $("ctx-ring-fill").setAttribute("stroke-dasharray", `${(frac * c).toFixed(2)} ${c.toFixed(2)}`);
-  ring.dataset.level = frac >= 0.9 ? "full" : frac >= 0.7 ? "warn" : "";
-  $("ctx-ring-pct").textContent = `${Math.round(frac * 100)}%`;
-  const text = `${tr("chat.context", "context {n} of {limit}", {n: fmt(used), limit: fmt(limit)})} (${Math.round(frac * 100)}%)`;
-  ring.title = text;
-  ring.setAttribute("aria-label", text);
-}
-$("ctx-ring").onclick = () => toast("info", tr("mon.ctx", "Context fill"), $("ctx-ring").title, 4000);   // a phone: no hover
-function renderChat() {
-  const chat = $("chat");
-  chat.querySelectorAll(".st-msg").forEach((e) => e.remove());
-  $("chat-empty").hidden = messages.length > 0;
-  messages.forEach((m, i) => chat.appendChild(msgEl(m, i)));
-  paintMarks();
-  paintCtxRing();
-  renderSidebar();
-  renderParent();
-  renderUndoBar();
-  scrollDown(true);
-}
-// Follow the answer while the reader has not left (#4014). Asking "am I within 120 px of the bottom?" on every frame pulled
-// the view back after every wheel notch (a notch is about 100 px), so scrolling up during a long answer only worked by
-// dragging the scrollbar. Now the reader's own input lets go (wheel up, a finger or a key moving up, the scrollbar), and a
-// scroll back to the bottom follows again.
-let stickToBottom = true, lastReaderInput = 0;
-const FOLLOW_SLACK = 24, FAR_AWAY = 400, INPUT_WINDOW_MS = 400;
-function followAfterScroll(distance, wasFollowing, msSinceInput) {
-  if (distance <= FOLLOW_SLACK) return true;
-  if (msSinceInput <= INPUT_WINDOW_MS || distance > FAR_AWAY) return false;
-  return wasFollowing;
-}
-function scrollDown(force) {
-  const s = $("chat-scroll");
-  if (force) stickToBottom = true;
-  if (stickToBottom) s.scrollTop = s.scrollHeight;
-}
-(function watchReader() {
-  const s = $("chat-scroll");
-  const touch = () => { lastReaderInput = Date.now(); };
-  s.addEventListener("wheel", (e) => { touch(); if (e.deltaY < 0 && s.scrollTop > 0) stickToBottom = false; }, {passive: true});
-  s.addEventListener("touchmove", touch, {passive: true});
-  s.addEventListener("pointerdown", touch, {passive: true});
-  s.addEventListener("keydown", (e) => {
-    touch();
-    if (["PageUp", "ArrowUp", "Home"].includes(e.key) && e.target === s && s.scrollTop > 0) stickToBottom = false;
-  });
-  s.addEventListener("scroll", () => {
-    stickToBottom = followAfterScroll(s.scrollHeight - s.scrollTop - s.clientHeight, stickToBottom, Date.now() - lastReaderInput);
-  }, {passive: true});
-})();
-
-$("chat").addEventListener("click", (e) => {
-  const cc = e.target.closest("[data-code-copy]");
-  if (cc) { copyText(cc.closest(".st-code").querySelector("pre").textContent, cc); return; }
-  const cv = e.target.closest("[data-chart-code]");   // a chart: flip between it and its code
-  if (cv) {
-    const box = cv.closest(".st-code"), on = box.dataset.showCode !== "true";
-    if (on) box.dataset.showCode = "true"; else delete box.dataset.showCode;
-    cv.setAttribute("aria-pressed", String(on));
-    return;
-  }
-  // an svg/html block: flip between its code and its sandboxed preview. Closing the preview also turns scripts off.
-  const pv = e.target.closest("[data-preview-toggle]");
-  if (pv) {
-    const box = pv.closest(".st-code");
-    const on = box.dataset.preview === "true";
-    if (on) delete box.dataset.preview; else box.dataset.preview = "true";
-    pv.setAttribute("aria-pressed", String(!on));
-    pv.setAttribute("aria-label", on ? pv.dataset.previewLabel : tr("preview.showCode", "Show the code"));
-    const fr = box.querySelector("iframe");
-    if (on) fillPreview(fr, false, true);
-    else if (!fr.dataset.opened) fillPreview(fr, false);
-    return;
-  }
-  const rs = e.target.closest("[data-preview-scripts]");
-  if (rs) {
-    const fr = rs.closest(".st-code").querySelector("iframe");
-    const run = fr.dataset.scripts !== "1";
-    if (run && !confirm(tr("preview.confirm", "Run this code with scripts?\n\nIt runs in your browser, cut off from this chat and from the network, but it can still freeze the tab, and it is code the model wrote.\n\nOnly this block, and only until you close the preview."))) return;
-    fillPreview(fr, run);
-    return;
-  }
-  // an image a tool made: its preview (where it can be marked for the next message); a modified click still opens a tab
-  const gi = e.target.closest("[data-gen-image]");
-  if (gi && e.button === 0 && !e.ctrlKey && !e.metaKey && !e.shiftKey) {
-    e.preventDefault();
-    previewAttachment({kind: "image", url: gi.getAttribute("href"), ref: gi.dataset.genImage, name: gi.dataset.genImage.split("/").pop()});
-    return;
-  }
-  const mc = e.target.closest("[data-msg-copy]");
-  if (mc) { const i = +mc.closest(".st-msg").dataset.i; copyText(messages[i].text, mc); return; }
-  const tl = e.target.closest("[data-tool-layout]");
-  if (tl) {
-    const m = messages[+tl.closest(".st-msg").dataset.i], t = m && m.tools && m.tools[+tl.dataset.toolLayout];
-    if (t) imgLayoutFromTool(t);
-    return;
-  }
-  // a tool block: its open state lives in the message (the answer is rebuilt while it streams), so the click sets it
-  const sum = e.target.closest(".tool-call > summary");
-  if (sum) {
-    e.preventDefault();
-    const el = sum.closest(".st-msg"), m = messages[+el.dataset.i], t = m && m.tools && m.tools[+sum.parentElement.dataset.tool];
-    if (!t) return;
-    t.open = !t.open;
-    updateAssistant(el, m, !!busy && busy.msg === m);
-  }
-});
-$("chat").addEventListener("toggle", (e) => {
-  const d = e.target;
-  if (d.tagName !== "DETAILS" || !d.classList.contains("think")) return;
-  if (d._auto) { d._auto = false; return; }          // our own open/close, not the user's
-  d.dataset.touched = "1";
-  const body = d.querySelector(".thinking");
-  if (d.open && body.dataset.pending) { body.textContent = messages[+d.closest(".st-msg").dataset.i].reasoning; delete body.dataset.pending; }
-}, true);
-
-// The messages of the current segment as the API takes them (segments.js): its system note and the exchanges it carries,
-// then its messages, each as it was sent before, so the prompt only grows. `partial`: the answer being written goes too,
-// as far as it got (a round that called the page's own tools goes on).
-function apiMessages(partial, msgs = messages, live = busy && busy.msg) {
-  const start = StrataSegments.segmentStart(msgs), seg = msgs[start] && msgs[start].segment;
-  const out = seg ? [{role: "system", content: seg.system}, ...seg.carry] : [];
-  for (const m of msgs.slice(start)) {
-    if (m.role === "user") {
-      const imgs = (m.images || []).filter((i) => i.url);
-      const text = userText(m) + (m.ctx ? `\n\n${m.ctx}` : "");
-      out.push({role: "user", content: imgs.length ? [{type: "text", text},
-        ...imgs.map((i) => ({type: "image_url", image_url: i.detail ? {url: i.url, detail: i.detail} : {url: i.url}}))] : text});
-    } else if (m !== live) {                           // the answer being asked for now is not history yet
-      out.push(...assistantMessages(m));
-    } else if (partial) {
-      out.push(...assistantMessages(m, true));
-    }
-  }
-  return out;
-}
-// An answer that used tools goes back as the model wrote it: per round the text before the calls, the calls and their
-// results (as the model read them), then the rest - so the next question can build on what the tools found. With its
-// thinking where the answer keeps it (`keep`, settleTurn; always within the turn being written): then the prompt is the
-// one the model wrote, and the conversation cache serves it. An answer written since segments (`v` 2) goes back as it
-// streamed, less the blank lines the page put between rounds; an older one, trimmed as before.
-function assistantMessages(m, partial) {
-  const ran = (m.tools || []).filter((t) => t.round != null && t.result != null && t.state !== "skipped");
-  const keep = partial || !!m.keep, exact = m.v === 2, reasoning = m.reasoning || "";
-  const words = (s) => (exact ? s : s.trim());
-  // #1392: a turn with no answer text (only reasoning, a stop before the first content token, or an error) still goes
-  // back as an assistant turn, so the history keeps alternating and a reasoning model sees that it already answered.
-  // The server leaves such a turn out of the prompt itself (serve/frontend.py, #843); reasoning_content rides along.
-  if (!ran.length) {
-    const msg = {role: "assistant", content: m.text || ""};
-    if (reasoning && (keep || !m.text)) msg.reasoning_content = reasoning;
-    return [msg];
-  }
-  const out = [];
-  let pos = 0, rpos = 0;
-  // a request's rounds start at 1 again after the page's own tools: group the calls that follow one another, so two
-  // rounds with the same number on either side of a page tool stay two assistant turns in the history
-  const groups = [];
-  for (const t of ran) {
-    const last = groups[groups.length - 1];
-    if (last && last[0].round === t.round) last.push(t);
-    else groups.push([t]);
-  }
-  for (const calls of groups) {
-    const endCall = calls[calls.length - 1];
-    const at = Math.min(Math.max(pos, calls[0].at || 0), m.text.length);
-    const rat = Math.min(Math.max(rpos, calls[0].rat || 0), reasoning.length);
-    const msg = {role: "assistant", content: words(m.text.slice(pos, at)),
-                 tool_calls: calls.map((t) => ({id: t.id, type: "function", function: {name: t.name, arguments: JSON.stringify(t.arguments || {})}}))};
-    if (keep && rat > rpos) msg.reasoning_content = reasoning.slice(rpos, rat);
-    out.push(msg);
-    for (const t of calls) {
-      const pictures = t.vision ? (t.images || []).filter((im) => safeToolMedia(im.url)) : [];
-      const content = pictures.length ? [{type: "text", text: t.result}, ...pictures.map((im) =>
-        ({type: "image_url", image_url: {url: "strata-tool-media:" + im.url.split("/").pop()}}))] : t.result;
-      out.push({role: "tool", tool_call_id: t.id, content});
-    }
-    pos = at + (exact && endCall.csep ? 2 : 0);
-    rpos = rat + (exact && endCall.rsep ? 2 : 0);
-  }
-  const rest = words(m.text.slice(pos)), after = reasoning.slice(rpos);
-  if (rest || (keep && after)) {
-    const msg = {role: "assistant", content: rest};
-    if (keep && after) msg.reasoning_content = after;
-    out.push(msg);
-  }
-  return out;
-}
-
-// ---- segments (segments.js): one chat that goes on past the context, with no summary
-const PAGE_ROUNDS = 8;                 // rounds of the page's own tools in one turn
-// the record of the current segment, or null (a chat from before segments: it goes on as it was until a handoff)
-function segmentNow(msgs = messages) {
-  const i = StrataSegments.segmentStart(msgs);
-  return (msgs[i] && msgs[i].segment) || null;
-}
-// the room an answer keeps: what the settings ask for, else a tenth of the context (2K to 16K)
-function answerReserve() {
-  const ctx = health.max_context || 0;
-  return +settings.max > 0 ? +settings.max : Math.min(16384, Math.max(2048, Math.floor(ctx / 10)));
-}
-// a segment's tokens: the context less the answer's room and a twentieth for the exchanges a new segment carries, or
-// the settings' limit if smaller; 0 when the server has not said its context
-function segmentLimit() {
-  const ctx = health.max_context || 0;
-  if (!ctx) return 0;
-  const auto = ctx - answerReserve() - Math.floor(ctx / 20);
-  return Math.max(1024, +settings.segmentLimit > 0 ? Math.min(+settings.segmentLimit, auto) : auto);
-}
-function lastUserIndex(msgs = messages) {
-  for (let i = msgs.length - 1; i >= 0; i--) if (msgs[i].role === "user") return i;
-  return -1;
-}
-function lastAnswerBefore(i) {
-  for (let j = i - 1; j >= 0; j--) if (messages[j].role === "assistant") return messages[j];
-  return null;
-}
-// the record that makes user message i start segment k
-function newSegment(k, i, limit, msgs = messages) {
-  const S = StrataSegments, memory = S.memoryAt(msgs, i);
-  return {k, limit, system: S.systemNote(k, limit) + (memory ? `\n\nYour memory:\n${memory}` : ""),
-          carry: k > 1 ? S.carryFrom(msgs, i, userText) : [],
-          tools: S.TOOLS.map((t) => t.function.name).filter((n) => k > 1 || !n.startsWith("history_"))};
-}
-// A message sent: a new chat starts segment 1; one that would take the segment past its limit (the last answer's
-// prompt and words, and this message at about two characters a token) starts the next. Else its room line.
-function placeSegment(i) {
-  if (!settings.segments) return;
-  const S = StrataSegments, u = messages[i], limit = segmentLimit();
-  if (!limit) return;
-  const prev = lastAnswerBefore(i), used = (prev && prev.used) || 0;
-  if (i === 0) u.segment = newSegment(1, i, limit);
-  else if (used && used + Math.ceil(userText(u).length / 2) > limit) u.segment = newSegment(S.segmentAt(messages, i - 1) + 1, i, limit);
-  const seg = segmentNow();
-  if (seg && !u.segment && used) u.ctx = S.roomLine(used, seg.limit);
-}
-// a turn the server refused as too long: its message starts the next segment, or, starting one already, carries one
-// exchange fewer; false when there is nothing left to take
-function handOffAt(i, msgs = messages) {
-  if (!settings.segments || i < 0) return false;
-  const u = msgs[i], limit = segmentLimit();
-  if (!limit) return false;
-  if (!u.segment) {
-    u.segment = newSegment(StrataSegments.segmentAt(msgs, i - 1) + 1, i, limit, msgs);
-    delete u.ctx;
-    return true;
-  }
-  if (u.segment.carry.length > 2) { u.segment.carry = u.segment.carry.slice(-2); return true; }
-  return false;
-}
-// what the next turn needs of an answer that ended: the segment's tokens after it, and whether its thinking goes back
-// (segments.js keepThinking: its thinking against what would be read again without it, the answer and its tools'
-// results at the answer's own characters a token)
-function settleTurn(m, usage, msgs = messages) {
-  m.v = 2;
-  m.used = (usage.prompt_tokens || 0) + (usage.completion_tokens || 0);
-  if (!settings.segments) return;
-  const thinking = (usage.completion_tokens_details && usage.completion_tokens_details.reasoning_tokens) || 0;
-  const chars = (m.reasoning || "").length + (m.text || "").length;
-  const perToken = usage.completion_tokens > 0 && chars > 0 ? chars / usage.completion_tokens : 3;
-  const results = (m.tools || []).reduce((n, t) => n + (t.result ? t.result.length : 0), 0);
-  const seg = segmentNow(msgs);
-  m.keep = StrataSegments.keepThinking({thinking, after: (usage.completion_tokens - thinking) + results / perToken,
-                                        used: m.used, limit: seg ? seg.limit : segmentLimit()});
-}
-// a chat that goes on for good needs a store the browser does not clear: asked once a visit, said once
-async function askPersist() {
-  try {
-    if (!navigator.storage || !navigator.storage.persist || await navigator.storage.persisted()) return;
-    if (!(await navigator.storage.persist()) && !store.get("persistTold", false)) {
-      store.set("persistTold", true);
-      toast("warn", tr("store.persistTitle", "Chats may be cleared"), tr("store.persistText", "This browser did not promise to keep this page's data. A long chat's earlier segments live there."), 8000);
-    }
-  } catch (e) { /* no storage manager here */ }
-}
-
-function busyHint() {
-  return settings.whileBusy === "interject" ? tr("composer.hintInterject", "Ctrl+Enter stops the answer here and sends now")
-                                            : tr("composer.hintQueue", "Ctrl+Enter sends when the answer is done");
-}
-// what the chat is waiting for while the model loads (after an image job, every image that took the GPU from it)
-const loadingHint = () => modelLoading === "after_image"
-  ? tr("composer.loadingAfterImage", "The model is loading again after the image (a minute or two); the answer goes on then")
-  : tr("composer.loading", "The model is loading (a minute or two); the answer goes on then");
-function setBusy(on) {
-  $("stop-btn").hidden = !on;
-  $("send-btn").disabled = !!panel;                    // while it answers, Send queues the message (park)
-  paintImageSwitch();
-  $("input").disabled = !!panel;
-  $("composer-hint").textContent = panel ? tr("composer.finishOpen", "Save or cancel what is open above to continue")
-                                         : on && modelLoading ? loadingHint()
-                                         : on ? busyHint() : imageAlways ? tr("composer.imageOnHint", "Ctrl+Enter: send (makes an image)")
-                                         : tr("composer.sendHint", "Ctrl+Enter: send");
-  if (settings.chatEdit) syncActions();                 // the buttons follow the state: none under the answer being written
-  $("s-list").disabled = $("s-edit").disabled = !!busy || !!panel;      // they change the messages on the screen
-  renderUndoBar();
-  renderPending();
-}
-
-// A message sent while an answer is being written (#4004) waits in its chat's queue (queueOf). "queue" (the default): it
-// goes when the answer is done, the queue one after another. "interject": the answer stops where it is (what is written
-// stays, marked interrupted) and the message goes at once; if a tool is running, the tool finishes first. Each waiting
-// message can be taken back to the box (cancelled) or sent now (it interrupts).
-function park(p, own) {
-  const q = queueOf(), mode = settings.whileBusy === "interject" && !q.some((x) => x.mode === "interject") ? "interject" : "queue";
-  if (mode === "interject") q.unshift({...p, mode}); else q.push({...p, mode});
-  if (own) { attachments = []; renderAttachments(); $("input").value = ""; autosize(); }
-  syncPending();
-  if (mode === "interject") requestCut();
-  setBusy(!!busy);
-}
-function requestCut() {
-  if (!busy || busy.cut) return;
-  if ((busy.msg.tools || []).some((t) => t.state === "running")) { busy.cutAfterTool = true; return; }   // let the tool finish
-  busy.cut = true;
-  stopReply();
-}
-function renderPending() {
-  let el = $("pending");
-  const q = queueOf();
-  if (!q.length) { if (el) el.remove(); return; }
-  if (!el) {
-    el = node("div", "pending-list");
-    el.id = "pending";
-    el.setAttribute("role", "status");
-    el.addEventListener("click", (e) => {
-      const b = e.target.closest("[data-pending-now], [data-pending-back]");
-      if (!b) return;
-      const i = +b.closest("[data-i]").dataset.i;
-      if (b.dataset.pendingNow != null) pendingNow(i); else releasePending(i);
-    });
-    $("composer").before(el);
-  }
-  el.innerHTML = q.map((p, i) => {
-    const quote = (p.text || (p.files[0] || p.images[0] || {}).name || "").replace(/\s+/g, " ").slice(0, 70);
-    const text = !busy ? tr("pending.ready", "Not sent yet: “{text}”", {text: quote})
-      : p.mode === "interject" ? (busy.cutAfterTool ? tr("pending.afterTool", "Waiting for the tool to finish, then sending: “{text}”", {text: quote})
-                                                    : tr("pending.cutting", "Stopping the answer, then sending: “{text}”", {text: quote}))
-      : i === 0 ? tr("pending.queued", "Sends when this answer is done: “{text}”", {text: quote})
-      : tr("pending.queuedLater", "Then sends ({n}): “{text}”", {n: i + 1, text: quote});
-    const now = !!busy && p.mode === "interject" ? "" : `<button type="button" class="st-btn st-btn--secondary" data-pending-now>${
-      esc(busy ? tr("pending.sendNow", "Send now") : tr("pending.send", "Send"))}</button>`;
-    return `<div class="pending" data-i="${i}"><span class="pending__text">${esc(text)}</span><span class="pending__actions">${now}` +
-           `<button type="button" class="st-btn st-btn--secondary" data-pending-back>${esc(tr("pending.takeBack", "Take back"))}</button></span></div>`;
-  }).join("");
-}
-// a waiting message sent now: while it answers, it goes first and interrupts; else it is sent
-function pendingNow(i = 0) {
-  const q = queueOf(), [p] = q.splice(i, 1);
-  if (!p) return;
-  if (busy) {
-    const was = q.findIndex((x) => x.mode === "interject");
-    if (was >= 0) q[was].mode = "queue";                 // one interrupts: the one asked for last
-    q.unshift({...p, mode: "interject"});
-    syncPending();
-    requestCut();
-    setBusy(true);
-    return;
-  }
-  syncPending();
-  setBusy(false);
-  send(p);
-}
-// a waiting message back into the message box (cancelled); without `i`, every one of this chat (its chat is cleared)
-function releasePending(i) {
-  const q = queueOf(), out = i == null ? q.splice(0) : q.splice(i, 1);
-  if (!out.length) return;
-  syncPending();
-  for (const p of out.reverse()) {
-    $("input").value = $("input").value.trim() ? `${p.text}\n\n${$("input").value}` : p.text;
-    attachments = [...p.images, ...p.files, ...attachments];
-  }
-  renderAttachments(); autosize();
-  setBusy(!!busy);
-}
-// after an answer: an interrupted one sends an interjection, a finished one the next queued message (Stop keeps them)
-function settlePending(cut, finished) {
-  const q = queueOf();
-  if (!q.length) return;
-  if ((q[0].mode === "interject" && cut) || (q[0].mode === "queue" && finished)) {
-    const p = q.shift();
-    syncPending();
-    setBusy(false);
-    send(p);
-  }
-}
-
-// the message box (or a parked message, `payload`) becomes a user turn and a reply is asked for
-// while the image switch is on, the reply must make or edit an image (xestrata_images' force)
-async function send(payload) {
-  const own = !payload;
-  const p = payload || {text: $("input").value.trim(), images: attachments.filter((a) => a.kind !== "file"),
-                        files: attachments.filter((a) => a.kind === "file"), image: imageAlways};
-  if (!p.text && !p.images.length && !p.files.length) return;
-  if (panel) return;                                  // something is open above (an edit): finish it first
-  if (busy) { park(p, own); return; }
-  clearUndo();
-  messages.push({role: "user", text: p.text, images: p.images, files: p.files, time: Date.now()});
-  placeSegment(messages.length - 1);
-  if (own) {
-    attachments = [];
-    renderAttachments();
-    $("input").value = "";
-    autosize();
-  }
-  return generateReply({image: !!p.image});
-}
-// an answer for the messages as they are: the last one is a user turn
-// A streamed reply the server keeps past its connection (xestrata_reply): its data lines are counted as they are read, so
-// that a connection that breaks (not the page's own abort) is read again from where it stopped, a few times, waiting a
-// little longer each time.  A connection that ends before [DONE] broke too (a proxy or a network that closed it); an
-// error the stream itself reports is not a broken connection.
-const REPLY_TRIES = 6;
-const replyId = () => [...crypto.getRandomValues(new Uint8Array(16))].map((b) => b.toString(16).padStart(2, "0")).join("");
-const replyError = (message) => Object.assign(new Error(message), {fromStream: true});
-async function readReply(r, rid, signal, onData) {
-  let seen = 0, ended = false;
-  for (let tries = 0; ;) {
-    try {
-      const reader = r.body.getReader(), dec = new TextDecoder();
-      let buf = "";
-      for (;;) {
-        const {value, done} = await reader.read();
-        if (done && (ended || !rid)) return;
-        if (done) throw new TypeError("the connection closed before the reply ended");
-        buf += dec.decode(value, {stream: true});
-        let nl;
-        while ((nl = buf.indexOf("\n")) >= 0) {
-          const line = buf.slice(0, nl).trim();
-          buf = buf.slice(nl + 1);
-          if (!line.startsWith("data:")) continue;              // ": keep-alive" comments while a long prompt is read
-          seen++;
-          const data = line.slice(5).trim();
-          if (data === "[DONE]") ended = true;
-          try { onData(data); } catch (e) {               // the page's own fault, not the connection's: not fetched again
-            throw Object.assign(e instanceof Error ? e : new Error(String(e)), {fromStream: true});
-          }
-        }
-      }
-    } catch (e) {
-      if (e.name === "AbortError" || e.fromStream || !rid) throw e;
-      for (;;) {                                               // the connection broke: the rest, from line `seen`
-        if (++tries > REPLY_TRIES) throw e;
-        await new Promise((ok) => setTimeout(ok, Math.min(1000 * tries, 5000)));
-        if (signal.aborted) throw e;
-        try {
-          r = await fetch(`v1/xestrata/replies/${rid}?from=${seen}`, {headers: headers(), signal});
-          if (r.ok) break;
-          if (r.status === 404) throw e;                       // the server no longer has it (restarted)
-        } catch (e2) { if (e2 === e || e2.name === "AbortError") throw e2; }
-      }
-    }
-  }
-}
-// Stop (and an interjection): the server ends the reply too, then this page's connection is closed
-function stopReply(b = busy) {
-  if (b.rid) fetch(`v1/xestrata/replies/${b.rid}/cancel`, {method: "POST", headers: headers(true), body: "{}"}).catch(() => {});
-  b.controller.abort();
-}
-// a kept reply this page has read to its end (or given up on): the server lets it go (else it keeps it 12 hours)
-function replyRead(rid) {
-  if (rid) fetch(`v1/xestrata/replies/${rid}/ack`, {method: "POST", headers: headers(true), body: "{}"}).catch(() => {});
-}
-// The answer goes to the chat it was asked in (`home`: its id, the chat record when the list is on, its messages), on the
-// screen or not: another chat can be opened or started while it is written.  `opts.resume`: an answer a closed page left
-// unread (its xestrata_reply id kept in the message, rid), read again from the server's start of it.
-async function generateReply(opts = {}) {
-  const home = opts.home || {id: chat ? chat.id : "single", chat, messages, cache: chatId || "chat"};
-  const msgs = home.messages, shown = () => msgs === messages;
-  const m = opts.resume || {role: "assistant", text: "", reasoning: "", time: Date.now()};
-  if (!opts.resume) msgs.push(m);
-  const elOf = () => (shown() ? $("chat").querySelector(`.st-msg[data-i="${msgs.indexOf(m)}"]`) : null);
-  if (shown()) renderChat();
-  const controller = new AbortController();
-  const me = {controller, msg: m, cut: false, cutAfterTool: false, home};
-  replies.set(home.id, me);
-  if (shown()) busy = me;
-  setBusy(!!busy);
-  renderSidebar();
-  paintLive();
-
-  const body = {model: health.model, messages: [], stream: true};
-  const effort = thinkingEffort(settings);
-  if (effort) body.reasoning_effort = effort;
-  body.script_guard = scriptGuard(settings);
-  if (settings.compress) body.context_compress = settings.compress;
-  applySamplingFields(body, settings);
-  if (settings.seed) body.seed = +settings.seed;
-  if (settings.max) body.max_tokens = +settings.max;
-  if (projectionLoaded()) body.refusal_removal = !!settings.esp;
-  if (settings.mcp !== false && mcpInfo.tools > 0) body.strata_mcp = true;   // this server may run MCP tools for it
-  if (settings.skills !== false && userSkillsOn()) body.xestrata_skills = true;   // the skills the user added (load_skill)
-  if (health.translation) body.xestrata_translate = true;   // translations go to the translation model (its tool)
-  // and make images when the conversation asks for one: by the model the words choose (auto), by one, or none
-  const ci = $("chat-images").value;
-  if (health.image_generation && ci !== "off") body.xestrata_images = ci === "auto" || !ci ? true : {model: ci};
-  if (health.image_generation && opts.image)                // the image button: by the model chosen, else the words'
-    body.xestrata_images = {...(ci && ci !== "auto" && ci !== "off" ? {model: ci} : {}), force: true};
-  // what the user marked on a picture in its preview (previewAttachment): this message's image tools take it, even with
-  // images off. marksBody spends the marks; a hand-off retry builds a fresh body after the failed message was dropped,
-  // so carry their value over instead of asking the marks again (they are already gone).
-  let markedImages = opts.markedImages || null;
-  if (health.image_generation && imageMarks && !opts.resume && !markedImages) markedImages = marksBody(body.xestrata_images);
-  if (markedImages) body.xestrata_images = markedImages;
-  // the chat model's GPU lent to the image calls (the drawer's choice over the server's use_text_gpu)
-  if (body.xestrata_images && health.image_text_gpu && settings.textGpu)
-    body.xestrata_images = {...(body.xestrata_images === true ? {} : body.xestrata_images), use_text_gpu: settings.textGpu};
-  // and the GPU of its image and video jobs (the drawer's choice; none: automatic)
-  if (body.xestrata_images && gpuMany() && settings.imageGpu)
-    body.xestrata_images = {...(body.xestrata_images === true ? {} : body.xestrata_images), gpu: settings.imageGpu};
-  if (health.web_search && $("chat-search").value !== "off") body.web_search_options = {};   // the server's search tools
-
-  let firstAt = null, thinkStart = null, usage = null, tokens = 0, frame = 0, overflow = false, handoff = false;
-  // the time the server's tools ran (an image made, a search), which tok/s leaves out: the model wrote nothing meanwhile
-  let toolMs = 0;
-  const toolSince = new Map();
-  const paint = () => { frame = 0; const el = elOf(); if (el) { updateAssistant(el, m, true); scrollDown(); } };
-  const seg = segmentNow(msgs);                              // null: a chat from before segments, or segments off
-  if (seg) {
-    body.tools = StrataSegments.TOOLS.filter((t) => seg.tools.includes(t.function.name));
-    body.prompt_cache_key = `${home.cache}-${seg.k}`;        // the same slot again for this chat (BATCHING.md)
-  }
-  try {
-    // a round that called the page's own tools goes on in another request, with their results
-    for (let round = 0; ; round++) {
-      const own = [];
-      let r;
-      if (round === 0 && opts.resume) {
-        // the round the closed page was reading: what it had before that round stays, the round is read from its start
-        const base = m.ridBase || {};
-        me.rid = m.rid;
-        m.text = (m.text || "").slice(0, base.text || 0);
-        m.reasoning = (m.reasoning || "").slice(0, base.reasoning || 0);
-        if (m.tools) m.tools = m.tools.slice(0, base.tools || 0);
-        for (const k of ["error", "stopped", "meta", "limit"]) delete m[k];
-        if (!frame) frame = requestAnimationFrame(paint);
-        r = await fetch(`v1/xestrata/replies/${me.rid}?from=0`, {headers: headers(), signal: controller.signal});
-        if (r.status === 404) throw replyError(tr("chat.replyLost", "The server no longer has this answer (it was restarted, or the answer waited more than 12 hours)."));
-      } else {
-        body.messages = apiMessages(round > 0, msgs, m);
-        // a round after the page's own tools goes on with the same answer: the image button's forced call and the
-        // marks hold until an image tool has run in it (sent again after that, every round made one more image;
-        // dropped before it, a mask the model had not used yet was lost when it wrote its memory first)
-        const imageRan = (m.tools || []).some((t) => ["edit_image", "generate_image"].includes(t.tool || t.name) && t.state !== "writing");
-        if (round > 0 && imageRan && body.xestrata_images && typeof body.xestrata_images === "object") {
-          const rest = {...body.xestrata_images};
-          for (const k of ["force", "edit", "layout"]) delete rest[k];
-          body.xestrata_images = Object.keys(rest).length ? rest : true;
-        }
-        // kept past its connection (a tab put to sleep, a network that dropped, the page closed): the rest is read again
-        // below, or, when the page is opened again, from the id kept in the message (resumeReplies)
-        const prev = me.rid;
-        me.rid = health.kept_replies ? replyId() : null;
-        if (me.rid) {
-          body.xestrata_reply = {id: me.rid};
-          Object.assign(m, {rid: me.rid, ridBase: {text: m.text.length, reasoning: m.reasoning.length, tools: (m.tools || []).length}});
-          saveChatOf(home);
-        }
-        replyRead(prev);                                       // the round before, kept in the message just now
-        r = await fetch("v1/chat/completions", {method: "POST", headers: headers(true), body: JSON.stringify(body),
-                                                signal: controller.signal});
-      }
-      if (!r.ok) {
-        let msg = `HTTP ${r.status}`;
-        try { msg = (await r.json()).error.message || msg; } catch (e) { /* not json */ }
-        if (r.status === 401) msg = tr("toast.keyNeeded", "This server needs an API key: add it under About > Settings.") + " " + tr("toast.keyFrom", "It is the key the server was started with (--api-key, XESTRATA_API_KEY, or the run config's api_key).");
-        overflow = r.status === 400 && /exceeds the context window/.test(msg);
-        throw new Error(msg);
-      }
-      await readReply(r, me.rid, controller.signal, (data) => {
-          if (data === "[DONE]") return;
-          let j;
-          try { j = JSON.parse(data); } catch (e) { return; }
-          if (j.error) throw replyError(j.error.message || tr("toast.engineError", "the engine reported an error"));
-          // a page tool sends another request with the same answer: each one has its own usage, and the seconds below
-          // cover them all, so add their output tokens up (usage itself stays the last one, for the context size)
-          if (j.usage) { usage = j.usage; tokens += j.usage.completion_tokens || 0; }
-          if (j.strata_mcp) {
-            const x = j.strata_mcp;
-            if (x.event === "call") { if (!firstAt) firstAt = performance.now(); toolSince.set(x.id, performance.now()); }
-            else if (x.event === "result" && toolSince.has(x.id)) { toolMs += performance.now() - toolSince.get(x.id); toolSince.delete(x.id); }
-            onTool(m, x);
-            // an interjection waited for a running tool: it has its result now, so the answer can stop
-            if (me.cutAfterTool && !me.cut && !(m.tools || []).some((t) => t.state === "running")) { me.cut = true; stopReply(me); }
-          }
-          const d = (j.choices && j.choices[0] && j.choices[0].delta) || {};
-          const lastTool = m.tools && m.tools.length ? m.tools[m.tools.length - 1] : null;   // a new round after a tool
-          if (d.reasoning_content) {
-            if (!firstAt) firstAt = performance.now();
-            if (!thinkStart) thinkStart = performance.now();
-            if (lastTool && m.reasoning && lastTool.rat === m.reasoning.length) { m.reasoning += "\n\n"; lastTool.rsep = true; }
-            m.reasoning += d.reasoning_content;
-          }
-          if (d.content) {
-            if (!firstAt) firstAt = performance.now();
-            if (thinkStart && m.thinkSecs == null) m.thinkSecs = (performance.now() - thinkStart) / 1000;
-            if (lastTool && m.text && lastTool.at === m.text.length) { m.text += "\n\n"; lastTool.csep = true; }
-            m.text += d.content;
-          }
-          for (const c of d.tool_calls || []) {                // the page's own tools (segments.js): it runs them
-            const o = own[c.index] || (own[c.index] = {id: "", name: "", args: ""});
-            if (c.id) o.id = c.id;
-            if (c.function && c.function.name) o.name = c.function.name;
-            if (c.function && c.function.arguments) o.args += c.function.arguments;
-          }
-          if (!frame) frame = requestAnimationFrame(paint);
-      });
-      const calls = own.filter((c) => c && StrataSegments.TOOL_NAMES.has(c.name));
-      if (!calls.length || me.cut || round >= PAGE_ROUNDS) break;
-      const room = usage ? usage.prompt_tokens + usage.completion_tokens : 0;
-      for (const c of calls) {
-        let a = {};
-        try { a = JSON.parse(c.args || "{}"); } catch (e) { a = {}; }
-        const t = {id: c.id, name: c.name, tool: c.name, arguments: a, round: `page-${round}`, at: m.text.length, rat: m.reasoning.length,
-                   page: true, ok: true, state: "done"};
-        t.result = StrataSegments.runTool(msgs, StrataSegments.segmentStart(msgs), c.name, a) +
-                   (seg ? `\n${StrataSegments.roomLine(room, seg.limit)}` : "");
-        m.tools = m.tools || [];
-        m.tools.push(t);
-      }
-      if (!frame) frame = requestAnimationFrame(paint);
-    }
-  } catch (e) {
-    if (e.name === "AbortError") m.stopped = true;
-    else if (overflow && handOffAt(lastUserIndex(msgs), msgs)) handoff = true;
-    else { m.error = e.message || String(e); toast("error", tr("toast.requestFailed", "The request failed"), m.error, 6000); }
-  }
-  const cut = me.cut;                                        // an interjection ended it: kept as written, marked interrupted
-  if (cut) m.interrupted = true;
-  if (thinkStart && m.thinkSecs == null) m.thinkSecs = (performance.now() - thinkStart) / 1000;
-  const n = tokens || (usage ? usage.completion_tokens : null);
-  if (usage) settleTurn(m, usage, msgs);
-  const ended = cut ? tr("chat.interruptedLower", "interrupted") : tr("chat.stoppedLower", "stopped");
-  if (n && firstAt) {
-    for (const t0 of toolSince.values()) toolMs += performance.now() - t0;   // a tool still running when it stopped
-    // a resumed answer was read in one go (resumeReplies): its speed is not known here
-    const secs = opts.resume ? 0 : (performance.now() - firstAt - toolMs) / 1000;
-    m.meta = tr("chat.tokens", "{n} tokens", {n: fmt(n)}) + (secs > 0.25 ? ` · ${fmt(n / secs, 1)} tok/s` : "") + (m.stopped ? ` · ${ended}` : "") +
-             (projectionLoaded() ? (settings.esp ? ` · ${tr("chat.projectionOn", "refusal removal on")}` : ` · ${tr("chat.projectionOff", "refusal removal off")}`) : "");
-  } else if (m.stopped) {
-    m.meta = cut ? tr("chat.interrupted", "Interrupted") : tr("chat.stopped", "Stopped");
-  }
-  for (const t of m.tools || []) if (t.state === "writing" || t.state === "running") { t.state = "skipped"; t.ms = null; }
-  const ran = (m.tools || []).filter((t) => t.state === "done" || t.state === "error").length;
-  if (ran) m.meta = `${m.meta ? `${m.meta} · ` : ""}${tr("chat.toolCalls", {one: "{n} tool call", other: "{n} tool calls"}, {n: ran})}`;
-  if (m.limit) m.meta = `${m.meta || ""} · ${tr("chat.toolLimit", "tool limit reached ({n} rounds, mcp.max_rounds)", {n: m.limit})}`;
-  if (seg && m.used) m.meta = `${m.meta || ""} · ${tr("chat.context", "context {n} of {limit}", {n: fmt(m.used), limit: fmt(seg.limit)})}`;
-  replies.delete(home.id);
-  if (busy === me) busy = null;
-  setBusy(!!busy);
-  delete m.rid;
-  delete m.ridBase;
-  if (handoff) {                                     // the turn did not fit: it starts the next segment and runs again
-    if (frame) cancelAnimationFrame(frame);
-    msgs.splice(msgs.indexOf(m), 1);
-    saveChatOf(home);
-    replyRead(me.rid);
-    if (shown()) renderChat();
-    const next = {...opts, home, resume: null};
-    if (markedImages) next.markedImages = markedImages;
-    return generateReply(next);
-  }
-  paintLive();
-  if (frame) cancelAnimationFrame(frame);
-  const el = elOf();
-  if (el) updateAssistant(el, m, false);
-  saveChatOf(home);
-  replyRead(me.rid);                                 // kept in the chat now: the server lets it go
-  renderSidebar();
-  keepToolCopies(m).then((got) => { if (got && msgs.includes(m)) saveChatOf(home); });
-  if (shown()) paintCtxRing();
-  if (!shown()) {                                    // its queue goes on when the chat is opened again (showChat)
-    const q = queueOf(home.id);
-    if (q.length && (!m.error || m.stopped)) q.go = m.stopped ? "cut" : "done";   // an interjection needs the cut
-    return;
-  }
-  scrollDown();
-  settlePending(cut, !m.stopped && !m.error);
-}
-
-$("composer").onsubmit = (e) => { e.preventDefault(); send(); };
-// the image switch: not a send button - while on, every answer sent makes or edits an image; kept here
-function paintImageSwitch() {
-  $("image-btn").setAttribute("aria-checked", String(imageAlways));   // (in the + menu)
-  const label = imageAlways ? tr("composer.imageLabelOn", "Always image: on") : tr("composer.imageLabelOff", "Always image: off");
-  $("image-btn").querySelector(".image-toggle__label").textContent = label;
-  $("more-btn").classList.toggle("is-on", imageAlways);                // the + says it while its menu is shut
-  $("composer").classList.toggle("image-always", imageAlways);
-  if (!busy && !$("input").disabled) $("composer-hint").textContent = imageAlways ? tr("composer.imageOnHint", "Ctrl+Enter: send (makes an image)")
-                                                                    : tr("composer.sendHint", "Ctrl+Enter: send");
-}
-$("image-btn").onclick = () => { imageAlways = !imageAlways; store.set("chat_image_always", imageAlways); paintImageSwitch(); };
-paintImageSwitch();
-// the + menu: attach, Chat settings, the image switch; it shuts when one is chosen, at a click outside or Escape
-function openMore(open) {
-  $("more-menu").hidden = !open;
-  $("more-btn").setAttribute("aria-expanded", String(open));
-  if (open) ($("more-menu").querySelector(".composer-menu__item:not([hidden])") || $("more-btn")).focus();
-}
-$("more-btn").onclick = (e) => { e.stopPropagation(); openMore($("more-menu").hidden); };
-$("more-menu").addEventListener("click", (e) => { e.stopPropagation(); if (e.target.closest(".composer-menu__item")) openMore(false); });
-document.addEventListener("click", () => { if (!$("more-menu").hidden) openMore(false); });
-document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !$("more-menu").hidden) { openMore(false); $("more-btn").focus(); } });
-$("stop-btn").onclick = () => { if (busy) stopReply(); };
-$("input").addEventListener("keydown", (e) => {
-  if (e.key === "Enter" && (e.ctrlKey || e.metaKey) && !e.isComposing) { e.preventDefault(); send(); }   // Enter alone: a new line
-});
-function autosize() { const t = $("input"); t.style.height = "auto"; t.style.height = `${Math.min(t.scrollHeight, innerHeight * 0.4)}px`; }
-$("input").addEventListener("input", autosize);
-
-// one chat, as before: New chat clears it, with an Undo (with the saved-chats list on, its own New chat button does this job)
-$("new-btn").onclick = () => {
-  if (busy) { stillWriting(); return; }
-  if (panel) { closePanel(); }
-  clearUndo();
-  releasePending();
-  if (!messages.length) return;
-  const backup = messages;
-  clearToolMedia();
-  messages = [];
-  saveChat();
-  renderChat();
-  toast("info", tr("chat.newToast", "New chat"), tr("chat.clearedToast", "The last one was cleared."), 6000, {label: tr("undo", "Undo"), run: () => {
-    if (busy || messages.length) return;                         // a new question since: the cleared chat is not put back over it
-    messages = backup; saveChat(); renderChat();
-  }});
-};
-$("export-btn").onclick = () => {
-  if (!messages.length) { toast("info", tr("export.nothing", "Nothing to save yet")); return; }
-  const tools = (m) => (m.tools || []).filter((t) => t.result != null).map((t) =>
-    `<details><summary>Tool ${t.server ? `${t.server} / ` : ""}${t.tool || t.name}${t.ok ? "" : " (error)"}</summary>\n\n` +
-    `\`\`\`json\n${JSON.stringify(t.arguments || {}, null, 2)}\n\`\`\`\n\n\`\`\`\n${t.result}\n\`\`\`\n\n</details>\n\n`).join("");
-  const md = messages.map((m) => m.role === "user" ? `## You\n\n${m.text}\n` :
-    `## ${health.model}\n\n${m.reasoning ? `<details><summary>Thinking</summary>\n\n${m.reasoning}\n\n</details>\n\n` : ""}${tools(m)}${m.text || m.error || ""}\n`).join("\n");
-  const a = document.createElement("a");
-  a.href = URL.createObjectURL(new Blob([md], {type: "text/markdown"}));
-  a.download = `xestrata-chat-${new Date().toISOString().slice(0, 16).replace(/[:T]/g, "-")}.md`;
-  a.click();
-  setTimeout(() => URL.revokeObjectURL(a.href), 5000);
-};
-$("drawer-export").onclick = () => $("export-btn").onclick();
-
-// pictures and text files: the attach button, dropping them on the chat, or pasting a picture (issue #30)
-const TEXT_EXT = /\.(txt|md|markdown|rst|tex|py|pyi|ipynb|js|mjs|cjs|ts|tsx|jsx|vue|svelte|json|jsonl|csv|tsv|log|ya?ml|toml|ini|cfg|conf|env|xml|html?|css|scss|less|c|cc|cpp|cxx|h|hh|hpp|cu|cuh|rs|go|java|kt|kts|swift|rb|php|pl|lua|r|jl|scala|sql|sh|bash|zsh|fish|ps1|psm1|bat|cmd|diff|patch|gradle|cmake|mk|dockerfile|gitignore|proto|graphql)$/i;
-const MAX_TEXT_FILE = 512 * 1024;
-function isTextFile(f) {
-  return f.type.startsWith("text/") || /json|xml|javascript|yaml|toml|x-sh|x-python/.test(f.type) ||
-         TEXT_EXT.test(f.name) || /(^|[\\/])(makefile|dockerfile|readme|license)$/i.test(f.name);
-}
-function addFiles(files) {
-  for (const f of files) {
-    if (f.type.startsWith("video/") && health.video && health.video.available) { chatVideo(f); continue; }
-    if (f.type.startsWith("image/")) {
-      if (!health.images) { toast("warn", tr("file.picturesOff", "Pictures are off"), tr("file.picturesOffText", "This model was set up for text only.")); continue; }
-      if (f.size > 20e6) { toast("warn", tr("file.pictureBig", "Picture too large"), tr("file.pictureBigText", "{name} is over 20 MB.", {name: f.name})); continue; }
-      const detail = currentVisionDetail();
-      const r = new FileReader();
-      r.onload = () => { attachments.push({kind: "image", name: f.name || tr("file.pasted", "pasted image"), url: r.result, detail}); renderAttachments(); };
-      r.readAsDataURL(f);
-      continue;
-    }
-    if (!isTextFile(f)) { toast("warn", tr("file.notText", "Not a text file"), health.images ? tr("file.notTextPictures", "{name}: attach text files (code, notes, logs, data) or pictures.", {name: f.name})
-                                                              : tr("file.notTextOnly", "{name}: attach text files (code, notes, logs, data).", {name: f.name})); continue; }
-    if (f.size > MAX_TEXT_FILE) { toast("warn", tr("file.big", "File too large"), tr("file.bigText", "{name} is over 512 KB.", {name: f.name})); continue; }
-    const r = new FileReader();
-    r.onload = () => {
-      const text = String(r.result);
-      if (text.includes("\u0000")) { toast("warn", tr("file.notText", "Not a text file"), tr("file.binaryText", "{name} looks like a binary file.", {name: f.name})); return; }
-      attachments.push({kind: "file", name: f.name, text});
-      renderAttachments();
-    };
-    r.readAsText(f);
-  }
-}
-// a file's text in the message, fenced with more backticks than it contains itself
-function fileBlock(f) {
-  const longest = Math.max(2, ...(f.text.match(/`+/g) || []).map((s) => s.length));
-  const fence = "`".repeat(longest + 1);
-  return `File: ${f.name}\n${fence}\n${f.text}\n${fence}`;
-}
-function userText(m) {
-  const files = (m.files || []).filter((f) => f.text != null);
-  return [m.text, ...files.map(fileBlock)].filter((s) => s).join("\n\n");
-}
-// an attachment as a chip: its name cut short to the room there is (the whole name on hover), and a button that previews
-// it while the page has it (a picture's data, a file's text; a chat kept by name only has neither)
-function attachChip(a, kind) {
-  const c = document.createElement("span"), name = a.name || tr("chat.image", "image");
-  c.className = "chip";
-  c.title = a.detail ? `${name} (${visionDetailLabel(a.detail)})` : name;
-  c.innerHTML = icon(kind, "st-icon st-icon--sm");
-  const can = a.url || typeof a.text === "string";
-  const n = document.createElement(can ? "button" : "span");
-  n.className = "chip__name";
-  n.textContent = name;
-  if (can) {
-    n.type = "button";
-    n.setAttribute("aria-label", tr("file.show", "Show {name}", {name}));
-    n.onclick = () => previewAttachment({kind: a.url ? "image" : "file", ...a});
-  }
-  c.appendChild(n);
-  return c;
-}
-// a picture at its size (to the window's), or a file's text, over the page; Escape, the button or a click outside closes it.
-// A picture can be marked for the next message's image tools (imageMarks): a mask painted over the part edit_image
-// changes, MOSS-Image's boxes that generate_image lays the new image out by.  `a.ref`: what the server knows it by (a
-// /v1/images/files/ link of an image made here), else its data: URL.
-let imageMarks = null;   // {name, url, ref, w, h, mask: a data: URL or null, boxes: [{x0, y0, x1, y1, label, caption, text}]}
-const canMask = () => !!health.image_generation;
-const canBox = () => (health.image_models || []).some((m) => (m.defaults || {}).layout);
-function previewAttachment(a) {
-  let d = $("attach-preview");
-  if (!d) {
-    d = document.createElement("dialog");
-    d.id = "attach-preview";
-    d.className = "attach-preview";
-    d.innerHTML = `<div class="attach-preview__head"><span class="attach-preview__name"></span><span class="attach-preview__modes" role="group"></span>` +
-      `<a class="st-btn st-btn--icon" data-preview-download>${icon("download")}</a>` +
-      `<button type="button" class="st-btn st-btn--icon" data-preview-close><svg class="st-icon" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M6 6L18 18M18 6L6 18" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg></button></div>` +
-      `<div class="attach-preview__tools"></div><div class="attach-preview__body"></div><div class="attach-preview__foot"></div>`;
-    d.querySelector("[data-preview-close]").onclick = () => d.close();
-    d.addEventListener("click", (e) => { if (e.target === d) d.close(); });   // the backdrop: outside the box
-    d.addEventListener("close", () => {
-      for (const k of ["body", "tools", "foot", "modes"]) d.querySelector(`.attach-preview__${k}`).innerHTML = "";
-      if (d._fit) { d._fit.disconnect(); d._fit = null; }
-      const dl = d.querySelector("[data-preview-download]");
-      if (dl.href.startsWith("blob:")) URL.revokeObjectURL(dl.href);
-    });
-    document.body.appendChild(d);
-  }
-  const name = a.name || tr("chat.image", "image");
-  d.querySelector(".attach-preview__name").textContent = name;
-  d.querySelector("[data-preview-close]").setAttribute("aria-label", tr("close", "Close"));
-  // the picture or the file, saved as it is (its name)
-  const dl = d.querySelector("[data-preview-download]");
-  dl.href = a.kind === "image" ? a.url : URL.createObjectURL(new Blob([a.text || ""], {type: "text/plain"}));
-  dl.download = name;
-  dl.title = tr("preview.download", "Download");
-  dl.setAttribute("aria-label", tr("preview.download", "Download"));
-  d.classList.toggle("is-image", a.kind === "image");
-  const body = d.querySelector(".attach-preview__body");
-  if (a.kind !== "image") {
-    const pre = document.createElement("pre");
-    pre.textContent = a.text;
-    body.appendChild(pre);
-    d.showModal();
-    return;
-  }
-  // the picture, with the paint and the boxes over it at its own size (the screen's pixels are counted back into its own)
-  const ref = a.ref || a.url;
-  const was = imageMarks && imageMarks.ref === ref ? imageMarks : null;
-  const st = {mode: "view", boxes: was ? was.boxes.map((x) => ({...x})) : [], sel: -1};
-  const wrap = document.createElement("div"), img = document.createElement("img"), paint = document.createElement("canvas"), stage = document.createElement("div");
-  wrap.className = "attach-preview__stage";
-  img.src = a.url; img.alt = name;
-  paint.className = "attach-preview__paint";
-  stage.className = "attach-preview__boxes";
-  wrap.append(img, paint, stage);
-  body.appendChild(wrap);
-  const tools = d.querySelector(".attach-preview__tools"), foot = d.querySelector(".attach-preview__foot"), modes = d.querySelector(".attach-preview__modes");
-  const btn = (text, cls = "st-btn") => { const b = document.createElement("button"); b.type = "button"; b.className = cls; b.textContent = text; return b; };
-  // the picture as large as the box's room lets it, never larger than itself: the head, tools and foot keep their rows,
-  // and a change of their height (the tools of another mode, the window) fits it again
-  const fit = () => {
-    if (!img.naturalWidth) return;
-    const k = Math.min(1, (body.clientWidth - 16) / img.naturalWidth, (body.clientHeight - 16) / img.naturalHeight);
-    img.style.width = `${Math.max(1, Math.floor(img.naturalWidth * k))}px`;
-    img.style.height = `${Math.max(1, Math.floor(img.naturalHeight * k))}px`;
-  };
-  if (window.ResizeObserver) { d._fit = new ResizeObserver(fit); d._fit.observe(body); }
-  img.onload = () => {
-    fit();
-    paint.width = img.naturalWidth; paint.height = img.naturalHeight;
-    if (was && was.mask) { const m = new Image(); m.onload = () => paintFromMask(m); m.src = was.mask; }
-    drawBoxes();
-  };
-  // the mask as sent (opaque, transparent where painted) back into paint
-  const paintFromMask = (m) => {
-    const g = paint.getContext("2d");
-    g.fillStyle = "#e11d48"; g.fillRect(0, 0, paint.width, paint.height);
-    g.globalCompositeOperation = "destination-in";
-    const inv = document.createElement("canvas");
-    inv.width = paint.width; inv.height = paint.height;
-    const ig = inv.getContext("2d");
-    ig.fillRect(0, 0, inv.width, inv.height);
-    ig.globalCompositeOperation = "destination-out";
-    ig.drawImage(m, 0, 0, inv.width, inv.height);
-    g.drawImage(inv, 0, 0);
-    g.globalCompositeOperation = "source-over";
-  };
-  const painted = () => {
-    if (!paint.width) return false;
-    const px = paint.getContext("2d").getImageData(0, 0, paint.width, paint.height).data;
-    for (let i = 3; i < px.length; i += 4) if (px[i] > 0) return true;
-    return false;
-  };
-  const maskURL = () => {             // as imgMask: opaque, transparent where it was painted
-    const m = document.createElement("canvas");
-    m.width = paint.width; m.height = paint.height;
-    const g = m.getContext("2d");
-    g.fillRect(0, 0, m.width, m.height);
-    g.globalCompositeOperation = "destination-out";
-    g.drawImage(paint, 0, 0);
-    return m.toDataURL("image/png");
-  };
-  // the mask's tools: the brush (in screen pixels), erase, clear
-  const brush = document.createElement("input"), erase = document.createElement("input");
-  brush.type = "range"; brush.min = "4"; brush.max = "120"; brush.value = "32"; brush.setAttribute("aria-label", tr("img.brushSize", "Brush size"));
-  erase.type = "checkbox";
-  (() => {
-    let last = null;
-    const at = (ev) => { const r = paint.getBoundingClientRect(); return [(ev.clientX - r.left) * paint.width / r.width, (ev.clientY - r.top) * paint.height / r.height, paint.width / r.width]; };
-    const stroke = (p, q) => {
-      const g = paint.getContext("2d");
-      g.globalCompositeOperation = erase.checked ? "destination-out" : "source-over";
-      g.strokeStyle = "#e11d48"; g.lineCap = g.lineJoin = "round";
-      g.lineWidth = Number(brush.value) * q[2];
-      g.beginPath(); g.moveTo(p[0], p[1]); g.lineTo(q[0], q[1]); g.stroke();
-    };
-    paint.onpointerdown = (ev) => { if (st.mode !== "mask") return; paint.setPointerCapture(ev.pointerId); last = at(ev); stroke(last, last); };
-    paint.onpointermove = (ev) => { if (!last) return; const q = at(ev); stroke(last, q); last = q; };
-    paint.onpointerup = paint.onpointercancel = () => { last = null; };
-  })();
-  // the boxes: drawn, moved and sized as the Images tab's (in shares of the picture's sides)
-  const label = document.createElement("select"), caption = document.createElement("input"), words = document.createElement("input");
-  for (const v of ["object", "text", "character"]) label.add(new Option(imgBoxName(v), v));
-  caption.className = words.className = label.className = "st-input";
-  caption.placeholder = tr("img.boxCaption", "What it looks like"); words.placeholder = tr("img.boxWords", "The exact words");
-  const boxFields = document.createElement("div");
-  boxFields.className = "attach-preview__box";
-  const del = btn(tr("img.boxDelete", "Delete the box"));
-  boxFields.append(label, caption, words, del);
-  const drawBoxes = () => {
-    stage.replaceChildren(...st.boxes.map((b, i) => {
-      const e = document.createElement("div"), hd = document.createElement("span");
-      e.className = "img-box"; e.dataset.i = String(i); e.dataset.label = b.label;
-      e.setAttribute("aria-selected", String(i === st.sel));
-      Object.assign(e.style, {left: `${b.x0 * 100}%`, top: `${b.y0 * 100}%`, width: `${(b.x1 - b.x0) * 100}%`, height: `${(b.y1 - b.y0) * 100}%`,
-                              zIndex: String(1 + Math.round((1 - (b.x1 - b.x0) * (b.y1 - b.y0)) * 1000))});
-      e.textContent = b.label === "text" && b.text ? `"${b.text}"` : b.caption || imgBoxName(b.label);
-      hd.className = "img-box__handle";
-      e.append(hd);
-      return e;
-    }));
-  };
-  // the selected box's fields, always in their row (off with no box, the words off but for a text box): a box drawn
-  // does not make the row grow and the picture move
-  const fields = () => {
-    const b = st.boxes[st.sel];
-    for (const x of [label, caption, del]) x.disabled = !b;
-    words.disabled = !b || b.label !== "text";
-    label.value = b ? b.label : "object"; caption.value = b ? b.caption : ""; words.value = b ? b.text : "";
-  };
-  label.onchange = () => { const b = st.boxes[st.sel]; if (b) { b.label = label.value; words.disabled = b.label !== "text"; drawBoxes(); } };
-  caption.oninput = () => { const b = st.boxes[st.sel]; if (b) { b.caption = caption.value; drawBoxes(); } };
-  words.oninput = () => { const b = st.boxes[st.sel]; if (b) { b.text = words.value; drawBoxes(); } };
-  del.onclick = () => { if (st.sel >= 0) { st.boxes.splice(st.sel, 1); st.sel = -1; drawBoxes(); fields(); } };
-  (() => {
-    const least = 0.02;
-    let drag = null;
-    const at = (ev) => { const r = stage.getBoundingClientRect(); return [clamp01((ev.clientX - r.left) / r.width), clamp01((ev.clientY - r.top) / r.height)]; };
-    stage.onpointerdown = (ev) => {
-      if (st.mode !== "boxes") return;
-      const q = at(ev), el = ev.target.closest(".img-box");
-      stage.setPointerCapture(ev.pointerId);
-      if (el) drag = {i: +el.dataset.i, mode: ev.target.classList.contains("img-box__handle") ? "size" : "move", p: q, b: {...st.boxes[+el.dataset.i]}};
-      else { st.boxes.push({x0: q[0], y0: q[1], x1: q[0], y1: q[1], label: "object", caption: "", text: ""}); drag = {i: st.boxes.length - 1, mode: "new", p: q}; }
-      st.sel = drag.i; drawBoxes(); fields();
-    };
-    stage.onpointermove = (ev) => {
-      if (!drag) return;
-      const q = at(ev), b = st.boxes[drag.i];
-      if (drag.mode === "new") {
-        [b.x0, b.x1] = [Math.min(drag.p[0], q[0]), Math.max(drag.p[0], q[0])];
-        [b.y0, b.y1] = [Math.min(drag.p[1], q[1]), Math.max(drag.p[1], q[1])];
-      } else if (drag.mode === "move") {
-        const o = drag.b, dx = Math.min(1 - o.x1, Math.max(-o.x0, q[0] - drag.p[0])), dy = Math.min(1 - o.y1, Math.max(-o.y0, q[1] - drag.p[1]));
-        Object.assign(b, {x0: o.x0 + dx, x1: o.x1 + dx, y0: o.y0 + dy, y1: o.y1 + dy});
-      } else { b.x1 = Math.max(b.x0 + least, q[0]); b.y1 = Math.max(b.y0 + least, q[1]); }
-      drawBoxes();
-    };
-    stage.onpointerup = stage.onpointercancel = () => {
-      if (!drag) return;
-      const b = st.boxes[drag.i], made = drag.mode === "new";
-      if (made && (b.x1 - b.x0 < least || b.y1 - b.y0 < least)) { st.boxes.splice(drag.i, 1); st.sel = -1; }
-      drag = null; drawBoxes(); fields();
-      if (made && st.sel >= 0) caption.focus();
-    };
-  })();
-  // the modes: view, the mask, the boxes (where the image models take them)
-  const setMode = (m) => {
-    st.mode = m;
-    wrap.dataset.mode = m;
-    for (const b of modes.children) b.setAttribute("aria-pressed", String(b.dataset.mode === m));
-    tools.replaceChildren();
-    if (m === "mask") {
-      const lb = document.createElement("label"), le = document.createElement("label"), clear = btn(tr("img.clear", "Clear"));
-      lb.className = le.className = "attach-preview__tool";
-      lb.append(tr("img.brush", "Brush"), brush);
-      le.append(erase, tr("img.erase", "Erase"));
-      clear.onclick = () => paint.getContext("2d").clearRect(0, 0, paint.width, paint.height);
-      tools.append(lb, le, clear);
-    } else if (m === "boxes") {
-      const hint = document.createElement("span");
-      hint.className = "muted small";
-      hint.textContent = tr("img.layoutHint", "Drag on the canvas to draw a box; drag a box to move it, its corner to change its size. Select a box to say what goes in it.");
-      tools.append(hint, boxFields);
-      fields();
-    }
-  };
-  if (canMask()) {
-    for (const [m, text] of [["view", tr("preview.view", "View")], ["mask", tr("preview.mask", "Mask")], ["boxes", tr("preview.boxes", "Boxes")]]) {
-      const b = btn(text, "st-btn attach-preview__mode");
-      b.dataset.mode = m;
-      b.onclick = () => {
-        if (m === "boxes" && !canBox()) { toast("error", tr("preview.noMoss", "Boxes need MOSS-Image, and no MOSS-Image model is installed here.")); return; }
-        setMode(m);
-      };
-      modes.appendChild(b);
-    }
-    const use = btn(tr("preview.use", "Use in the next message"), "st-btn st-btn--primary"), drop = btn(tr("preview.drop", "Remove the marks"));
-    drop.hidden = !was;
-    use.onclick = () => {
-      const boxes = st.boxes.filter((b) => b.x1 > b.x0 && b.y1 > b.y0);
-      if (boxes.some((b) => b.label === "text" && !b.text.trim())) { toast("warn", tr("img.boxNeedsWords", "A text box needs its words.")); return; }
-      const mask = painted() ? maskURL() : null;
-      imageMarks = mask || boxes.length ? {name, url: a.url, ref, w: img.naturalWidth, h: img.naturalHeight, mask, boxes,
-                                           overlay: marksOverlay(paint, boxes, mask != null)} : null;
-      renderAttachments();
-      paintMarks();
-      d.close();
-      $("input").focus();
-    };
-    drop.onclick = () => { imageMarks = null; renderAttachments(); paintMarks(); d.close(); };
-    foot.append(drop, use);
-  }
-  setMode(was && was.boxes.length && !was.mask ? "boxes" : was ? "mask" : "view");
-  d.showModal();
-}
-// what the marks on a picture are, beside it: its chip in the message box, or over it in the chat (paintMarks)
-function marksBadge() {
-  const b = document.createElement("span");
-  b.className = "marks-badge";
-  b.textContent = [imageMarks.mask ? tr("preview.mask", "Mask") : "", imageMarks.boxes.length ? tr("preview.boxes", "Boxes") : ""].filter(Boolean).join(" · ");
-  b.title = tr("preview.use", "Use in the next message");
-  return b;
-}
-// the marks as a picture to lay over the image's thumbnail: the paint (half see-through, as the preview shows it) and the
-// boxes' outlines, at the image's size
-function marksOverlay(paint, boxes, painted) {
-  const c = document.createElement("canvas");
-  c.width = paint.width; c.height = paint.height;
-  if (!c.width) return null;
-  const g = c.getContext("2d");
-  if (painted) { g.globalAlpha = 0.55; g.drawImage(paint, 0, 0); g.globalAlpha = 1; }
-  g.lineWidth = Math.max(3, Math.round(c.width / 150));
-  for (const b of boxes) {
-    g.strokeStyle = b.label === "text" ? "#e11d48" : b.label === "character" ? "#16a34a" : "#2563eb";   // the boxes' colours
-    g.strokeRect(b.x0 * c.width, b.y0 * c.height, (b.x1 - b.x0) * c.width, (b.y1 - b.y0) * c.height);
-  }
-  return c.toDataURL("image/png");
-}
-// the marks over a thumbnail: their picture laid on it (marksOverlay), or none
-function setMarksOverlay(el, overlay) {
-  let o = el.querySelector(":scope > .marks-overlay");
-  if (!overlay) { if (o) o.remove(); return; }
-  if (!o) { o = document.createElement("img"); o.className = "marks-overlay"; o.alt = ""; el.appendChild(o); }
-  if (o.src !== overlay) o.src = overlay;
-}
-// the pictures in the chat the marks are on (a picture sent, an image a tool made): their frame marked, the label and the
-// marks themselves over it
-function paintMarks() {
-  const label = imageMarks ? marksBadge().textContent : "";
-  for (const el of document.querySelectorAll("#chat .msg-image-wrap, #chat [data-gen-image]")) {
-    const ref = el.dataset.genImage || (el.querySelector("img:not(.marks-overlay)") || {}).src;
-    const on = !!imageMarks && ref === imageMarks.ref;
-    el.classList.toggle("is-marked", on);
-    if (on) el.dataset.marks = label; else delete el.dataset.marks;
-    setMarksOverlay(el, on ? imageMarks.overlay : null);
-  }
-}
-// the marks into a request's xestrata_images (then they are spent): edit's image and mask, layout's boxes at the image's
-// shape at about 1024 x 1024 pixels (as the Images tab's auto size)
-function marksBody(want) {
-  if (!imageMarks) return want;
-  const m = imageMarks, out = {...(want && typeof want === "object" ? want : {})};
-  // the picture itself where the page has it (an image a tool made, copied into the chat: keepToolCopies), not its
-  // /v1/images/files/ link - the server keeps those only so long (a restart, or 64 newer ones, lets them go)
-  const image = typeof m.url === "string" && m.url.startsWith("data:") ? m.url : m.ref;
-  if (m.mask) out.edit = {image, mask: {image_url: m.mask}};
-  if (m.boxes.length) {
-    const k = Math.sqrt(1024 * 1024 / (m.w * m.h));
-    const w = Math.max(256, Math.round(m.w * k / 16) * 16), h = Math.max(256, Math.round(m.h * k / 16) * 16);
-    // the boxes are MOSS-Image's: its model, chosen or not (another model chosen gives way to it)
-    const moss = (health.image_models || []).filter((x) => (x.defaults || {}).layout).map((x) => x.id);
-    if (moss.length && !moss.includes(out.model)) out.model = moss[0];
-    out.layout = {size: `${w}x${h}`, image, items: m.boxes.map((b) => ({label: b.label, caption: b.caption.trim() || (b.label === "text" ? b.text.trim() : imgBoxName(b.label)),
-                                                                 ...(b.label === "text" ? {text: b.text.trim()} : {}), box: [b.x0, b.y0, b.x1, b.y1]}))};
-  }
-  imageMarks = null;
-  renderAttachments();
-  paintMarks();
-  return out;
-}
-function renderAttachments() {
-  const box = $("attachments");
-  box.hidden = !attachments.length;
-  box.innerHTML = "";
-  attachments.forEach((a, i) => {
-    const c = attachChip(a, a.kind === "file" ? "attach" : "image");
-    if (imageMarks && a.url === imageMarks.ref) {     // the marked picture: a thumbnail with its marks, and their label
-      const t = document.createElement("span"), im = document.createElement("img");
-      t.className = "chip__thumb";
-      im.src = a.url; im.alt = "";
-      t.appendChild(im);
-      setMarksOverlay(t, imageMarks.overlay);
-      c.querySelector(".st-icon").replaceWith(t);
-      c.querySelector(".chip__name").after(marksBadge());
-    }
-    const x = document.createElement("button");
-    x.type = "button"; x.className = "st-btn st-btn--icon"; x.setAttribute("aria-label", tr("file.remove", "Remove"));
-    x.innerHTML = icon("trash");
-    x.onclick = () => { attachments.splice(i, 1); renderAttachments(); };
-    c.appendChild(x);
-    box.appendChild(c);
-  });
-}
-$("attach-btn").onclick = () => $("file").click();
-// drop files on the chat or the message box
-for (const id of ["chat", "composer"]) {
-  const el = $(id);
-  el.addEventListener("dragover", (e) => {
-    if (![...(e.dataTransfer || {}).types || []].includes("Files")) return;
-    e.preventDefault();
-    $("composer").classList.add("dragging");
-  });
-  el.addEventListener("dragleave", () => $("composer").classList.remove("dragging"));
-  el.addEventListener("drop", (e) => {
-    $("composer").classList.remove("dragging");
-    if (!e.dataTransfer || !e.dataTransfer.files.length) return;
-    e.preventDefault();
-    addFiles(e.dataTransfer.files);
-    $("input").focus();
-  });
-}
-$("file").onchange = () => { addFiles($("file").files); $("file").value = ""; };
-$("input").addEventListener("paste", (e) => {
-  if (!health.images) return;
-  const files = [...(e.clipboardData || {}).files || []].filter((f) => f.type.startsWith("image/"));
-  if (files.length) { e.preventDefault(); addFiles(files); }
-});
-
-// ------------------------------------------------------------------ the chat settings drawer
+// ------------------------------------------------------------------ the settings drawer
 function openDrawer(open) {
   $("drawer").dataset.open = String(open);
   $("drawer").setAttribute("aria-hidden", String(!open));
   $("scrim").hidden = !open;
   if (open) { loadDrawer(); loadShared(); loadMcp(); loadSkills(); }
 }
-let memoryShown = "";   // the memory field's value when the drawer was filled, so a tool's write is not read as an edit
 const checked = (id) => $(id).getAttribute("aria-checked") === "true";
 const segValue = (id) => { const b = [...$(id).children].find((x) => x.getAttribute("aria-checked") === "true"); return b ? b.dataset.v : null; };
 function syncScriptSoft(lang, desired) {
@@ -3097,7 +1484,6 @@ function loadDrawer(s = settings) {
   $("s-temp").value = s.temperature; $("s-topp").value = s.top_p; $("s-topk").value = s.top_k;
   $("s-thinktemp").value = s.thinking_temperature ?? "";
   $("s-max").value = s.max; $("s-seed").value = s.seed; $("s-minp").value = s.min_p ?? "";
-  $("s-math").setAttribute("aria-checked", String(!!s.math));
   const script = scriptChoice(s);
   for (const b of $("s-script").children) b.setAttribute("aria-checked", String(b.dataset.v === script));
   $("s-scriptctx").setAttribute("aria-checked", String(s.scriptContext !== false));
@@ -3115,13 +1501,6 @@ function loadDrawer(s = settings) {
   gpuOptions($("s-imagegpu"), s.imageGpu || "");
   $("imagegpu-row").hidden = !gpuMany();
   $("s-share").setAttribute("aria-checked", String(sharedOn));
-  $("s-list").setAttribute("aria-checked", String(!!s.chatList));
-  $("s-edit").setAttribute("aria-checked", String(!!s.chatEdit));
-  $("s-seg").setAttribute("aria-checked", String(s.segments !== false));
-  $("s-seglimit").value = s.segmentLimit || "";
-  memoryShown = StrataSegments.memoryAt(messages);
-  $("s-memory").value = memoryShown;
-  for (const b of $("s-busy").children) b.setAttribute("aria-checked", String(b.dataset.v === (s.whileBusy === "interject" ? "interject" : "queue")));
   outputs();
 }
 // "Use for other apps too": the server keeps these settings as every client's defaults (GET/POST /settings)
@@ -3207,9 +1586,6 @@ function outputs() {
                 medium: tr("drawer.thinkMedium", "medium"), high: tr("drawer.thinkHigh", "thorough"),
                 max: tr("drawer.thinkMax", "the most thorough"), on: tr("drawer.thinkOn", "thinks first")};
   $("o-thinking").textContent = sel ? what[sel] + (sel === thinkingInfo().default ? ` ${tr("drawer.thinkDefault", "(default)")}` : "") : "";
-  const busyMode = segValue("s-busy");
-  $("o-busy").textContent = {queue: tr("drawer.busyQueueNote", "Your message waits and goes as soon as the answer is done."),
-    interject: tr("drawer.busyInterjectNote", "The answer stops where it is (what is written stays) and your message goes at once. A tool that is running finishes first.")}[busyMode] || "";
   for (const id of ["s-thinktemp", "s-topp", "s-topk", "s-minp"]) $(id).disabled = t === 0;
   for (const [id, key] of SAMPLING_SLIDERS) {   // a default button where the slider is off its default
     const b = $(id)._reset;
@@ -3221,7 +1597,6 @@ for (const b of $("s-sampling").children) b.onclick = () => {
   if (b.dataset.v === "custom" && !(+($("s-temp").value) > 0)) $("s-temp").value = DEFAULTS.temperature;
   outputs();
 };
-for (const b of $("s-busy").children) b.onclick = () => { for (const x of $("s-busy").children) x.setAttribute("aria-checked", String(x === b)); outputs(); };
 for (const b of $("s-script").children) b.onclick = () => {
   const prevLang = segValue("s-script"), prevSoft = segValue("s-scriptsoft");
   for (const x of $("s-script").children) x.setAttribute("aria-checked", String(x === b));
@@ -3242,20 +1617,12 @@ for (const [id, key] of SAMPLING_SLIDERS) {
   el._reset = b;
   el.closest(".st-field").querySelector(".st-label").append(b);
 }
-for (const id of ["s-math", "s-show", "s-esp", "s-mcp", "s-skills", "s-share", "s-list", "s-edit", "s-scriptctx"]) {
+for (const id of ["s-show", "s-esp", "s-mcp", "s-skills", "s-share", "s-scriptctx"]) {
   $(id).onclick = () => $(id).setAttribute("aria-checked", String($(id).getAttribute("aria-checked") !== "true"));
 }
-// going on past the context is what keeps a long chat going: switching it off asks first
-$("s-seg").onclick = () => {
-  const on = checked("s-seg");
-  if (on && !confirm(tr("drawer.segmentsOff", "Turn off going on past the context?\n\nA chat that fills the context will then stop with an error instead of going on in a new segment. Chats already in segments stay as they are."))) return;
-  $("s-seg").setAttribute("aria-checked", String(!on));
-};
 $("s-reset").onclick = () => loadDrawer(DEFAULTS);
 $("s-apply").onclick = async () => {
   const prev = settings;
-  // the list and the edit controls change the messages on the screen: not while an answer is written or something is open
-  const locked = !!busy || !!panel;
   const sel = segValue("s-thinking");
   const sampSel = segValue("s-sampling") || "auto";
   const compSel = segValue("s-compress") || "off";
@@ -3265,31 +1632,14 @@ $("s-apply").onclick = async () => {
               thinking_temperature: $("s-thinktemp").value.trim(), top_p: +$("s-topp").value,
               top_k: +$("s-topk").value, min_p: $("s-minp").value.trim(), max: $("s-max").value.trim(),
               seed: $("s-seed").value.trim(),
-              math: checked("s-math"), show: checked("s-show"), esp: checked("s-esp"), mcp: checked("s-mcp"),
+              show: checked("s-show"), esp: checked("s-esp"), mcp: checked("s-mcp"),
               skills: checked("s-skills"), textGpu: $("s-textgpu").value, imageGpu: $("s-imagegpu").value,
-              chatList: locked ? !!prev.chatList : checked("s-list"), chatEdit: locked ? !!prev.chatEdit : checked("s-edit"),
-              whileBusy: segValue("s-busy") || "queue", segments: checked("s-seg"), segmentLimit: $("s-seglimit").value.trim(),
               // keep "" while untouched at default "auto", unless sharing settings with other apps
               script: chosenScript === "auto" && !prev.script && !checked("s-share") ? "" : chosenScript,
               scriptContext: checked("s-scriptctx"),
               scriptSoft: !chosenSoft || chosenSoft === scriptDefaultSoft(chosenScript) ? "" : chosenSoft,
               compress: compSel === "off" && !prev.compress ? "" : compSel};
   store.set("sampling", settings);
-  // the chat's memory, edited here: kept on the last message, so a rewind past it takes the edit back too (segments.js)
-  const memory = $("s-memory").value;
-  // an answer that wrote memory while the drawer was open changed the chat, not the field: do not write the old field back
-  if (!locked && messages.length && memory !== memoryShown && memory !== StrataSegments.memoryAt(messages)) {
-    messages[messages.length - 1].memoryEdit = memory;
-    saveChat();
-  }
-  StrataMath.reset();                                  // math on or off: every answer is drawn again
-  if (settings.chatList !== !!prev.chatList) await setChatList(settings.chatList, true);
-  if (settings.chatEdit !== !!prev.chatEdit) { clearUndo(); syncActions(); }
-  setBusy(!!busy);
-  for (const el of $("chat").querySelectorAll(".st-msg--assistant")) {
-    const m = messages[+el.dataset.i];
-    updateAssistant(el, m, !!busy && busy.msg === m);  // the element send() holds stays the same while an answer streams
-  }
   const share = checked("s-share");
   openDrawer(false);
   if (share || sharedOn) {
@@ -3304,7 +1654,7 @@ $("s-apply").onclick = async () => {
   }
   toast("success", tr("drawer.saved", "Chat settings saved"), settings.temperature === 0 ? tr("drawer.savedGreedy", "Greedy: the same question gives the same answer.") : "");
 };
-$("sampling-btn").onclick = () => openDrawer(true);
+$("settings-btn").onclick = () => openDrawer(true);
 $("drawer-close").onclick = () => openDrawer(false);
 $("scrim").onclick = () => openDrawer(false);
 document.addEventListener("keydown", (e) => { if (e.key === "Escape" && $("drawer").dataset.open === "true") openDrawer(false); });
@@ -3339,20 +1689,15 @@ $("text-size").onchange = () => {
   document.documentElement.style.setProperty("--st-text-scale", v);
   try { if (v === "1") localStorage.removeItem("xestrata.textScale"); else localStorage.setItem("xestrata.textScale", v); } catch (e) { /* this visit only */ }
   fitHeader();
-  fitChatImages();
 };
 function showLanguage() {
   languageChoices();
   textSizeChoices();
-  renderEmptyChat();
-  setSidebar(sidebarOpen, false);
   thinkingButtons();   // the level buttons are built in the code, in the language of the moment
-  imgModels();         // so are the Images tab's texts and the chat's image choice
+  imgModels();         // so are the Images tab's texts
   loadUpdate();        // and About's Updates card
   renderConfig(true);  // and its Model settings card
   renderMcp();         // and the Monitor's MCP card
-  renderChat();
-  setBusy(!!busy);
   if (lastMetrics) render(lastMetrics);
 }
 $("lang").onchange = async () => {
@@ -3367,20 +1712,9 @@ async function start() {
   await StrataI18n.setLanguage(browserLanguage());
   languageChoices();
   textSizeChoices();
-  renderEmptyChat();
-  initChats();
-  if (settings.chatList) await setChatList(true, false);       // the saved-chats list is read before the first draw
-  if (settings.segments) askPersist();
-  setBusy(false);
-  renderChat();
-  const startQuestion = new URLSearchParams(location.search).get("q");   // /?q=... fills the box (a shortcut)
-  if (startQuestion) history.replaceState(null, "", location.pathname + location.hash);
   thinkingButtons();   // the four of before until /health says the model's own
-  loadHealth().then(() => resumeReplies()).then(loadSwitcher).then(loadMcp).then(loadSkills).then(() => loadUpdate()).then(() => {
-    // upstream #4221: the question is filled in and the box focused; nothing is sent until the person presses Send
-    if (startQuestion) { $("input").value = startQuestion; $("input").focus(); }
-  });
-  showTab(location.hash.slice(1) || "chat");
+  loadHealth().then(loadSwitcher).then(loadMcp).then(loadSkills).then(() => loadUpdate());
+  showTab(location.hash.slice(1) || "images");
   poll();
   setInterval(() => { if (!switching) loadSwitcher(); }, 15000);   // a switch started elsewhere shows here too
   requestAnimationFrame(fitHeader);
@@ -3594,91 +1928,6 @@ function imgModel() {
   const ms = health.image_models || [];
   return ms.find(m => m.id === $("img-model").value) || ms[0] || {defaults: health.image_defaults || {}, edits: true};
 }
-// the chat's image choice: auto (the words choose the model; the default otherwise), off, or one model; kept here
-function chatImages() {
-  const ms = health.image_models || [], sel = $("chat-images");
-  const was = sel.value || store.get("chat_images", "auto");
-  const opts = [new Option(ms.length > 1 ? tr("chatImages.auto", "Images: auto") : tr("chatImages.on", "Images: on"), "auto"),
-                new Option(tr("chatImages.off", "Images: off"), "off")];
-  if (ms.length > 1) opts.push(...ms.map(m => new Option(tr("chatImages.model", "Images: {model}", {model: m.id}), m.id)));
-  sel.replaceChildren(...opts);
-  sel.value = [...sel.options].some(o => o.value === was) ? was : "auto";
-  $("chat-images-box").hidden = $("image-btn").hidden = !health.image_generation;
-  fitChatImages();
-}
-// the choice as wide as the option chosen (not the longest one, as a select is by itself): its box scrolls the rest
-function fitChatImages() {
-  const sel = $("chat-images"), o = sel.options[sel.selectedIndex];
-  if (!o) return;
-  const cs = getComputedStyle(sel), g = (fitChatImages.c || (fitChatImages.c = document.createElement("canvas"))).getContext("2d");
-  g.font = `${cs.fontWeight} ${cs.fontSize} ${cs.fontFamily}`;
-  const pad = parseFloat(cs.paddingLeft) + parseFloat(cs.paddingRight) + parseFloat(cs.borderLeftWidth) + parseFloat(cs.borderRightWidth);
-  sel.style.width = `${Math.ceil(g.measureText(o.text).width + pad + 24)}px`;   // 24: the arrow
-}
-$("chat-images").onchange = () => { store.set("chat_images", $("chat-images").value); fitChatImages(); };
-window.addEventListener("resize", fitChatImages);   // its padding follows the width (app.css)
-// Image detail for newly attached pictures (from /metrics engine.vision.max_tokens):
-// shows the configured default tier and below (hidden when default is low; xhigh omitted on CPU).
-let visionDetailState = {tiers: ["low"], def: "low"};
-function visionDetailRange(v) {
-  if (!v || v.error || !health.images) return {tiers: [], def: "low"};
-  const isCpu = v.kind === "cpu" || /CPU/.test(v.encoder || "");
-  const mt = Number(v.max_tokens);
-  if (isCpu) {
-    return (mt === 0 || mt >= 1024) ? {tiers: ["low", "high"], def: "high"} : {tiers: ["low"], def: "low"};
-  }
-  if (mt === 0 || mt >= 8192) return {tiers: ["low", "high", "xhigh"], def: "xhigh"};
-  if (mt >= 4096) return {tiers: ["low", "high"], def: "high"};
-  return {tiers: ["low"], def: "low"};
-}
-function visionDetailLabel(tier) {
-  if (tier === "xhigh") return tr("chatDetail.xhigh", "Detail: xhigh");
-  if (tier === "high") return tr("chatDetail.high", "Detail: high");
-  return tr("chatDetail.low", "Detail: low");
-}
-function currentVisionDetail() {
-  const sel = $("chat-detail");
-  if (sel && !$("chat-detail-box").hidden && visionDetailState.tiers.includes(sel.value)) return sel.value;
-  return visionDetailState.def || "low";
-}
-function fitChatDetail() {
-  const sel = $("chat-detail"), o = sel && sel.options[sel.selectedIndex];
-  if (!o) return;
-  const cs = getComputedStyle(sel), g = (fitChatImages.c || (fitChatImages.c = document.createElement("canvas"))).getContext("2d");
-  g.font = `${cs.fontWeight} ${cs.fontSize} ${cs.fontFamily}`;
-  const pad = parseFloat(cs.paddingLeft) + parseFloat(cs.paddingRight) + parseFloat(cs.borderLeftWidth) + parseFloat(cs.borderRightWidth);
-  sel.style.width = `${Math.ceil(g.measureText(o.text).width + pad + 24)}px`;
-}
-function chatVisionDetail(v) {
-  const sel = $("chat-detail"), box = $("chat-detail-box");
-  if (!sel || !box) return;
-  const info = visionDetailRange(v === undefined ? (lastMetrics && lastMetrics.engine && lastMetrics.engine.vision) : v);
-  visionDetailState = info;
-  const show = info.tiers.length > 1;
-  box.hidden = !show;
-  if (!show) { sel.replaceChildren(); sel.dataset.key = ""; return; }
-  const saved = store.get("chat_vision_detail", "");
-  const prev = sel.value || saved || info.def;
-  const want = info.tiers.includes(prev) ? prev : info.def;
-  const key = info.tiers.map((t) => `${t}:${visionDetailLabel(t)}`).join("|");
-  if (sel.dataset.key !== key) {
-    sel.replaceChildren(...info.tiers.map((t) => new Option(visionDetailLabel(t), t)));
-    sel.dataset.key = key;
-  }
-  sel.value = want;
-  fitChatDetail();
-}
-$("chat-detail").onchange = () => { store.set("chat_vision_detail", $("chat-detail").value); fitChatDetail(); };
-window.addEventListener("resize", fitChatDetail);
-// the chat's web search (the server's search_url): on or off, kept here; on sends web_search_options
-function chatSearch() {
-  const sel = $("chat-search"), was = sel.value || store.get("chat_search", "on");
-  sel.replaceChildren(new Option(tr("chatSearch.on", "Search: on"), "on"), new Option(tr("chatSearch.off", "Search: off"), "off"));
-  sel.value = was === "off" ? "off" : "on";
-  $("search-row").hidden = !health.web_search;        // in Chat settings (the message box keeps its row short)
-  renderEmptyChat();
-}
-$("chat-search").onchange = () => { store.set("chat_search", $("chat-search").value); renderEmptyChat(); };
 // The GPU of the Images, Tools and Video tabs' jobs (their requests' gpu) and of the chat's (xestrata_images' gpu):
 // automatic, the image GPU or the chat model's (/health image_gpus, two cards or more), the browser's choice alone - the
 // server's settings stay as they are
@@ -3714,9 +1963,6 @@ function gpuMoved(fig) {
         : tr("img.gpuMoved", "A video job had {busy} (about {left} s more), so this was made on {name}, the chat model's GPU; the chat waited meanwhile.", vars), 10000);
 }
 function imgModels() {
-  chatImages();
-  chatVisionDetail();
-  chatSearch();
   gpuPicks();
   const ms = health.image_models || [], sel = $("img-model"), was = sel.value;
   sel.replaceChildren(...ms.map(m => new Option(m.id, m.id)));
@@ -4476,20 +2722,6 @@ function imgLayoutLoad(layout, size, prompt) {
   imgCount();
   imgMossSetup();
   $("img-layout").scrollIntoView({block: "nearest"});
-}
-// a chat's generate_image call with a layout (MOSS-Image's): its prompt, model, size and boxes in the Images tab
-function imgLayoutFromTool(t) {
-  let a = t.arguments;
-  if (typeof a === "string") { try { a = JSON.parse(a); } catch (e) { return; } }
-  if (!a || !a.layout) return;
-  const ms = health.image_models || [];
-  const m = ms.find(x => x.id === a.model && (x.defaults || {}).layout) || ms.find(x => (x.defaults || {}).layout);
-  if (!m) return;
-  $("img-model").value = m.id;
-  imgDefaults();
-  const size = /^\d+x\d+$/.test(a.size || "") ? a.size : (String(t.result || "").match(/\((\d+x\d+),/) || [])[1] || "1024x1024";
-  showTab("images");
-  imgLayoutLoad(a.layout, size, typeof a.prompt === "string" ? a.prompt : null);
 }
 // MOSS-Image's fields into a request's body: an error's text when a box cannot go (a text box without its words)
 function imgMossBody(body) {
@@ -5621,16 +3853,6 @@ async function vidJobs() {
   $("vid-jobs").replaceChildren(...(rows.length ? rows : [Object.assign(document.createElement("span"), {className: "composer-hint", textContent: tr("vid.noJobs", "No jobs yet.")})]));
   if (list.some((r) => r.status === "queued" || r.status === "in_progress")) vidJobsTimer = setTimeout(vidJobs, 3000);
 }
-// the chat's note while a video job runs on the server (live.video): its requests answered between the job's chunks,
-// or not until it ends where the text model made way for it
-function chatVideoNote(v) {
-  const el = $("chat-video-note");
-  el.hidden = !v;
-  if (!v) return;
-  el.textContent = v.chat === "refused"
-    ? tr("vid.chatRefused", "A video job has the GPU (the model made way for it): the chat answers again in about {n} s.", {n: v.left_s || "?"})
-    : tr("vid.chatBetween", "A video job is running: the chat answers between its chunks, a little later than usual.");
-}
 
 // ------------------------------------------------------------------ Video: finding objects
 // The segmentation (/v1/videos/segmentations, SAM 3.1): words, and points and boxes clicked on the paused source (at
@@ -5896,30 +4118,6 @@ async function vidSegEdit(background) {
 $("vid-seg-edit").onclick = () => vidSegEdit(false);
 $("vid-seg-edit-bg").onclick = () => vidSegEdit(true);
 
-// a video attached in the chat: sent to the server first (POST /v1/videos/files: the chat's tools take it from there,
-// upscale_video), then attached as a text of its link and what the server read of it, which the model sees
-async function chatVideo(f) {
-  const v = health.video || {};
-  if (v.max_upload_mib && f.size > v.max_upload_mib * 1048576) {
-    toast("error", tr("vid.attach", "Video"), tr("vid.tooLarge", "The video is larger than the server takes ({n} MiB: video.max_upload_mib).", {n: v.max_upload_mib}), 10000);
-    return;
-  }
-  const fd = new FormData();
-  fd.append("file", f, f.name);
-  toast("info", tr("vid.attach", "Video"), tr("vid.sending", "Sending {name} to the server…", {name: f.name}), 4000);
-  try {
-    const r = await vidPost("v1/videos/files", fd, new AbortController().signal, () => {});
-    if (r.status !== 200) throw new Error(await vidError(r));
-    const j = JSON.parse(await r.body.text());
-    const text = `Video: ${j.url} (${j.width}x${j.height}, ${fmt(j.fps, 2)} fps, ${j.frames} frames, ${fmt(j.duration, 1)} s` +
-      (j.vfr ? ", a varying frame rate" : "") + ")";
-    attachments.push({kind: "file", name: f.name, text});
-    renderAttachments();
-  } catch (e) {
-    toast("error", tr("vid.attach", "Video"), String(e.message || e), 10000);
-  }
-}
-
 
 // ------------------------------------------------------------------ the translation page
 // The translation model's (health.translation): the text translated through /v1/chat/completions, its settings in
@@ -6134,18 +4332,10 @@ $("trn-input").onkeydown = (ev) => {
 };
 
 // ------------------------------------------------------------------ LoRA training (serve/lora_train.py)
-// The chat's train_lora tool opens this panel (data-ltw under the tool block); the Images view's "Train a LoRA"
-// button opens the same panel in a dialog.  One job a panel: the setup (images, kind, name, trigger, model,
+// The Images view's "Train a LoRA" button opens this panel (data-ltw in the dialog).  One job a panel: the setup (images, kind, name, trigger, model,
 // captions, settings), the run (stage, step, loss, the GPU's give-and-take, cancel), and the versions (a sample
 // picture each, pick one, register it as a LoRA; the unselected ones can go).
 const ltwMounted = new WeakSet();
-function ltwHydrate(root) {
-  root.querySelectorAll("[data-ltw]").forEach((el) => {
-    if (ltwMounted.has(el)) return;
-    ltwMounted.add(el);
-    ltwPanel(el);
-  });
-}
 const LTW_ACTIVE = ["queued", "preprocessing", "training", "sampling", "captioning"];
 async function ltwFetch(path, opts) {
   const r = await fetch(path.replace(/^\//, ""), opts);
@@ -6199,28 +4389,6 @@ function ltwPanel(el) {
       }
       render();
     } catch (e) { err(e); }
-  }
-  async function chatPics() {
-    const urls = [...new Set([...document.querySelectorAll("#view-chat img")]
-      .map((i) => i.getAttribute("src") || "").filter((u) => u.includes("/v1/images/files/")))];
-    if (!urls.length) { toast("warn", tr("ltw.title", "LoRA training"), tr("ltw.noChatPics", "This chat has no images to pick.")); return; }
-    const box = el.querySelector("[data-ltw-chatpics]");
-    box.hidden = false;
-    box.innerHTML = urls.map((u, i) =>
-      `<label class="ltw-pick"><input type="checkbox" data-ltw-pick="${i}"><img src="${esc(u)}" alt=""></label>`).join("") +
-      `<div class="ltw-row"><button type="button" class="st-btn" data-ltw-addpicked>${esc(tr("ltw.addPicked", "Add the picked pictures"))}</button></div>`;
-    box.querySelector("[data-ltw-addpicked]").onclick = async () => {
-      const picked = [...box.querySelectorAll("[data-ltw-pick]")].filter((c) => c.checked).map((c) => urls[+c.dataset.ltwPick]);
-      const files = [];
-      for (const u of picked) {
-        try {
-          const b = await (await fetch(u.replace(/^\//, ""), {headers: headers()})).blob();
-          files.push(new File([b], u.split("/").pop(), {type: b.type || "image/png"}));
-        } catch (e) { /* the server's file is gone */ }
-      }
-      box.hidden = true;
-      if (files.length) await addFiles(files);
-    };
   }
   async function autoCaption() {
     try {
@@ -6311,10 +4479,8 @@ function ltwPanel(el) {
       <div class="ltw-drop" data-ltw-drop tabindex="0">${esc(tr("ltw.drop", "Drop the training pictures here (several at once)"))}
         <div class="ltw-row">
           <button type="button" class="st-btn st-btn--secondary" data-ltw-choose>${esc(tr("ltw.choose", "Choose files…"))}</button>
-          <button type="button" class="st-btn st-btn--secondary" data-ltw-fromchat>${esc(tr("ltw.fromChat", "Pick this chat's images"))}</button>
           <input type="file" data-ltw-file accept="image/png,image/jpeg,image/webp,image/bmp" multiple hidden>
         </div></div>
-      <div class="ltw-chatpics" data-ltw-chatpics hidden></div>
       ${j ? `<div class="ltw-imgs">${imgs}</div>
       ${j.kind === "style" ? `<label class="st-field"><span>${esc(tr("ltw.styleWords", "Style names and features to learn (optional, comma-separated)"))}</span><input class="st-input" data-ltw-style-words value="${esc(st.styleWords == null ? (j.style_words || "") : st.styleWords)}"${j.status !== "draft" ? " disabled" : ""}></label>` : ""}
       <div class="ltw-row">
@@ -6433,7 +4599,6 @@ function ltwPanel(el) {
       drop.ondrop = (e) => { e.preventDefault(); drop.classList.remove("ltw-drop--over"); addFiles(e.dataTransfer.files); };
       on("[data-ltw-choose]", "onclick", () => file.click());
       file.onchange = () => { addFiles(file.files); file.value = ""; };
-      on("[data-ltw-fromchat]", "onclick", chatPics);
       on("[data-ltw-trigger]", "oninput", (e) => { st.trigger = e.target.value; });
       on("[data-ltw-style-words]", "oninput", (e) => { st.styleWords = e.target.value; });
       on("[data-ltw-autocap]", "onclick", autoCaption);

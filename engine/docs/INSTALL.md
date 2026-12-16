@@ -248,7 +248,7 @@ the command. It then downloads the model, starts it, and opens `http://127.0.0.1
 
 ### Updating, calibrating, switching, and removing
 
-- **Updating:** when a new release is out, XeStrata shows it in the terminal and on the chat page's About tab (it
+- **Updating:** when a new release is out, XeStrata shows it in the terminal and on the web page's About tab (it
   checks on start and every six hours while running; `xestrata --check-update` checks immediately).
   If installed from OBS, update with your package manager (`sudo apt update && sudo apt upgrade`, `sudo dnf upgrade`,
   `sudo zypper dup` / `up`, `sudo pacman -Syu`).
