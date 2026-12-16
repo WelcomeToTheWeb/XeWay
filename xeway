@@ -35,7 +35,7 @@
                            release: at each start a model moves to the newest release built for its shape, a newer
                            engine too (follow, the default); should it not start there it goes back and that release
                            is not tried again for it. pin keeps its release; follow tries the skipped ones again
-    xeway set ID layout one|split[:N]|tensor|replicas|helper[:MiB]
+    xeway set ID layout one|split[:N|auto]|tensor|replicas|helper[:MiB]
                            how a Qwen4-35B-A3B model uses two cards: its layers split between them (the default), or
                            tensor parallel (both cards run every layer, each half of it: faster decode up to four
                            chats, prompts read slower, no image generation; from six chats the split is faster). On
@@ -2226,7 +2226,13 @@ def split_error(points: list[int], layers: int | None, gpus: int) -> str:
 
 
 def split_words(points) -> str:
-    return ",".join(str(x) for x in split_list(points))
+    return "auto" if is_auto_split(points) else ",".join(str(x) for x in split_list(points))
+
+
+def is_auto_split(v) -> bool:
+    """Whether split points are "auto": the engine places them at start (--layer-split auto: each card's speed, room and
+    link, MULTIGPU.md).  Kept as "auto" through every layout change, never turned into an even share."""
+    return isinstance(v, str) and v.strip().lower() == "auto"
 
 
 def pick_cards(gpus: int, first: str | None = None, busy=()) -> list[str]:
@@ -2273,6 +2279,15 @@ def split_cards_cfg(cfg: dict, cards: list[str], points=None) -> dict:
     if len(cards) < 2:
         raise ValueError("a layer split needs two cards or more")
     n = model_layers(cfg)
+    given = points if points not in (None, "") else arg_of(cfg, "--layer-split")
+    if is_auto_split(given):                  # the engine places them on these cards at start
+        set_arg(cfg, "--layer-split", "auto")
+        set_arg(cfg, "--split-device", ",".join(cards[1:]))
+        cfg["layer_split"] = "auto"
+        cfg["gpu_pci"] = cards[0]
+        cfg.setdefault("env", {})["ONEAPI_DEVICE_SELECTOR"] = \
+            "level_zero:" + ",".join(str(i) for i in sorted(have.index(c) for c in cards))
+        return cfg
     pts = split_list(points) if points not in (None, "") else split_list(arg_of(cfg, "--layer-split"))
     if len(pts) != len(cards) - 1:
         if not n:
@@ -4028,7 +4043,7 @@ def layout_of(cfg: dict) -> dict:
         pts = split_list(split)
     except ValueError:
         pts = []
-    at = pts[0] if len(pts) == 1 else (split_words(pts) if pts else None)
+    at = "auto" if is_auto_split(split) else pts[0] if len(pts) == 1 else (split_words(pts) if pts else None)
     cards = cards_of(cfg)
     if isinstance(cfg.get("replicas"), list) and len(cfg["replicas"]) > 1:
         return {"layout": "replicas", "split_at": None, "helper_mib": None, "cards": cards}
@@ -4391,12 +4406,15 @@ def layout_cfg(cfg: dict, layout: str, split_at=None, helper_mib: int | None = N
         key("gpu_pci", first)
     elif layout == "split":
         n = model_layers(cfg)
-        if not n:
-            raise ValueError("the model's layer count cannot be read, so no split point can be checked")
-        pts = split_list(split_at) or even_split(n, len(cards))
-        err = split_error(pts, n, len(cards))
-        if err:
-            raise ValueError(err)
+        if is_auto_split(split_at):
+            pts = "auto"
+        else:
+            if not n:
+                raise ValueError("the model's layer count cannot be read, so no split point can be checked")
+            pts = split_list(split_at) or even_split(n, len(cards))
+            err = split_error(pts, n, len(cards))
+            if err:
+                raise ValueError(err)
         arg("--layer-split", split_words(pts))
         arg("--split-device", ",".join(cards[1:]))
         key("layer_split", split_words(pts))
@@ -4505,12 +4523,15 @@ def set_split_point(m: dict, at) -> None:
     path = Path(m["path"])
     cfg = json.loads(path.read_text())
     n = model_layers(cfg)
-    if not n:
-        raise ValueError("the model's layer count cannot be read, so no split point can be checked")
-    pts = split_list(at)
-    err = split_error(pts, n, gpus_of(all_cards_cfg(cfg)))
-    if err:
-        raise ValueError(err)
+    if is_auto_split(at):
+        pts = "auto"
+    else:
+        if not n:
+            raise ValueError("the model's layer count cannot be read, so no split point can be checked")
+        pts = split_list(at)
+        err = split_error(pts, n, gpus_of(all_cards_cfg(cfg)))
+        if err:
+            raise ValueError(err)
     kept = (cfg.get("xeway") or {}).get("all_cards")
     if kept:                                # on one card now: the split it goes back to
         kept["args"]["--layer-split"] = split_words(pts)
@@ -5819,7 +5840,7 @@ def main(argv: list[str]) -> int:
             print("usage: xeway set ID port N | alias NAME[,NAME..] | alias - | access local|network | context N | "
                   "concurrency N | gpus N | card xeN | cards xe0,xe2[,..] | vision off|images|video | "
                   "apikey on|off | images on|off [Q4_K_M|Q6_K|Q8_0] | kv int8|fp16|q4_0|k8v4 | "
-                  "flags \"--flag value ...\"|- | layout one|replicas|split[:LAYER[,LAYER..]]|tensor|helper[:MiB] | shared on|off | "
+                  "flags \"--flag value ...\"|- | layout one|replicas|split[:LAYER[,LAYER..]|auto]|tensor|helper[:MiB] | shared on|off | "
                   "release pin|follow | ple disk|ram | compiler default|VERSION")
             return 2
         m = next((m for m in models() if m["id"] == argv[2]), None)
@@ -5889,8 +5910,9 @@ def main(argv: list[str]) -> int:
                 save_options(m, {"gpu_compiler": None if val == "default" else val})
             elif what == "layout":
                 kind, _, num = val.partition(":")
-                if num and not num.replace(",", "").isdigit():
-                    raise ValueError("after the colon: split points (24, or 16,32 for three cards) or MiB (helper)")
+                if num and not (num.replace(",", "").isdigit() or (kind == "split" and is_auto_split(num))):
+                    raise ValueError("after the colon: split points (24, or 16,32 for three cards; auto: the engine "
+                                     "places them from each card's speed, room and link) or MiB (helper)")
                 lay = layout_of(m["cfg"])
                 keep = lay["cards"] if lay["layout"] != "one" and len(lay.get("cards") or []) > 1 else None
                 set_layout(m, kind, split_at=num if kind == "split" and num else None,

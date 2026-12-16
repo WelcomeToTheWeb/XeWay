@@ -502,6 +502,19 @@ class ManyCards(unittest.TestCase):
         same = X.split_cards_cfg(two, [C, D])
         self.assertEqual((X.arg_of(same, "--layer-split"), same["gpu_pci"]), ("20", C))   # its own point kept
 
+    def test_auto_split_is_kept(self):
+        # "auto": the engine places the points at start (each card's speed, room and link); xeway never turns it into
+        # an even share, on any number of cards
+        two = X.layout_cfg(base_cfg(), "split", split_at="auto", cards=[A, B])
+        self.assertEqual((X.arg_of(two, "--layer-split"), two["layer_split"]), ("auto", "auto"))
+        self.assertEqual(X.layout_of(two)["split_at"], "auto")
+        three = X.split_cards_cfg(two, [A, B, C])
+        self.assertEqual((X.arg_of(three, "--layer-split"), X.arg_of(three, "--split-device")), ("auto", f"{B},{C}"))
+        self.assertEqual(three["env"]["ONEAPI_DEVICE_SELECTOR"], "level_zero:0,1,2")
+        self.assertEqual(X.split_words("auto"), "auto")
+        back = X.split_cards_cfg(three, [C, D], points="22")
+        self.assertEqual(X.arg_of(back, "--layer-split"), "22")           # a number given replaces it
+
     def test_pick_cards_free_first(self):
         self.assertEqual(X.pick_cards(2, A, busy={B}), [A, C])
         self.assertEqual(X.pick_cards(3, None, busy={A}), [B, C, D])

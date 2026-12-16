@@ -47,7 +47,7 @@
     "--conversation-save-mib",
     "32768",
     "--layer-split",
-    "24",
+    "auto",
     "--split-device",
     "@CARD1@",
     "--vram-reserve-later-mib",
@@ -70,7 +70,7 @@
   },
   "reasoning_close_retry": true,
   "xeway": {
-    "description": "built-in template: Qwen3.8 Flash-Next, two 32 GB cards (layer split 24), 128K x 2, MTP drafts",
+    "description": "built-in template: Qwen3.8 Flash-Next, two 32 GB cards (the engine places the layer split), 128K x 2, MTP drafts",
     "server_env": {
       "STRATA_ADMIT_SHORT_FIRST": "0",
       "STRATA_YIELD_SHORT_FIRST": "1",
@@ -83,7 +83,7 @@
     "network": false
   },
   "vram_elastic": false,
-  "layer_split": "24",
+  "layer_split": "auto",
   "template": {
     "families": [
       "swift",
