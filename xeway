@@ -82,7 +82,8 @@
                            again what was made from it: its pack and MTP draft layer, the tensor layout's halves;
                            its conversation saves are moved aside.  The model must be stopped; settings are kept
 
-A model is configs/ID.json: the server's config, whose "exe" names the release it runs (release/NAME/engine/strata:
+A model is configs/ID.json: the server's config, whose "exe" names the release it runs (release/NAME/engine/strata, or
+release/NAME/engine-<shape>/strata for a release's second model shape such as qwen4_35b_a3b:
 that release's venv, serve/ and libraries are used), plus an "xeway" block of its own: "description", and
 "server_env" (the server's environment knobs, e.g. STRATA_YIELD_SHORT_FIRST, STRATA_SOLO_YIELD - the config's "env"
 reaches the engine only), "port" (default 32123) and "network" (true: on 0.0.0.0, every interface; false: 127.0.0.1,
@@ -333,7 +334,7 @@ def port_busy(port: int) -> bool:
 
 
 def release_of(cfg: dict) -> Path:
-    """The release a config runs: exe = <release>/engine/strata."""
+    """The release a config runs: exe = <release>/engine/strata (or <release>/engine-<shape>/strata)."""
     return Path(cfg.get("exe", "")).resolve().parent.parent
 
 
@@ -391,7 +392,8 @@ def _environ(pid: int) -> dict:
 
 
 def _is_engine(argv: list[str]) -> bool:
-    return bool(argv) and argv[0].endswith("engine/strata") and "--serve" in argv
+    import re
+    return bool(argv) and re.search(r"/engine(-[a-z0-9_]+)?/strata$", "/" + argv[0]) is not None and "--serve" in argv
 
 
 def _tree(server: dict) -> list[dict]:
@@ -937,12 +939,13 @@ def _sha(p: Path) -> str | None:
 _FLAGS: dict = {}
 
 
-def release_flags(rel: Path) -> set | None:
-    """The engine options a release's engine names in its --help (cached a run).  Not every option it takes is listed
-    there, so only a comparison of two releases' lists means anything (release_dropped).  None: it could not say."""
-    exe = rel / "engine/strata"
+def release_flags(rel: Path, g: str | None = None) -> set | None:
+    """The engine options a release's engine (for shape `g`, its first by default) names in its --help (cached a run).
+    Not every option it takes is listed there, so only a comparison of two releases' lists means anything
+    (release_dropped).  None: it could not say."""
+    exe = engine_dir(rel, g or release_geometry(rel)) / "strata"
     try:
-        key = (str(rel), exe.stat().st_mtime)
+        key = (str(exe), exe.stat().st_mtime)
     except OSError:
         return None
     if key not in _FLAGS:
@@ -961,7 +964,8 @@ def release_dropped(cfg: dict, old: Path, new: Path) -> list:
     """The config's engine options that the old release's engine lists and the new one's no longer does: the new
     engine would refuse to start with them.  [] when nothing is known to be gone (or the lists cannot be read)."""
     mine = {a for a in cfg.get("args") or [] if isinstance(a, str) and a.startswith("--")}
-    was, now = release_flags(old), release_flags(new)
+    g = config_geometry(cfg)
+    was, now = release_flags(old, g), release_flags(new, g)
     if not mine or was is None or now is None:
         return []
     return sorted((mine & was) - now)
@@ -986,16 +990,17 @@ def newer_release(cfg: dict, why: list | None = None) -> Path | None:
     def made(r: Path) -> float:
         return (r / "BUILDINFO").stat().st_mtime if (r / "BUILDINFO").is_file() else 0.0
     tp = Path(cfg.get("exe", "")).name == TP_ENGINE        # the tensor layout: a release with its second engine
+    g = config_geometry(cfg)
     def usable(r: Path) -> bool:
-        return (r / "engine/strata").exists() and (r / "serve/server.py").is_file() and (r / ".venv/bin/python").exists() \
-            and (not tp or (r / "engine" / TP_ENGINE).is_file())
+        d = engine_dir(r, g)
+        return g in release_geometries(r) and (d / "strata").exists() and (r / "serve/server.py").is_file() \
+            and (r / ".venv/bin/python").exists() and (not tp or (d / TP_ENGINE).is_file())
     if not (HERE / "release").is_dir():
         return None
     gone = not (rel / "engine").is_dir()
     # a release that is gone (a deb/rpm upgrade replaces the releases) is known by its name, as BUILDINFO went with it
-    g = release_geometry(rel)
     cands = sorted((r for r in (HERE / "release").iterdir() if r.is_dir() and r.resolve() != rel
-                    and (gone or made(r) > made(rel)) and release_geometry(r) == g and usable(r)),
+                    and (gone or made(r) > made(rel)) and usable(r)),
                    key=lambda r: (made(r), str(r)), reverse=True)
     for r in cands:
         if r.name in skip:
@@ -1011,13 +1016,15 @@ def newer_release(cfg: dict, why: list | None = None) -> Path | None:
     return None
 
 
-def same_engine(a: Path, b: Path) -> bool:
-    """Whether two releases' engine/ folders (programs, libraries, links) are byte for byte the same."""
+def same_engine(a: Path, b: Path, g: str | None = None) -> bool:
+    """Whether two releases' engine folders for shape `g` (engine/ or engine-<g>/: programs, libraries, links) are
+    byte for byte the same."""
     try:
-        mine = [p for p in (a / "engine").rglob("*") if p.is_file() and not p.is_symlink()]
-        links = {p.relative_to(a): os.readlink(p) for p in (a / "engine").rglob("*") if p.is_symlink()}
-        return all((b / k).is_symlink() and os.readlink(b / k) == v for k, v in links.items()) and \
-            all(_sha(b / p.relative_to(a)) == _sha(p) for p in mine)
+        da, db = (engine_dir(r, g or release_geometry(a)) for r in (a, b))
+        mine = [p for p in da.rglob("*") if p.is_file() and not p.is_symlink()]
+        links = {p.relative_to(da): os.readlink(p) for p in da.rglob("*") if p.is_symlink()}
+        return all((db / k).is_symlink() and os.readlink(db / k) == v for k, v in links.items()) and \
+            all(_sha(db / p.relative_to(da)) == _sha(p) for p in mine)
     except OSError:
         return False
 
@@ -1035,14 +1042,29 @@ def follow_release(m: dict, say=print) -> dict:
         return m
     old = release_of(m["cfg"])
     gone = not (old / "engine").is_dir()
-    engine = gone or not same_engine(old, new)
+    g = config_geometry(m["cfg"])
+    engine = gone or not same_engine(old, new, g)
     prefix = str(Path(m["cfg"]["exe"]).parent.parent)       # as the config spells it
     path = Path(m["path"])
     text = path.read_text()
     bak = path.with_name(f"{path.name}.bak-{old.name}")
     if not bak.exists():
         bak.write_text(text)
-    out = text.replace(prefix + "/", str(new) + "/").replace(str(old) + "/", str(new) + "/")
+    # the engine folder first: a shape that is not the new release's first has its engines in engine-<g>/
+    old_dir = Path(m["cfg"]["exe"]).parent.name
+    new_dir = engine_dir(new, g).name
+    out = text
+    if old_dir != new_dir:
+        for p in {prefix, str(old)}:
+            out = out.replace(f"{p}/{old_dir}/", f"{new}/{new_dir}/")
+    out = out.replace(prefix + "/", str(new) + "/").replace(str(old) + "/", str(new) + "/")
+    if new_dir != "engine":   # a program only the first shape's folder has (the image engine): from engine/
+        import re
+        def _prog(mo):
+            name = mo.group(1)
+            return mo.group(0) if (new / new_dir / name).exists() or not (new / "engine" / name).exists() \
+                else f"{new}/engine/{name}"
+        out = re.sub(re.escape(f"{new}/{new_dir}/") + r"(xestrata-[A-Za-z0-9_.-]+)", _prog, out)
     json.loads(out)
     tmp = path.with_name(path.name + ".tmp")
     tmp.write_text(out)
@@ -2407,13 +2429,14 @@ def default_release() -> Path | None:
     """The release a new config runs: the newest one an installed model uses (2026-11-28: was the first model's in
     name order, so a new config got Hy4's older release), else the newest release/*/engine/strata."""
     used = {release_of(m["cfg"]) for m in models()}
-    # a release built for another shape (a Qwen4 size, release_for) is never a Flash-Next family's
-    used = [r for r in used if (r / "engine/strata").is_file() and release_geometry(r) == "flash_next"]
+    # a release built for another shape only (a Qwen4 size, release_for) is never a Flash-Next family's
+    used = [r for r in used if "flash_next" in release_geometries(r) and (engine_dir(r, "flash_next") / "strata").is_file()]
     if used:
         return max(used, key=lambda r: ((r / "BUILDINFO").stat().st_mtime if (r / "BUILDINFO").is_file() else 0, str(r)))
-    cands = [p.parent.parent for p in (HERE / "release").glob("*/engine/strata")
-             if p.is_file() and release_geometry(p.parent.parent) == "flash_next"]
-    return max(cands, key=lambda p: p.stat().st_mtime) if cands else None
+    cands = [r for r in (HERE / "release").glob("*") if r.is_dir() and "flash_next" in release_geometries(r)
+             and (engine_dir(r, "flash_next") / "strata").is_file()]
+    return max(cands, key=lambda p: (p / "BUILDINFO").stat().st_mtime if (p / "BUILDINFO").is_file() else 0) \
+        if cands else None
 
 
 def geometry_profile(rel: Path, pack: Path, save, new: str, say):
@@ -2466,14 +2489,36 @@ def geometry_mtp(rel: Path, native: str, pack: Path, say):
 def release_geometry(rel: Path) -> str:
     """The model shape a release's engine is compiled for: BUILDINFO's "geometry:" line (make_release.sh writes it for
     a -DSTRATA_GEOMETRY build), else its name's (install.sh's release_name: -qwen4 for Qwen4-35B-A3B; the only clue
-    once a release is gone), else Flash-Next's, the default build."""
+    once a release is gone), else Flash-Next's, the default build.  A release with several shapes: the first, whose
+    engine is in engine/ (release_geometries)."""
+    return release_geometries(rel)[0]
+
+
+def release_geometries(rel: Path) -> list[str]:
+    """Every model shape a release has an engine for, the one in engine/ first: BUILDINFO's "geometry:" line lists
+    them (1.1.3 on: one release holds Flash-Next's engine in engine/ and Qwen4-35B-A3B's in engine-qwen4_35b_a3b/,
+    engine_dir), a release before 1.1.3 one."""
     try:
         for line in (rel / "BUILDINFO").read_text().splitlines():
             if line.startswith("geometry:"):
-                return line.split(":", 1)[1].strip().split()[0]
-    except (OSError, IndexError):
+                gs = line.split(":", 1)[1].split()
+                if gs:
+                    return gs
+    except OSError:
         pass
-    return "qwen4_35b_a3b" if rel.name.endswith("-qwen4") else "flash_next"
+    return ["qwen4_35b_a3b" if rel.name.endswith("-qwen4") else "flash_next"]
+
+
+def engine_dir(rel: Path, g: str) -> Path:
+    """The folder of a release's engines for shape `g`: engine/ for its first shape, engine-<g>/ for the others."""
+    return rel / "engine" if g == release_geometries(rel)[0] else rel / f"engine-{g}"
+
+
+def config_geometry(cfg: dict) -> str:
+    """The model shape a config's engine is built for: the folder its "exe" sits in (engine-<g>/), else its release's
+    first shape (engine/)."""
+    d = Path(cfg.get("exe", "")).parent
+    return d.name[len("engine-"):] if d.name.startswith("engine-") else release_geometry(d.parent)
 
 
 def release_for(e: dict) -> Path | None:
@@ -2482,8 +2527,8 @@ def release_for(e: dict) -> Path | None:
     g = e.get("geometry")
     if not g:
         return default_release()
-    cands = [p.parent.parent for p in (HERE / "release").glob("*/engine/strata") if p.is_file()]
-    cands = [r for r in cands if release_geometry(r) == g]
+    cands = [r for r in (HERE / "release").glob("*") if r.is_dir() and g in release_geometries(r)
+             and (engine_dir(r, g) / "strata").is_file()]
     return max(cands, key=lambda r: ((r / "BUILDINFO").stat().st_mtime if (r / "BUILDINFO").is_file() else 0,
                                      str(r))) if cands else None
 
@@ -3023,7 +3068,7 @@ def write_plain_config(e: dict, t: dict, say=print) -> str | None:
                 return None
             shutil.copy2(ENGINE_DATA / name, CONFIGS / new / name)
             args += [flag, str(CONFIGS / new / name)]
-    cfg = {"exe": str(rel / "engine/strata"), "args": args, "cwd": str(CONFIGS / new),
+    cfg = {"exe": str(engine_dir(rel, "flash_next") / "strata"), "args": args, "cwd": str(CONFIGS / new),
            "tokenizer": str(CONFIGS / new / "tokenizer"), 
            # the server picks the model card's sampling by this name ("qwen3.6..."); without a match it is greedy
            "model_name": new.replace("xeway-qwen36", "xeway-qwen3.6"),
@@ -3245,7 +3290,7 @@ def write_config(e: dict, t: dict, say=print) -> str | None:
         if rel is None:
             say(f"no release built for {e['geometry']} under release/ (./install.sh builds it): no config written")
             return None
-        cfg["exe"] = str(rel / "engine/strata")
+        cfg["exe"] = str(engine_dir(rel, e["geometry"]) / "strata")
         for flag, has_val in (("--mtp", True), ("--spec", True), ("--spec-min-p", True), ("--coupled-draft", False),
                               ("--expert-profile", True), ("--layer-split", True), ("--split-device", True),
                               ("--vram-reserve-later-mib", True), ("--vision", False)):
@@ -4007,8 +4052,8 @@ def tp_family(e: dict | None) -> bool:
 
 
 def tp_release(cfg: dict) -> bool:
-    """Whether the config's release has the tensor layout's engine."""
-    return (release_of(cfg) / "engine" / TP_ENGINE).is_file()
+    """Whether the config's release has the tensor layout's engine (beside the config's own: engine/ or engine-<g>/)."""
+    return (Path(cfg.get("exe", "")).parent / TP_ENGINE).is_file()
 
 
 def layout_choices(m: dict) -> tuple[list[str], str]:
@@ -4156,8 +4201,9 @@ def tp_missing(cfg: dict) -> list[str]:
     their packs (and the MTP draft layer's halves).  [] when it can run."""
     out = []
     rel = release_of(undo_layout(cfg))
-    if not (rel / "engine" / TP_ENGINE).is_file():
-        out.append(f"the release {rel.name} has no tensor-parallel engine (engine/{TP_ENGINE}): a newer release does")
+    d = Path(undo_layout(cfg).get("exe", "")).parent
+    if not (d / TP_ENGINE).is_file():
+        out.append(f"the release {rel.name} has no tensor-parallel engine ({d.name}/{TP_ENGINE}): a newer release does")
     try:
         h = tp_halves(cfg)
     except ValueError as e:
@@ -4841,7 +4887,7 @@ def engine_options(cfg: dict) -> list[dict]:
     need = {"mtp": "--mtp" in a or "--spec" in a or "--draft" in a, "native": "--native" in a,
             "mmap": "--mmap-experts" in a, "batch": par_of(cfg) > 1, None: True}
     try:
-        listed = release_flags(release_of(undo_layout(cfg)))
+        listed = release_flags(release_of(undo_layout(cfg)), config_geometry(undo_layout(cfg)))
     except (OSError, ValueError):
         listed = None
     env = cfg.get("env") or {}

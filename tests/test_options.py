@@ -21,7 +21,7 @@ _loader.exec_module(X)
 class Options(unittest.TestCase):
     def setUp(self):
         self.keep = X.release_flags
-        X.release_flags = lambda rel: None                 # the release cannot say: every option where it applies
+        X.release_flags = lambda rel, g=None: None         # the release cannot say: every option where it applies
         self.tmp = tempfile.TemporaryDirectory()
         self.path = Path(self.tmp.name) / "m.json"
 

@@ -79,13 +79,16 @@ if [ "${#RELEASES[@]}" -eq 0 ]; then
     declare -A STAMP=()
     for b in "$HERE"/release/*/BUILDINFO; do
         r=$(basename "$(dirname "$b")")
-        g=$(sed -n 's/^geometry: *//p' "$b" | awk '{print $1}'); g=${g:-flash_next}
+        gs=$(sed -n 's/^geometry: *//p' "$b"); gs=${gs:-flash_next}   # 1.1.3 on: every shape the release holds
         t=$(stat -c %Y "$b")
         [ -x "$HERE/release/$r/engine/xestrata-engine" ] || continue
         [ -f "$HERE/release/$r/MANIFEST.sha256" ] || continue
-        if [ -z "${STAMP[$g]:-}" ] || [ "$t" -gt "${STAMP[$g]}" ]; then STAMP[$g]=$t; NEWEST[$g]=$r; fi
+        for g in $gs; do
+            if [ -z "${STAMP[$g]:-}" ] || [ "$t" -gt "${STAMP[$g]}" ]; then STAMP[$g]=$t; NEWEST[$g]=$r; fi
+        done
     done
-    for g in "${!NEWEST[@]}"; do RELEASES+=("${NEWEST[$g]}"); done
+    # a release that holds several shapes is shipped once
+    for r in $(printf '%s\n' "${NEWEST[@]}" | sort -u); do RELEASES+=("$r"); done
 fi
 [ "${#RELEASES[@]}" -gt 0 ] || die "no release to ship (build one with ./install.sh)"
 for r in "${RELEASES[@]}"; do
@@ -100,15 +103,22 @@ for r in "${RELEASES[@]}"; do
         && tar -cf - --files-from="$WORK/m.txt" BUILDINFO MANIFEST.sha256 requirements.txt \
              $( [ -d third_party ] && echo third_party ) ) | (cd "$D" && tar -xf -)
     ln -sfn xestrata-engine "$D/engine/strata"
+    # a second shape's engines (engine-<shape>/): their links are not in the manifest, which lists files
+    for e in "$D"/engine-*/; do
+        [ -d "$e" ] || continue
+        ln -sfn xestrata-engine "$e/strata"
+        ln -sfn ../engine/lib "$e/lib"
+    done
     # every program finds its libraries in engine/lib (xestrata-device was built without that RPATH)
     PE="$(command -v patchelf || echo "$HERE/build/venv/bin/patchelf")"
-    for x in "$D"/engine/xestrata-*; do
+    for x in "$D"/engine*/xestrata-*; do
+        rel=${x#"$D"/}
         if ! readelf -d "$x" | grep -q 'R.*PATH.*\$ORIGIN/lib'; then
             [ -x "$PE" ] || die "patchelf is needed to set $x's RPATH (pip install patchelf)"
             "$PE" --set-rpath '$ORIGIN/lib' "$x"
             sum=$(sha256sum "$x" | cut -c1-64)
-            sed -i "s|^[0-9a-f]\{64\}  engine/$(basename "$x")\$|$sum  engine/$(basename "$x")|" "$D/MANIFEST.sha256"
-            echo "  set the RPATH of engine/$(basename "$x")"
+            sed -i "s|^[0-9a-f]\{64\}  $rel\$|$sum  $rel|" "$D/MANIFEST.sha256"
+            echo "  set the RPATH of $rel"
         fi
     done
     echo "  $(du -sh "$D" | cut -f1)"

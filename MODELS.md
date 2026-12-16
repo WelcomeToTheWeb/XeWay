@@ -36,13 +36,13 @@ machine). From the command line: `xeway families`, `xeway sizes FAMILY` and `xew
 
 | Family | Engine | Cards | RAM | Decode, 1 chat | Prefill | Vision | Max context |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| [Qwen4-35B-A3B](#qwen4-35b-a3b) | `xeway-1.0-qwen4` | 1 | 32 GB+ | 118–128 tok/s (MTP) | 3,273 tok/s | images + video | 1M |
-| [Qwen3.6-35B-A3B](#qwen36-35b-a3b) | `xeway-1.0` | 1 | 32 GB+ | 116–118 sampled, 178–189 greedy | 2,680–2,885 tok/s | images | 256K |
-| [Qwen3.8 Flash-Next](#qwen38-flash-next) | `xeway-1.0` | 1–2 | 48–64 GB | 71–94 tok/s (MTP) | 1,567–1,700 tok/s | images + video* | 256K |
-| [Hy4-Flash (Maya)](#hy4-flash-maya) | `xeway-1.0` | 2 | 64 GB+ | 41–44 tok/s | 644–669 tok/s | — | 1M |
-| [Inkling-2-Mini](#inkling-2-mini) | `xeway-1.0` | 1 | 16 GB+ | 26–29 tok/s | 150–171 tok/s | — | 32K |
-| [SenseNova-Loop-9B](#sensenova-loop-9b) | `xeway-1.0` | 1 | 16 GB+ | not measured | not measured | images | 512K |
-| [GLM-5.3-Flash](#glm-53-flash-experimental) (experimental) | `xeway-1.0` | 2 | 96 GB | 13 tok/s | 152 tok/s | — | — |
+| [Qwen4-35B-A3B](#qwen4-35b-a3b) | `engine-qwen4_35b_a3b/` | 1 | 32 GB+ | 118–128 tok/s (MTP) | 3,273 tok/s | images + video | 1M |
+| [Qwen3.6-35B-A3B](#qwen36-35b-a3b) | `engine/` | 1 | 32 GB+ | 116–118 sampled, 178–189 greedy | 2,680–2,885 tok/s | images | 256K |
+| [Qwen3.8 Flash-Next](#qwen38-flash-next) | `engine/` | 1–2 | 48–64 GB | 71–94 tok/s (MTP) | 1,567–1,700 tok/s | images + video* | 256K |
+| [Hy4-Flash (Maya)](#hy4-flash-maya) | `engine/` | 2 | 64 GB+ | 41–44 tok/s | 644–669 tok/s | — | 1M |
+| [Inkling-2-Mini](#inkling-2-mini) | `engine/` | 1 | 16 GB+ | 26–29 tok/s | 150–171 tok/s | — | 32K |
+| [SenseNova-Loop-9B](#sensenova-loop-9b) | `engine/` | 1 | 16 GB+ | not measured | not measured | images | 512K |
+| [GLM-5.3-Flash](#glm-53-flash-experimental) (experimental) | `engine/` | 2 | 96 GB | 13 tok/s | 152 tok/s | — | — |
 
 \* Vision on Flash-Next needs a variation that ships a vision encoder (Swift 1.5, ISTA-DASLab, DavidAU, huihui Swift).
 
@@ -55,7 +55,7 @@ model then sits in RAM and it runs slower. Use `xeway sizes` to see what fits.
 
 35B parameters with 3B active per token: Qwen3.8 Flash-Next's design at a smaller size. The whole model fits on one
 32 GB card. It has its own MTP draft layer, reads pictures and video, and supports up to 1M tokens of context. It
-needs the second engine build (`release/xeway-1.0-qwen4`), which `./install.sh` builds by default.
+needs the second engine build (`engine-qwen4_35b_a3b/` in the release), which `./install.sh` builds by default.
 
 ### Qwen4-35B-A3B (Unsloth UD)
 

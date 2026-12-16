@@ -12,12 +12,14 @@
 # Options:
 #   --intel-llvm DIR   use a DPC++ 7.2.1 (or later) you already built (DIR holds bin/clang++, lib/libsycl.so)
 #   --only GEOMETRY    build one engine: flash_next (Qwen3.8 Flash-Next, Hy4, Qwen3.6, Inkling, SenseNova)
-#                      or qwen4_35b_a3b (Qwen4-35B-A3B).  Default: both
+#                      or qwen4_35b_a3b (Qwen4-35B-A3B).  Default: both, in one release (release/xeway-VERSION:
+#                      Flash-Next's engines in engine/, Qwen4-35B-A3B's in engine-qwen4_35b_a3b/)
 #   --jobs N           parallel compile jobs (default: half the threads, at most RAM/12 GB)
 #   --rebuild          rebuild releases that already exist
 #   --system           link /usr/local/bin/xeway instead of ~/.local/bin (uses sudo)
 #
-# Time: the DPC++ compiler builds once (about 15-40 minutes, 3.5 GB), each engine 20-40 minutes.
+# Time: the DPC++ compiler builds once (about 15-40 minutes, 3.5 GB), each engine 20-40 minutes (two a model shape:
+# its own and the tensor layout's).
 # Everything stays inside this folder, except the link and the models (~/.local/share/xestrata).
 set -euo pipefail
 
@@ -218,7 +220,6 @@ fi
 # ---------------------------------------------------------------------------------------------------------------------
 # 2. Build: build tools, DPC++ compiler, llama.cpp source, engine(s), releases
 # ---------------------------------------------------------------------------------------------------------------------
-release_name() { case "$1" in flash_next) echo "xeway-$VERSION" ;; qwen4_35b_a3b) echo "xeway-$VERSION-qwen4" ;; *) echo "xeway-$VERSION-$1" ;; esac; }
 
 build_all() {
     mkdir -p "$BUILD"
@@ -252,13 +253,12 @@ build_all() {
     fi
     export LD_LIBRARY_PATH="$INTEL_LLVM/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
-    local g
+    local name="xeway-$VERSION" specs=() g
+    if [ -e "$HERE/release/$name" ] && [ "$REBUILD" -eq 0 ]; then
+        say "release/$name already exists (--rebuild to build it again)"
+        return 0
+    fi
     for g in $GEOMETRIES; do
-        local name; name=$(release_name "$g")
-        if [ -e "$HERE/release/$name" ] && [ "$REBUILD" -eq 0 ]; then
-            say "Engine $g: release/$name already exists (--rebuild to build it again)"
-            continue
-        fi
         say "Engine $g (20-40 minutes, $JOBS jobs)"
         local bdir="$BUILD/engine-$g"
         cmake -G Ninja -S "$ENGINE" -B "$bdir" \
@@ -271,26 +271,25 @@ build_all() {
         cmake --build "$bdir" --target strata strata-image strata-vision strata-device -j "$JOBS" \
             > "$bdir.build.log" 2>&1 || { tail -30 "$bdir.build.log"; die "build failed (log: $bdir.build.log)"; }
         ok "built $bdir/xestrata-engine"
-        # Qwen4-35B-A3B's tensor layout (xeway set ID layout tensor): the same source built for the halved shape, its
-        # engine a second program in the same release
-        local tpdir=""
-        if [ "$g" = qwen4_35b_a3b ]; then
-            tpdir="$BUILD/engine-${g}_tp2"
-            say "Engine ${g}_tp2 (the tensor layout's; 20-40 minutes)"
-            cmake -G Ninja -S "$ENGINE" -B "$tpdir" \
-                -DCMAKE_BUILD_TYPE=Release \
-                -DCMAKE_CXX_COMPILER="$INTEL_LLVM/bin/clang++" -DCMAKE_C_COMPILER="$INTEL_LLVM/bin/clang" \
-                -DSTRATA_LICENSE=free -DSTRATA_CUDA_ARCHS= -DSTRATA_HIP_ARCHS= -DSTRATA_ONEMKL=OFF \
-                -DSTRATA_ENABLE_XE=ON -DSTRATA_NATIVE_EXPERTS=ON -DSTRATA_BUILD_TESTS=OFF -DSTRATA_PORTABLE=ON \
-                -DSTRATA_GGML_DIR="$ENGINE/third_party/main/llama.cpp" -DSTRATA_GEOMETRY="${g}_tp2" \
-                > "$tpdir.configure.log" 2>&1 || { tail -30 "$tpdir.configure.log"; die "configure failed (log: $tpdir.configure.log)"; }
-            cmake --build "$tpdir" --target strata -j "$JOBS" \
-                > "$tpdir.build.log" 2>&1 || { tail -30 "$tpdir.build.log"; die "build failed (log: $tpdir.build.log)"; }
-            ok "built $tpdir/xestrata-engine"
-        fi
-        [ "$REBUILD" -eq 1 ] && rm -rf "$HERE/release/$name"
-        TP_BUILD_DIR="$tpdir" CMAKE="$(command -v cmake)" "$HERE/tools/make_release.sh" "$name" "$bdir" "$INTEL_LLVM" "$g"
+        # the tensor layout (xeway set ID layout tensor): the same source built for the halved shape, its engine a
+        # second program beside this shape's
+        local tpdir="$BUILD/engine-${g}_tp2"
+        say "Engine ${g}_tp2 (the tensor layout's; 20-40 minutes)"
+        cmake -G Ninja -S "$ENGINE" -B "$tpdir" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CXX_COMPILER="$INTEL_LLVM/bin/clang++" -DCMAKE_C_COMPILER="$INTEL_LLVM/bin/clang" \
+            -DSTRATA_LICENSE=free -DSTRATA_CUDA_ARCHS= -DSTRATA_HIP_ARCHS= -DSTRATA_ONEMKL=OFF \
+            -DSTRATA_ENABLE_XE=ON -DSTRATA_NATIVE_EXPERTS=ON -DSTRATA_BUILD_TESTS=OFF -DSTRATA_PORTABLE=ON \
+            -DSTRATA_GGML_DIR="$ENGINE/third_party/main/llama.cpp" -DSTRATA_GEOMETRY="${g}_tp2" \
+            > "$tpdir.configure.log" 2>&1 || { tail -30 "$tpdir.configure.log"; die "configure failed (log: $tpdir.configure.log)"; }
+        cmake --build "$tpdir" --target strata -j "$JOBS" \
+            > "$tpdir.build.log" 2>&1 || { tail -30 "$tpdir.build.log"; die "build failed (log: $tpdir.build.log)"; }
+        ok "built $tpdir/xestrata-engine"
+        specs+=("$g:$bdir:$tpdir")
     done
+    # one release for every shape: the first's engines in engine/, the others' in engine-<shape>/
+    [ "$REBUILD" -eq 1 ] && rm -rf "$HERE/release/$name"
+    CMAKE="$(command -v cmake)" "$HERE/tools/make_release.sh" "$name" "$INTEL_LLVM" "${specs[@]}"
 }
 
 if [ "$DO_BUILD" -eq 1 ]; then

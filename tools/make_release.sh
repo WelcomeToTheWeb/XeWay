@@ -1,54 +1,91 @@
 #!/usr/bin/env bash
-# make_release.sh NAME BUILD_DIR TOOLCHAIN_DIR [GEOMETRY]
+# make_release.sh NAME TOOLCHAIN_DIR GEOMETRY:BUILD_DIR[:TP_BUILD_DIR] [GEOMETRY:BUILD_DIR[:TP_BUILD_DIR] ...]
 #
-# Freeze one engine build into release/NAME: the engine programs and the libraries they load (copied, not linked),
-# the server (serve/), the tools, the engine's data files, llama.cpp's gguf-py, a Python venv, BUILDINFO and
-# MANIFEST.sha256.  Nothing in the release points back into engine/ or the build folder, so later builds cannot
-# change what a running server uses.  install.sh calls this; you rarely need to run it by hand.
+# Freeze engine builds into ONE release, release/NAME: the engine programs of every model shape and the libraries
+# they load (copied, not linked), the server (serve/), the tools, the engine's data files, llama.cpp's gguf-py, a
+# Python venv, BUILDINFO and MANIFEST.sha256.  Nothing in the release points back into engine/ or the build folders,
+# so later builds cannot change what a running server uses.  install.sh calls this; you rarely need to run it by hand.
 #
-#   NAME           release folder name, e.g. xeway-1.0
-#   BUILD_DIR      the CMake build folder (holds xestrata-engine, xestrata-vision, ...)
-#   TOOLCHAIN_DIR  the DPC++ install the engine was built with (holds lib/libsycl.so.*)
-#   GEOMETRY       the model shape the engine was compiled for (default flash_next)
-#   TP_BUILD_DIR   (environment) a build of the same source for the halved shape (GEOMETRY_tp2: qwen4_35b_a3b_tp2 or
-#                  flash_next_tp2): its engine goes
-#                  in as engine/xestrata-engine-tp2, the tensor layout's (xeway set ID layout tensor)
+#   NAME           release folder name, e.g. xeway-1.1.3
+#   TOOLCHAIN_DIR  the DPC++ install the engines were built with (holds lib/libsycl.so.*)
+#   GEOMETRY:BUILD_DIR[:TP_BUILD_DIR]
+#                  one model shape the engine is compiled for (-DSTRATA_GEOMETRY: flash_next, qwen4_35b_a3b), the
+#                  CMake build folder of that shape (holds xestrata-engine, xestrata-vision, ...) and, optionally, the
+#                  build of the same source for its halved shape (GEOMETRY_tp2), whose engine goes in as
+#                  xestrata-engine-tp2, the tensor layout's (xeway set ID layout tensor).
+#                  The first shape's programs go in engine/ (with the libraries, the image engine and
+#                  xestrata-device); every other shape's in engine-GEOMETRY/, which loads engine/lib.
+#
+# The form before 1.1.3 (one shape a release) still works:
+#   TP_BUILD_DIR=... make_release.sh NAME BUILD_DIR TOOLCHAIN_DIR [GEOMETRY]
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
-N=${1:?usage: make_release.sh NAME BUILD_DIR TOOLCHAIN_DIR [GEOMETRY]}
-B=$(cd "${2:?build dir}" && pwd -P)
-TC=$(cd "${3:?toolchain dir}" && pwd -P)
-G=${4:-flash_next}
+N=${1:?usage: make_release.sh NAME TOOLCHAIN_DIR GEOMETRY:BUILD_DIR[:TP_BUILD_DIR] ...}
+shift
+SPECS=()
+if [ $# -ge 2 ] && [ -x "$1/xestrata-engine" ]; then      # the old form: BUILD_DIR TOOLCHAIN_DIR [GEOMETRY]
+    TC=$(cd "$2" && pwd -P)
+    SPECS=("${3:-flash_next}:$1${TP_BUILD_DIR:+:$TP_BUILD_DIR}")
+else
+    TC=$(cd "${1:?toolchain dir}" && pwd -P)
+    shift
+    SPECS=("$@")
+fi
+[ "${#SPECS[@]}" -ge 1 ] || { echo "no GEOMETRY:BUILD_DIR given" >&2; exit 1; }
 E="$HERE/engine"
 D="$HERE/release/$N"
 PY=${PYTHON:-python3}
 
 [ -e "$D" ] && { echo "release/$N exists: not overwriting (remove it first to rebuild)" >&2; exit 1; }
-[ -x "$B/xestrata-engine" ] || { echo "$B/xestrata-engine not found: build the engine first" >&2; exit 1; }
+for s in "${SPECS[@]}"; do
+    IFS=: read -r g b tp <<<"$s"
+    [ -n "$g" ] && [ -x "$b/xestrata-engine" ] || { echo "$s: $b/xestrata-engine not found: build the engine first" >&2; exit 1; }
+    [ -z "$tp" ] || [ -x "$tp/xestrata-engine" ] || { echo "$s: $tp/xestrata-engine not found" >&2; exit 1; }
+done
 
 mkdir -p "$D/engine/lib"
-for x in xestrata-engine xestrata-vision xestrata-image xestrata-device; do
-    [ -f "$B/$x" ] && install -m 755 "$B/$x" "$D/engine/$x"
+GEOMS=""
+FIRST_B=""
+FEATURES_ALL=""
+features_of() {   # what xeway may offer for an engine folder (xeway release_has): the engines' own strings tell
+    local d=$1 f=""
+    grep -q STRATA_SHARE_PIECE "$d/xestrata-engine" && f="$f shared-pass"
+    # layers whose gate and up experts differ in type: the engine reads their packs (xs3) and the packer writes them
+    grep -qa "XeStrata's xs1-xs3" "$d/xestrata-engine" && grep -q '"xs3: ' "$E/tools/iq_pack.py" && f="$f mixed-experts"
+    if [ -x "$d/xestrata-engine-tp2" ]; then
+        f="$f tensor-parallel"
+        # the conversation cache on tensor parallel (xeway's tensor layout keeps it where this is listed), and its files
+        grep -qa "the conversation cache needs both halves of the draft layer" "$d/xestrata-engine-tp2" && f="$f tensor-cache"
+        grep -qa -- "--conversation-save needs the conversation cache" "$d/xestrata-engine-tp2" && f="$f tensor-save"
+    fi
+    echo "$f"
+}
+for s in "${SPECS[@]}"; do
+    IFS=: read -r g b tp <<<"$s"
+    b=$(cd "$b" && pwd -P)
+    if [ -z "$FIRST_B" ]; then
+        FIRST_B=$b
+        ED="$D/engine"
+        progs="xestrata-engine xestrata-vision xestrata-image xestrata-device"
+    else
+        ED="$D/engine-$g"
+        mkdir -p "$ED"
+        ln -s ../engine/lib "$ED/lib"
+        progs="xestrata-engine xestrata-vision"
+    fi
+    for x in $progs; do
+        if [ -f "$b/$x" ]; then install -m 755 "$b/$x" "$ED/$x"; fi
+    done
+    ln -s xestrata-engine "$ED/strata"
+    if [ -n "$tp" ]; then install -m 755 "$tp/xestrata-engine" "$ED/xestrata-engine-tp2"; fi
+    GEOMS="$GEOMS $g"
 done
-ln -s xestrata-engine "$D/engine/strata"
-FEATURES_TP=""
-if [ -n "${TP_BUILD_DIR:-}" ]; then
-    [ -x "$TP_BUILD_DIR/xestrata-engine" ] || { echo "$TP_BUILD_DIR/xestrata-engine not found" >&2; exit 1; }
-    install -m 755 "$TP_BUILD_DIR/xestrata-engine" "$D/engine/xestrata-engine-tp2"
-    FEATURES_TP=" tensor-parallel"
-    # the conversation cache on tensor parallel (xeway's tensor layout keeps it where this is listed)
-    grep -qa "the conversation cache needs both halves of the draft layer" "$TP_BUILD_DIR/xestrata-engine" &&
-        FEATURES_TP="$FEATURES_TP tensor-cache"
-    # and its files (--conversation-save)
-    grep -qa -- "--conversation-save needs the conversation cache" "$TP_BUILD_DIR/xestrata-engine" &&
-        FEATURES_TP="$FEATURES_TP tensor-save"
-fi
 
-# The libraries the programs load: oneDNN from the build, the SYCL runtime and its Level Zero adapters from the
-# toolchain.  The programs' RPATH is set to $ORIGIN/lib so they find them there.
+# The libraries the programs load: oneDNN from the first build, the SYCL runtime and its Level Zero adapters from the
+# toolchain.  The programs' RPATH is set to $ORIGIN/lib so they find them there (engine-*/lib links to engine/lib).
 shopt -s nullglob
-for f in "$B"/onednn/lib/libdnnl.so* \
+for f in "$FIRST_B"/onednn/lib/libdnnl.so* \
          "$TC"/lib/libsycl.so* "$TC"/lib/libumf.so* "$TC"/lib/libur_loader.so* \
          "$TC"/lib/libur_adapter_level_zero*.so*; do
     case "$f" in *-gdb.py) continue ;; esac
@@ -58,14 +95,14 @@ shopt -u nullglob
 RP=$(mktemp --suffix=.cmake)
 trap 'rm -f "$RP"' EXIT
 echo 'file(RPATH_SET FILE "${F}" NEW_RPATH "$ORIGIN/lib")' > "$RP"
-for x in "$D"/engine/xestrata-*; do
+for x in "$D"/engine*/xestrata-*; do
     if command -v patchelf >/dev/null; then      # patchelf can add an RPATH to a program that has none
         patchelf --set-rpath '$ORIGIN/lib' "$x" || echo "warning: could not set the RPATH of $x" >&2
     else
         "${CMAKE:-cmake}" -DF="$x" -P "$RP" || echo "warning: could not set the RPATH of $x" >&2
     fi
 done
-missing=$(for x in "$D"/engine/xestrata-*; do ldd "$x" 2>/dev/null | grep 'not found' || true; done | sort -u)
+missing=$(for x in "$D"/engine*/xestrata-*; do ldd "$x" 2>/dev/null | grep 'not found' || true; done | sort -u)
 if [ -n "$missing" ]; then
     echo "warning: libraries not found for the engine programs:" >&2
     echo "$missing" >&2
@@ -101,17 +138,26 @@ VERSION=$(cat "$HERE/VERSION" 2>/dev/null || echo unknown)
     echo "engine says:  $(LD_LIBRARY_PATH="$D/engine/lib" "$D/engine/xestrata-engine" --version 2>/dev/null | head -1)"
     echo "source:       engine/ (XeStrata xe0.2.20-1 + XeMaya + XeWay patches)"
     echo "compiler:     $("$TC/bin/clang++" --version 2>/dev/null | head -1), free mode"
-    echo "geometry:     $G"
-    # what xeway may offer for this release (xeway release_has): the engine's own strings tell
+    # every shape the release runs, engine/'s first (xeway release_geometries, engine_dir)
+    echo "geometry:    $GEOMS"
+    for d in "$D"/engine-*/; do
+        [ -d "$d" ] || continue
+        d=${d%/}
+        echo "$(basename "$d"): $(sha256sum "$d/xestrata-engine" | cut -c1-64)"
+    done
+    # the features every shape's engines have (a config's release_has asks of its release)
     F=""
-    grep -q STRATA_SHARE_PIECE "$D/engine/xestrata-engine" && F="$F shared-pass"
-    # layers whose gate and up experts differ in type: the engine reads their packs (xs3) and the packer writes them
-    grep -qa "XeStrata's xs1-xs3" "$D/engine/xestrata-engine" && grep -q '"xs3: ' "$D/tools/iq_pack.py" &&
-        F="$F mixed-experts"
-    F="$F$FEATURES_TP"
+    first=1
+    for d in "$D"/engine "$D"/engine-*; do
+        [ -d "$d" ] || continue
+        f=$(features_of "$d")
+        if [ "$first" -eq 1 ]; then F=$f; first=0
+        else F=$(for w in $F; do case " $f " in *" $w "*) printf ' %s' "$w" ;; esac; done); fi
+    done
     echo "features:    $F"
 } > "$D/BUILDINFO"
-( cd "$D" && find engine serve tools data -type f ! -name '*.pyc' -print0 | sort -z | xargs -0 sha256sum > MANIFEST.sha256 )
+( cd "$D" && shopt -s nullglob && dirs=(engine engine-* serve tools data) &&
+  find "${dirs[@]}" -type f ! -name '*.pyc' -print0 | sort -z | xargs -0 sha256sum > MANIFEST.sha256 )
 echo "release/$N:"
 cat "$D/BUILDINFO"
 du -sh "$D"

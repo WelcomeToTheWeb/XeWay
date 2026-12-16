@@ -14,7 +14,7 @@ $ xeway start xeway-qwen4-35b-a3b-ud-iq3-xxs
 $ curl http://127.0.0.1:32124/v1/chat/completions -d '{"messages":[{"role":"user","content":"Hello!"}]}'
 ```
 
-Version **1.1.2** · Linux · Intel Arc (Battlemage and Alchemist) · [model list and benchmarks](MODELS.md)
+Version **1.1.3** · Linux · Intel Arc (Battlemage and Alchemist) · [model list and benchmarks](MODELS.md)
 
 ---
 
@@ -108,8 +108,9 @@ The full install takes a while, but only once:
 
 1. **DPC++ compiler** (intel/llvm 7.2.1), built from source into `engine/.tools/`: 15–40 minutes and 3.5 GB.
    If you already have one, pass `--intel-llvm /path/to/install`.
-2. **The engine**, built twice: `release/xeway-1.0` (most models) and `release/xeway-1.0-qwen4`
-   (Qwen4-35B-A3B). 20–40 minutes each. Use `--only flash_next` or `--only qwen4_35b_a3b` to build just one.
+2. **The engines**, into one release, `release/xeway-<version>`: Qwen3.8 Flash-Next's shape in `engine/` (most
+   models) and Qwen4-35B-A3B's in `engine-qwen4_35b_a3b/`, each with its tensor-layout engine. 20–40 minutes each
+   engine. Use `--only flash_next` or `--only qwen4_35b_a3b` to build just one shape.
 3. **A link** from `~/.local/bin/xeway` to this folder's `xeway`.
 
 Everything stays inside the XeWay folder, except that link and your models (`~/.local/share/xestrata/`). To
@@ -328,9 +329,9 @@ several are active, so a short question doesn't wait behind a long prompt.
   fast multi-core sampler and its own settings (r14 and older used a one-core sampler there, ~3 ms per step). Sampled
   chats, 4 at once on Qwen4-35B-A3B Q8_0 split over two B70s: 162-168 instead of 141 tok/s; Flash-Next on two cards,
   2 chats: 74.5 instead of 66 tok/s. Greedy output and single chats are unchanged.
-- **Model shapes.** Qwen4-35B-A3B is compiled as its own engine build (its "geometry"). That is why there are two
-  releases: `xeway-1.0` (Qwen3.8 Flash-Next shape, which also runs the plain-path models) and
-  `xeway-1.0-qwen4`.
+- **Model shapes.** Qwen4-35B-A3B is compiled as its own engine build (its "geometry"). Since 1.1.3 both builds
+  live in one release: `engine/` (Qwen3.8 Flash-Next shape, which also runs the plain-path models) and
+  `engine-qwen4_35b_a3b/`, sharing the release's libraries, server, tools and venv.
 
 **Releases** (`release/<name>/`) are frozen builds: the engine programs with their libraries, the server, the tools
 and a Python venv. A config names the release it runs in its `exe` path, so rebuilding never changes a running
@@ -345,7 +346,7 @@ XeWay/
 ├── xeway_router.py  the router: one address for every running model (xeway router on)
 ├── tests/            headless tests: the UI, layouts, the router (python3 -m unittest discover -s tests)
 ├── install.sh        checks the machine, builds the compiler and engine, links xeway
-├── VERSION           1.1.2
+├── VERSION           1.1.3
 ├── LICENSE           MIT (XeWay's own files)
 ├── MODELS.md         every family, model and quant: sizes, what each needs, benchmarks
 ├── engine/           engine source (XeStrata + XeMaya + XeWay changes; LGPL-3.0-or-later)
@@ -355,7 +356,7 @@ XeWay/
 ├── configs/          your models' configs (written by xeway; not in git)
 ├── presets/          your saved presets (not in git)
 ├── build/            build folders (made by install.sh; not in git)
-├── release/          built engines (made by install.sh; not in git)
+├── release/          built engines, one folder a version (made by install.sh; not in git)
 └── monitoring/       Intel's monitoring stack (install.sh --monitoring; not in git)
 ```
 

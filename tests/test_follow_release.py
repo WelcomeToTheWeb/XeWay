@@ -330,6 +330,56 @@ class FollowRelease(unittest.TestCase):
         f = self.root / "release" / "xeway-1.0.3"
         self.assertEqual(X.newer_release(self.cfg(f)["cfg"]), self.root / "release" / "xeway-1.0.4")
 
+    def combined(self, name, flash=b"F2", qwen4=b"Q2", tp=True):
+        """A 1.1.3-style release: Flash-Next's engines in engine/, Qwen4-35B-A3B's in engine-qwen4_35b_a3b/."""
+        r = self.rel(name, engine=flash, geometry="flash_next qwen4_35b_a3b")
+        q = r / "engine-qwen4_35b_a3b"
+        q.mkdir()
+        (q / "xestrata-engine").write_bytes(qwen4)
+        os.symlink("xestrata-engine", q / "strata")
+        os.symlink("../engine/lib", q / "lib")
+        if tp:
+            for d in (r / "engine", q):
+                (d / X.TP_ENGINE).write_bytes(b"T")
+        return r
+
+    def test_both_shapes_follow_into_one_release(self):
+        f_old = self.rel("xeway-1.1.2")
+        q_old = self.rel("xeway-1.1.2-qwen4", engine=b"Q1", geometry="qwen4_35b_a3b")
+        new = self.combined("xeway-1.1.3")
+        (new / "engine/xestrata-image").write_bytes(b"I")
+        (new / "engine-qwen4_35b_a3b/xestrata-vision").write_bytes(b"V")
+        self.assertEqual(X.release_geometries(new), ["flash_next", "qwen4_35b_a3b"])
+        self.assertEqual(X.engine_dir(new, "qwen4_35b_a3b"), new / "engine-qwen4_35b_a3b")
+        m = X.follow_release(self.cfg(f_old), say=lambda s: None)
+        self.assertEqual(m["cfg"]["exe"], str(new / "engine/strata"))
+        q = self.cfg(q_old)
+        q["cfg"]["images"] = {"exe": str(q_old / "engine/xestrata-image")}
+        q["path"].write_text(json.dumps(q["cfg"]))
+        m = X.follow_release(q, say=lambda s: None)
+        self.assertEqual(m["cfg"]["exe"], str(new / "engine-qwen4_35b_a3b/strata"))
+        self.assertEqual(m["cfg"]["vision"]["exe"], str(new / "engine-qwen4_35b_a3b/xestrata-vision"))
+        self.assertEqual(m["cfg"]["images"]["exe"], str(new / "engine/xestrata-image"))   # only engine/ has it
+        self.assertTrue(m["moved"]["engine"])                       # Q1 -> Q2
+        self.assertEqual(X.config_geometry(m["cfg"]), "qwen4_35b_a3b")
+        self.assertEqual(X.release_of(m["cfg"]), new)
+        self.assertIsNone(X.newer_release(m["cfg"]))               # and it stays there
+
+    def test_a_combined_release_keeps_each_shape_to_its_own_engine(self):
+        old = self.combined("xeway-1.1.3")
+        new = self.combined("xeway-1.1.4", qwen4=b"Q2")             # Flash-Next changed, Qwen4 did not
+        q = {"exe": str(old / "engine-qwen4_35b_a3b/strata")}
+        self.assertEqual(X.newer_release(q), new)
+        self.assertTrue(X.same_engine(old, new, "qwen4_35b_a3b"))
+        tp = {"exe": str(old / "engine-qwen4_35b_a3b" / X.TP_ENGINE)}
+        self.assertTrue(X.tp_release(tp))
+        self.assertEqual(X.newer_release(tp), new)
+        self.combined("xeway-1.1.5", tp=False)                     # no tensor engine: the tensor layout stays off it
+        self.assertEqual(X.newer_release(tp), new)
+        self.assertEqual(X.release_for({"geometry": "qwen4_35b_a3b"}).name, "xeway-1.1.5")
+        self.assertTrue(X._is_engine([str(new / "engine-qwen4_35b_a3b/strata"), "--serve"]))
+        self.assertTrue(X._is_engine([str(new / "engine/strata"), "--serve"]))
+
 
 if __name__ == "__main__":
     unittest.main()
