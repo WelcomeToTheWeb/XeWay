@@ -4789,8 +4789,15 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
             else e = launch_native_down<18, down_lpr<18>()>(q, cg, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
             break;
         case 19: e = launch_native_down<19, down_lpr<19>()>(q, cg, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
-        case 21: e = launch_native_down<21, down_lpr<21>()>(q, cg, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
-        case 22: e = launch_native_down<22, down_lpr<22>()>(q, cg, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
+        // IQ3_S and IQ2_S (NemoChonk-Nano's latent experts) with their codebooks in local memory as IQ3_XXS's
+        case 21:
+            if (down_grid) e = launch_native_down_grid<21, down_lpr<21>()>(q, cg, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+            else e = launch_native_down<21, down_lpr<21>()>(q, cg, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+            break;
+        case 22:
+            if (down_grid) e = launch_native_down_grid<22, down_lpr<22>()>(q, cg, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+            else e = launch_native_down<22, down_lpr<22>()>(q, cg, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+            break;
         // XeMaya: IQ1_M down rows (DeepSeek-V4.1-Flash GSQ-RCO IQ2_XXS keeps most layers' experts in IQ1_M)
         case 29: e = launch_native_down<29, down_lpr<29>()>(q, cg, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
         // the trellis types (Gyro)
