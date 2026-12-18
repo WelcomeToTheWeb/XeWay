@@ -5,6 +5,7 @@
 #include "strata/core/nemochonk.hpp"
 
 #include "strata/core/gpu.hpp"
+#include "strata/core/on_device.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/moe_route.hpp"
@@ -64,10 +65,16 @@ void to_float(uint32_t type, const uint8_t* src, float* dst, int64_t n) {
 
 }  // namespace
 
-struct NemoChonk::Impl {
+// a range of layers [lb, le) on one GPU: the first takes the embedding, the last the head; the residual streams go
+// from one to the next through the host (pass()), a chunk's rows at a time
+struct NcStage {
+    using Options = NemoChonk::Options;
+    using Dump = NemoChonk::Dump;
     const GgufModel* m = nullptr;
     ModelSpec s;
     Options opt;
+    int dev = 0;
+    int64_t lb = 0, le = 0;
     gpu::Stream cs = nullptr;
     std::vector<void*> owned;
     uint64_t bytes = 0;
@@ -91,7 +98,6 @@ struct NemoChonk::Impl {
     std::vector<float*> gdp_state, gdp_hist;
     std::vector<uint16_t*> kc, vc, ikc;
     // a chunk's buffers
-    std::vector<float> host_x;
     float *x = nullptr, *st = nullptr, *tmp = nullptr, *cur = nullptr, *rt = nullptr, *upd = nullptr, *aux = nullptr;
     void* xq = nullptr;
     float *gq = nullptr, *gk = nullptr, *gv = nullptr, *qkv = nullptr, *mixed = nullptr, *beta = nullptr, *g = nullptr,
@@ -107,7 +113,8 @@ struct NemoChonk::Impl {
     void* xqm = nullptr;
     float* head_logits = nullptr;
 
-    ~Impl() {
+    ~NcStage() {
+        set_current_device(dev);
         if (cs != nullptr) gpu::stream_sync(cs);
         for (void* p : owned) gpu::free(p);
         if (staging != nullptr) gpu::free(staging);
@@ -279,19 +286,23 @@ struct NemoChonk::Impl {
         return true;
     }
 
-    bool load(const GgufModel& model, const ModelSpec& spec, const Options& o_, std::string& err) {
+    bool load(const GgufModel& model, const ModelSpec& spec, const Options& o_, int64_t lb_, int64_t le_, int dev_,
+              std::string& err) {
         m = &model;
         s = spec;
         opt = o_;
-        if (s.arch != ModelArch::NemoChonk) { err = "nemochonk: not a nemochonk model"; return false; }
-        n_layer = opt.layers > 0 ? std::min(opt.layers, s.n_layer) : s.n_layer;
+        lb = lb_;
+        le = le_;
+        dev = dev_;
+        set_current_device(dev);
+        n_layer = s.n_layer;
         N = s.n_embd;
         H = s.ssm_n_group; D = s.ssm_d_state; V = s.ssm_d_inner / H; R = s.ssm_householder; KC = s.ssm_d_conv;
         QW = H * D; KW = QW * R; VW = H * V * R; C = QW + KW + VW;
         NH = s.n_head; HD = s.key_length; IH = s.idx_n_head; ID = s.idx_key_length; top = s.idx_top_k;
         E = s.n_expert; K = s.n_expert_used; L = s.n_expert_latent;
         eps = (float) s.rms_eps; ln_eps = (float) s.norm_eps; clamp = (float) s.relu_clamp;
-        for (int64_t l = 0; l < n_layer; ++l) {
+        for (int64_t l = lb; l < le; ++l) {
             Fmax = std::max({Fmax, s.ff_dense[(size_t) l], s.ff_exp[(size_t) l]});
             FeMax = std::max(FeMax, s.ff_exp[(size_t) l]);
         }
@@ -306,12 +317,13 @@ struct NemoChonk::Impl {
         embd_type = te->type;
         embd_row = ggml_row_size((ggml_type) te->type, N);
         n_vocab = (int64_t) te->shape[1];
-        layers.resize((size_t) n_layer);
-        for (int64_t l = 0; l < n_layer; ++l) {
-            if (!load_layer(l, layers[(size_t) l], err)) return false;
-            std::fprintf(stderr, "nemochonk: layer %lld loaded (%.2f GiB so far)\n", (long long) l, bytes / 1073741824.0);
+        layers.resize((size_t) (le - lb));
+        for (int64_t l = lb; l < le; ++l) {
+            if (!load_layer(l, layers[(size_t) (l - lb)], err)) return false;
+            std::fprintf(stderr, "nemochonk: layer %lld loaded on GPU %d (%.2f GiB there so far)\n", (long long) l, dev,
+                         bytes / 1073741824.0);
         }
-        if (n_layer == s.n_layer) {
+        if (le == s.n_layer) {
             if (!(head_read = vec("hc_head_read.weight", 3, err)) || !(out_norm = vec("output_norm.weight", N, err)) ||
                 !mat("output.weight", N, n_vocab, out, err))
                 return false;
@@ -342,12 +354,13 @@ struct NemoChonk::Impl {
                 return false;
             k::nc_iota(iota, T * K, cs);
         }
-        if (n_layer == s.n_layer && !(head_logits = dalloc<float>(n_vocab, err))) return false;
-        host_x.resize((size_t) (T * N));
+        if (le == s.n_layer && !(head_logits = dalloc<float>(n_vocab, err))) return false;
+        if ((size_t) (T * N * 3) * 4 > kStaging) { err = "nemochonk: a chunk's streams outgrow the staging buffer"; return false; }
         return reset(err);
     }
 
     bool reset(std::string& err) {
+        set_current_device(dev);
         for (float* p : gdp_state) gpu::memset_async(p, 0, (size_t) (H * V * D) * 4, cs);
         for (float* p : gdp_hist) gpu::memset_async(p, 0, (size_t) ((KC - 1) * C) * 4, cs);
         pos = 0;
@@ -447,19 +460,34 @@ struct NemoChonk::Impl {
         k::add_inplace(upd, aux, T * N, cs);
     }
 
-    bool chunk(const int32_t* tokens, int64_t T, float* out_logits, std::string& err) {
+    // T rows: the tokens' (the first stage) or the streams in_st (host, [T][N][3]) the stage before left; out_st
+    // (host): the streams after this stage's layers, for the next
+    bool chunk(const int32_t* tokens, const float* in_st, float* out_st, int64_t T, float* out_logits,
+               std::string& err) {
+        set_current_device(dev);
         if (pos + T > opt.cells) { err = "nemochonk: the sequence is longer than the cache"; return false; }
-        for (int64_t t = 0; t < T; ++t) {
-            if (tokens[t] < 0 || tokens[t] >= n_vocab) { err = "nemochonk: a token is out of the vocabulary"; return false; }
-            to_float(embd_type, embd + (size_t) tokens[t] * embd_row, host_x.data() + t * N, N);
+        if (!gpu::stream_sync(cs)) { err = std::string("nemochonk: ") + gpu::last_error(); return false; }
+        const size_t sb = (size_t) (T * N * 3) * 4;
+        if (lb == 0) {
+            auto* hx = reinterpret_cast<float*>(staging);
+            for (int64_t t = 0; t < T; ++t) {
+                if (tokens[t] < 0 || tokens[t] >= n_vocab) { err = "nemochonk: a token is out of the vocabulary"; return false; }
+                to_float(embd_type, embd + (size_t) tokens[t] * embd_row, hx + t * N, N);
+            }
+            if (!gpu::copy_async(x, hx, (size_t) (T * N) * 4, cs, "nemochonk embed")) {
+                err = std::string("nemochonk: embedding copy: ") + gpu::last_error();
+                return false;
+            }
+            k::nc_hc_init(x, st, T * N, cs);
+        } else {
+            std::memcpy(staging, in_st, sb);
+            if (!gpu::copy_async(st, staging, sb, cs, "nemochonk streams in")) {
+                err = std::string("nemochonk: streams copy: ") + gpu::last_error();
+                return false;
+            }
         }
-        if (!gpu::stream_sync(cs) || !gpu::copy_async(x, host_x.data(), (size_t) (T * N) * 4, cs, "nemochonk embed")) {
-            err = std::string("nemochonk: embedding copy: ") + gpu::last_error();
-            return false;
-        }
-        k::nc_hc_init(x, st, T * N, cs);
-        for (int64_t l = 0; l < n_layer; ++l) {
-            const Layer& b = layers[(size_t) l];
+        for (int64_t l = lb; l < le; ++l) {
+            const Layer& b = layers[(size_t) (l - lb)];
             read(b.a_read, b.attn_norm, cur, T);
             if (b.routes) read(b.m_read, b.pre_exp_norm, rt, T);
             out_dump("attn_norm", l, cur, N, T);
@@ -475,6 +503,13 @@ struct NemoChonk::Impl {
             out_dump("l_out", l, st, 3, T * N);
         }
         pos += T;
+        if (out_st != nullptr) {
+            if (!gpu::copy_async(staging, st, sb, cs, "nemochonk streams out") || !gpu::stream_sync(cs)) {
+                err = std::string("nemochonk: streams copy: ") + gpu::last_error();
+                return false;
+            }
+            std::memcpy(out_st, staging, sb);
+        }
         if (out_logits != nullptr && head_logits != nullptr) {
             k::nc_hc_read(st + (T - 1) * N * 3, head_read, tmp, N, cs);
             k::native_qsa_rms_norm_weighted(tmp, out_norm, cur, (int) N, 1, eps, cs);
@@ -490,12 +525,36 @@ struct NemoChonk::Impl {
     }
 };
 
+struct NemoChonk::Impl {
+    Options opt;
+    std::vector<std::unique_ptr<NcStage>> stages;
+    std::vector<float> xfer;   // the streams between two stages, a chunk's rows
+};
+
 NemoChonk::NemoChonk() : p_(new Impl) {}
 NemoChonk::~NemoChonk() = default;
 
 bool NemoChonk::load(const GgufModel& m, const ModelSpec& s, const Options& opt, std::string& err) {
     try {
-        return p_->load(m, s, opt, err);
+        p_->opt = opt;
+        const int64_t n = opt.layers > 0 ? std::min(opt.layers, s.n_layer) : s.n_layer;
+        std::vector<int64_t> cut{0};
+        for (int64_t c : opt.split)
+            if (c > cut.back() && c < n) cut.push_back(c);
+        cut.push_back(n);
+        if (cut.size() - 1 != std::max<size_t>(opt.devices.size(), 1) && !opt.split.empty()) {
+            err = "nemochonk: " + std::to_string(cut.size() - 1) + " layer ranges for " + std::to_string(opt.devices.size()) +
+                  " GPUs (the split points must rise and lie inside the model)";
+            return false;
+        }
+        for (size_t i = 0; i + 1 < cut.size(); ++i) {
+            auto st = std::make_unique<NcStage>();
+            const int dev = opt.devices.empty() ? 0 : opt.devices[i];
+            if (!st->load(m, s, opt, cut[i], cut[i + 1], dev, err)) return false;
+            p_->stages.push_back(std::move(st));
+        }
+        p_->xfer.resize((size_t) (opt.chunk * s.n_embd * 3));
+        return true;
     } catch (const std::exception& e) {
         err = std::string("nemochonk: load: ") + e.what();
         return false;
@@ -504,9 +563,14 @@ bool NemoChonk::load(const GgufModel& m, const ModelSpec& s, const Options& opt,
 
 bool NemoChonk::forward(const int32_t* tokens, int64_t T, float* logits, std::string& err) {
     try {
+        const size_t ns = p_->stages.size();
         for (int64_t at = 0; at < T; at += p_->opt.chunk) {
             const int64_t n = std::min(p_->opt.chunk, T - at);
-            if (!p_->chunk(tokens + at, n, at + n == T ? logits : nullptr, err)) return false;
+            for (size_t i = 0; i < ns; ++i)
+                if (!p_->stages[i]->chunk(tokens + at, i > 0 ? p_->xfer.data() : nullptr,
+                                          i + 1 < ns ? p_->xfer.data() : nullptr, n,
+                                          at + n == T && i + 1 == ns ? logits : nullptr, err))
+                    return false;
         }
         return true;
     } catch (const std::exception& e) {
@@ -515,10 +579,20 @@ bool NemoChonk::forward(const int32_t* tokens, int64_t T, float* logits, std::st
     }
 }
 
-bool NemoChonk::reset(std::string& err) { return p_->reset(err); }
-int64_t NemoChonk::pos() const { return p_->pos; }
-int64_t NemoChonk::vocab() const { return p_->n_vocab; }
-uint64_t NemoChonk::device_bytes() const { return p_->bytes; }
-void NemoChonk::set_dump(Dump d) { p_->dump = std::move(d); }
+bool NemoChonk::reset(std::string& err) {
+    for (auto& st : p_->stages)
+        if (!st->reset(err)) return false;
+    return true;
+}
+int64_t NemoChonk::pos() const { return p_->stages.empty() ? 0 : p_->stages[0]->pos; }
+int64_t NemoChonk::vocab() const { return p_->stages.empty() ? 0 : p_->stages[0]->n_vocab; }
+uint64_t NemoChonk::device_bytes() const {
+    uint64_t b = 0;
+    for (const auto& st : p_->stages) b += st->bytes;
+    return b;
+}
+void NemoChonk::set_dump(Dump d) {
+    for (auto& st : p_->stages) st->dump = d;
+}
 
 }  // namespace strata::core

@@ -1,9 +1,9 @@
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later
-// include/strata/core/nemochonk.hpp - NemoChonk (llama.cpp's `nemochonk`, Mistral 5 Nano) on one GPU: the bring-up
-// runner.  Every weight resident; the routed experts through iq_mmq's grouped products (one launch a product for any
-// number of tokens), the rest through the native MMVQ and the NemoChonk kernels (kernels/nemochonk.hpp).  The
-// reference it is checked against is src/reference/nc_host.cpp.
+// include/strata/core/nemochonk.hpp - NemoChonk (llama.cpp's `nemochonk`, Mistral 5 Nano) on one GPU or a layer
+// range on each of several: the bring-up runner.  Every weight resident; the routed experts through iq_mmq's grouped
+// products (one launch a product for any number of tokens), the rest through the native MMVQ and the NemoChonk
+// kernels (kernels/nemochonk.hpp).  The reference it is checked against is src/reference/nc_host.cpp.
 #pragma once
 
 #include "strata/artifact/gguf_reader.hpp"
@@ -23,6 +23,8 @@ public:
         int64_t layers = -1;     ///< the first `layers` layers only (a bring-up check; no head then)
         int64_t cells = 4096;    ///< the K/V cache's positions
         int64_t chunk = 256;     ///< the most tokens a forward takes at once (longer prompts go in chunks)
+        std::vector<int64_t> split;   ///< the first layer of each GPU after the first (empty: one GPU)
+        std::vector<int> devices;     ///< the GPU (runtime ordinal) of each layer range (empty: 0)
     };
     /// A dump of a device buffer of `rows` rows of `width` floats, under llama.cpp's name for it (attn_norm, gdp_out,
     /// kqv_out, l_out, result_norm) and its layer (-1: none).

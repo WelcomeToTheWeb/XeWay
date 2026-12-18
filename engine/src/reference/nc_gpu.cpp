@@ -3,11 +3,12 @@
 // src/reference/nc_gpu.cpp - NemoChonk on the GPU (core/nemochonk.hpp) with nc_host's command line and dumps, so the
 // two compare line by line (tools/xemaya/compare_nc.py):
 //
-//   nc_gpu MODEL.gguf IDS OUT.f32 [--dump] [--layers L] [--chunk T] [--cells N]
+//   nc_gpu MODEL.gguf IDS OUT.f32 [--dump] [--layers L] [--chunk T] [--cells N] [--split L1,.. --devices D0,D1,..]
 //
 // IDS: comma-separated token ids.  OUT.f32: the last position's logits (with every layer).  --chunk 1 runs the prompt
-// a token at a time (the decode path: the states and the cache carried between calls).  The GPU is the runtime's
-// first (ONEAPI_DEVICE_SELECTOR picks it; level_zero:2 is this machine's iGPU).
+// a token at a time (the decode path: the states and the cache carried between calls).  --split / --devices: layers
+// L1.. on the second GPU and so on (runtime ordinals; a GPU may repeat, to check the hand-over on one).  Without
+// them the runtime's first GPU (ONEAPI_DEVICE_SELECTOR picks it; level_zero:2 is this machine's iGPU).
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/artifact/model_spec.hpp"
 #include "strata/core/gpu.hpp"
@@ -43,7 +44,8 @@ void print(const char* name, int64_t l, const std::vector<float>& v, int64_t wid
 int main(int argc, char** argv) {
     try {
         if (argc < 4) {
-            std::fprintf(stderr, "usage: nc_gpu MODEL.gguf IDS OUT.f32 [--dump] [--layers L] [--chunk T] [--cells N]\n");
+            std::fprintf(stderr, "usage: nc_gpu MODEL.gguf IDS OUT.f32 [--dump] [--layers L] [--chunk T] [--cells N] "
+                                 "[--split L1,.. --devices D0,D1,..]\n");
             return 2;
         }
         strata::core::NemoChonk::Options opt;
@@ -53,6 +55,13 @@ int main(int argc, char** argv) {
             else if (a == "--layers" && i + 1 < argc) opt.layers = std::atoll(argv[++i]);
             else if (a == "--chunk" && i + 1 < argc) opt.chunk = std::atoll(argv[++i]);
             else if (a == "--cells" && i + 1 < argc) opt.cells = std::atoll(argv[++i]);
+            else if ((a == "--split" || a == "--devices") && i + 1 < argc) {
+                std::stringstream ss(argv[++i]);
+                std::string v;
+                while (std::getline(ss, v, ','))
+                    if (a == "--split") opt.split.push_back(std::atoll(v.c_str()));
+                    else opt.devices.push_back(std::atoi(v.c_str()));
+            }
             else throw std::runtime_error("unknown argument " + a);
         }
         const strata::GgufModel gm = strata::GgufModel::open(argv[1]);
