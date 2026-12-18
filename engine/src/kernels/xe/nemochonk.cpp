@@ -129,6 +129,60 @@ void nc_gdp_gates(float* beta, float* g, const float* dt_bias, const float* a, f
     done(stream, e, "nc_gdp_gates");
 }
 
+namespace {
+// the scan a sub-group of 16 a state row (h, j): each lane P of the row's D = 16 P values in registers (value e * 16 +
+// lane, so the loads of a key are a sub-group's consecutive floats), the row's dot products a sub-group's reduction
+// (no barrier, no local memory).  H V sub-groups in all: one wave on a B70 (the work-group-a-row form's H V D
+// work-items took ~6 waves, each the whole sequence, with 4 work-group reductions a token)
+template <int P>
+void gdp_scan_sg(sycl::queue& q, float* state, const float* mixed, const float* beta, const float* g, float* o,
+                 int64_t T, int64_t C, int H, int V, int R, float scale, float* snap, sycl::event& ev) {
+    constexpr int D = 16 * P;
+    const int64_t QW = (int64_t) H * D, KW = QW * R, HVD = (int64_t) H * V * D;
+    ev = q.parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) H * V * 16), sycl::range<1>(64)),
+                        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+        const sycl::sub_group sg = it.get_sub_group();
+        const int64_t row = (int64_t) it.get_global_id(0) / 16, h = row / V, j = row % V;
+        const int lane = (int) sg.get_local_id()[0];
+        float* srow = state + row * D;
+        float st[P];
+#pragma unroll
+        for (int e = 0; e < P; ++e) st[e] = srow[e * 16 + lane];
+        for (int64_t t = 0; t < T; ++t) {
+            const float* mt = mixed + t * C;
+            const float decay = sycl::exp(g[t * H + h]);
+#pragma unroll
+            for (int e = 0; e < P; ++e) st[e] *= decay;
+            for (int r = 0; r < R; ++r) {
+                const float* kr = mt + QW + (int64_t) r * QW + h * D + lane;
+                float kk[P], part = 0.0f;
+#pragma unroll
+                for (int e = 0; e < P; ++e) {
+                    kk[e] = kr[e * 16];
+                    part = sycl::fma(st[e], kk[e], part);
+                }
+                const float sk = sycl::reduce_over_group(sg, part, sycl::plus<float>());
+                const float v = mt[QW + KW + (int64_t) r * H * V + h * V + j];
+                const float delta = (v - sk) * beta[t * H * R + (int64_t) r * H + h];
+#pragma unroll
+                for (int e = 0; e < P; ++e) st[e] = sycl::fma(kk[e], delta, st[e]);
+            }
+            const float* qr = mt + h * D + lane;
+            float part = 0.0f;
+#pragma unroll
+            for (int e = 0; e < P; ++e) part = sycl::fma(st[e], qr[e * 16], part);
+            const float sq = sycl::reduce_over_group(sg, part, sycl::plus<float>());
+            if (lane == 0) o[(t * H + h) * V + j] = sq * scale;
+            if (snap != nullptr)
+#pragma unroll
+                for (int e = 0; e < P; ++e) snap[t * HVD + row * D + e * 16 + lane] = st[e];
+        }
+#pragma unroll
+        for (int e = 0; e < P; ++e) srow[e * 16 + lane] = st[e];
+    });
+}
+}  // namespace
+
 void nc_gdp_scan(float* state, const float* mixed, const float* beta, const float* g, float* o, int64_t T, int64_t C,
                  int H, int D, int V, int R, float scale, void* stream, float* snap) {
     if (T <= 0) return;
@@ -136,6 +190,13 @@ void nc_gdp_scan(float* state, const float* mixed, const float* beta, const floa
     const int64_t HVD = (int64_t) H * V * D;
     need(D % 32 == 0 && D <= 1024 && H > 0 && V > 0 && R > 0, "nc_gdp_scan: unsupported shape");
     const int64_t QW = (int64_t) H * D, KW = QW * R;
+    static const bool old = std::getenv("NC_SCAN_OLD") != nullptr;   // the first form (a work-group a state row)
+    if (!old && D == 128 && (H * V) % 4 == 0) {
+        sycl::event ev;
+        gdp_scan_sg<8>(queue_for(stream), state, mixed, beta, g, o, T, C, H, V, R, scale, snap, ev);
+        done(stream, ev, "nc_gdp_scan");
+        return;
+    }
     const sycl::event e = queue_for(stream).parallel_for(
         sycl::nd_range<1>(sycl::range<1>((size_t) H * V * D), sycl::range<1>((size_t) D)), [=](sycl::nd_item<1> it) {
             const int64_t grp = (int64_t) it.get_group(0), h = grp / V, j = grp % V;
