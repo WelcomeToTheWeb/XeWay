@@ -81,6 +81,28 @@ bool PlainModel::load_nemochonk(std::string& err) {
         n_vocab_ = nc_->nc.vocab();
         has_mtp_ = nc_->nc.has_mtp();
         n_mtp_ = nc_->n_draft;
+        // a warm-up window, then a clean state: the decode kernels' first-use costs (the MMVQ's layout timing, the
+        // window's kernels' first launches) at load, not in a first reply's first windows (12-18: 9 ms more a window
+        // for the first 64).  NC_WARMUP=0: none.
+        if (const char* w = std::getenv("NC_WARMUP"); w == nullptr || w[0] != '0') {
+            const auto t0 = std::chrono::steady_clock::now();
+            std::vector<int32_t> toks((size_t) o.max_t, 1), picks((size_t) o.max_t);
+            std::vector<int32_t> drafts;
+            std::string werr;
+            bool ok = nc_->nc.forward(toks.data(), o.max_t, true, picks.data(), nullptr, o.max_t > 1, werr) &&
+                      (o.max_t <= 1 || nc_->nc.rollback(0, 1, werr)) &&
+                      (!nc_->nc.has_mtp() || nc_->n_draft <= 0 || nc_->nc.draft(1, nc_->n_draft, drafts, werr)) &&
+                      nc_->nc.forward(toks.data(), 1, true, picks.data(), nullptr, false, werr);
+            if (!nc_->nc.reset(err)) {
+                nc_.reset();
+                return false;
+            }
+            if (ok)
+                std::fprintf(stderr, "xestrata (nemochonk): warm-up window %.2f s\n",
+                             std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+            else
+                std::fprintf(stderr, "xestrata (nemochonk): warm-up skipped (%s)\n", werr.c_str());
+        }
         std::fprintf(stderr,
                      "xestrata (nemochonk): %.2f GiB on %d GPU(s), %lld cells, window %d rows, %d draft(s) a window\n",
                      nc_->nc.device_bytes() / 1073741824.0, std::max(ndev, 1), (long long) o.cells, (int) o.max_t,

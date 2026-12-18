@@ -123,7 +123,8 @@ struct NcStage {
     int32_t *gstart = nullptr, *ngrp = nullptr;
     uint8_t *xq81 = nullptr, *nscr = nullptr;
     int n_native = 0;
-    int64_t cur_l = -1;   // the layer moe() runs (NC_NATIVE_CHECK's report)
+    int64_t cur_l = -1;
+    int32_t* pbounds = nullptr;   // {0, T} at 2 T: proj()'s one-group bounds for T rows   // the layer moe() runs (NC_NATIVE_CHECK's report)
     float* h = nullptr;
     float *logits = nullptr, *wt = nullptr, *wgrp = nullptr, *lat = nullptr, *eh = nullptr, *ey = nullptr,
           *lsum = nullptr;
@@ -151,7 +152,9 @@ struct NcStage {
     int64_t chk_n = 0, chk_hit = 0;
     // NC_PROFILE=1: the stream synced after each part of a chunk, its time added up (ms), printed every 64 chunks
     bool prof = std::getenv("NC_PROFILE") != nullptr;
-    double prof_ms[14] = {};
+    bool prof_prompt = prof && std::getenv("NC_PROFILE")[0] == '2';
+    int64_t prof_every = prof_prompt ? 8 : 64;
+    double prof_ms[18] = {};
     int64_t prof_n = 0;
     std::chrono::steady_clock::time_point prof_t;
     bool prof_on = false;   // this chunk is a decode window (T <= max_t): the profile counts those only
@@ -552,7 +555,8 @@ struct NcStage {
             !(h = dalloc<float>(T * std::max<int64_t>(Fmax, 1), err)))
             return false;
         if (FeMax > 0) {
-            const size_t act = std::max(k::nc_mmq_act_bytes(T * K, L), k::nc_mmq_act_bytes(T * K, FeMax));
+            const size_t act = std::max({k::nc_mmq_act_bytes(T * K, L), k::nc_mmq_act_bytes(T * K, FeMax),
+                                         k::nc_mmq_act_bytes(T, maxin)});
             if (!(logits = dalloc<float>(T * E, err)) || !(wt = dalloc<float>(T * K, err)) || !(wgrp = dalloc<float>(T * K, err)) ||
                 !(lat = dalloc<float>(T * L, err)) || !(eh = dalloc<float>(T * K * FeMax, err)) ||
                 !(ey = dalloc<float>(T * K * L, err)) || !(lsum = dalloc<float>(T * L, err)) ||
@@ -562,6 +566,12 @@ struct NcStage {
                 !(iota = dalloc<int32_t>(T * K, err)) || !(xqm = dalloc<uint8_t>((int64_t) act, err)))
                 return false;
             k::nc_iota(iota, T * K, cs);
+            std::vector<int32_t> pb((size_t) (2 * (T + 1)));
+            for (int64_t r = 0; r <= T; ++r) {
+                pb[(size_t) (2 * r)] = 0;
+                pb[(size_t) (2 * r + 1)] = (int32_t) r;
+            }
+            if (!(pbounds = dalloc<int32_t>(2 * (T + 1), err)) || !put(pbounds, pb.data(), pb.size() * 4, err)) return false;
             const int64_t ne = kNativeRows * K;
             if (!(gptr = dalloc<unsigned long long>(ne, err)) || !(gstart = dalloc<int32_t>(ne + 1, err)) ||
                 !(ngrp = dalloc<int32_t>(1, err)) || !(xq81 = dalloc<uint8_t>(kNativeRows * L / 32 * 36, err)) ||
@@ -596,6 +606,15 @@ struct NcStage {
     }
 
     void proj(const Mat& w, const float* in, float* out_, int64_t T) {
+        // a prompt's rows: the grouped MMQ (XMX) as one expert of T rows, each weight row read once (MMVQ takes 8
+        // rows a pass, so 256 rows read the matrix 32 times); a window's: the MMVQ.  NC_PROMPT_MMVQ=1: the MMVQ always
+        static const bool mmvq_only = std::getenv("NC_PROMPT_MMVQ") != nullptr;
+        if (T > kNativeRows && !mmvq_only && pbounds != nullptr && w.n_out % 128 == 0 && w.n_in % 32 == 0 &&
+            k::nc_mmq_type_ok(w.type)) {
+            k::nc_mmq_quantize(w.type, in, nullptr, xqm, w.n_in, T, cs);
+            k::nc_mmq_grouped(w.type, w.data, 0, w.n_out, w.n_in, 1, xqm, T, pbounds + 2 * T, T, iota, out_, cs);
+            return;
+        }
         k::quantize_q8_1(in, xq, w.n_in, T, k::Q81Rule::Decode, cs);
         k::native_mmvq(w.type, w.data, xq, out_, (int) w.n_in, (int) w.n_out, (int) T, cs);
     }
@@ -613,18 +632,22 @@ struct NcStage {
         gpu::copy2d_async(qkv, (size_t) C * 4, gq, (size_t) QW * 4, (size_t) QW * 4, (size_t) T, cs);
         gpu::copy2d_async(qkv + QW, (size_t) C * 4, gk, (size_t) KW * 4, (size_t) KW * 4, (size_t) T, cs);
         gpu::copy2d_async(qkv + QW + KW, (size_t) C * 4, gv, (size_t) VW * 4, (size_t) VW * 4, (size_t) T, cs);
+        tick(14);
         k::nc_gdp_conv(qkv, gdp_hist[(size_t) b.idx], b.conv, mixed, T, C, (int) KC, cs,
                        snapping ? hist_snap[(size_t) b.idx] : nullptr);
         k::nc_l2_rows(mixed, T, C, H + H * R, (int) D, 1e-6f, cs);
         proj(b.beta, cur, beta, T);
         proj(b.alpha, cur, g, T);
         k::nc_gdp_gates(beta, g, b.dt, b.a, (float) s.ssm_decay_min, T, H, R, cs);
+        tick(15);
         k::nc_gdp_scan(gdp_state[(size_t) b.idx], mixed, beta, g, o, T, C, (int) H, (int) D, (int) V, (int) R,
                        1.0f / std::sqrt((float) D), cs, snapping ? gdp_snap[(size_t) b.idx] : nullptr);
+        tick(16);
         out_dump("gdp_out", l, o, V, T * H);
         proj(b.gate, cur, z, T);
         k::nc_gdp_out(o, z, b.ssm_norm, y, T, (int) H, (int) V, eps, cs);
         proj(b.o, y, upd, T);
+        tick(17);
     }
 
     void mqa(const Layer& b, int64_t l, int64_t T, int64_t p0) {
@@ -872,7 +895,8 @@ struct NcStage {
         if (!gpu::stream_sync(cs)) { err = std::string("nemochonk: ") + gpu::last_error(); return false; }
         const size_t sb = (size_t) (T * N * 3) * 4;
         const int64_t p0 = pos;
-        prof_on = prof && T <= std::max<int64_t>(opt.max_t, 1);
+        // NC_PROFILE=1: decode windows (T <= max_t); NC_PROFILE=2: a prompt's chunks (wider)
+        prof_on = prof && ((T <= std::max<int64_t>(opt.max_t, 1)) != prof_prompt);
         tick(-1);
         if (lb == 0) {
             if (!embed_rows(tokens, T, x, err)) return false;
@@ -936,15 +960,18 @@ struct NcStage {
         }
         if (!gpu::stream_sync(cs)) { err = std::string("nemochonk: forward: ") + gpu::last_error(); return false; }
         tick(7);
-        if (prof_on && ++prof_n % 64 == 0) {
+        if (prof_on && ++prof_n % prof_every == 0) {
             std::fprintf(stderr, "NC_PROFILE GPU %d, %lld decode windows (ms each): in %.2f hc+norm %.2f gdp %.2f mqa %.2f ffn %.2f "
-                         "head %.2f mtp %.2f out %.2f\n", dev, (long long) prof_n, prof_ms[0] / 64, prof_ms[1] / 64,
-                         prof_ms[2] / 64, prof_ms[3] / 64, prof_ms[4] / 64, prof_ms[5] / 64, prof_ms[6] / 64,
-                         prof_ms[7] / 64);
+                         "head %.2f mtp %.2f out %.2f\n", dev, (long long) prof_n, prof_ms[0] / (double) prof_every, prof_ms[1] / (double) prof_every,
+                         prof_ms[2] / (double) prof_every, prof_ms[3] / (double) prof_every, prof_ms[4] / (double) prof_every, prof_ms[5] / (double) prof_every, prof_ms[6] / (double) prof_every,
+                         prof_ms[7] / (double) prof_every);
             std::fprintf(stderr, "NC_PROFILE GPU %d moe: route %.2f lat_down %.2f up %.2f down %.2f combine+lat_up %.2f "
-                         "shared %.2f\n", dev, prof_ms[8] / 64, prof_ms[9] / 64, prof_ms[10] / 64, prof_ms[11] / 64,
-                         prof_ms[12] / 64, prof_ms[13] / 64);
-            std::fill(prof_ms, prof_ms + 14, 0.0);
+                         "shared %.2f\n", dev, prof_ms[8] / (double) prof_every, prof_ms[9] / (double) prof_every, prof_ms[10] / (double) prof_every, prof_ms[11] / (double) prof_every,
+                         prof_ms[12] / (double) prof_every, prof_ms[13] / (double) prof_every);
+            std::fprintf(stderr, "NC_PROFILE GPU %d gdp: qkv %.2f conv+gates %.2f scan %.2f out %.2f\n", dev,
+                         prof_ms[14] / (double) prof_every, prof_ms[15] / (double) prof_every,
+                         prof_ms[16] / (double) prof_every, prof_ms[17] / (double) prof_every);
+            std::fill(prof_ms, prof_ms + 18, 0.0);
         }
         return true;
     }
