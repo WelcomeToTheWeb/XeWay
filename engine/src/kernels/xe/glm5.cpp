@@ -1126,12 +1126,33 @@ void glm5_router_sigmoid(const float* logits, const float* bias, int n_tokens, i
             // pass i: the best below pass i - 1's pick in the order (larger biased score, then lower index)
             float pv = INFINITY, mine = 0.0f;
             int pi = -1, my_id = -1;
+            // a lane's biased scores once, in registers, when they fit (512 experts: 16 a lane): the passes compare
+            // the same values in the same order
+            constexpr int kRegs = 16;
+            const bool in_regs = n_expert <= kRegs * WARP;
+            float vr[kRegs];
+            if (in_regs)
+                for (int j = 0; j < kRegs; ++j) {
+                    const int e = lane + j * WARP;
+                    vr[j] = e < n_expert ? sigmoid(l[e]) + (bias ? bias[e] : 0.0f) : -INFINITY;
+                }
             for (int i = 0; i < k_sel; ++i) {
                 float bv = -INFINITY;
                 int bi = n_expert;
-                for (int e = lane; e < n_expert; e += WARP) {
-                    const float v = sigmoid(l[e]) + (bias ? bias[e] : 0.0f);
-                    if ((v < pv || (v == pv && e > pi)) && (v > bv || (v == bv && e < bi))) { bv = v; bi = e; }
+                if (in_regs) {
+                    for (int j = 0; j < kRegs; ++j) {
+                        const int e = lane + j * WARP;
+                        const float v = vr[j];
+                        if (e < n_expert && (v < pv || (v == pv && e > pi)) && (v > bv || (v == bv && e < bi))) {
+                            bv = v;
+                            bi = e;
+                        }
+                    }
+                } else {
+                    for (int e = lane; e < n_expert; e += WARP) {
+                        const float v = sigmoid(l[e]) + (bias ? bias[e] : 0.0f);
+                        if ((v < pv || (v == pv && e > pi)) && (v > bv || (v == bv && e < bi))) { bv = v; bi = e; }
+                    }
                 }
                 for (int off = WARP / 2; off > 0; off >>= 1) {
                     const float ov = sycl::permute_group_by_xor(sg, bv, off);
