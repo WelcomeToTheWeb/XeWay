@@ -76,6 +76,8 @@ void nc_mqa_split(const float* q, const uint16_t* kc, const uint16_t* vc, const 
 void nc_iota(int32_t* x, int64_t n, void* stream);
 /// y = x as FP16 (n values)
 void nc_to_f16(const float* x, uint16_t* y, int64_t n, void* stream);
+/// nc_relu2 (soft clamp c) then nc_mmq_quantize, in one pass: x itself is left as it is
+void nc_mmq_quantize_relu2(int ggml_type, const float* x, void* xq, int64_t cols, int64_t rows, float c, void* stream);
 /// nc_mqa_split's prompt rows on the matrix engines (nemochonk_attn_xmx.cpp): 16 heads of 256, q and p as FP16 hi + lo;
 /// false (nothing launched) where it does not apply
 bool nc_mqa_xmx(const float* q, const uint16_t* kc, const uint16_t* vc, const int32_t* sel, int top, float* o,

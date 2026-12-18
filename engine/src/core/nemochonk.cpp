@@ -817,8 +817,7 @@ struct NcStage {
             k::nc_mmq_quantize(b.up_type, lat, rows, xqm, L, T * K, cs);
             k::nc_mmq_grouped(b.up_type, b.up_exps, b.up_bytes, b.Fe, L, (int) E, xqm, T * K, bounds, T, iota, eh, cs);
             tick(10);
-            k::nc_relu2(eh, T * K * b.Fe, clamp, cs);
-            k::nc_mmq_quantize(b.dn_type, eh, nullptr, xqm, b.Fe, T * K, cs);
+            k::nc_mmq_quantize_relu2(b.dn_type, eh, xqm, b.Fe, T * K, clamp, cs);   // eh keeps the up rows
             k::nc_mmq_grouped(b.dn_type, b.dn_exps, b.dn_bytes, L, b.Fe, (int) E, xqm, T * K, bounds, T, entry, ey, cs);
         }
         tick(11);

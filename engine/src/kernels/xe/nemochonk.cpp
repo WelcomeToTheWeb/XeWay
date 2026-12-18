@@ -6,6 +6,7 @@
 
 #include "strata/core/runtime.hpp"
 #include "strata/kernels/iq_mmq.hpp"
+#include "strata/kernels/q8_act.hpp"
 #define STRATA_DEVICE_ARCH_TAG_TU xe_nemochonk
 #include "strata/kernels/device_arch_tag.hpp"
 
@@ -786,6 +787,42 @@ void nc_mmq_quantize(int ggml_type, const float* x, const int32_t* ids, void* xq
     if (rows <= 0) return;
     const sycl::event e = iq_mmq_quantize(queue_for(stream), x, ids, xq, cols, cols, rows, iq_mmq_type_sums(ggml_type));
     done(stream, e, "nc_mmq_quantize");
+}
+
+namespace {
+// rows of relu(c tanh(x / c))^2 (nc_relu2's values) as the quantizer reads them
+struct Relu2Rows {
+    static constexpr bool kRows = true;
+    const float* x;
+    int64_t ld;
+    float clamp;
+    float operator()(int64_t r, int64_t c, int j) const {
+        float v = x[r * ld + c * q8act::kBlock + j];
+        if (clamp > 0.0f) v = clamp * sycl::tanh(v / clamp);
+        v = sycl::fmax(v, 0.0f);
+        return v * v;
+    }
+};
+}  // namespace
+
+void nc_mmq_quantize_relu2(int ggml_type, const float* x, void* xq, int64_t cols, int64_t rows, float c, void* stream) {
+    if (rows <= 0) return;
+    need(x && xq && cols % 32 == 0, "nc_mmq_quantize_relu2: null pointer or cols not of 32s");
+    auto* x8 = static_cast<int8_t*>(xq);
+    auto* xs = reinterpret_cast<float*>(x8 + rows * cols);
+    float* xu = xs + rows * (cols / 32);
+    const int64_t nb = cols / 32;
+    const Relu2Rows src{x, cols, c};
+    sycl::queue& q = queue_for(stream);
+    sycl::event e;
+    if (iq_mmq_type_sums(ggml_type)) {
+        q8act::Rows<true> out{x8, xs, xu, cols, cols / 32, 1};
+        e = q8act::quantize<8, q8act::Mul>(q, rows * nb, nb, src, out);
+    } else {
+        q8act::Rows<false> out{x8, xs, xu, cols, cols / 32, 1};
+        e = q8act::quantize<8, q8act::Mul>(q, rows * nb, nb, src, out);
+    }
+    done(stream, e, "nc_mmq_quantize_relu2");
 }
 
 void nc_mmq_grouped(int ggml_type, const void* w, size_t expert_bytes, int64_t w_rows, int64_t w_cols, int n,
