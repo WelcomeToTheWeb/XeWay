@@ -390,6 +390,19 @@ struct Model {
             const std::vector<float> iq = mul(m, p + "indexer.attn_q_b.weight", N, IH * ID, xn.data(), T);
             std::vector<float> iw = mul(m, p + "indexer.proj.weight", N, IH, x.data(), T);
             for (auto& f : iw) f *= 1.0f / std::sqrt((float) (ID * IH));
+            if (g_dump) {   // llama.cpp's indexer_score excerpt: the first and last 3 tokens at keys 0-2
+                std::printf("indexer_score-%lld", (long long) l);
+                for (int64_t t : {(int64_t) 0, (int64_t) 1, (int64_t) 2, T - 3, T - 2, T - 1})
+                    for (int64_t c = 0; c < 3; ++c) {
+                        float score = 0;
+                        for (int64_t h = 0; h < IH; ++h)
+                            score += std::max(dot(iq.data() + (t * IH + h) * ID, ik.data() + c * ID, ID), 0.0f) *
+                                     iw[(size_t) (t * IH + h)];
+                        if (c <= t) std::printf(" %.4f", score);
+                        else std::printf(" -inf");
+                    }
+                std::printf("\n");
+            }
             parallel_for(T, [&](int64_t t) {
                 if (t + 1 <= top) return;
                 std::vector<float> sc((size_t) (t + 1));
