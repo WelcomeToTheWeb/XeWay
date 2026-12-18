@@ -522,10 +522,93 @@ size_t nc_mqa_part_floats(int64_t T, int NH, int HD, int64_t n) {
     return (size_t) (T * NH * mqa_slices(T, NH, n).first) * (size_t) (HD + 2);
 }
 
+namespace {
+// a prompt's rows (T > kMqaFixedRows) for 16 heads of 256: a work-group (16 sub-groups, a head each) a token, its
+// keys 32 at a time gathered into local memory (the keys transposed, so a sub-group's lanes read 16 keys' same
+// element), each key read once a token (the split form read it once a head); a head's softmax online in its
+// sub-group: no barrier but the block's
+constexpr int kMbH = 16, kMbD = 256, kMbK = 32;
+
+void mqa_block(sycl::queue& qu, const float* q, const uint16_t* kc, const uint16_t* vc, const int32_t* sel, int top,
+               float* o, int64_t T, int64_t pos0, float scale, sycl::event& ev) {
+    ev = qu.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> qs(sycl::range<1>(kMbH * kMbD), h);
+        sycl::local_accessor<sycl::half, 1> kt(sycl::range<1>(kMbD * kMbK), h);   // [d][k]
+        sycl::local_accessor<sycl::half, 1> vs(sycl::range<1>(kMbK * kMbD), h);   // [k][d]
+        sycl::local_accessor<float, 1> ps(sycl::range<1>(kMbH * kMbK), h);
+        sycl::local_accessor<int32_t, 1> cs(sycl::range<1>(kMbK), h);
+        h.parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) T * 256), sycl::range<1>(256)),
+                       [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+            const sycl::sub_group sg = it.get_sub_group();
+            const int64_t t = (int64_t) it.get_group(0);
+            const int lid = (int) it.get_local_id(0), hd = lid / 16, lane = lid % 16;
+            for (int i = lid; i < kMbH * kMbD; i += 256) qs[i] = q[t * kMbH * kMbD + i] * scale;
+            const bool picked = sel != nullptr && sel[t * top] >= 0;
+            const int64_t n = picked ? top : pos0 + t + 1;
+            float acc[16];
+#pragma unroll
+            for (int e = 0; e < 16; ++e) acc[e] = 0.0f;
+            float m = -INFINITY, l = 0.0f;
+            for (int64_t j0 = 0; j0 < n; j0 += kMbK) {
+                const int nk = (int) sycl::min<int64_t>(kMbK, n - j0);
+                it.barrier(sycl::access::fence_space::local_space);
+                if (lid < kMbK) cs[lid] = lid < nk ? (picked ? sel[t * top + j0 + lid] : (int32_t) (j0 + lid)) : -1;
+                it.barrier(sycl::access::fence_space::local_space);
+#pragma unroll 4
+                for (int r = 0; r < kMbK; ++r) {   // key r's row: the 256 work-items its 256 elements
+                    const int32_t c = cs[r];
+                    const uint16_t kb = c >= 0 ? kc[(int64_t) c * kMbD + lid] : (uint16_t) 0;
+                    const uint16_t vb = c >= 0 ? vc[(int64_t) c * kMbD + lid] : (uint16_t) 0;
+                    kt[lid * kMbK + r] = sycl::bit_cast<sycl::half>(kb);
+                    vs[r * kMbD + lid] = sycl::bit_cast<sycl::half>(vb);
+                }
+                it.barrier(sycl::access::fence_space::local_space);
+                // head hd's scores of keys lane and lane + 16
+                float s0 = 0.0f, s1 = 0.0f;
+                const float* qh = &qs[hd * kMbD];
+#pragma unroll 8
+                for (int d = 0; d < kMbD; ++d) {
+                    const float qd = qh[d];
+                    s0 = sycl::fma(qd, (float) kt[d * kMbK + lane], s0);
+                    s1 = sycl::fma(qd, (float) kt[d * kMbK + lane + 16], s1);
+                }
+                if (lane >= nk) s0 = -INFINITY;
+                if (lane + 16 >= nk) s1 = -INFINITY;
+                const float bm = sycl::reduce_over_group(sg, sycl::fmax(s0, s1), sycl::maximum<float>());
+                const float mn = sycl::fmax(m, bm), corr = sycl::exp(m - mn);
+                const float p0 = sycl::exp(s0 - mn), p1 = sycl::exp(s1 - mn);
+                l = l * corr + sycl::reduce_over_group(sg, p0 + p1, sycl::plus<float>());
+                m = mn;
+                ps[hd * kMbK + lane] = p0;
+                ps[hd * kMbK + lane + 16] = p1;
+                sycl::group_barrier(sg);
+#pragma unroll
+                for (int e = 0; e < 16; ++e) acc[e] *= corr;
+                for (int k = 0; k < nk; ++k) {
+                    const float p = ps[hd * kMbK + k];
+#pragma unroll
+                    for (int e = 0; e < 16; ++e) acc[e] = sycl::fma(p, (float) vs[k * kMbD + e * 16 + lane], acc[e]);
+                }
+            }
+            const float inv = 1.0f / l;
+#pragma unroll
+            for (int e = 0; e < 16; ++e) o[(t * kMbH + hd) * kMbD + e * 16 + lane] = acc[e] * inv;
+        });
+    });
+}
+}  // namespace
+
 void nc_mqa_split(const float* q, const uint16_t* kc, const uint16_t* vc, const int32_t* sel, int top, float* o,
                   int64_t T, int64_t pos0, int NH, int HD, float scale, float* part, void* stream) {
     if (T <= 0) return;
     need(q && kc && vc && o && part, "nc_mqa_split: null pointer");
+    static const bool split_only = std::getenv("NC_MQA_SPLIT") != nullptr;   // a prompt's rows the split form too
+    if (!split_only && T > kMqaFixedRows && NH == kMbH && HD == kMbD) {
+        sycl::event ev;
+        mqa_block(queue_for(stream), q, kc, vc, sel, top, o, T, pos0, scale, ev);
+        done(stream, ev, "nc_mqa_split");
+        return;
+    }
     need(HD % 16 == 0 && HD <= 256, "nc_mqa_split: head width a multiple of 16, at most 256");
     // the most keys a row sees: the selection's, or the last row's causal count
     const int64_t nmax = sel != nullptr ? std::max<int64_t>(top, pos0 + T) : pos0 + T;
