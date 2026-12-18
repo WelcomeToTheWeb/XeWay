@@ -5186,12 +5186,14 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                m.ensure_gpu_res_wtab(m.g->n_layers, n_exp)) {
                         // E1 Fast Path 1b: All experts of layer l are resident on the FP16 path -> pure GPU grouping +
                         // batched FP16 dequant + compact tile-map grouped GEMM with ZERO per-layer host sync.
+                        // The bounds go in xb_dev, the FP16 path's own: bounds_dev is there only with int8 products
+                        // (STRATA_PREFILL_MMQ=0 left it null, and the GPU faulted at address 0: Qwen4-35B, 2026-12-18).
                         const auto& f = lay_c.fmt[(size_t) l];
                         const int64_t nr = T * K;
                         const int64_t avg_rows = std::max<int64_t>(1, (nr + n_exp - 1) / n_exp);
                         const int G = std::min<int>(g_expert_group, strata::kernels::kIqDequantBatchMax);
                         const uint8_t* const* layer_wtab = m.gpu_res_wtab_dev + l * n_exp;
-                        strata::kernels::moe_route_lists(m.ids, nullptr, T, K, n_exp, m.bounds_dev, m.src_dev, nullptr,
+                        strata::kernels::moe_route_lists(m.ids, nullptr, T, K, n_exp, m.xb_dev, m.src_dev, nullptr,
                                                          m.gpu_grp_cur_dev, m.cs, m.slot_dev, nullptr,
                                                          m.gpu_routed_acc_dev + l * n_exp);
                         m.gpu_routed_acc_dirty = true;
@@ -5203,14 +5205,14 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             if (!pt.coarse) pt.mark(kPfDequant, cs);
                             strata::kernels::iq_dequant_experts_f16_batch(
                                 f.gu_type, f.d_type, layer_wtab + e0, g, f.up_off, f.down_off, f.n_ff, f.n_embd,
-                                m.dq_gu, GU_ELEMS, m.dq_d, D_ELEMS, m.bounds_dev + e0, m.cs);
+                                m.dq_gu, GU_ELEMS, m.dq_d, D_ELEMS, m.xb_dev + e0, m.cs);
                             if (!pt.coarse) pt.mark(kPfGemmGU, cs);
                             strata::kernels::xmx_gemm_grouped_indirect(m.Xs, m.dq_gu, GU_ELEMS, m.GU,
-                                                                       m.bounds_dev + e0, g, nr, avg_rows, FF2, N,
+                                                                       m.xb_dev + e0, g, nr, avg_rows, FF2, N,
                                                                        m.cs);
-                            swiglu_interleaved_range(m.GU, m.Hh, m.bounds_dev + e0, g, m.cs, FF);
+                            swiglu_interleaved_range(m.GU, m.Hh, m.xb_dev + e0, g, m.cs, FF);
                             if (!pt.coarse) pt.mark(kPfGemmD, cs);
-                            strata::kernels::xmx_gemm_grouped_indirect(m.Hh, m.dq_d, D_ELEMS, m.Dm, m.bounds_dev + e0,
+                            strata::kernels::xmx_gemm_grouped_indirect(m.Hh, m.dq_d, D_ELEMS, m.Dm, m.xb_dev + e0,
                                                                        g, nr, avg_rows, N, FF, m.cs,
                                                                        /*reuse_tiles=*/true);
                         }
