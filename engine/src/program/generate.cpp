@@ -389,7 +389,7 @@ struct Options {
     /// STRATA_RESIDENT_PIN=0 keeps it pageable, 1 locks it whatever the RAM
     bool resident_pin = false;
     std::string shared_expert_arena;
-    bool coupled_draft = strata::core::coupled_draft_default();   // ON for temperature sampling; SPEC_COUPLED=0 off
+    bool coupled_draft = strata::core::coupled_draft_default();   // off; SPEC_COUPLED=1 on
     /// R4: slots of VRAM-resident experts.  **-1 = auto, 0 = an explicit off.**  Auto sizes the tier from what
     /// the device reports after the weights, session and K/V, and the adaptive tier fills it from the routing
     /// the run sees; a profile is an optional head start, not a precondition (core/expert_tier.hpp).  The same
@@ -1031,8 +1031,8 @@ void usage() {
                  "  --resident-experts   the same with as much RAM as is free (less 8 GiB or --ram-reserve-mib)\n"
                  "  --resident-cpu-experts  cache the static GPU cache's misses in ordinary RAM (with --mmap-experts)\n"
                  "  --shared-expert-arena FILE  share completed expert weights between Linux processes\n"
-                 "  --coupled-draft / --no-coupled-draft  sample MTP drafts with the target's chain (default: on for\n"
-                 "                       temperature sampling; XESTRATA_SPEC_COUPLED=0 or --no-coupled-draft turns off)\n"
+                 "  --coupled-draft / --no-coupled-draft  sample MTP drafts with the target's chain (default: off;\n"
+                 "                       XESTRATA_SPEC_COUPLED=1 turns it on too)\n"
                  "  --adapt-mib-per-token N  a round copies at most N MiB of experts for each window since the last\n"
                  "                       round (the copies share the RAM's bandwidth with the missed experts; 0 = off)\n"
                  "  --adapt-min-gain F   the adaptive tier swaps an expert in only when its decayed routing count\n"

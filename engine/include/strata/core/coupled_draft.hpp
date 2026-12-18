@@ -54,12 +54,13 @@ namespace strata::core {
 /// The longest penalty window the coupled drafter mirrors (serve's kPenaltyWindowCap).
 inline constexpr int kCoupledHistCap = 4096;
 
-/// The default for coupled draft sampling: ON for temperature sampling, off only when XESTRATA_SPEC_COUPLED=0.
-/// Greedy decoding (temperature == 0) is bit-exact regardless (SpecTree::walk_greedy), so the ON default only changes
-/// sampled requests.  --coupled-draft / --no-coupled-draft override it per run.
+/// The default for coupled draft sampling: off unless XESTRATA_SPEC_COUPLED is set to something other than 0.
+/// --coupled-draft / --no-coupled-draft override it per run.  Upstream's xe0.2.23 turned it on for sampled requests; in
+/// XeWay it stays opt-in: Qwen4-35B UD-IQ3_XXS on a B70 decoded 13 sampled agent turns at 165 tok/s without it and 132
+/// with it (0.71 against 0.53 of the drafts accepted, 2026-12-18).  Greedy decoding is bit-exact either way.
 inline bool coupled_draft_default() {
     const char* e = strata::env_get("SPEC_COUPLED");
-    return e == nullptr || std::strcmp(e, "0") != 0;
+    return e != nullptr && *e != '\0' && std::strcmp(e, "0") != 0;
 }
 
 inline bool& coupled_draft_state() {
@@ -67,7 +68,7 @@ inline bool& coupled_draft_state() {
     return on;
 }
 
-/// Whether coupled draft sampling is enabled (the ON default, XESTRATA_SPEC_COUPLED=0, or the --coupled-draft flag).
+/// Whether coupled draft sampling is enabled (XESTRATA_SPEC_COUPLED=1 or the --coupled-draft flag).
 inline bool coupled_draft_env() {
     return coupled_draft_state();
 }
