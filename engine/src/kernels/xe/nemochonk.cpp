@@ -472,22 +472,33 @@ void nc_topk_rows(const float* scores, int32_t* sel, int64_t T, int64_t pos0, in
                         }
                     }
                     it.barrier(sycl::access::fence_space::local_space);
-                    if (l == 0) {
-                        int32_t cum = 0, b = 255;
-                        for (; b > 0; --b) {
-                            if (cum + hist[b] >= want) break;
-                            cum += hist[b];
-                        }
-                        hist[256] = b;
-                        hist[b] = cum;   // the keys above bin b (the bins are read no more this pass)
-                    }
-                    it.barrier(sycl::access::fence_space::local_space);
-                    const int b = hist[256];
-                    want -= hist[b];
+                    // the highest bin b whose keys from the top reach want: work-item l the bin 255 - l, the running
+                    // count a group scan (the bin 0 when none does, as the serial search had it)
+                    const int32_t hb = hist[255 - l];
+                    const int32_t upto = sycl::inclusive_scan_over_group(it.get_group(), hb, sycl::plus<int32_t>());
+                    const int first = sycl::reduce_over_group(it.get_group(), upto >= want ? l : 255, sycl::minimum<int>());
+                    const int32_t above = sycl::group_broadcast(it.get_group(), upto - hb, first);
+                    const int b = 255 - first;
+                    want -= above;
                     thr |= (uint32_t) b << shift;
                     mask |= 255u << shift;
                     it.barrier(sycl::access::fence_space::local_space);
                 }
+                // the keys above thr: top - want of them; at thr: want to take, the lowest cells first.  256 cells a
+                // step (each a work-item's), in cell order
+                int32_t base = 0, eq_seen = 0;
+                for (int64_t j0 = 0; j0 < n && base < top; j0 += G) {
+                    const int64_t c = j0 + l;
+                    const uint32_t k = c < n ? key(c) : 0u;
+                    const int32_t is_eq = c < n && k == thr ? 1 : 0;
+                    const int32_t eq_pre = sycl::exclusive_scan_over_group(it.get_group(), is_eq, sycl::plus<int32_t>());
+                    const int32_t take = (c < n && k > thr) || (is_eq != 0 && eq_seen + eq_pre < want) ? 1 : 0;
+                    const int32_t at = sycl::exclusive_scan_over_group(it.get_group(), take, sycl::plus<int32_t>());
+                    if (take != 0) out[base + at] = (int32_t) c;
+                    base += sycl::reduce_over_group(it.get_group(), take, sycl::plus<int32_t>());
+                    eq_seen += sycl::reduce_over_group(it.get_group(), is_eq, sycl::plus<int32_t>());
+                }
+                return;
             }
             // each work-item a contiguous range of cells: those above the threshold, and those at it while the
             // budget lasts (the lowest cells first), written in cell order
