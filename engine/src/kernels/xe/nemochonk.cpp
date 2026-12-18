@@ -675,6 +675,15 @@ void nc_mqa_split(const float* q, const uint16_t* kc, const uint16_t* vc, const 
     done(stream, e2, "nc_mqa_split");
 }
 
+void nc_to_f16(const float* x, uint16_t* y, int64_t n, void* stream) {
+    if (n <= 0) return;
+    need(x && y, "nc_to_f16: null pointer");
+    const sycl::event e = queue_for(stream).parallel_for(sycl::range<1>((size_t) n), [=](sycl::id<1> id) {
+        y[id[0]] = sycl::bit_cast<uint16_t>(sycl::half(x[id[0]]));
+    });
+    done(stream, e, "nc_to_f16");
+}
+
 void nc_iota(int32_t* x, int64_t n, void* stream) {
     if (n <= 0) return;
     need(x != nullptr, "nc_iota: null pointer");

@@ -74,6 +74,8 @@ size_t nc_mqa_part_floats(int64_t T, int NH, int HD, int64_t n);
 void nc_mqa_split(const float* q, const uint16_t* kc, const uint16_t* vc, const int32_t* sel, int top, float* o,
                   int64_t T, int64_t pos0, int NH, int HD, float scale, float* part, void* stream);
 void nc_iota(int32_t* x, int64_t n, void* stream);
+/// y = x as FP16 (n values)
+void nc_to_f16(const float* x, uint16_t* y, int64_t n, void* stream);
 
 /// The routed experts' products through iq_mmq (iq_mmq.hpp) on a stream: the activations' bytes for `rows` rows of
 /// `cols`; row i of xq from row ids[i] of x (null: row i), `cols` floats a row, with the sums where ggml_type's

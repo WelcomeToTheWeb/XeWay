@@ -16,6 +16,7 @@
 #include "strata/kernels/native_qsa.hpp"
 #include "strata/kernels/nemochonk.hpp"
 #include "strata/kernels/sampler.hpp"
+#include "strata/kernels/xmx_gemm.hpp"
 
 #include "ggml.h"
 
@@ -36,6 +37,7 @@ namespace k = strata::kernels;
 
 struct Mat {
     const void* data = nullptr;
+    const uint16_t* f16 = nullptr;   // an FP16 copy for a prompt's rows (xmx_gemm; NC_F16_DENSE=0: none)
     int type = -1;
     int64_t n_in = 0, n_out = 0;
 };
@@ -136,6 +138,10 @@ struct NcStage {
     int32_t *idx = nullptr, *bounds = nullptr, *rows = nullptr, *cursor = nullptr, *slot = nullptr, *entry = nullptr,
             *iota = nullptr;
     void* xqm = nullptr;
+    // a prompt's dense products in FP16 on the XMX engines (xmx_gemm), each matrix's FP16 copy beside its Q8_0 (the
+    // decode windows'): two B70s at 32K, q/k/v 116 -> 40 ms a 2048-token chunk, +6.3 GiB.  NC_F16_DENSE=0: the MMQ
+    uint16_t* xh = nullptr;   // a prompt's rows as FP16
+    bool f16_dense = std::getenv("NC_F16_DENSE") == nullptr || std::getenv("NC_F16_DENSE")[0] != '0';
     float* head_logits = nullptr;
     // the last stage: the head's normed rows, the sampler's
     float* hn = nullptr;
@@ -300,7 +306,41 @@ struct NcStage {
         w.type = (int) ti->type;
         w.n_in = n_in;
         w.n_out = n_out;
-        return w.data != nullptr;
+        if (w.data == nullptr) return false;
+        if (f16_dense && n_out <= 65536 && n_out % 16 == 0 && n_in % 32 == 0) {
+            w.f16 = f16_rows(name, n_in, n_out, err);
+            if (w.f16 == nullptr) return false;
+        }
+        return true;
+    }
+
+    // a tensor's rows as FP16 on the device
+    uint16_t* f16_rows(const std::string& name, int64_t cols, int64_t nrows, std::string& err) {
+        size_t sh = 0;
+        const TensorInfo* t = find(name, sh);
+        if (t == nullptr) { err = "nemochonk: no tensor " + name; return nullptr; }
+        const uint8_t* src = m->shard(sh).tensor_data(*t);
+        const size_t in_row = ggml_row_size((ggml_type) t->type, cols), out_row = (size_t) cols * 2;
+        auto* d = dalloc<uint16_t>(nrows * cols, err);
+        if (d == nullptr) return nullptr;
+        const int nth = (int) std::clamp<unsigned>(std::thread::hardware_concurrency(), 1, 16);
+        const int64_t batch = std::max<int64_t>(1, (int64_t) (kStaging / out_row));
+        std::vector<uint16_t> hb((size_t) (std::min(batch, nrows) * cols));
+        for (int64_t r0 = 0; r0 < nrows; r0 += batch) {
+            const int64_t n = std::min(batch, nrows - r0);
+            std::vector<std::thread> th;
+            for (int i = 0; i < nth; ++i)
+                th.emplace_back([&, i] {
+                    std::vector<float> f((size_t) cols);
+                    for (int64_t r = i; r < n; r += nth) {
+                        to_float(t->type, src + (size_t) (r0 + r) * in_row, f.data(), cols);
+                        ggml_fp32_to_fp16_row(f.data(), reinterpret_cast<ggml_fp16_t*>(hb.data() + (size_t) (r * cols)), cols);
+                    }
+                });
+            for (auto& x : th) x.join();
+            if (!put(d + r0 * cols, hb.data(), (size_t) n * out_row, err)) return nullptr;
+        }
+        return d;
     }
 
     // a tensor's rows (any type ggml dequantizes: the MTP head's BF16 and MXFP4) as Q8_0 on the device
@@ -559,6 +599,7 @@ struct NcStage {
                                                        k::nc_mqa_part_floats(8, (int) NH, (int) HD, opt.cells)), err)) ||
             !(h = dalloc<float>(T * std::max<int64_t>(Fmax, 1), err)))
             return false;
+        if (f16_dense && !(xh = dalloc<uint16_t>(T * maxin, err))) return false;
         if (FeMax > 0) {
             const size_t act = std::max({k::nc_mmq_act_bytes(T * K, L), k::nc_mmq_act_bytes(T * K, FeMax),
                                          k::nc_mmq_act_bytes(T, maxin)});
@@ -615,6 +656,11 @@ struct NcStage {
         // a prompt's rows: the grouped MMQ (XMX) as one expert of T rows, each weight row read once (MMVQ takes 8
         // rows a pass, so 256 rows read the matrix 32 times); a window's: the MMVQ.  NC_PROMPT_MMVQ=1: the MMVQ always
         static const bool mmvq_only = std::getenv("NC_PROMPT_MMVQ") != nullptr;
+        if (T > kNativeRows && w.f16 != nullptr && xh != nullptr) {
+            k::nc_to_f16(in, xh, T * w.n_in, cs);
+            k::xmx_gemm(k::XmxType::f16, xh, w.f16, out_, T, w.n_out, w.n_in, w.n_out, cs);
+            return;
+        }
         if (T > kNativeRows && !mmvq_only && pbounds != nullptr && w.n_out % 128 == 0 && w.n_in % 32 == 0 &&
             k::nc_mmq_type_ok(w.type)) {
             k::nc_mmq_quantize(w.type, in, nullptr, xqm, w.n_in, T, cs);
