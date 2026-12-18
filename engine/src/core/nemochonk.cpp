@@ -158,7 +158,7 @@ struct NcStage {
     bool prof = std::getenv("NC_PROFILE") != nullptr;
     bool prof_prompt = prof && std::getenv("NC_PROFILE")[0] == '2';
     int64_t prof_every = prof_prompt ? 8 : 64;
-    double prof_ms[18] = {};
+    double prof_ms[24] = {};
     int64_t prof_n = 0;
     std::chrono::steady_clock::time_point prof_t;
     bool prof_on = false;   // this chunk is a decode window (T <= max_t): the profile counts those only
@@ -662,18 +662,23 @@ struct NcStage {
         proj(b.v, cur, vv, T);
         k::nc_store_f16(kk, kc[a], T, HD, p0, cs);
         k::nc_store_f16(vv, vc[a], T, HD, p0, cs);
+        tick(18);
         // the indexer's keys go in their cache for every token, so a later chunk can select among them
         proj(b.ik, cur, ik, T);
         k::nc_layer_norm(ik, b.ikn_w, b.ikn_b, ik, T, (int) ID, ln_eps, cs);
         k::nc_store_f16(ik, ikc[a], T, ID, p0, cs);
+        tick(19);
         const bool select = p0 + T > top;
         if (select) {
             k::nc_layer_norm(cur, b.iqn_w, b.iqn_b, xn, T, (int) N, ln_eps, cs);
             proj(b.iqb, xn, iq, T);
             proj(b.iproj, cur, iw, T);
             k::nc_scale(iw, T * IH, 1.0f / std::sqrt((float) (ID * IH)), cs);
+            tick(20);
             k::nc_index_scores(iq, iw, ikc[a], scores, T, p0, opt.cells, (int) IH, (int) ID, cs);
+            tick(21);
             k::nc_topk_rows(scores, sel, T, p0, opt.cells, (int) top, cs);
+            tick(22);
         }
         static const bool old = std::getenv("NC_MQA_OLD") != nullptr;
         if (old)
@@ -684,6 +689,7 @@ struct NcStage {
                             1.0f / std::sqrt((float) HD), mpart, cs);
         out_dump("kqv_out", l, att, NH * HD, T);
         proj(b.o, att, upd, T);
+        tick(23);
     }
 
     void dense(const Layer& b, int64_t T) {
@@ -988,7 +994,11 @@ struct NcStage {
             std::fprintf(stderr, "NC_PROFILE GPU %d gdp: qkv %.2f conv+gates %.2f scan %.2f out %.2f\n", dev,
                          prof_ms[14] / (double) prof_every, prof_ms[15] / (double) prof_every,
                          prof_ms[16] / (double) prof_every, prof_ms[17] / (double) prof_every);
-            std::fill(prof_ms, prof_ms + 18, 0.0);
+            std::fprintf(stderr, "NC_PROFILE GPU %d mqa: qkv+stores %.2f idx keys %.2f idx q+w %.2f scores %.2f topk %.2f attn+o %.2f\n",
+                         dev, prof_ms[18] / (double) prof_every, prof_ms[19] / (double) prof_every,
+                         prof_ms[20] / (double) prof_every, prof_ms[21] / (double) prof_every,
+                         prof_ms[22] / (double) prof_every, prof_ms[23] / (double) prof_every);
+            std::fill(prof_ms, prof_ms + 24, 0.0);
         }
         return true;
     }

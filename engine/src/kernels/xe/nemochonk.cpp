@@ -10,6 +10,7 @@
 #include "strata/kernels/device_arch_tag.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 #include <sycl/sycl.hpp>
 
 #include <cmath>
@@ -230,11 +231,90 @@ void nc_store_f16(const float* src, uint16_t* cache, int64_t T, int64_t width, i
     done(stream, e, "nc_store_f16");
 }
 
+namespace {
+// the indexer's scores in tiles: a work-group 64 tokens x 128 cells (16 x 16 items, each 4 tokens x 8 cells, the
+// cells 16 apart so a sub-group's reads of the keys' tile are consecutive), the queries' and keys' 32-wide slices of
+// a head in local memory; groups wholly after the causal edge return at once
+constexpr int kIsTT = 64, kIsTC = 128, kIsDK = 32, kIsRT = 4, kIsRC = 8;
+
+void index_scores_tiled(sycl::queue& q, const float* iq, const float* iw, const uint16_t* ik, float* scores, int64_t T,
+                        int64_t pos0, int64_t ld, int IH, int ID, sycl::event& ev) {
+    const int64_t cells = pos0 + T;
+    const size_t gt = (size_t) ((T + kIsTT - 1) / kIsTT), gc = (size_t) ((cells + kIsTC - 1) / kIsTC);
+    ev = q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> qs(sycl::range<1>(kIsDK * kIsTT), h);
+        sycl::local_accessor<float, 1> ks(sycl::range<1>(kIsDK * kIsTC), h);
+        h.parallel_for(sycl::nd_range<2>(sycl::range<2>(gt * 16, gc * 16), sycl::range<2>(16, 16)),
+                       [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(16)]] {
+            const int64_t t0 = (int64_t) it.get_group(0) * kIsTT, c0 = (int64_t) it.get_group(1) * kIsTC;
+            if (c0 > pos0 + std::min<int64_t>(t0 + kIsTT, T) - 1) return;   // the whole tile after the causal edge
+            const int ly = (int) it.get_local_id(0), lx = (int) it.get_local_id(1), lid = ly * 16 + lx;
+            float sc[kIsRT][kIsRC] = {};
+            for (int hh = 0; hh < IH; ++hh) {
+                float acc[kIsRT][kIsRC] = {};
+                for (int d0 = 0; d0 < ID; d0 += kIsDK) {
+                    it.barrier(sycl::access::fence_space::local_space);
+                    #pragma unroll
+                    for (int r = 0; r < kIsTT * kIsDK / 256; ++r) {
+                        const int idx = lid + 256 * r, tt = idx / kIsDK, dd = idx % kIsDK;
+                        const int64_t t = t0 + tt;
+                        qs[dd * kIsTT + tt] = t < T && d0 + dd < ID ? iq[(t * IH + hh) * ID + d0 + dd] : 0.0f;
+                    }
+                    #pragma unroll
+                    for (int r = 0; r < kIsTC * kIsDK / 256; ++r) {
+                        const int idx = lid + 256 * r, cc = idx / kIsDK, dd = idx % kIsDK;
+                        const int64_t c = c0 + cc;
+                        ks[dd * kIsTC + cc] = c < cells && d0 + dd < ID ? h2f(ik[c * ID + d0 + dd]) : 0.0f;
+                    }
+                    it.barrier(sycl::access::fence_space::local_space);
+#pragma unroll 4
+                    for (int dd = 0; dd < kIsDK; ++dd) {
+                        float qv[kIsRT], kv[kIsRC];
+                        #pragma unroll
+                        for (int i = 0; i < kIsRT; ++i) qv[i] = qs[dd * kIsTT + ly * kIsRT + i];
+                        #pragma unroll
+                        for (int j = 0; j < kIsRC; ++j) kv[j] = ks[dd * kIsTC + lx + 16 * j];
+                        #pragma unroll
+                        for (int i = 0; i < kIsRT; ++i)
+                            #pragma unroll
+                            for (int j = 0; j < kIsRC; ++j) acc[i][j] = sycl::fma(qv[i], kv[j], acc[i][j]);
+                    }
+                }
+                #pragma unroll
+                for (int i = 0; i < kIsRT; ++i) {
+                    const int64_t t = t0 + ly * kIsRT + i;
+                    const float w = t < T ? iw[t * IH + hh] : 0.0f;
+                    #pragma unroll
+                    for (int j = 0; j < kIsRC; ++j) sc[i][j] += sycl::fmax(acc[i][j], 0.0f) * w;
+                }
+            }
+            #pragma unroll
+            for (int i = 0; i < kIsRT; ++i) {
+                const int64_t t = t0 + ly * kIsRT + i;
+                if (t >= T) continue;
+                #pragma unroll
+                for (int j = 0; j < kIsRC; ++j) {
+                    const int64_t c = c0 + lx + 16 * j;
+                    if (c <= pos0 + t) scores[t * ld + c] = sc[i][j];
+                }
+            }
+        });
+    });
+}
+}  // namespace
+
 void nc_index_scores(const float* iq, const float* iw, const uint16_t* ik, float* scores, int64_t T, int64_t pos0,
                      int64_t ld, int IH, int ID, void* stream) {
     if (T <= 0) return;
     need(iq && iw && ik && scores, "nc_index_scores: null pointer");
     const int64_t cells = pos0 + T;
+    static const bool old = std::getenv("NC_IDX_OLD") != nullptr;   // the first form (a work-item a score)
+    if (!old) {
+        sycl::event ev;
+        index_scores_tiled(queue_for(stream), iq, iw, ik, scores, T, pos0, ld, IH, ID, ev);
+        done(stream, ev, "nc_index_scores");
+        return;
+    }
     const sycl::event e = queue_for(stream).parallel_for(sycl::range<2>((size_t) T, (size_t) cells), [=](sycl::id<2> id) {
         const int64_t t = (int64_t) id[0], c = (int64_t) id[1];
         if (c > pos0 + t) return;
