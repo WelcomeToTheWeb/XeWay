@@ -1704,9 +1704,11 @@ sycl::event launch_native_gu(sycl::queue& q, size_t cap_groups, const unsigned l
 // GU_LPR / kEntriesPass are candidates, so the choice never regresses).  XESTRATA_LATENT_A_LPR / _A_ENTRIES force.
 // The other forms are built only for the latent A's gate/up types (Q3_K: the Edge0 q3k packs), not for every
 // type: each form is one more kernel a type.
-template<int TG> constexpr bool latent_a_tuned() { return TG == 11 || TG == nvfp4::kType; }
+// (and NemoChonk-Nano's latent experts: IQ2_S and IQ3_S up rows of 768)
+template<int TG> constexpr bool latent_a_tuned() { return TG == 11 || TG == nvfp4::kType || TG == 21 || TG == 22; }
 std::vector<std::pair<int, int>> latent_a_forms(int type) {
-    if (type == 11 || type == nvfp4::kType) return {{8, 4}, {8, 8}, {16, 4}, {16, 8}, {32, 4}, {32, 8}};
+    if (type == 11 || type == nvfp4::kType || type == 21 || type == 22)
+        return {{8, 4}, {8, 8}, {16, 4}, {16, 8}, {32, 4}, {32, 8}};
     return {{GU_LPR, kEntriesPass}};
 }
 template<int TG>
@@ -1740,9 +1742,16 @@ int latent_a_env(const char* name, const char* v) {
 }
 int latent_a_lpr_env() { static const int value = latent_a_env("LATENT_A_LPR", strata::env_get("LATENT_A_LPR")); return value; }
 int latent_a_ne_env() { static const int value = latent_a_env("LATENT_A_ENTRIES", strata::env_get("LATENT_A_ENTRIES")); return value; }
+// the form without a timing: NemoChonk-Nano's latent IQ2_S / IQ3_S up rows (768, three blocks) 8 lanes a row (two
+// B70s, a 3-row window 20.9 -> 20.1 ms; not timed, so a run's sums do not depend on its timing), else GU_LPR
+std::pair<int, int> latent_a_default(const NativeExpertLayout& L) {
+    const int ty = L.up_type >= 0 ? L.up_type : L.gu_type;
+    if (!L.has_gate && (ty == 21 || ty == 22) && L.n_embd <= 1024) return {8, kEntriesPass};
+    return {GU_LPR, kEntriesPass};
+}
 std::pair<int, int> latent_a_choice(sycl::queue& q, const NativeExpertLayout& L) {
     auto c = g_latent_a_choices.get(q.get_device(), LatentAKey{L.gu_type, L.n_embd, L.n_ff})
-                 .value_or(std::pair<int, int>{GU_LPR, kEntriesPass});
+                 .value_or(latent_a_default(L));
     const int lpr = latent_a_lpr_env(), entries = latent_a_ne_env();
     if (lpr > 0) c.first = lpr;
     if (entries > 0) c.second = entries;
