@@ -90,7 +90,8 @@ struct NcStage {
     std::vector<void*> owned;
     uint64_t bytes = 0;
     uint8_t* staging = nullptr;   // pinned: a mapped file's pages are not a Level Zero copy's source (gpu.hpp)
-    static constexpr size_t kStaging = 64ull << 20;
+    static constexpr int64_t kIdxRows = 512;   // the indexer's rows a pass (mqa)
+    static constexpr size_t kStaging = 128ull << 20;   // a 2048-token chunk's streams: 72 MiB
     Dump dump;
 
     std::vector<Layer> layers;
@@ -553,7 +554,7 @@ struct NcStage {
             !(y = dalloc<float>(T * H * V, err)) || !(q = dalloc<float>(T * NH * HD, err)) || !(kk = dalloc<float>(T * HD, err)) ||
             !(vv = dalloc<float>(T * HD, err)) || !(att = dalloc<float>(T * NH * HD, err)) || !(ik = dalloc<float>(T * ID, err)) ||
             !(xn = dalloc<float>(T * N, err)) || !(iq = dalloc<float>(T * IH * ID, err)) || !(iw = dalloc<float>(T * IH, err)) ||
-            !(scores = dalloc<float>(T * opt.cells, err)) || !(sel = dalloc<int32_t>(T * top, err)) ||
+            !(scores = dalloc<float>(std::min<int64_t>(T, kIdxRows) * opt.cells, err)) || !(sel = dalloc<int32_t>(T * top, err)) ||
             !(mpart = dalloc<float>((int64_t) std::max(k::nc_mqa_part_floats(T, (int) NH, (int) HD, opt.cells),
                                                        k::nc_mqa_part_floats(8, (int) NH, (int) HD, opt.cells)), err)) ||
             !(h = dalloc<float>(T * std::max<int64_t>(Fmax, 1), err)))
@@ -675,10 +676,15 @@ struct NcStage {
             proj(b.iproj, cur, iw, T);
             k::nc_scale(iw, T * IH, 1.0f / std::sqrt((float) (ID * IH)), cs);
             tick(20);
-            k::nc_index_scores(iq, iw, ikc[a], scores, T, p0, opt.cells, (int) IH, (int) ID, cs);
-            tick(21);
-            k::nc_topk_rows(scores, sel, T, p0, opt.cells, (int) top, cs);
-            tick(22);
+            // kIdxRows rows at a time: the scores' buffer a block's (a 2048-token chunk's whole would be 1 GiB at 131K)
+            for (int64_t r0 = 0; r0 < T; r0 += kIdxRows) {
+                const int64_t tb = std::min(kIdxRows, T - r0);
+                k::nc_index_scores(iq + r0 * IH * ID, iw + r0 * IH, ikc[a], scores, tb, p0 + r0, opt.cells, (int) IH,
+                                   (int) ID, cs);
+                tick(21);
+                k::nc_topk_rows(scores, sel + r0 * top, tb, p0 + r0, opt.cells, (int) top, cs);
+                tick(22);
+            }
         }
         static const bool old = std::getenv("NC_MQA_OLD") != nullptr;
         if (old)
@@ -1069,13 +1075,22 @@ struct NemoChonk::Impl {
     std::vector<std::vector<float>> pipe;
     bool pipelined = std::getenv("NC_PIPELINE") == nullptr || std::getenv("NC_PIPELINE")[0] != '0';
     NcStage& last() { return *stages.back(); }
+    // a forward's chunk: opt.chunk (the most, the buffers') halved down to 256 while the tokens make fewer than 6
+    // chunks, so a prompt keeps the stages' pipeline busy and a long one the experts' rows many (their weights are
+    // decoded once a chunk: 2 B70s at 32K, 512 -> 1024 tokens a chunk, the experts 326 -> 206 ms a 1024 tokens)
+    int64_t chunk_for(int64_t T) const {
+        int64_t c = opt.chunk;
+        while (c > 256 && T < 6 * c) c /= 2;
+        return c;
+    }
     bool forward_pipelined(const int32_t* tokens, int64_t T, int32_t* picks, float* logits, std::string& err);
 };
 
 bool NemoChonk::Impl::forward_pipelined(const int32_t* tokens, int64_t T, int32_t* picks, float* logits,
                                         std::string& err) {
     const size_t ns = stages.size();
-    const int64_t nc = (T + opt.chunk - 1) / opt.chunk;
+    const int64_t ch = chunk_for(T);
+    const int64_t nc = (T + ch - 1) / ch;
     const bool want = picks != nullptr || logits != nullptr;
     const size_t width = xfer.size();
     if (pipe.size() != 2 * (ns - 1)) pipe.assign(2 * (ns - 1), std::vector<float>(width));
@@ -1094,7 +1109,7 @@ bool NemoChonk::Impl::forward_pipelined(const int32_t* tokens, int64_t T, int32_
                 });
                 if (failed) return;
             }
-            const int64_t at = c * opt.chunk, n = std::min(opt.chunk, T - at);
+            const int64_t at = c * ch, n = std::min(ch, T - at);
             const bool end = c + 1 == nc;
             const float* in = i > 0 ? pipe[2 * (i - 1) + (size_t) (c % 2)].data() : nullptr;
             float* out = i + 1 < ns ? pipe[2 * i + (size_t) (c % 2)].data() : nullptr;
@@ -1182,10 +1197,11 @@ bool NemoChonk::forward(const int32_t* tokens, int64_t T, bool all_rows, int32_t
         }
         const bool want = picks != nullptr || logits != nullptr;
         for (auto& st : p_->stages) st->snapping = snap;
-        if (ns > 1 && !snap && !all_rows && T > p_->opt.chunk && p_->pipelined)
+        const int64_t ch = p_->chunk_for(T);
+        if (ns > 1 && !snap && !all_rows && T > ch && p_->pipelined)
             return p_->forward_pipelined(tokens, T, picks, logits, err);
-        for (int64_t at = 0; at < T; at += p_->opt.chunk) {
-            const int64_t n = std::min(p_->opt.chunk, T - at);
+        for (int64_t at = 0; at < T; at += ch) {
+            const int64_t n = std::min(ch, T - at);
             const bool end = at + n == T;
             for (size_t i = 0; i < ns; ++i)
                 if (!p_->stages[i]->chunk(tokens + at, i > 0 ? p_->xfer.data() : nullptr,
