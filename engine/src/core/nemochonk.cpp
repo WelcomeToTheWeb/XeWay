@@ -310,6 +310,12 @@ struct NcStage {
         w.n_in = n_in;
         w.n_out = n_out;
         if (w.data == nullptr) return false;
+        return prompt_copies(name, n_in, n_out, w, err);
+    }
+
+    // a matrix's copies for a prompt's rows (proj): FP16 for xmx_gemm, F32 for a narrow one
+    bool prompt_copies(const std::string& name, int64_t n_in, int64_t n_out, Mat& w, std::string& err) {
+        size_t sh = 0;
         if (f16_dense && n_out <= 65536 && n_out % 16 == 0 && n_in % 32 == 0) {
             w.f16 = f16_rows(name, n_in, n_out, err);
             if (w.f16 == nullptr) return false;
@@ -400,7 +406,7 @@ struct NcStage {
         w.type = GGML_TYPE_Q8_0;
         w.n_in = n_in;
         w.n_out = n_out;
-        return w.data != nullptr;
+        return w.data != nullptr && prompt_copies(name, n_in, n_out, w, err);
     }
     bool kv_cells(Layer& b, std::string& err) {
         b.idx = (int) kc.size();
