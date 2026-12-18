@@ -54,16 +54,17 @@ struct SplitBuf {
 };
 
 // Per-queue compact tile-run map buffer for iq_mmq_grouped (E1 zero-sync & E2 imbalanced-MoE padding elimination).
-// Tracked via gpu::alloc_device/gpu::free with graph_epoch_bump() on reallocation/destruction (W0-3/W0-4).
+// The queue's own memory, as SplitBuf's, with graph_epoch_bump() on reallocation/destruction (W0-3/W0-4): gpu::free
+// finishes the Runtime's queues, which are gone when the Runtime drops its items at exit (a crash after the last work).
 struct RunMapBuf {
     explicit RunMapBuf(sycl::queue& q) : q(q) {}
     ~RunMapBuf() {
         if (entries != nullptr) {
-            gpu::free(entries);
+            sycl::free(entries, q);
             core::graph_epoch_bump();
         }
         if (count != nullptr) {
-            gpu::free(count);
+            sycl::free(count, q);
             core::graph_epoch_bump();
         }
     }
@@ -356,19 +357,18 @@ static bool ensure_run_map_buf(RunMapBuf& b, sycl::queue& q, int64_t need) {
     if (need <= 0) return false;
     if (b.entries != nullptr && b.count != nullptr && b.cap >= need) return true;
     q.wait();
-    const core::OnDevice on(core::Runtime::of_queue(q).ordinal());
     if (b.count == nullptr) {
-        b.count = static_cast<uint32_t*>(gpu::alloc_device(sizeof(uint32_t)));
+        b.count = static_cast<uint32_t*>(sycl::malloc_device(sizeof(uint32_t), q));
         if (b.count == nullptr) return false;
     }
     if (b.cap < need) {
         const int64_t alloc_cap = std::max<int64_t>(need, b.cap > 0 ? b.cap * 2 : 512);
-        auto* next = static_cast<uint64_t*>(gpu::alloc_device(static_cast<size_t>(alloc_cap) * sizeof(uint64_t)));
+        auto* next = static_cast<uint64_t*>(sycl::malloc_device(static_cast<size_t>(alloc_cap) * sizeof(uint64_t), q));
         if (next == nullptr) {
-            next = static_cast<uint64_t*>(gpu::alloc_device(static_cast<size_t>(need) * sizeof(uint64_t)));
+            next = static_cast<uint64_t*>(sycl::malloc_device(static_cast<size_t>(need) * sizeof(uint64_t), q));
             if (next == nullptr) return false;
             if (b.entries != nullptr) {
-                gpu::free(b.entries);
+                sycl::free(b.entries, q);
                 core::graph_epoch_bump();
             }
             b.entries = next;
@@ -376,7 +376,7 @@ static bool ensure_run_map_buf(RunMapBuf& b, sycl::queue& q, int64_t need) {
             return true;
         }
         if (b.entries != nullptr) {
-            gpu::free(b.entries);
+            sycl::free(b.entries, q);
             core::graph_epoch_bump();
         }
         b.entries = next;

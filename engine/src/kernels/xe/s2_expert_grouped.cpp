@@ -312,6 +312,9 @@ void hit_pipeline(const uint8_t* blob_base, const int32_t* slot_index, const int
     } else if (h == 2048 && ff == 512) {
         hit_pipeline_impl<2048, 512>(blob_base, slot_index, dst_index, d_count, n, blob_bytes, x_q8_0, scratch, out,
                                      stream, x_scales, tok_div);
+    } else if (h == H && ff == FF) {   // the compiled shape: a tensor-parallel half's 256 or 320 wide experts
+        hit_pipeline_impl<H, FF>(blob_base, slot_index, dst_index, d_count, n, blob_bytes, x_q8_0, scratch, out, stream,
+                                 x_scales, tok_div);
     } else {
         fail("moe_hit_grouped_s2: unsupported geometry (" + std::to_string(h) + ", " + std::to_string(ff) + ")");
     }
@@ -626,6 +629,9 @@ void moe_grouped_s2_window(const unsigned long long* grp_ptr, const int32_t* grp
     else if (h == 2048 && ff == 512)
         moe_grouped_s2_window_impl<2048, 512>(grp_ptr, grp_start, n_groups, ent_dst, ent_tok, cap_groups, cap_entries,
                                               x_q8_0, x_scales, scratch, out, stream, window_rows);
+    else if (h == H && ff == FF)   // the compiled shape: a tensor-parallel half's 256 or 320 wide experts
+        moe_grouped_s2_window_impl<H, FF>(grp_ptr, grp_start, n_groups, ent_dst, ent_tok, cap_groups, cap_entries,
+                                          x_q8_0, x_scales, scratch, out, stream, window_rows);
     else
         fail("moe_grouped_s2: unsupported geometry (" + std::to_string(h) + ", " + std::to_string(ff) + ")");
 }

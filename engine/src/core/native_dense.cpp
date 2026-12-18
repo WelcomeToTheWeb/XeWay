@@ -1143,7 +1143,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
             const auto* tensors = gguf.get("split.tensors.count");
             if (gguf.get("general.architecture") && (!number || number->u == 0)) {
                 // splitter may copy general.architecture into every shard (Huihui abliterated re-split)
-                err = strata::check_architecture(gguf);
+                err = strata::check_architecture(gguf, {.head_count_kv = (uint32_t) kCompiledGeometry.n_head_kv});
                 if (!err.empty()) return false;
                 have_architecture = true;
                 trunk_layers = gguf_trunk_layers(gguf);

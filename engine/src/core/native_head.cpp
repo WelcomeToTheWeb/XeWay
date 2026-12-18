@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
 #include "strata/core/native_head.hpp"
 #include "strata/core/mapped_pages.hpp"
+#include "strata/core/layout.hpp"
 #include "strata/core/native_dense.hpp"
 #include "strata/core/run_manifest.hpp"
 #include "strata/core/on_device.hpp"
@@ -40,7 +41,7 @@ bool NativeHead::load(const std::string& path, int64_t n_in, int64_t n_out, std:
         // holds it (shard 2 of Unsloth's UD-Q4_K_XL, whose shard 1 holds no tensor; upstream 02cfe36).  GgufModel
         // refuses a missing shard and a duplicate across shards.
         const strata::GgufModel model = strata::GgufModel::open(path);
-        err = strata::check_architecture(model.meta());
+        err = strata::check_architecture(model.meta(), {.head_count_kv = (uint32_t) kCompiledGeometry.n_head_kv});
         if (!err.empty()) return false;
         size_t at = 0;
         const strata::TensorInfo* tensor = model.find("output.weight", &at);

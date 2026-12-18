@@ -238,7 +238,9 @@ bool geometry_from_spec(const strata::ModelSpec& s, ModelGeometry& g, std::strin
               std::to_string(g.qsa_interval);
         return false;
     }
-    if (g.ssm_v_heads != 32 && g.ssm_v_heads != 48) {
+    // (the compiled shape's own values too: a tensor-parallel build's file is one GPU's half, 16 or 24 v heads and
+    // 256 or 320 wide experts)
+    if (g.ssm_v_heads != 32 && g.ssm_v_heads != 48 && g.ssm_v_heads != d.ssm_v_heads) {
         err = "qwen4exp.ssm.time_step_rank is " + std::to_string(g.ssm_v_heads) + ", supported values are 32 and 48";
         return false;
     }
@@ -247,7 +249,7 @@ bool geometry_from_spec(const strata::ModelSpec& s, ModelGeometry& g, std::strin
               std::to_string(g.n_head_kv);
         return false;
     }
-    if (g.n_ff != 512 && g.n_ff != 640) {
+    if (g.n_ff != 512 && g.n_ff != 640 && g.n_ff != d.n_ff) {
         err = "qwen4exp.expert_feed_forward_length is " + std::to_string(g.n_ff) + ", supported values are 512 and 640";
         return false;
     }

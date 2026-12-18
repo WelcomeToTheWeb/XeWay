@@ -5622,8 +5622,10 @@ int main(int argc, char** argv) {
         const bool asked =
             want > 0 || (want < 0 && (auto_max_context || strata::core::vmm_large_pages() ||
                                       (o.serve && strata::core::vmm_available())));
-        const bool base_ok = asked && !multi_gpu && o.kv_resident <= 0 && o.kv_vram <= 0 && !remote &&
-                             o.batch == 0 && !o.vram_elastic && g.n_qsa_layers() > 0 && o.max_context > init_cells;
+        // (not the tensor layout, which is no multi_gpu: each GPU holds a half of every layer's K/V and only the first
+        // GPU's would grow; it ran into a freed pool at the first growth, 2026-12-18)
+        const bool base_ok = asked && !multi_gpu && o.tp_pack.empty() && o.kv_resident <= 0 && o.kv_vram <= 0 &&
+                             !remote && o.batch == 0 && !o.vram_elastic && g.n_qsa_layers() > 0 && o.max_context > init_cells;
         kvg_can_shrink_xcache =
             base_ok && !is_mix && g.n_expert > 0 && o.expert_cache != 0 && !o.expert_profile.empty() &&
             !o.resident_cpu_experts;
