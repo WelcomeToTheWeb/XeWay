@@ -189,6 +189,8 @@ struct NativeExpertLayout {
     const float* d_signs = nullptr;
     /// Gate/up activation: expert_act.hpp's kActSwiglu (0), kActSitu (1, with situ_beta and situ_linear_beta), or kActRelu2 (2).
     int act = 0;
+    /// kActRelu2's soft clamp before the square, c tanh(u / c) (NemoChonk: 16; 0: none, every other model)
+    float relu_clamp = 0.0f;
     bool has_gate = true;               // false for 2-projection experts (up + down only; up_off == 0)
     float situ_beta = 4.0f;
     float situ_linear_beta = 25.0f;

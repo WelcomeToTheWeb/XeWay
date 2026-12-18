@@ -98,7 +98,9 @@ class ChatTemplate:
         # XeMaya: DeepSeek-V4.1's templates: a call is a `<｜DSML｜ calls>` block, read through serve/dsml.py
         # XeWay: Hy4-flash's template builds its tags as '<arg_key{}>'.format(HYTK), so the literal tag is not in it
         glm = re.search(r"<arg_key(?:\{\})?>", self.source) is not None
-        self.call_form = "glm" if glm else "dsml" if "｜DSML｜" in self.source else "qwen"
+        # XeWay: Mistral 5's templates (NemoChonk): `[TOOL_CALLS]NAME[ARGS]{...}` calls, read through serve/mistral5.py
+        self.call_form = ("glm" if glm else "dsml" if "｜DSML｜" in self.source
+                          else "mistral5" if "[TOOL_CALLS]" in self.source else "qwen")
         # XeMaya: Hy4-flash's templates (hy_start / hy_middle turns): its `</think>` is one special token written
         # straight before the answer or a call, no line break, so #537's quoted-tag rule does not apply to it
         self.think_end_glued = "hy_start_token" in self.source
@@ -131,6 +133,8 @@ class ChatTemplate:
             return {"levels": ["none", "low", "medium", "high"], "default": "medium"}
         if self.qwen4_efforts:
             return {"levels": ["none", "low", "high", "xhigh"], "default": "high"}
+        if self.call_form == "mistral5":   # [MODEL_SETTINGS]' reasoning_effort: low, high (the default) or max
+            return {"levels": ["low", "high", "max"], "default": "high"}
         if "reasoning_effort" in self.source:
             return {"levels": ["none", "low", "medium", "high"], "default": "high"}
         if "enable_thinking" in self.source or self.reasoning_switch:
@@ -191,6 +195,11 @@ class ChatTemplate:
                 kwargs = {k: v for k, v in kwargs.items() if k != "reasoning_effort"}
                 if mapped is not None:
                     kwargs["reasoning_effort"] = mapped
+        if self.call_form == "mistral5":   # its efforts by name; thinking off is its least, low
+            from serve import mistral5
+            off = kwargs.get("enable_thinking") is False
+            kwargs = {**kwargs, "reasoning_effort": "low" if off else mistral5.effort(kwargs.get("reasoning_effort"))}
+            kwargs = {"bos_token": "<s>", "eos_token": "</s>", **kwargs}   # its turns' tokens (control tokens 1, 2)
         if self.reasoning_switch and "reasoning" not in kwargs and "enable_thinking" in kwargs:
             kwargs = {**kwargs, "reasoning": kwargs["enable_thinking"] is not False}
         text = self.template.render(messages=messages, tools=tools, add_generation_prompt=add_generation_prompt,
@@ -239,6 +248,13 @@ class ChatTemplate:
             prompt = render(messages, tools)
             # Instructions include example XML and literal tag names, which are not model output. Parse only
             # complete calls to our probe functions, using the same body parser as OutputParser.
+            if self.call_form == "mistral5":   # [TOOL_CALLS]NAME[ARGS]{...}
+                found = re.findall(r"\[TOOL_CALLS\](strata_caps_call_\d+)\[ARGS\](\{[^{}]*\})", prompt)
+                try:
+                    got = [{"name": n, "arguments": json.loads(a)} for n, a in found]
+                except ValueError:
+                    return False
+                return got == calls and all(reply in prompt for reply in replies)
             if self.call_form == "glm":
                 found = re.findall(r"<tool_call>(strata_caps_call_\d+.*?)</tool_call>", prompt, re.S)
                 bodies = [glm_call_body(b) for b in found]
@@ -255,8 +271,11 @@ class ChatTemplate:
         history = [user, {"role": "assistant", "content": "strata_caps_answer",
                           "reasoning_content": "strata_caps_reasoning"}, user]
         form_tag = "<arg_key>" if self.call_form == "glm" else "<function="
+        opener = "<tool_call>"
+        if self.call_form == "mistral5":
+            opener = form_tag = "[AVAILABLE_TOOLS]"
         return {"supports_tools": all(s in tool_prompt for s in
-                                      ("strata_caps_call_0", "strata_caps_description", "<tool_call>", form_tag)),
+                                      ("strata_caps_call_0", "strata_caps_description", opener, form_tag)),
                 "supports_tool_calls": calls_supported(1),
                 "supports_system_role": "strata_caps_system" in render(
                     [{"role": "system", "content": "strata_caps_system"}, user]),
@@ -1595,6 +1614,9 @@ def forced_call(tool_choice, tools: list[dict] | None, form: str = "qwen",
     if form == "dsml":      # XeMaya: DeepSeek-V4.1, the same opening in the model's own spelling (serve/dsml.py)
         from serve import dsml
         return dsml.to_dsml_force(forced_call(tool_choice, tools, "qwen", callable_tools))
+    if form == "mistral5":  # XeWay: Mistral 5 (serve/mistral5.py)
+        from serve import mistral5
+        return mistral5.to_mistral5_force(forced_call(tool_choice, tools, "qwen", callable_tools))
     kind, name = tool_choice_of(tool_choice)
     names = {t.get("name") for t in tools or [] if isinstance(t, dict)}
     if kind in ("auto", "none"):

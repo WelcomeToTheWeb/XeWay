@@ -23,6 +23,16 @@ inline float relu2(float u) {
     return v * v;
 }
 
+/// ReLU^2 after a soft clamp c tanh(u / c) (NemoChonk's experts, c = 16; c <= 0: none), as kernels::nc_relu2.
+inline float relu2c(float u, float c) {
+#if defined(SYCL_LANGUAGE_VERSION)
+    if (c > 0.0f) u = c * sycl::tanh(u / c);
+#else
+    if (c > 0.0f) u = c * std::tanh(u / c);
+#endif
+    return relu2(u);
+}
+
 inline float situ(float g, float u, float beta, float linear_beta) {
 #if defined(SYCL_LANGUAGE_VERSION)
     const float sig = 1.0f / (1.0f + sycl::exp(-g));

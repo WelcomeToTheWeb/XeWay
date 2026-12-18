@@ -9,10 +9,12 @@
 #define STRATA_DEVICE_ARCH_TAG_TU xe_nemochonk
 #include "strata/kernels/device_arch_tag.hpp"
 
+#include <algorithm>
 #include <sycl/sycl.hpp>
 
 #include <cmath>
 #include <cstdint>
+#include <utility>
 
 namespace strata::kernels {
 namespace {
@@ -68,7 +70,8 @@ void nc_hc_write(float* st, const float* mix, const float* w, const float* upd, 
     done(stream, e, "nc_hc_write");
 }
 
-void nc_gdp_conv(const float* x, float* hist, const float* cw, float* out, int64_t T, int64_t C, int kc, void* stream) {
+void nc_gdp_conv(const float* x, float* hist, const float* cw, float* out, int64_t T, int64_t C, int kc, void* stream,
+                 float* snap) {
     if (T <= 0 || C <= 0) return;
     need(x && hist && cw && out, "nc_gdp_conv: null pointer");
     need(kc >= 1 && kc <= 8, "nc_gdp_conv: kernel width 1..8");
@@ -84,6 +87,8 @@ void nc_gdp_conv(const float* x, float* hist, const float* cw, float* out, int64
             for (int i = 0; i + 1 < kc - 1; ++i) win[i] = win[i + 1];
             if (kc > 1) win[kc - 2] = in;
             out[t * C + c] = dev_silu(sum);
+            if (snap != nullptr)
+                for (int i = 0; i < kc - 1; ++i) snap[(t * (kc - 1) + i) * C + c] = win[i];
         }
         for (int i = 0; i < kc - 1; ++i) hist[(int64_t) i * C + c] = win[i];
     });
@@ -124,9 +129,10 @@ void nc_gdp_gates(float* beta, float* g, const float* dt_bias, const float* a, f
 }
 
 void nc_gdp_scan(float* state, const float* mixed, const float* beta, const float* g, float* o, int64_t T, int64_t C,
-                 int H, int D, int V, int R, float scale, void* stream) {
+                 int H, int D, int V, int R, float scale, void* stream, float* snap) {
     if (T <= 0) return;
     need(state && mixed && beta && g && o, "nc_gdp_scan: null pointer");
+    const int64_t HVD = (int64_t) H * V * D;
     need(D % 32 == 0 && D <= 1024 && H > 0 && V > 0 && R > 0, "nc_gdp_scan: unsupported shape");
     const int64_t QW = (int64_t) H * D, KW = QW * R;
     const sycl::event e = queue_for(stream).parallel_for(
@@ -147,6 +153,7 @@ void nc_gdp_scan(float* state, const float* mixed, const float* beta, const floa
                 }
                 const float sq = sycl::reduce_over_group(it.get_group(), s * mt[h * D + i], sycl::plus<float>());
                 if (i == 0) o[(t * H + h) * V + j] = sq * scale;
+                if (snap != nullptr) snap[t * HVD + (h * V + j) * D + i] = s;
             }
             srow[i] = s;
         });
@@ -324,6 +331,124 @@ void nc_mqa(const float* q, const uint16_t* kc, const uint16_t* vc, const int32_
             o[row * HD + i] = acc / lsum;
         });
     done(stream, e, "nc_mqa");
+}
+
+void nc_moe_groups(const int32_t* bounds, int64_t E, const void* base, size_t bytes, unsigned long long* gptr,
+                   int32_t* gstart, int32_t* ng, void* stream) {
+    need(bounds && base && gptr && gstart && ng, "nc_moe_groups: null pointer");
+    constexpr int W = 256;
+    const auto b0 = reinterpret_cast<unsigned long long>(base);
+    const sycl::event e = queue_for(stream).parallel_for(
+        sycl::nd_range<1>(sycl::range<1>(W), sycl::range<1>(W)), [=](sycl::nd_item<1> it) {
+            const auto g = it.get_group();
+            const int lid = (int) it.get_local_id(0);
+            int carry = 0;
+            for (int64_t e0 = 0; e0 < E; e0 += W) {
+                const int64_t ex = e0 + lid;
+                const int used = ex < E && bounds[ex + 1] > bounds[ex] ? 1 : 0;
+                const int at = carry + sycl::exclusive_scan_over_group(g, used, sycl::plus<int>());
+                if (used) {
+                    gptr[at] = b0 + (unsigned long long) ex * bytes;
+                    gstart[at] = bounds[ex];
+                }
+                carry += sycl::reduce_over_group(g, used, sycl::plus<int>());
+            }
+            if (lid == 0) {
+                gstart[carry] = bounds[E];
+                *ng = carry;
+            }
+        });
+    done(stream, e, "nc_moe_groups");
+}
+
+namespace {
+// the slices of nc_mqa_split.  A decode window (T <= kMqaFixedRows) takes slices of kMqaSpan keys whatever T is, so a
+// row's sum is the same bits in a window of any width (the verify windows' widths follow the drafts accepted: the
+// output may not depend on the drafter).  A prompt's chunk: enough (row, head, slice) sub-groups to fill the GPU,
+// slices of at least 64 keys.
+constexpr int64_t kMqaFixedRows = 8, kMqaSpan = 256;
+std::pair<int64_t, int64_t> mqa_slices(int64_t T, int NH, int64_t n) {   // {slices, keys a slice}
+    if (T <= kMqaFixedRows) return {std::max<int64_t>(1, (n + kMqaSpan - 1) / kMqaSpan), kMqaSpan};
+    const int64_t rows = T * NH;
+    const int64_t by_keys = std::max<int64_t>(1, (n + 63) / 64);
+    const int64_t by_rows = std::max<int64_t>(1, 2048 / std::max<int64_t>(rows, 1));
+    const int64_t S = std::min(by_keys, by_rows);
+    return {S, (n + S - 1) / S};
+}
+}  // namespace
+
+size_t nc_mqa_part_floats(int64_t T, int NH, int HD, int64_t n) {
+    return (size_t) (T * NH * mqa_slices(T, NH, n).first) * (size_t) (HD + 2);
+}
+
+void nc_mqa_split(const float* q, const uint16_t* kc, const uint16_t* vc, const int32_t* sel, int top, float* o,
+                  int64_t T, int64_t pos0, int NH, int HD, float scale, float* part, void* stream) {
+    if (T <= 0) return;
+    need(q && kc && vc && o && part, "nc_mqa_split: null pointer");
+    need(HD % 16 == 0 && HD <= 256, "nc_mqa_split: head width a multiple of 16, at most 256");
+    // the most keys a row sees: the selection's, or the last row's causal count
+    const int64_t nmax = sel != nullptr ? std::max<int64_t>(top, pos0 + T) : pos0 + T;
+    const std::pair<int64_t, int64_t> sl = mqa_slices(T, NH, nmax);
+    const int64_t S = sl.first, span = sl.second;
+    const int E = HD / 16, W = HD + 2;
+    sycl::queue& qu = queue_for(stream);
+    const sycl::event e1 = qu.parallel_for(
+        sycl::nd_range<1>(sycl::range<1>((size_t) (T * NH * S) * 16), sycl::range<1>(16)),
+        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+            const auto sg = it.get_sub_group();
+            const int64_t g = (int64_t) it.get_group(0), s = g % S, row = g / S, t = row / NH;
+            const int lane = (int) sg.get_local_linear_id();
+            float qv[16], acc[16];
+            for (int e = 0; e < 16; ++e) {
+                qv[e] = e < E ? q[row * HD + lane * E + e] : 0.0f;
+                acc[e] = 0.0f;
+            }
+            const bool picked = sel != nullptr && sel[t * top] >= 0;
+            const int64_t n = picked ? top : pos0 + t + 1;
+            const int64_t j0 = s * span, j1 = sycl::min(n, j0 + span);
+            float m = -INFINITY, l = 0.0f;
+            for (int64_t j = j0; j < j1; ++j) {
+                const int64_t c = picked ? (int64_t) sel[t * top + j] : j;
+                const uint16_t* kr = kc + c * HD + lane * E;
+                float d = 0.0f;
+                for (int e = 0; e < 16; ++e)
+                    if (e < E) d += qv[e] * h2f(kr[e]);
+                const float sc = sycl::reduce_over_group(sg, d, sycl::plus<float>()) * scale;
+                const float mn = sycl::fmax(m, sc), corr = sycl::exp(m - mn), p = sycl::exp(sc - mn);
+                l = l * corr + p;
+                const uint16_t* vr = vc + c * HD + lane * E;
+                for (int e = 0; e < 16; ++e)
+                    if (e < E) acc[e] = acc[e] * corr + p * h2f(vr[e]);
+                m = mn;
+            }
+            float* pr = part + g * W;
+            for (int e = 0; e < 16; ++e)
+                if (e < E) pr[lane * E + e] = acc[e];
+            if (lane == 0) {
+                pr[HD] = m;
+                pr[HD + 1] = l;
+            }
+        });
+    const sycl::event e2 = qu.submit([&](sycl::handler& h) {
+        h.depends_on(e1);
+        h.parallel_for(sycl::range<1>((size_t) (T * NH * HD)), [=](sycl::id<1> id) {
+            const int64_t row = (int64_t) id[0] / HD;
+            const int i = (int) ((int64_t) id[0] % HD);
+            const float* pr = part + row * S * W;
+            float M = -INFINITY;
+            for (int64_t s = 0; s < S; ++s) M = sycl::fmax(M, pr[s * W + HD]);
+            float L = 0.0f, a = 0.0f;
+            for (int64_t s = 0; s < S; ++s) {
+                const float ms = pr[s * W + HD];
+                if (ms == -INFINITY) continue;
+                const float w = sycl::exp(ms - M);
+                L += pr[s * W + HD + 1] * w;
+                a += pr[s * W + i] * w;
+            }
+            o[row * HD + i] = a / L;
+        });
+    });
+    done(stream, e2, "nc_mqa_split");
 }
 
 void nc_iota(int32_t* x, int64_t n, void* stream) {

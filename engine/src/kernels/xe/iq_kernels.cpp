@@ -4685,7 +4685,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         q.parallel_for(sycl::range<1>((size_t) nh), [=](sycl::id<1> i) {
             float u = up[i];
             if (!L.has_gate || L.act == kActRelu2) {
-                h[i] = relu2(u);
+                h[i] = relu2c(u, L.relu_clamp);
             } else if (L.act == kActSitu) {
                 h[i] = situ(gate[i], u, L.situ_beta, L.situ_linear_beta);
             } else {
@@ -4713,7 +4713,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
             float u = up[i];
             float hv;
             if (!L.has_gate || L.act == kActRelu2) {
-                hv = relu2(u);
+                hv = relu2c(u, L.relu_clamp);
             } else if (L.act == kActSitu) {
                 hv = situ(gate[i], u, L.situ_beta, L.situ_linear_beta);
             } else {
@@ -4874,7 +4874,7 @@ inline float bf16_vec8_fma(const sycl::uint4& wv, const sycl::float4& x0, const 
 }
 
 inline float bf16_act(const NativeExpertLayout& L, float g, float u, float lim) {
-    if (!L.has_gate || L.act == kActRelu2) return relu2(u);
+    if (!L.has_gate || L.act == kActRelu2) return relu2c(u, L.relu_clamp);
     if (L.act == kActSitu) return situ(g, u, L.situ_beta, L.situ_linear_beta);
     swiglu_clamp(g, u, lim);
     return (g / (1.0f + sycl::exp(-g))) * u;
@@ -5091,7 +5091,7 @@ void native_expert_grouped_bf16(const NativeExpertLayout& L, const unsigned long
         if (e < grp_start[0] || e >= grp_start[*n_groups]) return;
         float u = up[i];
         if (!L.has_gate || L.act == kActRelu2) {
-            h[i] = relu2(u);
+            h[i] = relu2c(u, L.relu_clamp);
         } else if (L.act == kActSitu) {
             h[i] = situ(gate[i], u, L.situ_beta, L.situ_linear_beta);
         } else {

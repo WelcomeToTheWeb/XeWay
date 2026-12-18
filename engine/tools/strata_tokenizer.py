@@ -283,6 +283,11 @@ TEKKEN_PATTERN = (
     r"|\s+"
 )
 
+# XeWay: `tekken-num3` (NemoChonk, Mistral 5): tekken's, but a number splits into right-aligned groups of three digits
+# (llama.cpp src/llama-vocab.cpp LLAMA_VOCAB_PRE_TYPE_TEKKEN_NUM3: "1234567" -> "1", "234", "567")
+TEKKEN_NUM3_PATTERN = TEKKEN_PATTERN.replace(r"|\p{N}|", r"|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}|", 1)
+assert TEKKEN_NUM3_PATTERN != TEKKEN_PATTERN
+
 # `ernie5` (ERNIE 5.5 Flash Preview): not one regex but the chain of Hugging Face pre-tokenizers its `tokenizer.json`
 # carries, each applied to every piece the one before it left (`Sequence`): `Digits` (runs of numeric characters apart
 # from the rest: Rust's `char::is_numeric`, the categories Nd, Nl and No, so "１1" and "١1" stay one run), five `Split`s
@@ -380,6 +385,7 @@ PRE_TYPES = {
                   "ai-sage/GigaChat4-37B-A4B-bf16 tokenizer.json (c1b16435), llama.cpp PR #32767"),
     "ernie5": (ERNIE5_SEQUENCE, False, "baidu/ERNIE-5.5-Flash-Preview's tokenizer.json (ace1100d), 2026-11-24"),
     "tekken": (TEKKEN_PATTERN, True, "llama.cpp src/llama-vocab.cpp (LLAMA_VOCAB_PRE_TYPE_TEKKEN)"),
+    "tekken-num3": (TEKKEN_NUM3_PATTERN, True, "llama.cpp src/llama-vocab.cpp (LLAMA_VOCAB_PRE_TYPE_TEKKEN_NUM3)"),
     "pixtral": (TEKKEN_PATTERN, True, "Nemotron-Labs-Image-30B-A3B / Tekken GGUF (tokenizer.ggml.pre=pixtral)"),
 }
 
@@ -1073,7 +1079,15 @@ def extract(gguf_path, out_dir) -> dict:
         if tpl:
             (out / "chat_template.jinja").write_text(tpl, encoding="utf-8", newline="\n")
         return cfg
-    return write_bpe(Tokenizer.from_gguf(gguf_path), out, md.get("tokenizer.chat_template"))
+    tpl = md.get("tokenizer.chat_template")
+    if md.get("general.architecture") == "nemochonk" and "[TOOL_CALLS]" not in (tpl or ""):
+        # XeWay: NemoChonk's GGUFs carry a template without tools or reasoning: llama.cpp's own for the model
+        # (models/templates/mistralai-NemoChonk.jinja at 80ca635e13fe), which serve/mistral5.py reads the replies of
+        fix = pathlib.Path(__file__).resolve().parent.parent / "serve" / "fixtures" / "nemochonk"
+        fix = fix / "chat_template.jinja"
+        if fix.is_file():
+            tpl = fix.read_text(encoding="utf-8")
+    return write_bpe(Tokenizer.from_gguf(gguf_path), out, tpl)
 
 
 # XeWay P4.1 (from the IntelAIWay release): Hy4-Flash packs whose chat template sets HYTK = ':opensource' name their

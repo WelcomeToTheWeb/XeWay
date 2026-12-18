@@ -493,6 +493,7 @@ PlainModel::~PlainModel() {
     kv_split_.free_all();
     ernie_.reset();
     suzume_.reset();
+    nc_.reset();
     loop_.reset();
     strata::gpu::free(tap_dev_);
     strata::gpu::free(ptap_dev_);
@@ -2041,6 +2042,7 @@ bool PlainModel::load(const PlainOptions& opt, std::string& err) {
             model_.reset();
             return load_ernie(err);
         }
+        if (spec_.arch == ModelArch::NemoChonk) return load_nemochonk(err);   // XeWay
         if (spec_.arch == ModelArch::Inkling2Loop) {
             if (opt_.kv_i4r != 0) {
                 err = "plain model: --kv i4r/i6r is not supported for Inkling-2-Mini loop models";
@@ -7237,6 +7239,7 @@ void PlainModel::set_sampler(const strata::kernels::SamplerParams& sp) {
     bonus_sampler_on_ = false;
     if (ernie_) ernie_set_sampler(sp);
     if (suzume_) suzume_set_sampler(sp);
+    if (nc_) nc_set_sampler(sp);
     if (loop_) loop_set_sampler(sp);
     for (auto& st : next_) {
         st->sampler_ = sp;
@@ -7367,6 +7370,7 @@ bool PlainModel::cpu_run(const int32_t* tokens, int64_t n, int64_t pos, int rows
 bool PlainModel::set_logit_bias(const std::vector<float>& bias, std::string& err) {
     if (ernie_) return ernie_set_logit_bias(bias, err);
     if (suzume_) return suzume_set_logit_bias(bias, err);
+    if (nc_) return nc_set_logit_bias(bias, err);
     if (loop_) return loop_set_logit_bias(bias, err);
     if (cpu_ != nullptr) {
         if (!bias.empty() && bias.size() != (size_t) n_vocab_) {
@@ -7394,6 +7398,7 @@ bool PlainModel::set_logit_bias(const std::vector<float>& bias, std::string& err
 bool PlainModel::set_allowed(const uint32_t* row, std::string& err) {
     if (ernie_) return ernie_set_allowed_rows(row, row != nullptr ? 1 : 0, err);
     if (suzume_) return suzume_set_allowed_rows(row, row != nullptr ? 1 : 0, err);
+    if (nc_) return nc_set_allowed_rows(row, row != nullptr ? 1 : 0, err);
     if (loop_) return loop_set_allowed(row, err);
     if (cpu_ != nullptr) {   // the same row for each of a window's rows
         const size_t words = (size_t) (n_vocab_ + 31) / 32;
@@ -7424,6 +7429,7 @@ bool PlainModel::set_allowed(const uint32_t* row, std::string& err) {
 bool PlainModel::set_allowed_rows(const uint32_t* rows, int T, std::string& err) {
     if (ernie_) return ernie_set_allowed_rows(rows, T, err);
     if (suzume_) return suzume_set_allowed_rows(rows, T, err);
+    if (nc_) return nc_set_allowed_rows(rows, T, err);
     if (loop_) return loop_set_allowed_rows(rows, T, err);
     if (cpu_ != nullptr) {
         if (rows != nullptr && (T < 1 || T > opt_.max_t)) { err = "plain model: mask rows out of range"; return false; }
@@ -7453,6 +7459,7 @@ bool PlainModel::set_allowed_rows(const uint32_t* rows, int T, std::string& err)
 bool PlainModel::set_history(const int32_t* tokens, int n, std::string& err) {
     if (ernie_) return ernie_set_history(tokens, n, err);
     if (suzume_) return suzume_set_history(tokens, n, err);
+    if (nc_) return nc_set_history(tokens, n, err);
     if (loop_) return loop_set_history(tokens, n, err);
     if (cpu_ != nullptr) {   // the same history for each of a window's rows
         cpu_hist_len_ = std::max(0, n);
@@ -7696,6 +7703,7 @@ bool PlainModel::Snapshot::visit_host_parts(
 size_t PlainModel::state_bytes(int64_t tokens) const {
     if (ernie_) return ernie_state_bytes(tokens);
     if (suzume_) return suzume_state_bytes(tokens);
+    if (nc_) return nc_state_bytes(tokens);
     if (loop_) return loop_state_bytes(tokens);
     if (cpu_ != nullptr) return cpu_->state_bytes(tokens, true);
     size_t n = remote_ != nullptr ? 24 : 0;   // XeMaya: the remote segment's part stays there: a ticket here
@@ -7706,7 +7714,7 @@ size_t PlainModel::state_bytes(int64_t tokens) const {
 }
 
 void PlainModel::log_state_hash(int64_t tokens) {
-    if (ernie_ || suzume_ || loop_ || glm_ || cpu_ || cpu_tail_ || nemotron_ || tokens <= 0) return;
+    if (ernie_ || suzume_ || nc_ || loop_ || glm_ || cpu_ || cpu_tail_ || nemotron_ || tokens <= 0) return;
     uint64_t gdn = 14695981039346656037ull, kv = gdn, index = gdn;
     std::vector<uint8_t> buf(64 << 10);
     const auto hash = [&](const void* ptr, size_t bytes, bool host, uint64_t& h) {
@@ -7769,6 +7777,7 @@ static void cpu_snapshot(const PlainCpu& c, int64_t tokens, bool kv, PlainModel:
 bool PlainModel::recurrent() const {
     if (ernie_) return true;   // HCA ring buffer + compressor tail
     if (suzume_) return true;  // Reservoir + SDA memory + TokenBinding + SWA ring
+    if (nc_) return true;      // the delta product's states
     if (loop_) return true;
     if (cpu_ != nullptr || (cpu_tail_ != nullptr && cpu_tail_->recurrent())) return true;
     for (const PlainModel* st : const_cast<PlainModel*>(this)->chain())
@@ -7779,6 +7788,7 @@ bool PlainModel::recurrent() const {
 bool PlainModel::can_rewind(int64_t to, int64_t end) const {
     if (ernie_) return false;
     if (suzume_) return false;
+    if (nc_) return false;
     if (loop_) return false;
     if (cpu_ != nullptr) return !cpu_->recurrent() && to >= 0;   // its K/V keeps every cell
     if (cpu_tail_ != nullptr && cpu_tail_->recurrent()) return false;
@@ -7858,6 +7868,7 @@ bool PlainModel::save_state(int64_t tokens, Snapshot& snap, std::string& err) {
     if (nemotron_) { err = "plain model: nemotron_h does not support state snapshots"; return false; }
     if (ernie_) return ernie_save_state(tokens, snap, err);
     if (suzume_) return suzume_save_state(tokens, snap, err);
+    if (nc_) return nc_save_state(tokens, snap, err);
     if (loop_) return loop_save_state(tokens, snap, err);
     if (remote_ != nullptr) {   // XeMaya: this engine's parts, then the remote segment's ticket
         Snapshot local;
@@ -7880,6 +7891,7 @@ bool PlainModel::restore_state(const Snapshot& snap, std::string& err) {
     if (nemotron_) { err = "plain model: nemotron_h does not support state snapshots"; return false; }
     if (ernie_) return ernie_restore_state(snap, err);
     if (suzume_) return suzume_restore_state(snap, err);
+    if (nc_) return nc_restore_state(snap, err);
     if (loop_) return loop_restore_state(snap, err);
     if (remote_ != nullptr) {   // XeMaya
         if (!remote_->connected() && !remote_->reconnect(err)) return false;
@@ -7901,6 +7913,7 @@ bool PlainModel::save_recurrent(int64_t tokens, Snapshot& snap, std::string& err
     if (nemotron_) { err = "plain model: nemotron_h does not support state snapshots"; return false; }
     if (ernie_) return ernie_save_state(tokens, snap, err);
     if (suzume_) return suzume_save_state(tokens, snap, err);
+    if (nc_) return nc_save_state(tokens, snap, err);
     if (loop_) return loop_save_state(tokens, snap, err);
     if (remote_ != nullptr) {   // XeMaya
         std::vector<uint8_t> ticket = !snap.parts.empty() ? std::move(snap.parts.back()) : std::vector<uint8_t>();
@@ -7922,6 +7935,7 @@ bool PlainModel::restore_recurrent(const Snapshot& snap, std::string& err) {
     if (nemotron_) { err = "plain model: nemotron_h does not support state snapshots"; return false; }
     if (ernie_) return ernie_restore_state(snap, err);
     if (suzume_) return suzume_restore_state(snap, err);
+    if (nc_) return nc_restore_state(snap, err);
     if (loop_) return loop_restore_state(snap, err);
     if (remote_ != nullptr) {   // XeMaya
         if (!remote_->connected() && !remote_->reconnect(err)) return false;
@@ -8088,7 +8102,7 @@ bool PlainModel::save_parts(int64_t tokens, bool recurrent_only, Snapshot& snap,
 
 bool PlainModel::freeze_state(int64_t tokens, bool recurrent_only, Snapshot& snap, std::string& err, int slot) {
     const bool legacy_off = strata::env_auto(recurrent_only ? "CKPT_ASYNC" : "PARK_ASYNC") == 0;
-    if (ernie_ || suzume_ || loop_ || nemotron_ || cpu_ || cpu_tail_ || legacy_off || strata::env_auto("ASYNC_CKPT") == 0) {
+    if (ernie_ || suzume_ || nc_ || loop_ || nemotron_ || cpu_ || cpu_tail_ || legacy_off || strata::env_auto("ASYNC_CKPT") == 0) {
         if (slot >= 0) return save_slot(slot, tokens, snap, err);
         return recurrent_only ? save_recurrent(tokens, snap, err) : save_state(tokens, snap, err);
     }
@@ -8235,6 +8249,7 @@ bool PlainModel::restore_parts(const Snapshot& snap, bool recurrent_only, std::s
 bool PlainModel::reset(std::string& err) {
     if (ernie_) return ernie_reset(err);
     if (suzume_) return suzume_reset(err);
+    if (nc_) return nc_reset(err);
     if (loop_) return loop_reset(err);
     if (cpu_ != nullptr) {
         cpu_->reset();
@@ -10558,6 +10573,7 @@ bool PlainModel::forward(const int32_t* tokens, int T, int64_t pos, int32_t* out
                          bool defer) {
     if (ernie_) return ernie_forward(tokens, T, pos, out, logits, err);
     if (suzume_) return suzume_forward(tokens, T, pos, out, logits, err);
+    if (nc_) return nc_forward(tokens, T, pos, out, logits, err);
     if (loop_) return loop_forward(tokens, T, pos, out, logits, err, defer);
     if (T < 1 || T > opt_.max_t || pos < 0 || pos + T > opt_.max_cells) {
         err = "plain model: the window is out of range";
@@ -11479,6 +11495,7 @@ bool PlainModel::mtp_chain(int want, int64_t pos, std::string& err, bool all) {
 
 bool PlainModel::spec_start(int32_t first, int64_t pos, std::string& err, bool no_mtp) {
     if (ernie_) return ernie_spec_start(first, pos, err, no_mtp);
+    if (nc_) return nc_spec_start(first, pos, err, no_mtp);
     if (loop_) return loop_spec_start(first, pos, err, no_mtp);
     if (!next_.empty()) {   // the MTP layer is the last stage's
         const OnDevice on(tail().dev_);
@@ -11546,6 +11563,7 @@ bool PlainModel::spec_step(const std::vector<int32_t>& stop, int64_t limit, int3
                            std::string& err, const int32_t* follow, const int32_t* ext, int n_ext, int match,
                            bool ext_only) {
     if (ernie_) return ernie_spec_step(stop, limit, emitted, n_emit, logits, err, follow, ext, n_ext, ext_only);
+    if (nc_) return nc_spec_step(stop, limit, emitted, n_emit, logits, err, follow, ext, n_ext, ext_only);
     if (loop_) return loop_spec_step(stop, limit, emitted, n_emit, logits, err, follow, ext, n_ext, match, ext_only);
     if (!next_.empty()) {   // the drafts are the last stage's; its window goes through every stage (root_->forward)
         const OnDevice on(tail().dev_);
@@ -11729,7 +11747,7 @@ bool PlainModel::spec_step(const std::vector<int32_t>& stop, int64_t limit, int3
 }
 
 bool PlainModel::tree_verify_supported() const {
-    if (ernie_ || loop_ || glm_ || !next_.empty() || cpu_ != nullptr || cpu_tail_ != nullptr ||
+    if (ernie_ || nc_ || loop_ || glm_ || !next_.empty() || cpu_ != nullptr || cpu_tail_ != nullptr ||
         opt_.kv_tcq != 0 || sparse_qsa_ || opt_.max_t < 2 || loop_ad_.active) {
         return false;
     }
@@ -12039,7 +12057,7 @@ bool PlainModel::spec_step_tree(const strata::spec::SpecTree& tree, const std::v
 bool PlainModel::spec_step_wide(const int32_t* ext, int n_ext, const std::vector<int32_t>& stop, int64_t limit,
                                 int32_t* emitted, int& n_emit, std::string& err, bool ext_only) {
     n_emit = 0;
-    if (ernie_ || loop_) {
+    if (ernie_ || nc_ || loop_) {
         return spec_step(stop, limit, emitted, n_emit, nullptr, err, nullptr, ext, n_ext, 8, ext_only);
     }
     if (!next_.empty()) {   // a split: spec_start set the last stage's cur_, not this one's (as spec_step, #100)
@@ -12097,7 +12115,7 @@ bool PlainModel::spec_step_wide(const int32_t* ext, int n_ext, const std::vector
 }
 
 strata::spec::WideCalibResult PlainModel::calibrate_wide_copy(std::string& err, uint64_t cvec_digest) {
-    if (ernie_ || loop_ || cpu_ != nullptr || opt_.max_t < 4 || opt_.max_cells < strata::spec::kWideCopyMaxTokens + 8) {
+    if (ernie_ || nc_ || loop_ || cpu_ != nullptr || opt_.max_t < 4 || opt_.max_cells < strata::spec::kWideCopyMaxTokens + 8) {
         return {};
     }
     auto run_chunk = [&](const int32_t* toks, int n, int64_t pos0, int32_t* out, std::string& e) -> bool {

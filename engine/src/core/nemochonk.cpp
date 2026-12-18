@@ -8,18 +8,24 @@
 #include "strata/core/on_device.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
 #include "strata/kernels/elementwise.hpp"
+#include "strata/kernels/expert_act.hpp"
+#include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/moe_route.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/native_moe.hpp"
 #include "strata/kernels/native_qsa.hpp"
 #include "strata/kernels/nemochonk.hpp"
+#include "strata/kernels/sampler.hpp"
 
 #include "ggml.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+#include <thread>
 
 namespace strata::core {
 namespace {
@@ -49,7 +55,10 @@ struct Layer {
     Mat lat_down, lat_up;
     const void *up_exps = nullptr, *dn_exps = nullptr;
     int up_type = -1, dn_type = -1;
-    size_t up_bytes = 0, dn_bytes = 0;
+    size_t up_bytes = 0, dn_bytes = 0;   // an expert's stride in up_exps / dn_exps
+    // the experts as native blobs (up, then down; to_native): a window's rows go through native_expert_grouped
+    bool native = false;
+    k::NativeExpertLayout nl;
     int64_t Fe = 0;
 };
 
@@ -96,6 +105,8 @@ struct NcStage {
     Mat out;
     // the sequence's state
     std::vector<float*> gdp_state, gdp_hist;
+    std::vector<float*> gdp_snap, hist_snap;   // a window's rows' states (max_t > 1), for rollback
+    bool snapping = false;
     std::vector<uint16_t*> kc, vc, ikc;
     // a chunk's buffers
     float *x = nullptr, *st = nullptr, *tmp = nullptr, *cur = nullptr, *rt = nullptr, *upd = nullptr, *aux = nullptr;
@@ -105,6 +116,14 @@ struct NcStage {
     float *q = nullptr, *kk = nullptr, *vv = nullptr, *att = nullptr, *ik = nullptr, *xn = nullptr, *iq = nullptr,
           *iw = nullptr, *scores = nullptr;
     int32_t* sel = nullptr;
+    float* mpart = nullptr;   // nc_mqa_split's scratch
+    // native_expert_grouped's for a window (kNativeRows rows at most): groups, q8_1 rows, scratch
+    static constexpr int64_t kNativeRows = 8;
+    unsigned long long* gptr = nullptr;
+    int32_t *gstart = nullptr, *ngrp = nullptr;
+    uint8_t *xq81 = nullptr, *nscr = nullptr;
+    int n_native = 0;
+    int64_t cur_l = -1;   // the layer moe() runs (NC_NATIVE_CHECK's report)
     float* h = nullptr;
     float *logits = nullptr, *wt = nullptr, *wgrp = nullptr, *lat = nullptr, *eh = nullptr, *ey = nullptr,
           *lsum = nullptr;
@@ -112,6 +131,37 @@ struct NcStage {
             *iota = nullptr;
     void* xqm = nullptr;
     float* head_logits = nullptr;
+    // the last stage: the head's normed rows, the sampler's
+    float* hn = nullptr;
+    int32_t* d_pick = nullptr;
+    float* d_bias = nullptr;
+    uint32_t* d_allowed = nullptr;
+    int allowed_rows = 0;
+    int32_t* d_hist = nullptr;
+    std::vector<int32_t> history;
+    k::SamplerParams sampler;
+    // the MTP head (the last stage): its layer, cells mtp_done valid; pend the trunk's row before the next token
+    bool mtp = false;
+    Layer mL;
+    Mat ehp;
+    const float *enorm = nullptr, *hnorm = nullptr, *shn = nullptr;
+    float *pend = nullptr, *mg = nullptr, *mout = nullptr;
+    bool pend_ok = false;
+    int64_t mtp_done = 0;
+    int64_t chk_n = 0, chk_hit = 0;
+    // NC_PROFILE=1: the stream synced after each part of a chunk, its time added up (ms), printed every 64 chunks
+    bool prof = std::getenv("NC_PROFILE") != nullptr;
+    double prof_ms[14] = {};
+    int64_t prof_n = 0;
+    std::chrono::steady_clock::time_point prof_t;
+    bool prof_on = false;   // this chunk is a decode window (T <= max_t): the profile counts those only
+    void tick(int part) {
+        if (!prof_on) return;
+        gpu::stream_sync(cs);
+        const auto now = std::chrono::steady_clock::now();
+        if (part >= 0) prof_ms[part] += std::chrono::duration<double, std::milli>(now - prof_t).count();
+        prof_t = now;
+    }
 
     ~NcStage() {
         set_current_device(dev);
@@ -131,6 +181,45 @@ struct NcStage {
         owned.push_back(p);
         bytes += b;
         return static_cast<T*>(p);
+    }
+
+    void release(const void* p, size_t n) {
+        const auto it = std::find(owned.begin(), owned.end(), p);
+        if (it == owned.end()) return;
+        owned.erase(it);
+        gpu::free(p);
+        bytes -= std::min(bytes, n);
+    }
+
+    // a routed layer's experts laid out as native_expert_grouped's blobs, the same bytes: expert e's up rows then its
+    // down rows at blob + e * nl.bytes.  The prompt's grouped products read them in place (an expert's stride the
+    // blob's).  A type or shape the native kernels do not take keeps the two tensors.  NC_NATIVE_EXPERTS=0: never;
+    // NC_NATIVE_MTP=0: not the MTP head's.
+    bool to_native(Layer& b, std::string& err) {
+        static const bool off = [] { const char* v = std::getenv("NC_NATIVE_EXPERTS"); return v != nullptr && v[0] == '0'; }();
+        static const bool mtp_off = [] { const char* v = std::getenv("NC_NATIVE_MTP"); return v != nullptr && v[0] == '0'; }();
+        if (off || (mtp_off && &b == &mL) || !k::native_expert_supported(b.up_type, b.dn_type, L, b.Fe)) return true;
+        k::NativeExpertLayout nl = k::native_expert_layout(b.up_type, b.dn_type, L, b.Fe, -1, false);
+        if (nl.up_off != 0 || nl.down_off != b.up_bytes || nl.bytes != b.up_bytes + b.dn_bytes) return true;
+        nl.act = k::kActRelu2;
+        nl.relu_clamp = clamp;
+        uint8_t* blob = dalloc<uint8_t>(E * (int64_t) nl.bytes, err);
+        if (blob == nullptr) return false;
+        if (!gpu::copy2d_async(blob, nl.bytes, b.up_exps, b.up_bytes, b.up_bytes, (size_t) E, cs) ||
+            !gpu::copy2d_async(blob + b.up_bytes, nl.bytes, b.dn_exps, b.dn_bytes, b.dn_bytes, (size_t) E, cs) ||
+            !gpu::stream_sync(cs)) {
+            err = std::string("nemochonk: the experts' blobs: ") + gpu::last_error();
+            return false;
+        }
+        release(b.up_exps, b.up_bytes * (size_t) E);
+        release(b.dn_exps, b.dn_bytes * (size_t) E);
+        b.up_exps = blob;
+        b.dn_exps = blob + b.up_bytes;
+        b.up_bytes = b.dn_bytes = nl.bytes;
+        b.nl = nl;
+        b.native = true;
+        ++n_native;
+        return true;
     }
 
     const TensorInfo* find(const std::string& name, size_t& sh) const {
@@ -206,6 +295,118 @@ struct NcStage {
         return w.data != nullptr;
     }
 
+    // a tensor's rows (any type ggml dequantizes: the MTP head's BF16 and MXFP4) as Q8_0 on the device
+    void* q8_rows(const std::string& name, int64_t cols, int64_t nrows, std::string& err) {
+        size_t sh = 0;
+        const TensorInfo* t = find(name, sh);
+        if (t == nullptr) { err = "nemochonk: no tensor " + name; return nullptr; }
+        if ((int64_t) t->shape[0] != cols || (int64_t) t->elements() != cols * nrows || cols % 32 != 0) {
+            err = "nemochonk: " + name + " is not " + std::to_string(nrows) + " rows of " + std::to_string(cols);
+            return nullptr;
+        }
+        const ggml_type_traits* tr = ggml_get_type_traits((ggml_type) t->type);
+        if (t->type != GGML_TYPE_F32 && (tr == nullptr || tr->to_float == nullptr)) {
+            err = "nemochonk: no dequantizer for " + name + "'s type " + t->type_name();
+            return nullptr;
+        }
+        const uint8_t* src = m->shard(sh).tensor_data(*t);
+        const size_t in_row = ggml_row_size((ggml_type) t->type, cols), out_row = ggml_row_size(GGML_TYPE_Q8_0, cols);
+        auto* d = dalloc<uint8_t>(nrows * (int64_t) out_row, err);
+        if (d == nullptr) return nullptr;
+        const int nth = (int) std::clamp<unsigned>(std::thread::hardware_concurrency(), 1, 16);
+        const int64_t batch = std::max<int64_t>(1, (int64_t) (kStaging / out_row));
+        std::vector<uint8_t> qb((size_t) std::min(batch, nrows) * out_row);
+        for (int64_t r0 = 0; r0 < nrows; r0 += batch) {
+            const int64_t n = std::min(batch, nrows - r0);
+            std::vector<std::thread> th;
+            for (int i = 0; i < nth; ++i)
+                th.emplace_back([&, i] {
+                    std::vector<float> f((size_t) cols);
+                    for (int64_t r = i; r < n; r += nth) {
+                        to_float(t->type, src + (size_t) (r0 + r) * in_row, f.data(), cols);
+                        ggml_quantize_chunk(GGML_TYPE_Q8_0, f.data(), qb.data() + (size_t) r * out_row, 0, 1, cols, nullptr);
+                    }
+                });
+            for (auto& x : th) x.join();
+            if (!put(d + (size_t) r0 * out_row, qb.data(), (size_t) n * out_row, err)) return nullptr;
+        }
+        return d;
+    }
+    bool mat_q8(const std::string& name, int64_t n_in, int64_t n_out, Mat& w, std::string& err) {
+        w.data = q8_rows(name, n_in, n_out, err);
+        w.type = GGML_TYPE_Q8_0;
+        w.n_in = n_in;
+        w.n_out = n_out;
+        return w.data != nullptr;
+    }
+    bool kv_cells(Layer& b, std::string& err) {
+        b.idx = (int) kc.size();
+        uint16_t* k_ = dalloc<uint16_t>(opt.cells * HD, err);
+        uint16_t* v_ = dalloc<uint16_t>(opt.cells * HD, err);
+        uint16_t* i_ = dalloc<uint16_t>(opt.cells * ID, err);
+        if (k_ == nullptr || v_ == nullptr || i_ == nullptr) return false;
+        kc.push_back(k_);
+        vc.push_back(v_);
+        ikc.push_back(i_);
+        return true;
+    }
+
+    // the MTP head (llama.cpp's build_mtp): one MQA layer and one latent-MoE layer after [enorm(e) | hnorm(h)]
+    bool load_mtp(const GgufModel& mm, std::string& err) {
+        const GgufModel* keep = m;
+        m = &mm;
+        const bool ok = load_mtp_tensors(err);
+        m = keep;
+        mtp = ok;
+        return ok;
+    }
+    bool load_mtp_tensors(std::string& err) {
+        const std::string p = "blk." + std::to_string(n_layer) + ".";
+        Layer& b = mL;
+        b.rec = false;
+        b.routes = b.ffn = true;
+        size_t sh = 0;
+        const TensorInfo* tsu = find(p + "ffn_up_shexp.weight", sh);
+        const TensorInfo* teu = find(p + "ffn_up_exps.weight", sh);
+        if (tsu == nullptr || teu == nullptr || teu->shape.size() < 3 || (int64_t) teu->shape[0] != L ||
+            (int64_t) teu->shape[2] != E || (int64_t) tsu->shape[0] != N) {
+            err = "nemochonk: the MTP head (" + p + "*) is not this model's shape";
+            return false;
+        }
+        b.F = (int64_t) tsu->shape[1];
+        b.Fe = (int64_t) teu->shape[1];
+        if (b.Fe % 128 != 0 || !k::nc_mmq_type_ok(GGML_TYPE_Q8_0)) { err = "nemochonk: the MTP head's experts' width"; return false; }
+        if (!(b.attn_norm = vec(p + "attn_norm.weight", N, err)) || !mat_q8(p + "attn_q.weight", N, NH * HD, b.q, err) ||
+            !mat_q8(p + "attn_k.weight", N, HD, b.k, err) || !mat_q8(p + "attn_v.weight", N, HD, b.v, err) ||
+            !mat_q8(p + "attn_output.weight", NH * HD, N, b.o, err) ||
+            !mat_q8(p + "indexer.attn_q_b.weight", N, IH * ID, b.iqb, err) ||
+            !mat_q8(p + "indexer.attn_k.weight", N, ID, b.ik, err) || !mat_q8(p + "indexer.proj.weight", N, IH, b.iproj, err) ||
+            !(b.iqn_w = vec(p + "indexer.q_norm.weight", N, err)) || !(b.iqn_b = vec(p + "indexer.q_norm.bias", N, err)) ||
+            !(b.ikn_w = vec(p + "indexer.k_norm.weight", ID, err)) || !(b.ikn_b = vec(p + "indexer.k_norm.bias", ID, err)) ||
+            !(b.ffn_norm = vec(p + "ffn_norm.weight", N, err)) || !(b.pre_exp_norm = vec(p + "ffn_pre_exp_norm.weight", N, err)) ||
+            !(b.router = vec(p + "ffn_gate_inp.weight", N * E, err)) || !(b.bias = vec(p + "exp_probs_b.bias", E, err)) ||
+            !(b.routed_norm = vec(p + "ffn_routed_norm.weight", L, err)) ||
+            !mat_q8(p + "ffn_latent_down.weight", N, L, b.lat_down, err) || !mat_q8(p + "ffn_latent_up.weight", L, N, b.lat_up, err) ||
+            !mat_q8(p + "ffn_up_shexp.weight", N, b.F, b.up, err) || !mat_q8(p + "ffn_down_shexp.weight", b.F, N, b.down, err) ||
+            !mat_q8(p + "nextn.eh_proj.weight", 2 * N, N, ehp, err) || !(enorm = vec(p + "nextn.enorm.weight", N, err)) ||
+            !(hnorm = vec(p + "nextn.hnorm.weight", N, err)) || !(shn = vec(p + "nextn.shared_head_norm.weight", N, err)))
+            return false;
+        std::fprintf(stderr, "nemochonk: the MTP head's experts to Q8_0 on GPU %d ...\n", dev);
+        if (!(b.up_exps = q8_rows(p + "ffn_up_exps.weight", L, b.Fe * E, err)) ||
+            !(b.dn_exps = q8_rows(p + "ffn_down_exps.weight", b.Fe, L * E, err)))
+            return false;
+        b.up_type = b.dn_type = GGML_TYPE_Q8_0;
+        b.up_bytes = k::nc_mmq_row_bytes(GGML_TYPE_Q8_0, L) * (size_t) b.Fe;
+        b.dn_bytes = k::nc_mmq_row_bytes(GGML_TYPE_Q8_0, b.Fe) * (size_t) L;
+        if (!to_native(b, err)) return false;
+        if (!kv_cells(b, err) || !(pend = dalloc<float>(N, err)) || !(mg = dalloc<float>((opt.chunk + 1) * N, err)) ||
+            !(mout = dalloc<float>(opt.chunk * N, err)))
+            return false;
+        Fmax = std::max({Fmax, b.F, b.Fe});
+        FeMax = std::max(FeMax, b.Fe);
+        return true;
+    }
+
     bool load_layer(int64_t l, Layer& b, std::string& err) {
         const std::string p = "blk." + std::to_string(l) + ".";
         b.rec = s.recurrent[(size_t) l];
@@ -228,6 +429,13 @@ struct NcStage {
             if (stt == nullptr || hist == nullptr) return false;
             gdp_state.push_back(stt);
             gdp_hist.push_back(hist);
+            if (opt.max_t > 1) {
+                float* s1 = dalloc<float>(opt.max_t * H * V * D, err);
+                float* s2 = dalloc<float>(opt.max_t * (KC - 1) * C, err);
+                if (s1 == nullptr || s2 == nullptr) return false;
+                gdp_snap.push_back(s1);
+                hist_snap.push_back(s2);
+            }
         } else {
             if (!mat(p + "attn_q.weight", N, NH * HD, b.q, err) || !mat(p + "attn_k.weight", N, HD, b.k, err) ||
                 !mat(p + "attn_v.weight", N, HD, b.v, err) || !mat(p + "attn_output.weight", NH * HD, N, b.o, err) ||
@@ -236,14 +444,7 @@ struct NcStage {
                 !(b.iqn_w = vec(p + "indexer.q_norm.weight", N, err)) || !(b.iqn_b = vec(p + "indexer.q_norm.bias", N, err)) ||
                 !(b.ikn_w = vec(p + "indexer.k_norm.weight", ID, err)) || !(b.ikn_b = vec(p + "indexer.k_norm.bias", ID, err)))
                 return false;
-            b.idx = (int) kc.size();
-            uint16_t* k_ = dalloc<uint16_t>(opt.cells * HD, err);
-            uint16_t* v_ = dalloc<uint16_t>(opt.cells * HD, err);
-            uint16_t* i_ = dalloc<uint16_t>(opt.cells * ID, err);
-            if (k_ == nullptr || v_ == nullptr || i_ == nullptr) return false;
-            kc.push_back(k_);
-            vc.push_back(v_);
-            ikc.push_back(i_);
+            if (!kv_cells(b, err)) return false;
         }
         if (b.ffn) {
             if (!(b.f_read = vec(p + "hc_ffn_read.weight", 3, err)) || !(b.f_mix = vec(p + "hc_ffn_mix.weight", 9, err)) ||
@@ -277,6 +478,7 @@ struct NcStage {
                 }
                 b.up_bytes = k::nc_mmq_row_bytes(b.up_type, L) * (size_t) b.Fe;
                 b.dn_bytes = k::nc_mmq_row_bytes(b.dn_type, b.Fe) * (size_t) L;
+                if (!to_native(b, err)) return false;
             } else {
                 b.F = s.ff_dense[(size_t) l];
                 if (!mat(p + "ffn_up.weight", N, b.F, b.up, err) || !mat(p + "ffn_down.weight", b.F, N, b.down, err))
@@ -287,7 +489,7 @@ struct NcStage {
     }
 
     bool load(const GgufModel& model, const ModelSpec& spec, const Options& o_, int64_t lb_, int64_t le_, int dev_,
-              std::string& err) {
+              const GgufModel* mtp_model, std::string& err) {
         m = &model;
         s = spec;
         opt = o_;
@@ -327,9 +529,14 @@ struct NcStage {
             if (!(head_read = vec("hc_head_read.weight", 3, err)) || !(out_norm = vec("output_norm.weight", N, err)) ||
                 !mat("output.weight", N, n_vocab, out, err))
                 return false;
+            if (mtp_model != nullptr && !load_mtp(*mtp_model, err)) return false;
         }
+        if (n_native > 0)
+            std::fprintf(stderr, "nemochonk: GPU %d: %d routed layers' experts as native blobs (a window's experts "
+                         "through native_expert_grouped)\n", dev, n_native);
+        if (opt.max_t < 1 || opt.max_t > opt.chunk) { err = "nemochonk: max_t must be 1..chunk"; return false; }
         // a chunk's buffers
-        const int64_t T = opt.chunk, maxin = std::max({N, Fmax, NH * HD, H * V});
+        const int64_t T = opt.chunk, maxin = std::max({2 * N, Fmax, NH * HD, H * V});
         if (!(x = dalloc<float>(T * N, err)) || !(st = dalloc<float>(T * N * 3, err)) || !(tmp = dalloc<float>(T * N, err)) ||
             !(cur = dalloc<float>(T * N, err)) || !(rt = dalloc<float>(T * N, err)) || !(upd = dalloc<float>(T * N, err)) ||
             !(aux = dalloc<float>(T * N, err)) || !(xq = dalloc<uint8_t>(T * maxin / 32 * 36, err)) ||
@@ -340,6 +547,8 @@ struct NcStage {
             !(vv = dalloc<float>(T * HD, err)) || !(att = dalloc<float>(T * NH * HD, err)) || !(ik = dalloc<float>(T * ID, err)) ||
             !(xn = dalloc<float>(T * N, err)) || !(iq = dalloc<float>(T * IH * ID, err)) || !(iw = dalloc<float>(T * IH, err)) ||
             !(scores = dalloc<float>(T * opt.cells, err)) || !(sel = dalloc<int32_t>(T * top, err)) ||
+            !(mpart = dalloc<float>((int64_t) std::max(k::nc_mqa_part_floats(T, (int) NH, (int) HD, opt.cells),
+                                                       k::nc_mqa_part_floats(8, (int) NH, (int) HD, opt.cells)), err)) ||
             !(h = dalloc<float>(T * std::max<int64_t>(Fmax, 1), err)))
             return false;
         if (FeMax > 0) {
@@ -353,8 +562,17 @@ struct NcStage {
                 !(iota = dalloc<int32_t>(T * K, err)) || !(xqm = dalloc<uint8_t>((int64_t) act, err)))
                 return false;
             k::nc_iota(iota, T * K, cs);
+            const int64_t ne = kNativeRows * K;
+            if (!(gptr = dalloc<unsigned long long>(ne, err)) || !(gstart = dalloc<int32_t>(ne + 1, err)) ||
+                !(ngrp = dalloc<int32_t>(1, err)) || !(xq81 = dalloc<uint8_t>(kNativeRows * L / 32 * 36, err)) ||
+                !(nscr = dalloc<uint8_t>((int64_t) k::native_expert_scratch_bytes(ne, FeMax), err)))
+                return false;
         }
-        if (le == s.n_layer && !(head_logits = dalloc<float>(n_vocab, err))) return false;
+        if (le == s.n_layer) {
+            if (!(head_logits = dalloc<float>(opt.max_t * n_vocab, err)) || !(hn = dalloc<float>(T * N, err)) ||
+                !(d_pick = dalloc<int32_t>(opt.max_t, err)) || !(d_hist = dalloc<int32_t>(k::kPenaltyWindowCap, err)))
+                return false;
+        }
         if ((size_t) (T * N * 3) * 4 > kStaging) { err = "nemochonk: a chunk's streams outgrow the staging buffer"; return false; }
         return reset(err);
     }
@@ -364,6 +582,8 @@ struct NcStage {
         for (float* p : gdp_state) gpu::memset_async(p, 0, (size_t) (H * V * D) * 4, cs);
         for (float* p : gdp_hist) gpu::memset_async(p, 0, (size_t) ((KC - 1) * C) * 4, cs);
         pos = 0;
+        pend_ok = false;
+        mtp_done = 0;
         if (!gpu::stream_sync(cs)) { err = std::string("nemochonk: reset: ") + gpu::last_error(); return false; }
         return true;
     }
@@ -393,41 +613,47 @@ struct NcStage {
         gpu::copy2d_async(qkv, (size_t) C * 4, gq, (size_t) QW * 4, (size_t) QW * 4, (size_t) T, cs);
         gpu::copy2d_async(qkv + QW, (size_t) C * 4, gk, (size_t) KW * 4, (size_t) KW * 4, (size_t) T, cs);
         gpu::copy2d_async(qkv + QW + KW, (size_t) C * 4, gv, (size_t) VW * 4, (size_t) VW * 4, (size_t) T, cs);
-        k::nc_gdp_conv(qkv, gdp_hist[(size_t) b.idx], b.conv, mixed, T, C, (int) KC, cs);
+        k::nc_gdp_conv(qkv, gdp_hist[(size_t) b.idx], b.conv, mixed, T, C, (int) KC, cs,
+                       snapping ? hist_snap[(size_t) b.idx] : nullptr);
         k::nc_l2_rows(mixed, T, C, H + H * R, (int) D, 1e-6f, cs);
         proj(b.beta, cur, beta, T);
         proj(b.alpha, cur, g, T);
         k::nc_gdp_gates(beta, g, b.dt, b.a, (float) s.ssm_decay_min, T, H, R, cs);
         k::nc_gdp_scan(gdp_state[(size_t) b.idx], mixed, beta, g, o, T, C, (int) H, (int) D, (int) V, (int) R,
-                       1.0f / std::sqrt((float) D), cs);
+                       1.0f / std::sqrt((float) D), cs, snapping ? gdp_snap[(size_t) b.idx] : nullptr);
         out_dump("gdp_out", l, o, V, T * H);
         proj(b.gate, cur, z, T);
         k::nc_gdp_out(o, z, b.ssm_norm, y, T, (int) H, (int) V, eps, cs);
         proj(b.o, y, upd, T);
     }
 
-    void mqa(const Layer& b, int64_t l, int64_t T) {
+    void mqa(const Layer& b, int64_t l, int64_t T, int64_t p0) {
         const size_t a = (size_t) b.idx;
         proj(b.q, cur, q, T);
         proj(b.k, cur, kk, T);
         proj(b.v, cur, vv, T);
-        k::nc_store_f16(kk, kc[a], T, HD, pos, cs);
-        k::nc_store_f16(vv, vc[a], T, HD, pos, cs);
+        k::nc_store_f16(kk, kc[a], T, HD, p0, cs);
+        k::nc_store_f16(vv, vc[a], T, HD, p0, cs);
         // the indexer's keys go in their cache for every token, so a later chunk can select among them
         proj(b.ik, cur, ik, T);
         k::nc_layer_norm(ik, b.ikn_w, b.ikn_b, ik, T, (int) ID, ln_eps, cs);
-        k::nc_store_f16(ik, ikc[a], T, ID, pos, cs);
-        const bool select = pos + T > top;
+        k::nc_store_f16(ik, ikc[a], T, ID, p0, cs);
+        const bool select = p0 + T > top;
         if (select) {
             k::nc_layer_norm(cur, b.iqn_w, b.iqn_b, xn, T, (int) N, ln_eps, cs);
             proj(b.iqb, xn, iq, T);
             proj(b.iproj, cur, iw, T);
             k::nc_scale(iw, T * IH, 1.0f / std::sqrt((float) (ID * IH)), cs);
-            k::nc_index_scores(iq, iw, ikc[a], scores, T, pos, opt.cells, (int) IH, (int) ID, cs);
-            k::nc_topk_rows(scores, sel, T, pos, opt.cells, (int) top, cs);
+            k::nc_index_scores(iq, iw, ikc[a], scores, T, p0, opt.cells, (int) IH, (int) ID, cs);
+            k::nc_topk_rows(scores, sel, T, p0, opt.cells, (int) top, cs);
         }
-        k::nc_mqa(q, kc[a], vc[a], select ? sel : nullptr, (int) top, att, T, pos, (int) NH, (int) HD,
-                  1.0f / std::sqrt((float) HD), cs);
+        static const bool old = std::getenv("NC_MQA_OLD") != nullptr;
+        if (old)
+            k::nc_mqa(q, kc[a], vc[a], select ? sel : nullptr, (int) top, att, T, p0, (int) NH, (int) HD,
+                      1.0f / std::sqrt((float) HD), cs);
+        else
+            k::nc_mqa_split(q, kc[a], vc[a], select ? sel : nullptr, (int) top, att, T, p0, (int) NH, (int) HD,
+                            1.0f / std::sqrt((float) HD), mpart, cs);
         out_dump("kqv_out", l, att, NH * HD, T);
         proj(b.o, att, upd, T);
     }
@@ -444,40 +670,212 @@ struct NcStage {
         else k::f32_gemm_rows(rt, N, b.router, logits, E, N, E, T, cs);
         k::moe_route_sigmoid(logits, b.bias, T, E, K, s.expert_weights_norm, (float) s.expert_weights_scale, idx, wt, cs);
         k::moe_route_lists(idx, wt, T, K, E, bounds, rows, wgrp, cursor, cs, slot, entry);
+        tick(8);
         proj(b.lat_down, rt, lat, T);
-        k::nc_mmq_quantize(b.up_type, lat, rows, xqm, L, T * K, cs);
-        k::nc_mmq_grouped(b.up_type, b.up_exps, b.up_bytes, b.Fe, L, (int) E, xqm, T * K, bounds, T, iota, eh, cs);
-        k::nc_relu2(eh, T * K * b.Fe, clamp, cs);
-        k::nc_mmq_quantize(b.dn_type, eh, nullptr, xqm, b.Fe, T * K, cs);
-        k::nc_mmq_grouped(b.dn_type, b.dn_exps, b.dn_bytes, L, b.Fe, (int) E, xqm, T * K, bounds, T, entry, ey, cs);
+        tick(9);
+        if (b.native && T <= kNativeRows) {
+            // a window: each picked expert's rows once, for its few tokens (no tiles of a prompt's rows)
+            // the Canon rule's blocks: what native_expert_grouped's rows read (the Decode rule's put its gate/up 21% off)
+            k::quantize_q8_1(lat, xq81, L, T, k::Q81Rule::Canon, cs);
+            k::nc_moe_groups(bounds, E, b.up_exps, b.nl.bytes, gptr, gstart, ngrp, cs);
+            k::native_expert_grouped(b.nl, gptr, gstart, ngrp, entry, rows, T * K, T * K, xq81, nscr, ey, cs);
+            tick(10);
+            static const bool check = std::getenv("NC_NATIVE_CHECK") != nullptr;
+            if (check) native_check(b, T);
+        } else {
+            k::nc_mmq_quantize(b.up_type, lat, rows, xqm, L, T * K, cs);
+            k::nc_mmq_grouped(b.up_type, b.up_exps, b.up_bytes, b.Fe, L, (int) E, xqm, T * K, bounds, T, iota, eh, cs);
+            tick(10);
+            k::nc_relu2(eh, T * K * b.Fe, clamp, cs);
+            k::nc_mmq_quantize(b.dn_type, eh, nullptr, xqm, b.Fe, T * K, cs);
+            k::nc_mmq_grouped(b.dn_type, b.dn_exps, b.dn_bytes, L, b.Fe, (int) E, xqm, T * K, bounds, T, entry, ey, cs);
+        }
+        tick(11);
         k::native_moe_combine_multi(ey, wt, nullptr, lsum, L, K, (int) T, cs);
         k::native_qsa_rms_norm_weighted(lsum, b.routed_norm, lat, (int) L, (int) T, eps, cs);
         proj(b.lat_up, lat, upd, T);
+        tick(12);
         // the shared expert on the FFN's read
         proj(b.up, cur, h, T);
         k::nc_relu2(h, T * b.F, clamp, cs);
         proj(b.down, h, aux, T);
         k::add_inplace(upd, aux, T * N, cs);
+        tick(13);
+    }
+
+    // NC_NATIVE_CHECK=1: the window's experts again through the grouped MMQ, the native up rows (before ReLU^2) and
+    // outputs set beside them; the MMQ's outputs are kept
+    void native_check(const Layer& b, int64_t T) {
+        const int64_t n = T * K;
+        const size_t f = (size_t) n * (size_t) b.nl.n_ff * sizeof(float), fa = (f + 255) & ~(size_t) 255;
+        std::vector<float> nu((size_t) (n * b.Fe)), ny((size_t) (n * L)), mu(nu.size()), my(ny.size());
+        std::vector<int32_t> ent((size_t) n), rw((size_t) n);
+        gpu::copy_async(nu.data(), nscr + fa, nu.size() * 4, cs, "check");
+        gpu::copy_async(ny.data(), ey, ny.size() * 4, cs, "check");
+        k::nc_mmq_quantize(b.up_type, lat, rows, xqm, L, n, cs);
+        k::nc_mmq_grouped(b.up_type, b.up_exps, b.up_bytes, b.Fe, L, (int) E, xqm, n, bounds, T, iota, eh, cs);
+        gpu::copy_async(mu.data(), eh, mu.size() * 4, cs, "check");
+        k::nc_relu2(eh, n * b.Fe, clamp, cs);
+        k::nc_mmq_quantize(b.dn_type, eh, nullptr, xqm, b.Fe, n, cs);
+        k::nc_mmq_grouped(b.dn_type, b.dn_exps, b.dn_bytes, L, b.Fe, (int) E, xqm, n, bounds, T, entry, ey, cs);
+        gpu::copy_async(my.data(), ey, my.size() * 4, cs, "check");
+        gpu::copy_async(ent.data(), entry, (size_t) n * 4, cs, "check");
+        gpu::copy_async(rw.data(), rows, (size_t) n * 4, cs, "check");
+        gpu::stream_sync(cs);
+        auto rel = [](const std::vector<float>& a, const std::vector<float>& r, int64_t w, int64_t& worst) {
+            double num = 0, den = 0, wmax = -1;
+            for (size_t i = 0; i < a.size(); i += (size_t) w) {
+                double rn = 0, rd = 0;
+                for (int64_t j = 0; j < w; ++j) {
+                    rn += (double) (a[i + j] - r[i + j]) * (a[i + j] - r[i + j]);
+                    rd += (double) r[i + j] * r[i + j];
+                }
+                num += rn;
+                den += rd;
+                const double e = rd > 0 ? std::sqrt(rn / rd) : 0;
+                if (e > wmax) { wmax = e; worst = (int64_t) (i / (size_t) w); }
+            }
+            return std::pair<double, double>{den > 0 ? std::sqrt(num / den) : 0, wmax};
+        };
+        int64_t wu = 0, wy = 0;
+        const auto eu = rel(nu, mu, b.Fe, wu), ey_ = rel(ny, my, L, wy);
+        std::fprintf(stderr, "NC_NATIVE_CHECK layer %lld T %lld: up rel %.5f (worst row %lld: %.5f, token %d) out rel %.5f "
+                     "(worst row %lld: %.5f)\n", (long long) cur_l, (long long) T, eu.first, (long long) wu, eu.second,
+                     rw[(size_t) wu], ey_.first, (long long) wy, ey_.second);
+    }
+
+    // n tokens' embeddings (host rows of token_embd) into dst on the device
+    bool embed_rows(const int32_t* tokens, int64_t n, float* dst, std::string& err) {
+        auto* hx = reinterpret_cast<float*>(staging);
+        for (int64_t t = 0; t < n; ++t) {
+            if (tokens[t] < 0 || tokens[t] >= n_vocab) { err = "nemochonk: a token is out of the vocabulary"; return false; }
+            to_float(embd_type, embd + (size_t) tokens[t] * embd_row, hx + t * N, N);
+        }
+        if (!gpu::copy_async(dst, hx, (size_t) (n * N) * 4, cs, "nemochonk embed") || !gpu::stream_sync(cs)) {
+            err = std::string("nemochonk: embedding copy: ") + gpu::last_error();
+            return false;
+        }
+        return true;
+    }
+
+    // rows logits[0, n) sampled into d_pick, then picks (host)
+    bool sample(int64_t n, int64_t first_pos, int32_t* picks, std::string& err) {
+        const int32_t* hist = nullptr;
+        int hlen = 0;
+        if (!history.empty() && sampler.penalty_last_n > 0) {
+            hlen = (int) std::min<size_t>(history.size(), (size_t) k::kPenaltyWindowCap);
+            if (!gpu::copy_async(d_hist, history.data() + (history.size() - (size_t) hlen), (size_t) hlen * 4, cs,
+                                 "nemochonk history")) {
+                err = std::string("nemochonk: history copy: ") + gpu::last_error();
+                return false;
+            }
+            hist = d_hist;
+        }
+        const size_t words = (size_t) ((n_vocab + 31) / 32);
+        for (int64_t r = 0; r < n; ++r) {
+            k::SamplerParams sp = sampler;
+            sp.logit_bias = d_bias;
+            sp.allowed = d_allowed == nullptr ? nullptr : d_allowed + (r < allowed_rows ? (size_t) r * words : 0);
+            sp.counter = (uint64_t) (first_pos + r);
+            k::sample_tokens(head_logits + r * n_vocab, 1, (int) n_vocab, hist, hlen, sp, d_pick + r, cs);
+        }
+        if (!gpu::copy_async(picks, d_pick, (size_t) n * 4, cs, "nemochonk picks") || !gpu::stream_sync(cs)) {
+            err = std::string("nemochonk: sampling: ") + gpu::last_error();
+            return false;
+        }
+        return true;
+    }
+
+    // the MTP head over R rows: h rows mg (device), the next tokens toks (host), cells [c0, c0 + R); the head's
+    // normed rows in mout; with pick, the last row's greedy token
+    bool mtp_rows(const int32_t* toks, int64_t R, int64_t c0, int32_t* pick, std::string& err) {
+        if (c0 + R > opt.cells) { err = "nemochonk: the MTP head's cells are full"; return false; }
+        if (!embed_rows(toks, R, x, err)) return false;
+        k::native_qsa_rms_norm_weighted(x, enorm, aux, (int) N, (int) R, eps, cs);
+        k::native_qsa_rms_norm_weighted(mg, hnorm, tmp, (int) N, (int) R, eps, cs);
+        gpu::copy2d_async(st, (size_t) (2 * N) * 4, aux, (size_t) N * 4, (size_t) N * 4, (size_t) R, cs);
+        gpu::copy2d_async(st + N, (size_t) (2 * N) * 4, tmp, (size_t) N * 4, (size_t) N * 4, (size_t) R, cs);
+        proj(ehp, st, x, R);
+        k::native_qsa_rms_norm_weighted(x, mL.attn_norm, cur, (int) N, (int) R, eps, cs);
+        mqa(mL, n_layer, R, c0);
+        k::add_inplace(upd, x, R * N, cs);
+        gpu::copy_async(xn, upd, (size_t) (R * N) * 4, cs, "nemochonk mtp residual");
+        k::native_qsa_rms_norm_weighted(xn, mL.ffn_norm, cur, (int) N, (int) R, eps, cs);
+        k::native_qsa_rms_norm_weighted(x, mL.pre_exp_norm, rt, (int) N, (int) R, eps, cs);
+        moe(mL, R);
+        k::add_inplace(upd, xn, R * N, cs);
+        k::native_qsa_rms_norm_weighted(upd, shn, mout, (int) N, (int) R, eps, cs);
+        if (pick != nullptr) {
+            proj(out, mout + (R - 1) * N, head_logits, 1);
+            k::SamplerParams sp;
+            sp.greedy = true;
+            sp.temperature = 0.0f;
+            k::sample_tokens(head_logits, 1, (int) n_vocab, nullptr, 0, sp, d_pick, cs);
+            if (!gpu::copy_async(pick, d_pick, 4, cs, "nemochonk draft") || !gpu::stream_sync(cs)) {
+                err = std::string("nemochonk: draft: ") + gpu::last_error();
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // after a chunk at p0 (its normed rows in hn): the MTP head reads the cells whose next token the chunk holds
+    bool mtp_feed(const int32_t* tokens, int64_t T, int64_t p0, std::string& err) {
+        int64_t c = std::max(mtp_done, pend_ok ? p0 - 1 : p0);
+        const int64_t end = p0 + T - 1;
+        if (c < end) {
+            const int64_t R = end - c;
+            int64_t at = 0;
+            if (c == p0 - 1) {
+                gpu::copy_async(mg, pend, (size_t) N * 4, cs, "nemochonk mtp pend");
+                at = 1;
+            }
+            if (R > at)
+                gpu::copy_async(mg + at * N, hn + (c + at - p0) * N, (size_t) ((R - at) * N) * 4, cs, "nemochonk mtp rows");
+            if (!mtp_rows(tokens + (c + 1 - p0), R, c, nullptr, err)) return false;
+            static const bool check = std::getenv("NC_MTP_CHECK") != nullptr;
+            if (check) {   // (debug) the head's guess for each cell's token after next, against the chunk's own
+                k::SamplerParams sp;
+                sp.greedy = true;
+                sp.temperature = 0.0f;
+                std::vector<int32_t> got((size_t) opt.max_t);
+                for (int64_t r0 = 0; r0 < R; r0 += opt.max_t) {
+                    const int64_t n = std::min<int64_t>(opt.max_t, R - r0);
+                    proj(out, mout + r0 * N, head_logits, n);
+                    for (int64_t r = 0; r < n; ++r)
+                        k::sample_tokens(head_logits + r * n_vocab, 1, (int) n_vocab, nullptr, 0, sp, d_pick + r, cs);
+                    gpu::copy_async(got.data(), d_pick, (size_t) n * 4, cs, "check");
+                    gpu::stream_sync(cs);
+                    for (int64_t r = 0; r < n; ++r) {
+                        const int64_t want = c + r0 + r + 2 - p0;
+                        if (want < T) { ++chk_n; chk_hit += got[(size_t) r] == tokens[want]; }
+                    }
+                }
+                std::fprintf(stderr, "NC_MTP_CHECK: %lld of %lld (%.1f%%)\n", (long long) chk_hit, (long long) chk_n,
+                             100.0 * chk_hit / std::max<int64_t>(chk_n, 1));
+            }
+        }
+        mtp_done = std::max(mtp_done, end);
+        gpu::copy_async(pend, hn + (T - 1) * N, (size_t) N * 4, cs, "nemochonk mtp pend");
+        pend_ok = true;
+        return true;
     }
 
     // T rows: the tokens' (the first stage) or the streams in_st (host, [T][N][3]) the stage before left; out_st
-    // (host): the streams after this stage's layers, for the next
-    bool chunk(const int32_t* tokens, const float* in_st, float* out_st, int64_t T, float* out_logits,
-               std::string& err) {
+    // (host): the streams after this stage's layers, for the next.  The last stage: nrows (0, 1 or T) rows' logits,
+    // sampled into picks (host; null: none) and copied to out_logits (host; null: none)
+    bool chunk(const int32_t* tokens, const float* in_st, float* out_st, int64_t T, int64_t nrows, int32_t* picks,
+               float* out_logits, std::string& err) {
         set_current_device(dev);
         if (pos + T > opt.cells) { err = "nemochonk: the sequence is longer than the cache"; return false; }
+        if (snapping && T > opt.max_t) { err = "nemochonk: a window is wider than max_t"; return false; }
         if (!gpu::stream_sync(cs)) { err = std::string("nemochonk: ") + gpu::last_error(); return false; }
         const size_t sb = (size_t) (T * N * 3) * 4;
+        const int64_t p0 = pos;
+        prof_on = prof && T <= std::max<int64_t>(opt.max_t, 1);
+        tick(-1);
         if (lb == 0) {
-            auto* hx = reinterpret_cast<float*>(staging);
-            for (int64_t t = 0; t < T; ++t) {
-                if (tokens[t] < 0 || tokens[t] >= n_vocab) { err = "nemochonk: a token is out of the vocabulary"; return false; }
-                to_float(embd_type, embd + (size_t) tokens[t] * embd_row, hx + t * N, N);
-            }
-            if (!gpu::copy_async(x, hx, (size_t) (T * N) * 4, cs, "nemochonk embed")) {
-                err = std::string("nemochonk: embedding copy: ") + gpu::last_error();
-                return false;
-            }
+            if (!embed_rows(tokens, T, x, err)) return false;
             k::nc_hc_init(x, st, T * N, cs);
         } else {
             std::memcpy(staging, in_st, sb);
@@ -486,22 +884,29 @@ struct NcStage {
                 return false;
             }
         }
+        tick(0);
         for (int64_t l = lb; l < le; ++l) {
             const Layer& b = layers[(size_t) (l - lb)];
+            cur_l = l;
             read(b.a_read, b.attn_norm, cur, T);
             if (b.routes) read(b.m_read, b.pre_exp_norm, rt, T);
             out_dump("attn_norm", l, cur, N, T);
+            tick(1);
             if (b.rec) gdp(b, l, T);
-            else mqa(b, l, T);
+            else mqa(b, l, T, pos);
+            tick(b.rec ? 2 : 3);
             k::nc_hc_write(st, b.a_mix, b.a_write, upd, T * N, cs);
             if (b.ffn) {
                 read(b.f_read, b.ffn_norm, cur, T);
+                tick(1);
                 if (b.routes) moe(b, T);
                 else dense(b, T);
+                tick(4);
                 k::nc_hc_write(st, b.f_mix, b.f_write, upd, T * N, cs);
             }
             out_dump("l_out", l, st, 3, T * N);
         }
+        tick(1);
         pos += T;
         if (out_st != nullptr) {
             if (!gpu::copy_async(staging, st, sb, cs, "nemochonk streams out") || !gpu::stream_sync(cs)) {
@@ -510,25 +915,102 @@ struct NcStage {
             }
             std::memcpy(out_st, staging, sb);
         }
-        if (out_logits != nullptr && head_logits != nullptr) {
-            k::nc_hc_read(st + (T - 1) * N * 3, head_read, tmp, N, cs);
-            k::native_qsa_rms_norm_weighted(tmp, out_norm, cur, (int) N, 1, eps, cs);
-            out_dump("result_norm", -1, cur, N, 1);
-            proj(out, cur, head_logits, 1);
-            if (!gpu::copy_async(out_logits, head_logits, (size_t) n_vocab * 4, cs, "nemochonk logits")) {
-                err = std::string("nemochonk: logits copy: ") + gpu::last_error();
-                return false;
+        if (head_logits != nullptr && (nrows > 0 || mtp)) {
+            // the head's rows: every row's with the MTP head (its input), else the ones asked for
+            const int64_t from = mtp ? 0 : T - nrows;
+            k::nc_hc_read(st + from * N * 3, head_read, tmp, (T - from) * N, cs);
+            k::native_qsa_rms_norm_weighted(tmp, out_norm, hn + from * N, (int) N, (int) (T - from), eps, cs);
+            out_dump("result_norm", -1, hn + (T - 1) * N, N, 1);
+            if (nrows > 0) {
+                proj(out, hn + (T - nrows) * N, head_logits, nrows);
+                if (picks != nullptr && !sample(nrows, p0 + T - nrows, picks, err)) return false;
+                if (out_logits != nullptr &&
+                    !gpu::copy_async(out_logits, head_logits, (size_t) (nrows * n_vocab) * 4, cs, "nemochonk logits")) {
+                    err = std::string("nemochonk: logits copy: ") + gpu::last_error();
+                    return false;
+                }
             }
+            tick(5);
+            if (mtp && !mtp_feed(tokens, T, p0, err)) return false;
+            tick(6);
         }
         if (!gpu::stream_sync(cs)) { err = std::string("nemochonk: forward: ") + gpu::last_error(); return false; }
+        tick(7);
+        if (prof_on && ++prof_n % 64 == 0) {
+            std::fprintf(stderr, "NC_PROFILE GPU %d, %lld decode windows (ms each): in %.2f hc+norm %.2f gdp %.2f mqa %.2f ffn %.2f "
+                         "head %.2f mtp %.2f out %.2f\n", dev, (long long) prof_n, prof_ms[0] / 64, prof_ms[1] / 64,
+                         prof_ms[2] / 64, prof_ms[3] / 64, prof_ms[4] / 64, prof_ms[5] / 64, prof_ms[6] / 64,
+                         prof_ms[7] / 64);
+            std::fprintf(stderr, "NC_PROFILE GPU %d moe: route %.2f lat_down %.2f up %.2f down %.2f combine+lat_up %.2f "
+                         "shared %.2f\n", dev, prof_ms[8] / 64, prof_ms[9] / 64, prof_ms[10] / 64, prof_ms[11] / 64,
+                         prof_ms[12] / 64, prof_ms[13] / 64);
+            std::fill(prof_ms, prof_ms + 14, 0.0);
+        }
         return true;
+    }
+
+    // after a snapping window of T rows at p0: keep its first `keep`
+    bool rollback(int64_t p0, int64_t keep, std::string& err) {
+        set_current_device(dev);
+        if (keep < 1 || p0 + keep > pos) { err = "nemochonk: rollback out of the window"; return false; }
+        if (p0 + keep < pos) {
+            const size_t sv = (size_t) (H * V * D), sh = (size_t) ((KC - 1) * C);
+            for (size_t i = 0; i < gdp_state.size(); ++i) {
+                gpu::copy_async(gdp_state[i], gdp_snap[i] + (size_t) (keep - 1) * sv, sv * 4, cs, "nemochonk rollback");
+                gpu::copy_async(gdp_hist[i], hist_snap[i] + (size_t) (keep - 1) * sh, sh * 4, cs, "nemochonk rollback");
+            }
+            if (mtp) {
+                gpu::copy_async(pend, hn + (keep - 1) * N, (size_t) N * 4, cs, "nemochonk mtp pend");
+                mtp_done = std::min(mtp_done, p0 + keep - 1);
+            }
+            pos = p0 + keep;
+        }
+        if (!gpu::stream_sync(cs)) { err = std::string("nemochonk: rollback: ") + gpu::last_error(); return false; }
+        return true;
+    }
+
+    // the MTP head reads tok (at pos) after the trunk's last row and chains n drafts
+    bool draft(int32_t tok, int n, std::vector<int32_t>& outd, std::string& err) {
+        set_current_device(dev);
+        outd.clear();
+        if (!mtp || !pend_ok || mtp_done != pos - 1 || n < 1) return true;   // (no row before tok: no drafts)
+        gpu::copy_async(mg, pend, (size_t) N * 4, cs, "nemochonk mtp pend");
+        int32_t d = tok;
+        for (int i = 0; i < n && pos - 1 + i < opt.cells; ++i) {
+            if (i > 0) gpu::copy_async(mg, mout, (size_t) N * 4, cs, "nemochonk mtp chain");
+            if (!mtp_rows(&d, 1, pos - 1 + i, &d, err)) return false;
+            if (i == 0) mtp_done = pos;
+            outd.push_back(d);
+        }
+        return true;
+    }
+
+    // the sequence's state as parts (device to host)
+    template <class F> bool each_part(int64_t tokens, F&& f) {
+        const size_t sv = (size_t) (H * V * D) * 4, sh = (size_t) ((KC - 1) * C) * 4;
+        for (size_t i = 0; i < gdp_state.size(); ++i)
+            if (!f(gdp_state[i], sv, 4) || !f(gdp_hist[i], sh, 4)) return false;
+        for (size_t a = 0; a < kc.size(); ++a)
+            if (!f(kc[a], (size_t) (tokens * HD) * 2, 2) || !f(vc[a], (size_t) (tokens * HD) * 2, 2) ||
+                !f(ikc[a], (size_t) (tokens * ID) * 2, 2))
+                return false;
+        if (mtp && !f(pend, (size_t) N * 4, 4)) return false;
+        return true;
+    }
+    size_t state_bytes(int64_t tokens) const {
+        size_t n = gdp_state.size() * (size_t) (H * V * D + (KC - 1) * C) * 4;
+        n += kc.size() * (size_t) (tokens * (2 * HD + ID)) * 2;
+        if (mtp) n += (size_t) N * 4 + 16;
+        return n + 16;
     }
 };
 
 struct NemoChonk::Impl {
     Options opt;
+    std::unique_ptr<GgufModel> mtp_model;
     std::vector<std::unique_ptr<NcStage>> stages;
     std::vector<float> xfer;   // the streams between two stages, a chunk's rows
+    NcStage& last() { return *stages.back(); }
 };
 
 NemoChonk::NemoChonk() : p_(new Impl) {}
@@ -547,10 +1029,12 @@ bool NemoChonk::load(const GgufModel& m, const ModelSpec& s, const Options& opt,
                   " GPUs (the split points must rise and lie inside the model)";
             return false;
         }
+        if (!opt.mtp.empty() && n == s.n_layer) p_->mtp_model = std::make_unique<GgufModel>(GgufModel::open(opt.mtp));
         for (size_t i = 0; i + 1 < cut.size(); ++i) {
             auto st = std::make_unique<NcStage>();
             const int dev = opt.devices.empty() ? 0 : opt.devices[i];
-            if (!st->load(m, s, opt, cut[i], cut[i + 1], dev, err)) return false;
+            if (!st->load(m, s, opt, cut[i], cut[i + 1], dev, i + 2 == cut.size() ? p_->mtp_model.get() : nullptr, err))
+                return false;
             p_->stages.push_back(std::move(st));
         }
         p_->xfer.resize((size_t) (opt.chunk * s.n_embd * 3));
@@ -562,14 +1046,27 @@ bool NemoChonk::load(const GgufModel& m, const ModelSpec& s, const Options& opt,
 }
 
 bool NemoChonk::forward(const int32_t* tokens, int64_t T, float* logits, std::string& err) {
+    return forward(tokens, T, false, nullptr, logits, false, err);
+}
+
+bool NemoChonk::forward(const int32_t* tokens, int64_t T, bool all_rows, int32_t* picks, float* logits, bool snap,
+                        std::string& err) {
     try {
         const size_t ns = p_->stages.size();
+        if (T < 1) return true;
+        if ((all_rows || snap) && T > std::min(p_->opt.chunk, p_->opt.max_t)) {
+            err = "nemochonk: a window of " + std::to_string(T) + " rows is wider than max_t";
+            return false;
+        }
+        const bool want = picks != nullptr || logits != nullptr;
+        for (auto& st : p_->stages) st->snapping = snap;
         for (int64_t at = 0; at < T; at += p_->opt.chunk) {
             const int64_t n = std::min(p_->opt.chunk, T - at);
+            const bool end = at + n == T;
             for (size_t i = 0; i < ns; ++i)
                 if (!p_->stages[i]->chunk(tokens + at, i > 0 ? p_->xfer.data() : nullptr,
                                           i + 1 < ns ? p_->xfer.data() : nullptr, n,
-                                          at + n == T && i + 1 == ns ? logits : nullptr, err))
+                                          i + 1 == ns && end && want ? (all_rows ? n : 1) : 0, picks, logits, err))
                     return false;
         }
         return true;
@@ -577,6 +1074,120 @@ bool NemoChonk::forward(const int32_t* tokens, int64_t T, float* logits, std::st
         err = std::string("nemochonk: forward: ") + e.what();
         return false;
     }
+}
+
+bool NemoChonk::rollback(int64_t pos0, int64_t keep, std::string& err) {
+    for (auto& st : p_->stages)
+        if (!st->rollback(pos0, keep, err)) return false;
+    return true;
+}
+
+void NemoChonk::set_sampler(const strata::kernels::SamplerParams& sp) { p_->last().sampler = sp; }
+
+bool NemoChonk::set_logit_bias(const std::vector<float>& bias, std::string& err) {
+    NcStage& L = p_->last();
+    set_current_device(L.dev);
+    if (bias.empty()) {
+        L.d_bias = nullptr;
+        return true;
+    }
+    if ((int64_t) bias.size() != L.n_vocab) { err = "nemochonk: logit bias length mismatch"; return false; }
+    if (L.d_bias == nullptr && !(L.d_bias = L.dalloc<float>(L.n_vocab, err))) return false;
+    return L.put(L.d_bias, bias.data(), bias.size() * 4, err);
+}
+
+bool NemoChonk::set_allowed(const uint32_t* rows, int T, std::string& err) {
+    NcStage& L = p_->last();
+    set_current_device(L.dev);
+    if (rows == nullptr || T <= 0) {
+        L.d_allowed = nullptr;
+        L.allowed_rows = 0;
+        return true;
+    }
+    const size_t words = (size_t) ((L.n_vocab + 31) / 32);
+    const int cap = std::min<int>(T, (int) L.opt.max_t);
+    static_assert(sizeof(uint32_t) == 4);
+    if (L.d_allowed == nullptr && !(L.d_allowed = L.dalloc<uint32_t>(L.opt.max_t * (int64_t) words, err))) return false;
+    if (!L.put(L.d_allowed, rows, (size_t) cap * words * 4, err)) return false;
+    L.allowed_rows = cap;
+    return true;
+}
+
+void NemoChonk::set_history(const int32_t* tokens, int n) {
+    NcStage& L = p_->last();
+    if (tokens == nullptr || n <= 0) L.history.clear();
+    else L.history.assign(tokens, tokens + n);
+}
+
+bool NemoChonk::has_mtp() const { return !p_->stages.empty() && p_->stages.back()->mtp; }
+
+bool NemoChonk::draft(int32_t tok, int n, std::vector<int32_t>& out, std::string& err) {
+    try {
+        return p_->last().draft(tok, n, out, err);
+    } catch (const std::exception& e) {
+        err = std::string("nemochonk: draft: ") + e.what();
+        return false;
+    }
+}
+
+bool NemoChonk::save(int64_t tokens, std::vector<std::vector<uint8_t>>& parts, std::vector<uint8_t>& typesize,
+                     std::string& err) {
+    if (tokens != pos()) { err = "nemochonk: a snapshot is of the sequence's whole length only"; return false; }
+    parts.clear();
+    typesize.clear();
+    NcStage& L = p_->last();
+    const int64_t meta[3] = {tokens, L.mtp_done, L.pend_ok ? 1 : 0};
+    const auto* mb = reinterpret_cast<const uint8_t*>(meta);
+    parts.emplace_back(mb, mb + sizeof meta);
+    typesize.push_back(0);
+    for (auto& st : p_->stages) {
+        set_current_device(st->dev);
+        if (!gpu::stream_sync(st->cs)) { err = std::string("nemochonk: save: ") + gpu::last_error(); return false; }
+        const bool ok = st->each_part(tokens, [&](void* d, size_t b, int ts) {
+            parts.emplace_back(b);
+            typesize.push_back((uint8_t) ts);
+            return b == 0 || gpu::copy(parts.back().data(), d, b);
+        });
+        if (!ok) { err = std::string("nemochonk: save: ") + gpu::last_error(); return false; }
+    }
+    return true;
+}
+
+bool NemoChonk::restore(int64_t tokens, const std::vector<std::vector<uint8_t>>& parts, std::string& err) {
+    if (parts.empty() || parts[0].size() != 3 * sizeof(int64_t)) { err = "nemochonk: not a NemoChonk snapshot"; return false; }
+    int64_t meta[3];
+    std::memcpy(meta, parts[0].data(), sizeof meta);
+    if (meta[0] != tokens && tokens >= 0) { err = "nemochonk: the snapshot's length differs"; return false; }
+    size_t at = 1;
+    for (auto& st : p_->stages) {
+        set_current_device(st->dev);
+        const bool ok = st->each_part(meta[0], [&](void* d, size_t b, int) {
+            if (at >= parts.size() || parts[at].size() != b) return false;
+            const bool r = b == 0 || gpu::copy(d, parts[at].data(), b);
+            ++at;
+            return r;
+        });
+        if (!ok) { err = "nemochonk: the snapshot does not fit this model's state"; return false; }
+        st->pos = meta[0];
+    }
+    NcStage& L = p_->last();
+    L.mtp_done = meta[1];
+    L.pend_ok = meta[2] != 0;
+    return true;
+}
+
+size_t NemoChonk::state_bytes(int64_t tokens) const {
+    size_t n = 0;
+    for (const auto& st : p_->stages) n += st->state_bytes(tokens);
+    return n;
+}
+
+bool NemoChonk::embed(int32_t tok, float* dst) const {
+    if (p_->stages.empty()) return false;
+    const NcStage& F = *p_->stages.front();
+    if (tok < 0 || tok >= F.n_vocab) return false;
+    to_float(F.embd_type, F.embd + (size_t) tok * F.embd_row, dst, F.N);
+    return true;
 }
 
 bool NemoChonk::reset(std::string& err) {

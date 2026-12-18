@@ -852,6 +852,7 @@ if(STRATA_ENABLE_XE)
                                    src/core/plain_model.cpp src/core/plain_glm5.cpp src/core/plain_ds41.cpp src/core/plain_hy4flash.cpp
                                    src/core/plain_loop.cpp
                                    src/core/plain_model_ernie.cpp src/core/plain_model_suzume.cpp
+                                   src/core/plain_model_nemochonk.cpp src/core/nemochonk.cpp
                                    src/core/pcie_split.cpp src/core/pcie_auto.cpp
                                    src/core/plain_segment.cpp
                                    src/artifact/yskn.cpp

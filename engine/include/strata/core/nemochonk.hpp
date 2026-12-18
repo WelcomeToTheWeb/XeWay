@@ -8,6 +8,7 @@
 
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/artifact/model_spec.hpp"
+#include "strata/kernels/sampler.hpp"
 
 #include <cstdint>
 #include <functional>
@@ -25,6 +26,8 @@ public:
         int64_t chunk = 256;     ///< the most tokens a forward takes at once (longer prompts go in chunks)
         std::vector<int64_t> split;   ///< the first layer of each GPU after the first (empty: one GPU)
         std::vector<int> devices;     ///< the GPU (runtime ordinal) of each layer range (empty: 0)
+        int64_t max_t = 1;       ///< the most rows a draft-checking window has (its rows' recurrent states are kept)
+        std::string mtp;         ///< the MTP head's GGUF (llama.cpp's --mtp draft: blk.<n_layer>.nextn.*); empty: none
     };
     /// A dump of a device buffer of `rows` rows of `width` floats, under llama.cpp's name for it (attn_norm, gdp_out,
     /// kqv_out, l_out, result_norm) and its layer (-1: none).
@@ -38,6 +41,28 @@ public:
     bool load(const GgufModel& m, const ModelSpec& s, const Options& opt, std::string& err);
     /// The next T tokens from position pos() on; `logits` (host, vocab floats; null: none) the last token's.
     bool forward(const int32_t* tokens, int64_t T, float* logits, std::string& err);
+    /// The same, sampled on the GPU with the sampler set (set_sampler; a row's draw counter is its position): `picks`
+    /// (host; null: none) gets every row's token (all_rows) or the last one's, `logits` (host; null: none) their rows.
+    /// `snap` (T <= max_t): each row's recurrent state is kept, for rollback().  A window of all_rows is one chunk.
+    bool forward(const int32_t* tokens, int64_t T, bool all_rows, int32_t* picks, float* logits, bool snap,
+                 std::string& err);
+    /// After a forward with snap of the window at pos0: keep its first `keep` rows (the sequence ends at pos0 + keep).
+    bool rollback(int64_t pos0, int64_t keep, std::string& err);
+    void set_sampler(const strata::kernels::SamplerParams& sp);
+    bool set_logit_bias(const std::vector<float>& bias, std::string& err);   ///< empty: none
+    bool set_allowed(const uint32_t* rows, int T, std::string& err);           ///< row t's mask; null: none
+    void set_history(const int32_t* tokens, int n);                              ///< the penalties' window
+    /// Whether the MTP head loaded; draft(): the head reads `tok`, the token at pos(), after the trunk's last row,
+    /// and chains n greedy drafts for the positions after it into `out`.
+    bool has_mtp() const;
+    bool draft(int32_t tok, int n, std::vector<int32_t>& out, std::string& err);
+    /// The sequence's state (pos() must be `tokens`): its parts (typesize: 4 F32, 2 F16, 0 bytes); restore sets pos.
+    bool save(int64_t tokens, std::vector<std::vector<uint8_t>>& parts, std::vector<uint8_t>& typesize,
+              std::string& err);
+    bool restore(int64_t tokens, const std::vector<std::vector<uint8_t>>& parts, std::string& err);
+    size_t state_bytes(int64_t tokens) const;
+    /// A token's embedding row (n_embd floats, host)
+    bool embed(int32_t tok, float* dst) const;
     /// Forget the sequence (states, conv histories, the cache's positions).
     bool reset(std::string& err);
     int64_t pos() const;

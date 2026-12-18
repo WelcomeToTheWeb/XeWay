@@ -8642,6 +8642,8 @@ class Service:
         reader = GlmOutputParser if form == "glm" else OutputParser
         if form == "dsml":      # XeMaya: DeepSeek-V4.1's call block, rewritten as it streams into the form OutputParser reads
             from serve.dsml import DsmlOutputParser as reader
+        elif form == "mistral5":   # XeWay: Mistral 5's control-token reasoning and calls (serve/mistral5.py)
+            from serve.mistral5 import Mistral5OutputParser as reader
         # the Inkling reader wraps the parser and forwards its attributes; it shares no type with these two readers
         parser: Any = (HarmonyParser(thinking=thinking, tools=tools) if harmony else
                        reader(thinking=thinking, tools=with_history_tools(tools, sampling), stream_tools=True,

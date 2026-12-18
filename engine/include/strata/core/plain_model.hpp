@@ -657,6 +657,7 @@ public:
     /// Drafts a window can check (0: no speculative decoding): spec - 1 when the model has its MTP layer.
     int drafts() const {
         if (ernie_) return ernie_drafts();
+        if (nc_) return nc_drafts();
         return loop_ ? loop_drafts() : (tail().has_mtp_ ? tail().n_mtp_ : 0);
     }
     /// The resolved rope scaling of the full-attention layers (the file's and the options' meet, load_qwen): the
@@ -708,6 +709,7 @@ public:
     /// The most drafts a window can check (spec_step's `ext`): the recurrent states' copies, else a window less one
     int window_drafts() const {
         if (ernie_) return ernie_window_drafts();
+        if (nc_) return nc_drafts();
         if (loop_) return loop_window_drafts();
         const PlainModel& t = tail();
         return recurrent() || t.glm_ ? t.n_snap_ : t.opt_.max_t - 1;
@@ -715,6 +717,7 @@ public:
     /// The MTP layer's drafts after the pending token (spec_step checks them next)
     const std::vector<int32_t>& pending_drafts() const {
         if (ernie_) return ernie_pending_drafts();
+        if (nc_) return nc_pending_drafts();
         return loop_ ? loop_pending_drafts() : tail().drafts_;
     }
     /// XeMaya: the drafts serve sampled requests too (Hy4-flash: a greedy draft accepted while the window's sampled
@@ -740,6 +743,7 @@ public:
     bool embed_token(int32_t tok, float* dst) const {
         if (ernie_) return ernie_embed_token(tok, dst);
         if (suzume_) return suzume_embed_token(tok, dst);
+        if (nc_) return nc_embed_token(tok, dst);
         return loop_ ? loop_embed_token(tok, dst) : embed(tok, -1, dst);
     }
     /// --pipeline-windows 2: a guessed window the first stage computed for a next window that will not come (the
@@ -782,28 +786,34 @@ public:
     /// The position of the pending token (spec_start's, then each window's).
     int64_t pending_pos() const {
         if (ernie_) return ernie_pending_pos();
+        if (nc_) return nc_pending_pos();
         return loop_ ? loop_pending_pos() : tail().cur_pos_;
     }
     /// The windows and the drafts they checked and accepted since the load, for the report.
     int64_t spec_windows() const {
         if (ernie_) return ernie_spec_windows();
+        if (nc_) return nc_spec_windows();
         return loop_ ? loop_spec_windows() : tail().spec_windows_;
     }
     int64_t spec_drafted() const {
         if (ernie_) return ernie_spec_drafted();
+        if (nc_) return nc_spec_drafted();
         return loop_ ? loop_spec_drafted() : tail().spec_drafted_;
     }
     int64_t spec_accepted() const {
         if (ernie_) return ernie_spec_accepted();
+        if (nc_) return nc_spec_accepted();
         return loop_ ? loop_spec_accepted() : tail().spec_accepted_;
     }
     /// The time spent in the windows that checked drafts, and in making the drafts (ms, since the load).
     double spec_ms_check() const {
         if (ernie_) return ernie_spec_ms_check();
+        if (nc_) return nc_spec_ms_check();
         return loop_ ? loop_spec_ms_check() : tail().spec_ms_check_;
     }
     double spec_ms_draft() const {
         if (ernie_) return ernie_spec_ms_draft();
+        if (nc_) return nc_spec_ms_draft();
         return loop_ ? loop_spec_ms_draft() : tail().spec_ms_draft_;
     }
     /// --pipeline-windows 2: the guessed windows started and held
@@ -930,6 +940,7 @@ public:
     /// Suzume-1Bv0 (`SuzumeBindingForCausalLM`, BF16 safetensors directory) inside PlainModel.
     struct SuzumeState;
     bool is_suzume() const noexcept { return suzume_ != nullptr; }
+    bool is_nemochonk() const noexcept { return nc_ != nullptr; }
     std::vector<int32_t> suzume_eos_tokens() const;
 
     /// Secondary remote expert tiers (core/remote_experts.hpp), opened on helper GPUs by --remote-device /
@@ -962,6 +973,34 @@ private:
     bool suzume_set_allowed_rows(const uint32_t* rows, int T, std::string& err);
     bool suzume_set_history(const int32_t* tokens, int n, std::string& err);
     bool suzume_nonfinite() const noexcept;
+    // XeWay: NemoChonk (Mistral 5 Nano) through core::NemoChonk (plain_model_nemochonk.cpp): every weight resident,
+    // a layer range a GPU, its MTP head's drafts checked in windows of up to max_t rows
+    struct NcState;
+    static void nc_free(NcState*);
+    std::unique_ptr<NcState, void (*)(NcState*)> nc_{nullptr, &nc_free};
+    bool load_nemochonk(std::string& err);
+    bool nc_reset(std::string& err);
+    bool nc_forward(const int32_t* tokens, int T, int64_t pos, int32_t* out, float* logits, std::string& err);
+    bool nc_prompt(const int32_t* tokens, int64_t n, int64_t pos, int32_t* out, float* logits, std::string& err);
+    bool nc_spec_start(int32_t first, int64_t pos, std::string& err, bool no_mtp);
+    bool nc_spec_step(const std::vector<int32_t>& stop, int64_t limit, int32_t* emitted, int& n_emit, float* logits,
+                      std::string& err, const int32_t* follow, const int32_t* ext, int n_ext, bool ext_only);
+    bool nc_save_state(int64_t tokens, Snapshot& snap, std::string& err);
+    bool nc_restore_state(const Snapshot& snap, std::string& err);
+    size_t nc_state_bytes(int64_t tokens) const;
+    bool nc_embed_token(int32_t tok, float* dst) const;
+    void nc_set_sampler(const strata::kernels::SamplerParams& sp);
+    bool nc_set_logit_bias(const std::vector<float>& bias, std::string& err);
+    bool nc_set_allowed_rows(const uint32_t* rows, int T, std::string& err);
+    bool nc_set_history(const int32_t* tokens, int n, std::string& err);
+    int nc_drafts() const;
+    const std::vector<int32_t>& nc_pending_drafts() const;
+    int64_t nc_pending_pos() const;
+    int64_t nc_spec_windows() const;
+    int64_t nc_spec_drafted() const;
+    int64_t nc_spec_accepted() const;
+    double nc_spec_ms_check() const;
+    double nc_spec_ms_draft() const;
     bool load_ernie(std::string& err);
     bool ernie_reset(std::string& err);
     bool ernie_forward(const int32_t* tokens, int T, int64_t pos, int32_t* out, float* logits, std::string& err);
