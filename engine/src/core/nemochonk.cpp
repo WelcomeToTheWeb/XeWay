@@ -38,6 +38,7 @@ namespace k = strata::kernels;
 struct Mat {
     const void* data = nullptr;
     const uint16_t* f16 = nullptr;   // an FP16 copy for a prompt's rows (xmx_gemm; NC_F16_DENSE=0: none)
+    const float* f32 = nullptr;      // a narrow matrix's (n_out < 16) F32 copy for a prompt's rows (f32_gemm_rows)
     int type = -1;
     int64_t n_in = 0, n_out = 0;
 };
@@ -310,6 +311,16 @@ struct NcStage {
         if (f16_dense && n_out <= 65536 && n_out % 16 == 0 && n_in % 32 == 0) {
             w.f16 = f16_rows(name, n_in, n_out, err);
             if (w.f16 == nullptr) return false;
+        }
+        if (n_out < 16) {   // the indexer's head weights (4 outputs): the MMVQ took a 1024-token chunk 8 rows a pass
+            const TensorInfo* ti2 = find(name, sh);
+            std::vector<float> f((size_t) (n_in * n_out));
+            const size_t in_row = ggml_row_size((ggml_type) ti2->type, n_in);
+            const uint8_t* src = m->shard(sh).tensor_data(*ti2);
+            for (int64_t r = 0; r < n_out; ++r) to_float(ti2->type, src + (size_t) r * in_row, f.data() + r * n_in, n_in);
+            float* d = dalloc<float>(n_in * n_out, err);
+            if (d == nullptr || !put(d, f.data(), f.size() * 4, err)) return false;
+            w.f32 = d;
         }
         return true;
     }
@@ -656,6 +667,10 @@ struct NcStage {
         // a prompt's rows: the grouped MMQ (XMX) as one expert of T rows, each weight row read once (MMVQ takes 8
         // rows a pass, so 256 rows read the matrix 32 times); a window's: the MMVQ.  NC_PROMPT_MMVQ=1: the MMVQ always
         static const bool mmvq_only = std::getenv("NC_PROMPT_MMVQ") != nullptr;
+        if (T > kNativeRows && w.f32 != nullptr) {
+            k::f32_gemm_rows(in, w.n_in, w.f32, out_, w.n_out, w.n_in, w.n_out, T, cs);
+            return;
+        }
         if (T > kNativeRows && w.f16 != nullptr && xh != nullptr) {
             k::nc_to_f16(in, xh, T * w.n_in, cs);
             k::xmx_gemm(k::XmxType::f16, xh, w.f16, out_, T, w.n_out, w.n_in, w.n_out, cs);
