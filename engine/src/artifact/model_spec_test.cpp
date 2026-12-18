@@ -209,6 +209,28 @@ std::vector<Kv> qwen3moe() {
 }
 }  // namespace
 
+// NemoChonk-Nano-95B-A7B-Preview's keys (AtomicChat's GGUF header, 2026-12-17)
+std::vector<Kv> nemochonk(uint32_t hc = 3, uint32_t kv_heads = 1) {
+    const std::string a = "nemochonk.";
+    std::vector<uint32_t> ff(40, 0), fx(40, 0), kv(40, 0);
+    for (uint32_t l : {0u, 1u, 38u, 39u}) ff[l] = 12288;
+    for (uint32_t l : {3u, 7u, 12u, 17u, 22u, 27u, 32u, 36u}) kv[l] = kv_heads;
+    for (uint32_t l = 3; l < 38; ++l)
+        if (l != 6 && l != 11 && l != 16 && l != 21 && l != 26 && l != 31 && l != 35) fx[l] = 4096;
+    return {str("general.architecture", "nemochonk"), u32(a + "block_count", 40), u32(a + "context_length", 1048576),
+            u32(a + "embedding_length", 3072), u32s(a + "feed_forward_length", ff), u32(a + "attention.head_count", 16),
+            u32s(a + "attention.head_count_kv", kv), f32(a + "rope.freq_base", 10000.0f),
+            f32(a + "attention.layer_norm_rms_epsilon", 1e-5f), u32(a + "attention.key_length", 256),
+            u32(a + "attention.value_length", 256), u32(a + "expert_count", 512), u32(a + "expert_used_count", 10),
+            u32(a + "expert_shared_count", 1), u32s(a + "expert_feed_forward_length", fx),
+            f32(a + "expert_weights_scale", 3.16f), boolean(a + "expert_weights_norm", true),
+            u32(a + "expert_gating_func", 2), u32(a + "moe_latent_size", 768), u32(a + "attention.indexer.head_count", 4),
+            u32(a + "attention.indexer.key_length", 128), u32(a + "attention.indexer.top_k", 2048),
+            f32(a + "attention.layer_norm_epsilon", 1e-6f), u32(a + "ssm.conv_kernel", 4), u32(a + "ssm.group_count", 24),
+            u32(a + "ssm.state_size", 128), u32(a + "ssm.time_step_rank", 24), u32(a + "ssm.inner_size", 1536),
+            str(a + "router_bias_space", "score"), u32(a + "hyper_connection.count", hc)};
+}
+
 static int run() {
     std::string err;
 
@@ -286,6 +308,27 @@ static int run() {
         check(!read(deepseek41(2, 2), s, err) && err.find("sqrtsoftplus") != std::string::npos, "sigmoid gating refused");
         check(!read(deepseek41(4, 0), s, err) && err.find("compress ratio 0") != std::string::npos,
               "a KV source on an uncompressed layer refused");
+    }
+
+    std::printf("nemochonk (Mistral 5 Nano)\n");
+    {
+        strata::ModelSpec s;
+        err.clear();
+        const bool ok = read(nemochonk(), s, err);
+        check(ok, ("reads: " + err).c_str());
+        check(s.arch == strata::ModelArch::NemoChonk && s.n_layer == 40 && s.n_nextn == 0, "40 trunk layers, no MTP");
+        check(s.recurrent[0] && s.recurrent[2] && !s.recurrent[3] && !s.recurrent[36] && s.recurrent[39],
+              "no K/V head = a gated delta product layer");
+        check(s.ff_dense[0] == 12288 && s.ff_dense[39] == 12288 && s.ff_dense[3] == 0 && s.n_ff == 12288,
+              "the dense FFN on layers 0, 1, 38, 39");
+        check(s.n_moe_layers() == 28 && s.moe_index(3) == 0 && s.moe_index(6) == -1 && s.moe_index(37) == 27 &&
+                  !s.layer_routes(2) && s.n_ff_exp == 4096 && s.n_ff_shexp == 4096 && s.n_expert_latent == 768,
+              "28 latent MoE layers, the FFN-less ones skipped");
+        check(s.hc == 3 && s.hc_static && s.ssm_householder == 3 && s.relu_clamp == 16.0 && !s.router_bias_on_logits &&
+                  s.no_rope && !s.moe_has_gate && s.moe_act == 2 && s.idx_top_k == 2048 && s.expert_gate_bias,
+              "static 3-stream HC, 3 delta steps, clamped ReLU^2, NoPE, the indexer");
+        check(!read(nemochonk(4), s, err) && err.find("NemoChonk configuration") != std::string::npos, "4 streams refused");
+        check(!read(nemochonk(3, 2), s, err) && err.find("K/V heads") != std::string::npos, "two K/V heads refused");
     }
 
     std::printf("%s\n", g_fail ? "FAIL" : "PASS");

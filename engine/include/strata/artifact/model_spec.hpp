@@ -51,7 +51,8 @@ namespace strata {
 enum class ModelArch {
     Qwen4Exp, Qwen35Moe, Qwen3Moe, Glm5Next, Qwen35, Plamo3, Qwen3, Inkling2Loop, SenseNovaLoop, GigaChat4, Ernie55,
     NemotronH, DeepseekV2, Suzume,
-    DeepSeek41, MiniMaxM3, Hy4Flash   // XeMaya
+    DeepSeek41, MiniMaxM3, Hy4Flash,   // XeMaya
+    NemoChonk                          // XeWay
 };
 
 /// Per-layer block role for single-mixer hybrid architectures (e.g. nemotron_h / nemotron_h_moe).
@@ -209,6 +210,19 @@ struct ModelSpec {
     std::vector<bool> idx_layer;                  ///< per trunk layer: owns an indexer (a sparse layer)
     double hc_magnitude = 0;                      ///< iHC's post gate scale
     int64_t n_expert_latent = 0;                  ///< the routed experts' width (0: n_embd)
+
+    // XeWay: NemoChonk (Mistral 5 Nano, `nemochonk`; llama.cpp 80ca635e13fe, src/models/nemochonk.cpp).  Three
+    // residual streams with fixed read / mix / write weights (hc, hc_static); gated delta *product* layers
+    // (ssm_householder delta-rule steps a token) where a layer has no K/V head, else NoPE MQA with a lightning indexer
+    // (idx_*); per layer either a dense ReLU^2 FFN (ff_dense), a latent MoE (ff_exp, n_expert_latent wide, ReLU^2
+    // experts plus one shared ReLU^2 expert), or no FFN at all.  Every ReLU^2 is soft-clamped: relu(c*tanh(x/c))^2.
+    std::vector<int64_t> ff_dense;                ///< per trunk layer: the dense FFN's width (0: none)
+    std::vector<int64_t> ff_exp;                  ///< per trunk layer: a routed expert's width (0: no MoE)
+    int64_t ssm_householder = 0;                  ///< delta-rule steps a token (0: a plain gated delta net)
+    double ssm_decay_min = 0;                     ///< the decay's floor when below 0 (0: none)
+    double relu_clamp = 0;                        ///< c of relu(c*tanh(x/c))^2 (0: a plain ReLU^2)
+    bool router_bias_on_logits = false;           ///< the selection bias goes on the logits, not the scores
+    bool hc_static = false;                       ///< hyper-connections of fixed weights (no input-dependent part)
 
     /// The Engram module of trunk layer `l`, -1 when it has none.
     int64_t engram_index(int64_t l) const {
@@ -697,6 +711,97 @@ inline bool read_hy4flash(const GgufFile& g, ModelSpec& s, std::string& err) {
     return read_engram(g, s, err);
 }
 
+/// XeWay: NemoChonk (Mistral 5 Nano).  llama_model_nemochonk::load_arch_hparams's keys and checks (llama.cpp
+/// 80ca635e13fe), after read_model_spec's common part has read the layers, heads, SSM sizes and n_head_kv.
+inline bool read_nemochonk(const GgufFile& g, ModelSpec& s, int64_t n_all, std::string& err) {
+    using namespace detail;
+    const std::string& A = s.arch_name;
+    const char* required[] = {"attention.layer_norm_epsilon", "attention.indexer.head_count",
+                              "attention.indexer.key_length", "attention.indexer.top_k", "ssm.conv_kernel",
+                              "ssm.inner_size", "ssm.state_size", "ssm.time_step_rank", "ssm.group_count",
+                              "hyper_connection.count", "moe_latent_size", "expert_shared_count",
+                              "expert_weights_scale", "expert_weights_norm", "expert_gating_func",
+                              "expert_feed_forward_length", "router_bias_space"};
+    for (const char* k : required)
+        if (!spec_get(g, A, k)) { err = "missing " + A + "." + k; return false; }
+    const MetaValue* bias = spec_get(g, A, "router_bias_space");
+    if (bias->type != MetaType::STRING || (bias->s != "score" && bias->s != "logit")) {
+        err = A + ".router_bias_space must be score or logit"; return false;
+    }
+    s.router_bias_on_logits = bias->s == "logit";
+    s.idx_n_head = spec_int(g, A, "attention.indexer.head_count");
+    s.idx_key_length = spec_int(g, A, "attention.indexer.key_length");
+    s.idx_top_k = spec_int(g, A, "attention.indexer.top_k");
+    s.hc = spec_int(g, A, "hyper_connection.count");
+    s.hc_static = true;
+    s.n_expert_latent = spec_int(g, A, "moe_latent_size");
+    s.n_expert = spec_int(g, A, "expert_count");
+    s.n_expert_used = spec_int(g, A, "expert_used_count");
+    s.n_expert_shared = spec_int(g, A, "expert_shared_count");
+    s.expert_weights_scale = spec_num(g, A, "expert_weights_scale");
+    s.expert_weights_norm = spec_int(g, A, "expert_weights_norm") != 0;
+    s.gating = (ExpertGating) spec_int(g, A, "expert_gating_func");
+    s.ssm_decay_min = spec_num(g, A, "ssm.decay_min");
+    s.ssm_householder = 3;   // fixed in llama.cpp, not a key
+    s.relu_clamp = 16.0;     // the same
+    s.no_rope = true;        // build_mqa rotates nothing
+    s.moe_has_gate = false;
+    s.moe_act = 2;           // ReLU^2 (soft-clamped by relu_clamp)
+    if (s.ssm_d_state != 128 || s.ssm_dt_rank != s.ssm_n_group || s.ssm_n_group <= 0 || s.ssm_n_group > 256 ||
+        s.ssm_d_inner != 64 * s.ssm_n_group || s.ssm_d_conv != 4 || s.hc != 3 ||
+        s.gating != ExpertGating::Sigmoid || s.n_expert_shared != 1 || s.idx_top_k <= 0 ||
+        s.idx_n_head <= 0 || s.idx_key_length <= 0) {
+        err = A + ": unsupported NemoChonk configuration (state 128, time_step_rank = group_count, inner 64 a group, "
+              "conv 4, 3 streams, sigmoid gating, one shared expert, an indexer)";
+        return false;
+    }
+    if (s.n_nextn > 1 || s.n_layer <= 0 || s.n_head <= 0 || s.key_length <= 0 || s.key_length != s.value_length) {
+        err = A + ": invalid layer count or attention dimensions"; return false;
+    }
+    std::vector<double> ff, fe;
+    if (!spec_per_layer(g, A, "expert_feed_forward_length", n_all, fe)) {
+        err = A + ".expert_feed_forward_length is neither a number nor one per layer"; return false;
+    }
+    if (spec_get(g, A, "feed_forward_length") && !spec_per_layer(g, A, "feed_forward_length", n_all, ff)) {
+        err = A + ".feed_forward_length is neither a number nor one per layer"; return false;
+    }
+    ff.resize((size_t) n_all, 0.0);
+    s.ff_dense.assign((size_t) s.n_layer, 0);
+    s.ff_exp.assign((size_t) s.n_layer, 0);
+    s.moe_map.assign((size_t) s.n_layer, -1);
+    s.recurrent.assign((size_t) n_all, false);
+    s.n_moe_count = 0;
+    for (int64_t i = 0; i < n_all; ++i) {
+        const bool rec = s.n_head_kv[(size_t) i] == 0;
+        const int64_t f = (int64_t) ff[(size_t) i], fx = (int64_t) fe[(size_t) i];
+        if (i >= s.n_layer) {   // the MTP layer: attention and MoE
+            if (rec || fx <= 0 || f != 0) { err = A + ": expected an MTP attention and MoE layer"; return false; }
+            continue;
+        }
+        if (!rec && s.n_head_kv[(size_t) i] != 1) {
+            err = A + ": attention layer " + std::to_string(i) + " has " + std::to_string(s.n_head_kv[(size_t) i]) +
+                  " K/V heads (NemoChonk's MQA has one)";
+            return false;
+        }
+        if (f > 0 && fx > 0) { err = A + ": layer " + std::to_string(i) + " has both a dense FFN and experts"; return false; }
+        s.recurrent[(size_t) i] = rec;
+        s.ff_dense[(size_t) i] = f;
+        s.ff_exp[(size_t) i] = fx;
+        if (fx > 0) {
+            s.moe_map[(size_t) i] = s.n_moe_count++;
+            s.n_ff_exp = std::max(s.n_ff_exp, fx);
+        }
+        s.n_ff = std::max(s.n_ff, f);
+    }
+    s.n_ff_shexp = s.n_ff_exp;   // the shared expert is as wide as a routed one (ffn_up_shexp {n_embd, n_ff_exp})
+    if (s.n_moe_count > 0 && (s.n_expert <= 0 || s.n_expert_used <= 0 || s.n_expert_used > s.n_expert ||
+                              s.n_expert_latent <= 0 || s.n_expert_latent > s.n_embd)) {
+        err = A + ": invalid expert count, used count or moe_latent_size"; return false;
+    }
+    s.expert_gate_bias = s.n_moe_count > 0;   // exp_probs_b.bias in every MoE layer (create_tensor without NOT_REQUIRED)
+    return true;
+}
+
 /// Reads the shape of the model `g` holds (its first shard, which carries the metadata).  Returns false with a
 /// reason naming the key or value at fault.
 inline bool read_model_spec(const GgufFile& g, ModelSpec& s, std::string& err) {
@@ -722,10 +827,11 @@ inline bool read_model_spec(const GgufFile& g, ModelSpec& s, std::string& err) {
     else if (A == "deepseek41") s.arch = ModelArch::DeepSeek41;   // XeMaya
     else if (A == "minimax-m3") s.arch = ModelArch::MiniMaxM3;    // XeMaya
     else if (A == "hy_v4_flash") s.arch = ModelArch::Hy4Flash;    // XeMaya
+    else if (A == "nemochonk") s.arch = ModelArch::NemoChonk;     // XeWay
     else {
         err = "architecture '" + A + "' is not supported (qwen4exp, qwen35moe, qwen35, qwen3moe, glm5-next, plamo3, "
               "qwen3, qwen3vl, inkling2_loop, sensenova_loop, gigachat4, ernie55, ernie5_5, nemotron_h_moe, nemotron_h, "
-              "deepseek41, minimax-m3, hy_v4_flash)";
+              "deepseek41, minimax-m3, hy_v4_flash, nemochonk)";
         return false;
     }
 
@@ -972,6 +1078,7 @@ inline bool read_model_spec(const GgufFile& g, ModelSpec& s, std::string& err) {
     case ModelArch::MiniMaxM3:
     case ModelArch::Hy4Flash:
     case ModelArch::Ernie55:
+    case ModelArch::NemoChonk:   // read_nemochonk: no K/V head = a gated delta product layer
         break;
     }
 
@@ -1011,6 +1118,8 @@ inline bool read_model_spec(const GgufFile& g, ModelSpec& s, std::string& err) {
             }
         }
     }
+
+    if (s.arch == ModelArch::NemoChonk) return read_nemochonk(g, s, n_all, err);   // its FFN widths are per layer
 
     s.n_expert = spec_int(g, A, "expert_count");
     s.n_expert_used = spec_int(g, A, "expert_used_count");
