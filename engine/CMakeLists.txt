@@ -2444,6 +2444,10 @@ if(STRATA_NATIVE_EXPERTS)
   add_executable(mm_host src/reference/mm_host.cpp)
   target_link_libraries(mm_host PRIVATE strata_artifact ggml-base Threads::Threads)
   target_compile_options(mm_host PRIVATE -O3 -mavx2 -mfma)
+  # XeWay: NemoChonk (Mistral 5 Nano) the same way: nc_host MODEL.gguf IDS OUT.f32
+  add_executable(nc_host src/reference/nc_host.cpp)
+  target_link_libraries(nc_host PRIVATE strata_artifact ggml-base Threads::Threads)
+  target_compile_options(nc_host PRIVATE -O3 -mavx2 -mfma)
   if(STRATA_BUILD_TESTS)
     # the Q5_1 block dequantizer (a Q5_1 PLE table, upstream #651) against ggml's, synthetic blocks: no model, no GPU
     add_executable(dequant_q5_1_test tests/core/dequant_q5_1_test.cpp)
