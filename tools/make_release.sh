@@ -52,7 +52,7 @@ features_of() {   # what xeway may offer for an engine folder (xeway release_has
     local d=$1 f=""
     grep -q STRATA_SHARE_PIECE "$d/xestrata-engine" && f="$f shared-pass"
     # layers whose gate and up experts differ in type: the engine reads their packs (xs3) and the packer writes them
-    grep -qa "XeStrata's xs1-xs3" "$d/xestrata-engine" && grep -q '"xs3: ' "$E/tools/iq_pack.py" && f="$f mixed-experts"
+    grep -qa "XeStrata's xs1-xs3" "$d/xestrata-engine" && grep -q '"xs3[:"]' "$E/tools/iq_pack.py" && f="$f mixed-experts"
     # NemoChonk's runner with MXFP4 experts (the catalog's "needs")
     grep -rqa "nemochonk: the MXFP4 experts' layout" "$d/xestrata-engine" && f="$f nemochonk"
     if [ -x "$d/xestrata-engine-tp2" ]; then
