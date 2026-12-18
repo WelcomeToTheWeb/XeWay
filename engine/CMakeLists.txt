@@ -688,6 +688,7 @@ if(STRATA_ENABLE_XE)
                                     src/kernels/xe/mamba2.cpp
                                     src/kernels/xe/ernie5_5.cpp
                                     src/kernels/xe/suzume.cpp
+                                    src/kernels/xe/nemochonk.cpp
                                     src/kernels/xe/draft_head.cpp src/kernels/xe/dflash2.cpp
                                     src/kernels/xe/dfly2.cpp src/kernels/xe/shead.cpp
                                     src/kernels/xe/rad_ops.cpp
@@ -2448,6 +2449,9 @@ if(STRATA_NATIVE_EXPERTS)
   add_executable(nc_host src/reference/nc_host.cpp)
   target_link_libraries(nc_host PRIVATE strata_artifact ggml-base Threads::Threads)
   target_compile_options(nc_host PRIVATE -O3 -mavx2 -mfma)
+  # ... and on the GPU (core/nemochonk.cpp, the bring-up runner), with nc_host's dumps to compare against
+  add_executable(nc_gpu src/reference/nc_gpu.cpp src/core/nemochonk.cpp)
+  target_link_libraries(nc_gpu PRIVATE strata_kernels strata_artifact ggml-base)
   if(STRATA_BUILD_TESTS)
     # the Q5_1 block dequantizer (a Q5_1 PLE table, upstream #651) against ggml's, synthetic blocks: no model, no GPU
     add_executable(dequant_q5_1_test tests/core/dequant_q5_1_test.cpp)

@@ -1,0 +1,357 @@
+// SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
+// SPDX-License-Identifier: LGPL-3.0-or-later
+// src/kernels/xe/nemochonk.cpp - hardware-independent SYCL kernels for NemoChonk (`nemochonk.hpp`): plain FP32
+// arithmetic in the host reference's order (src/reference/nc_host.cpp), a work-group a row where a row is reduced.
+#include "strata/kernels/nemochonk.hpp"
+
+#include "strata/core/runtime.hpp"
+#include "strata/kernels/iq_mmq.hpp"
+#define STRATA_DEVICE_ARCH_TAG_TU xe_nemochonk
+#include "strata/kernels/device_arch_tag.hpp"
+
+#include <sycl/sycl.hpp>
+
+#include <cmath>
+#include <cstdint>
+
+namespace strata::kernels {
+namespace {
+
+sycl::queue& queue_for(void* stream) { return core::Runtime::get().stream(stream); }
+
+void done(void* stream, const sycl::event& e, const char* what) {
+    if (stream == nullptr) core::Runtime::get().wait(e, what);
+}
+
+void need(bool ok, const char* what) {
+    if (!ok) throw core::DeviceError(what);
+}
+
+inline float dev_silu(float x) { return x / (1.0f + sycl::exp(-x)); }
+inline float dev_sigmoid(float x) { return 1.0f / (1.0f + sycl::exp(-x)); }
+inline float dev_softplus(float x) { return x > 20.0f ? x : sycl::log1p(sycl::exp(x)); }
+inline float h2f(uint16_t b) { return (float) sycl::bit_cast<sycl::half>(b); }
+
+}  // namespace
+
+void nc_hc_init(const float* x, float* st, int64_t tn, void* stream) {
+    if (tn <= 0) return;
+    need(x && st, "nc_hc_init: null pointer");
+    const sycl::event e = queue_for(stream).parallel_for(sycl::range<1>((size_t) tn), [=](sycl::id<1> id) {
+        const int64_t i = (int64_t) id[0];
+        const float v = x[i];
+        st[i * 3] = v;
+        st[i * 3 + 1] = v;
+        st[i * 3 + 2] = v;
+    });
+    done(stream, e, "nc_hc_init");
+}
+
+void nc_hc_read(const float* st, const float* w, float* out, int64_t tn, void* stream) {
+    if (tn <= 0) return;
+    need(st && w && out, "nc_hc_read: null pointer");
+    const sycl::event e = queue_for(stream).parallel_for(sycl::range<1>((size_t) tn), [=](sycl::id<1> id) {
+        const int64_t i = (int64_t) id[0];
+        out[i] = w[0] * st[i * 3] + w[1] * st[i * 3 + 1] + w[2] * st[i * 3 + 2];
+    });
+    done(stream, e, "nc_hc_read");
+}
+
+void nc_hc_write(float* st, const float* mix, const float* w, const float* upd, int64_t tn, void* stream) {
+    if (tn <= 0) return;
+    need(st && mix && w && upd, "nc_hc_write: null pointer");
+    const sycl::event e = queue_for(stream).parallel_for(sycl::range<1>((size_t) tn), [=](sycl::id<1> id) {
+        const int64_t i = (int64_t) id[0];
+        const float x0 = st[i * 3], x1 = st[i * 3 + 1], x2 = st[i * 3 + 2], u = upd[i];
+        for (int j = 0; j < 3; ++j) st[i * 3 + j] = mix[j * 3] * x0 + mix[j * 3 + 1] * x1 + mix[j * 3 + 2] * x2 + w[j] * u;
+    });
+    done(stream, e, "nc_hc_write");
+}
+
+void nc_gdp_conv(const float* x, float* hist, const float* cw, float* out, int64_t T, int64_t C, int kc, void* stream) {
+    if (T <= 0 || C <= 0) return;
+    need(x && hist && cw && out, "nc_gdp_conv: null pointer");
+    need(kc >= 1 && kc <= 8, "nc_gdp_conv: kernel width 1..8");
+    const sycl::event e = queue_for(stream).parallel_for(sycl::range<1>((size_t) C), [=](sycl::id<1> id) {
+        const int64_t c = (int64_t) id[0];
+        float win[8];
+        for (int i = 0; i < kc - 1; ++i) win[i] = hist[(int64_t) i * C + c];
+        for (int64_t t = 0; t < T; ++t) {
+            const float in = x[t * C + c];
+            float sum = 0.0f;
+            for (int i = 0; i < kc - 1; ++i) sum += win[i] * cw[c * kc + i];
+            sum += in * cw[c * kc + kc - 1];
+            for (int i = 0; i + 1 < kc - 1; ++i) win[i] = win[i + 1];
+            if (kc > 1) win[kc - 2] = in;
+            out[t * C + c] = dev_silu(sum);
+        }
+        for (int i = 0; i < kc - 1; ++i) hist[(int64_t) i * C + c] = win[i];
+    });
+    done(stream, e, "nc_gdp_conv");
+}
+
+void nc_l2_rows(float* x, int64_t T, int64_t stride, int64_t rows, int n, float eps, void* stream) {
+    if (T <= 0 || rows <= 0) return;
+    need(x != nullptr, "nc_l2_rows: null pointer");
+    need(n % 32 == 0 && n <= 1024, "nc_l2_rows: rows of a multiple of 32, at most 1024");
+    const sycl::event e = queue_for(stream).parallel_for(
+        sycl::nd_range<1>(sycl::range<1>((size_t) (T * rows * n)), sycl::range<1>((size_t) n)), [=](sycl::nd_item<1> it) {
+            const int64_t g = (int64_t) it.get_group(0), t = g / rows, r = g % rows;
+            float* v = x + t * stride + r * n;
+            const int i = (int) it.get_local_id(0);
+            const float a = v[i];
+            const float ss = sycl::reduce_over_group(it.get_group(), a * a, sycl::plus<float>());
+            v[i] = a * (1.0f / sycl::sqrt(ss + eps));
+        });
+    done(stream, e, "nc_l2_rows");
+}
+
+void nc_gdp_gates(float* beta, float* g, const float* dt_bias, const float* a, float decay_min, int64_t T, int64_t H,
+                  int64_t R, void* stream) {
+    if (T <= 0 || H <= 0) return;
+    need(beta && g && dt_bias && a, "nc_gdp_gates: null pointer");
+    const sycl::event e = queue_for(stream).parallel_for(sycl::range<1>((size_t) (T * H)), [=](sycl::id<1> id) {
+        const int64_t t = (int64_t) id[0] / H, h = (int64_t) id[0] % H;
+        for (int64_t r = 0; r < R; ++r) {
+            float& b = beta[t * R * H + r * H + h];
+            b = dev_sigmoid(b);
+        }
+        float& gv = g[t * H + h];
+        gv = dev_softplus(gv + dt_bias[h]) * a[h];
+        if (decay_min < 0.0f) gv = sycl::clamp(gv, decay_min, 0.0f);
+    });
+    done(stream, e, "nc_gdp_gates");
+}
+
+void nc_gdp_scan(float* state, const float* mixed, const float* beta, const float* g, float* o, int64_t T, int64_t C,
+                 int H, int D, int V, int R, float scale, void* stream) {
+    if (T <= 0) return;
+    need(state && mixed && beta && g && o, "nc_gdp_scan: null pointer");
+    need(D % 32 == 0 && D <= 1024 && H > 0 && V > 0 && R > 0, "nc_gdp_scan: unsupported shape");
+    const int64_t QW = (int64_t) H * D, KW = QW * R;
+    const sycl::event e = queue_for(stream).parallel_for(
+        sycl::nd_range<1>(sycl::range<1>((size_t) H * V * D), sycl::range<1>((size_t) D)), [=](sycl::nd_item<1> it) {
+            const int64_t grp = (int64_t) it.get_group(0), h = grp / V, j = grp % V;
+            const int i = (int) it.get_local_id(0);
+            float* srow = state + (h * V + j) * D;
+            float s = srow[i];
+            for (int64_t t = 0; t < T; ++t) {
+                const float* mt = mixed + t * C;
+                for (int r = 0; r < R; ++r) {
+                    if (r == 0) s *= sycl::exp(g[t * H + h]);
+                    const float kk = mt[QW + (int64_t) r * QW + h * D + i];
+                    const float sk = sycl::reduce_over_group(it.get_group(), s * kk, sycl::plus<float>());
+                    const float v = mt[QW + KW + (int64_t) r * H * V + h * V + j];
+                    const float delta = (v - sk) * beta[t * H * R + (int64_t) r * H + h];
+                    s += kk * delta;
+                }
+                const float sq = sycl::reduce_over_group(it.get_group(), s * mt[h * D + i], sycl::plus<float>());
+                if (i == 0) o[(t * H + h) * V + j] = sq * scale;
+            }
+            srow[i] = s;
+        });
+    done(stream, e, "nc_gdp_scan");
+}
+
+void nc_gdp_out(const float* o, const float* z, const float* norm, float* y, int64_t T, int H, int V, float eps,
+                void* stream) {
+    if (T <= 0) return;
+    need(o && z && norm && y, "nc_gdp_out: null pointer");
+    need(V % 32 == 0 && V <= 1024, "nc_gdp_out: V a multiple of 32, at most 1024");
+    const sycl::event e = queue_for(stream).parallel_for(
+        sycl::nd_range<1>(sycl::range<1>((size_t) T * H * V), sycl::range<1>((size_t) V)), [=](sycl::nd_item<1> it) {
+            const int64_t row = (int64_t) it.get_group(0), h = row % H;
+            const int j = (int) it.get_local_id(0);
+            const int64_t at = row * V + j;
+            const float v = o[at] * dev_silu(z[at]);
+            const float ss = sycl::reduce_over_group(it.get_group(), v * v, sycl::plus<float>());
+            y[at] = v * (1.0f / sycl::sqrt(ss / (float) V + eps)) * norm[h * V + j];
+        });
+    done(stream, e, "nc_gdp_out");
+}
+
+void nc_relu2(float* x, int64_t n, float c, void* stream) {
+    if (n <= 0) return;
+    need(x != nullptr, "nc_relu2: null pointer");
+    const sycl::event e = queue_for(stream).parallel_for(sycl::range<1>((size_t) n), [=](sycl::id<1> id) {
+        float v = x[id[0]];
+        if (c > 0.0f) v = c * sycl::tanh(v / c);
+        v = sycl::fmax(v, 0.0f);
+        x[id[0]] = v * v;
+    });
+    done(stream, e, "nc_relu2");
+}
+
+void nc_layer_norm(const float* x, const float* w, const float* b, float* y, int64_t rows, int n, float eps,
+                   void* stream) {
+    if (rows <= 0) return;
+    need(x && w && b && y, "nc_layer_norm: null pointer");
+    need(n > 0 && n <= 4096, "nc_layer_norm: rows of at most 4096");
+    constexpr int G = 256;
+    const sycl::event e = queue_for(stream).parallel_for(
+        sycl::nd_range<1>(sycl::range<1>((size_t) rows * G), sycl::range<1>(G)), [=](sycl::nd_item<1> it) {
+            const int64_t r = (int64_t) it.get_group(0);
+            const float* v = x + r * n;
+            const int l = (int) it.get_local_id(0);
+            float s = 0.0f;
+            for (int i = l; i < n; i += G) s += v[i];
+            const float mean = sycl::reduce_over_group(it.get_group(), s, sycl::plus<float>()) / (float) n;
+            float q = 0.0f;
+            for (int i = l; i < n; i += G) q += (v[i] - mean) * (v[i] - mean);
+            const float var = sycl::reduce_over_group(it.get_group(), q, sycl::plus<float>()) / (float) n;
+            const float inv = 1.0f / sycl::sqrt(var + eps);
+            for (int i = l; i < n; i += G) y[r * n + i] = (v[i] - mean) * inv * w[i] + b[i];
+        });
+    done(stream, e, "nc_layer_norm");
+}
+
+void nc_scale(float* x, int64_t n, float s, void* stream) {
+    if (n <= 0) return;
+    need(x != nullptr, "nc_scale: null pointer");
+    const sycl::event e =
+        queue_for(stream).parallel_for(sycl::range<1>((size_t) n), [=](sycl::id<1> id) { x[id[0]] *= s; });
+    done(stream, e, "nc_scale");
+}
+
+void nc_store_f16(const float* src, uint16_t* cache, int64_t T, int64_t width, int64_t pos0, void* stream) {
+    if (T <= 0) return;
+    need(src && cache, "nc_store_f16: null pointer");
+    const sycl::event e = queue_for(stream).parallel_for(sycl::range<1>((size_t) (T * width)), [=](sycl::id<1> id) {
+        const int64_t i = (int64_t) id[0];
+        cache[pos0 * width + i] = sycl::bit_cast<uint16_t>((sycl::half) src[i]);
+    });
+    done(stream, e, "nc_store_f16");
+}
+
+void nc_index_scores(const float* iq, const float* iw, const uint16_t* ik, float* scores, int64_t T, int64_t pos0,
+                     int64_t ld, int IH, int ID, void* stream) {
+    if (T <= 0) return;
+    need(iq && iw && ik && scores, "nc_index_scores: null pointer");
+    const int64_t cells = pos0 + T;
+    const sycl::event e = queue_for(stream).parallel_for(sycl::range<2>((size_t) T, (size_t) cells), [=](sycl::id<2> id) {
+        const int64_t t = (int64_t) id[0], c = (int64_t) id[1];
+        if (c > pos0 + t) return;
+        const uint16_t* kr = ik + c * ID;
+        float score = 0.0f;
+        for (int h = 0; h < IH; ++h) {
+            const float* qr = iq + (t * IH + h) * ID;
+            float d = 0.0f;
+            for (int i = 0; i < ID; ++i) d += qr[i] * h2f(kr[i]);
+            score += sycl::fmax(d, 0.0f) * iw[t * IH + h];
+        }
+        scores[t * ld + c] = score;
+    });
+    done(stream, e, "nc_index_scores");
+}
+
+void nc_topk_rows(const float* scores, int32_t* sel, int64_t T, int64_t pos0, int64_t ld, int top, void* stream) {
+    if (T <= 0) return;
+    need(scores && sel && top > 0, "nc_topk_rows: null pointer or no top-k");
+    constexpr int G = 256;
+    const sycl::event e = queue_for(stream).parallel_for(
+        sycl::nd_range<1>(sycl::range<1>((size_t) T * G), sycl::range<1>(G)), [=](sycl::nd_item<1> it) {
+            const int64_t t = (int64_t) it.get_group(0);
+            const int l = (int) it.get_local_id(0);
+            const int64_t n = pos0 + t + 1;
+            int32_t* out = sel + t * top;
+            if (n <= top) {
+                if (l == 0) out[0] = -1;
+                return;
+            }
+            const float* row = scores + t * ld;
+            // the scores as unsigned keys in the floats' order
+            auto key = [&](int64_t c) {
+                const uint32_t u = sycl::bit_cast<uint32_t>(row[c]);
+                return (u & 0x80000000u) != 0u ? ~u : (u | 0x80000000u);
+            };
+            // the top-th largest key, a bit at a time from the top
+            uint32_t thr = 0;
+            for (int b = 31; b >= 0; --b) {
+                const uint32_t cand = thr | (1u << b);
+                int32_t cnt = 0;
+                for (int64_t c = l; c < n; c += G) cnt += key(c) >= cand ? 1 : 0;
+                cnt = sycl::reduce_over_group(it.get_group(), cnt, sycl::plus<int32_t>());
+                if (cnt >= top) thr = cand;
+            }
+            // each work-item a contiguous range of cells: those above the threshold, and those at it while the
+            // budget lasts (the lowest cells first), written in cell order
+            const int64_t chunk = (n + G - 1) / G, c0 = (int64_t) l * chunk, c1 = sycl::min(n, c0 + chunk);
+            int32_t gt = 0, eq = 0;
+            for (int64_t c = c0; c < c1; ++c) {
+                const uint32_t k = key(c);
+                gt += k > thr ? 1 : 0;
+                eq += k == thr ? 1 : 0;
+            }
+            const int32_t gt_all = sycl::reduce_over_group(it.get_group(), gt, sycl::plus<int32_t>());
+            const int32_t eq_before = sycl::exclusive_scan_over_group(it.get_group(), eq, sycl::plus<int32_t>());
+            const int32_t eq_take = sycl::clamp(top - gt_all - eq_before, 0, eq);
+            int32_t pos = sycl::exclusive_scan_over_group(it.get_group(), gt + eq_take, sycl::plus<int32_t>());
+            int32_t taken = 0;
+            for (int64_t c = c0; c < c1; ++c) {
+                const uint32_t k = key(c);
+                if (k > thr || (k == thr && taken < eq_take)) {
+                    if (k == thr) ++taken;
+                    out[pos++] = (int32_t) c;
+                }
+            }
+        });
+    done(stream, e, "nc_topk_rows");
+}
+
+void nc_mqa(const float* q, const uint16_t* kc, const uint16_t* vc, const int32_t* sel, int top, float* o, int64_t T,
+            int64_t pos0, int NH, int HD, float scale, void* stream) {
+    if (T <= 0) return;
+    need(q && kc && vc && o, "nc_mqa: null pointer");
+    need(HD % 32 == 0 && HD <= 1024, "nc_mqa: head width a multiple of 32, at most 1024");
+    const sycl::event e = queue_for(stream).parallel_for(
+        sycl::nd_range<1>(sycl::range<1>((size_t) T * NH * HD), sycl::range<1>((size_t) HD)), [=](sycl::nd_item<1> it) {
+            const int64_t row = (int64_t) it.get_group(0), t = row / NH;
+            const int i = (int) it.get_local_id(0);
+            const float qi = q[row * HD + i];
+            const bool picked = sel != nullptr && sel[t * top] >= 0;
+            const int64_t n = picked ? top : pos0 + t + 1;
+            float m = -INFINITY, lsum = 0.0f, acc = 0.0f;
+            for (int64_t j = 0; j < n; ++j) {
+                const int64_t c = picked ? (int64_t) sel[t * top + j] : j;
+                const float s =
+                    sycl::reduce_over_group(it.get_group(), qi * h2f(kc[c * HD + i]), sycl::plus<float>()) * scale;
+                const float mn = sycl::fmax(m, s);
+                const float corr = sycl::exp(m - mn), p = sycl::exp(s - mn);
+                lsum = lsum * corr + p;
+                acc = acc * corr + p * h2f(vc[c * HD + i]);
+                m = mn;
+            }
+            o[row * HD + i] = acc / lsum;
+        });
+    done(stream, e, "nc_mqa");
+}
+
+void nc_iota(int32_t* x, int64_t n, void* stream) {
+    if (n <= 0) return;
+    need(x != nullptr, "nc_iota: null pointer");
+    const sycl::event e = queue_for(stream).parallel_for(sycl::range<1>((size_t) n),
+                                                         [=](sycl::id<1> id) { x[id[0]] = (int32_t) id[0]; });
+    done(stream, e, "nc_iota");
+}
+
+size_t nc_mmq_act_bytes(int64_t rows, int64_t cols) { return iq_mmq_act_bytes(rows, cols); }
+size_t nc_mmq_row_bytes(int ggml_type, int64_t cols) { return iq_mmq_row_bytes(ggml_type, cols); }
+bool nc_mmq_type_ok(int ggml_type) { return iq_mmq_type_ok(ggml_type) && !iq_mmq_type_dup(ggml_type); }
+
+void nc_mmq_quantize(int ggml_type, const float* x, const int32_t* ids, void* xq, int64_t cols, int64_t rows,
+                     void* stream) {
+    if (rows <= 0) return;
+    const sycl::event e = iq_mmq_quantize(queue_for(stream), x, ids, xq, cols, cols, rows, iq_mmq_type_sums(ggml_type));
+    done(stream, e, "nc_mmq_quantize");
+}
+
+void nc_mmq_grouped(int ggml_type, const void* w, size_t expert_bytes, int64_t w_rows, int64_t w_cols, int n,
+                    const void* xq, int64_t total_rows, const int32_t* bounds, int64_t max_rows, const int32_t* ids,
+                    float* dst, void* stream) {
+    if (total_rows <= 0) return;
+    const sycl::event e = iq_mmq_grouped(queue_for(stream), ggml_type, w, expert_bytes, w_rows, w_cols, n, xq,
+                                         total_rows, bounds, max_rows, ids, dst, w_rows);
+    done(stream, e, "nc_mmq_grouped");
+}
+
+}  // namespace strata::kernels
