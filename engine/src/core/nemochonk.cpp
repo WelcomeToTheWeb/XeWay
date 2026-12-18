@@ -119,6 +119,8 @@ struct NcStage {
     float* mpart = nullptr;   // nc_mqa_split's scratch
     // native_expert_grouped's for a window (kNativeRows rows at most): groups, q8_1 rows, scratch
     static constexpr int64_t kNativeRows = 8;
+    // the most rows native_expert_grouped takes: a window's, or with NC_NATIVE_PROMPT=1 a prompt chunk's too
+    int64_t native_rows = kNativeRows;
     unsigned long long* gptr = nullptr;
     int32_t *gstart = nullptr, *ngrp = nullptr;
     uint8_t *xq81 = nullptr, *nscr = nullptr;
@@ -572,9 +574,10 @@ struct NcStage {
                 pb[(size_t) (2 * r + 1)] = (int32_t) r;
             }
             if (!(pbounds = dalloc<int32_t>(2 * (T + 1), err)) || !put(pbounds, pb.data(), pb.size() * 4, err)) return false;
-            const int64_t ne = kNativeRows * K;
+            if (const char* v = std::getenv("NC_NATIVE_PROMPT"); v != nullptr && v[0] == '1') native_rows = T;
+            const int64_t ne = native_rows * K;
             if (!(gptr = dalloc<unsigned long long>(ne, err)) || !(gstart = dalloc<int32_t>(ne + 1, err)) ||
-                !(ngrp = dalloc<int32_t>(1, err)) || !(xq81 = dalloc<uint8_t>(kNativeRows * L / 32 * 36, err)) ||
+                !(ngrp = dalloc<int32_t>(1, err)) || !(xq81 = dalloc<uint8_t>(native_rows * L / 32 * 36, err)) ||
                 !(nscr = dalloc<uint8_t>((int64_t) k::native_expert_scratch_bytes(ne, FeMax), err)))
                 return false;
         }
@@ -696,12 +699,12 @@ struct NcStage {
         tick(8);
         proj(b.lat_down, rt, lat, T);
         tick(9);
-        if (b.native && T <= kNativeRows) {
+        if (b.native && T <= native_rows) {
             // a window: each picked expert's rows once, for its few tokens (no tiles of a prompt's rows)
             // the Canon rule's blocks: what native_expert_grouped's rows read (the Decode rule's put its gate/up 21% off)
             k::quantize_q8_1(lat, xq81, L, T, k::Q81Rule::Canon, cs);
             k::nc_moe_groups(bounds, E, b.up_exps, b.nl.bytes, gptr, gstart, ngrp, cs);
-            k::native_expert_grouped(b.nl, gptr, gstart, ngrp, entry, rows, T * K, T * K, xq81, nscr, ey, cs);
+            k::native_expert_grouped(b.nl, gptr, gstart, ngrp, entry, rows, std::min(T * K, E), T * K, xq81, nscr, ey, cs);
             tick(10);
             static const bool check = std::getenv("NC_NATIVE_CHECK") != nullptr;
             if (check) native_check(b, T);
@@ -770,9 +773,21 @@ struct NcStage {
     // n tokens' embeddings (host rows of token_embd) into dst on the device
     bool embed_rows(const int32_t* tokens, int64_t n, float* dst, std::string& err) {
         auto* hx = reinterpret_cast<float*>(staging);
-        for (int64_t t = 0; t < n; ++t) {
+        for (int64_t t = 0; t < n; ++t)
             if (tokens[t] < 0 || tokens[t] >= n_vocab) { err = "nemochonk: a token is out of the vocabulary"; return false; }
-            to_float(embd_type, embd + (size_t) tokens[t] * embd_row, hx + t * N, N);
+        // a prompt chunk's rows on several threads (one thread: 32 ms for 256 rows)
+        const int nth = n >= 32 ? (int) std::clamp<unsigned>(std::thread::hardware_concurrency(), 1, 8) : 1;
+        auto rows_of = [&](int64_t a, int64_t e) {
+            for (int64_t t = a; t < e; ++t) to_float(embd_type, embd + (size_t) tokens[t] * embd_row, hx + t * N, N);
+        };
+        if (nth <= 1) {
+            rows_of(0, n);
+        } else {
+            std::vector<std::thread> th;
+            const int64_t per = (n + nth - 1) / nth;
+            for (int i = 0; i < nth; ++i)
+                if (i * per < n) th.emplace_back(rows_of, i * per, std::min(n, (i + 1) * per));
+            for (auto& x : th) x.join();
         }
         if (!gpu::copy_async(dst, hx, (size_t) (n * N) * 4, cs, "nemochonk embed") || !gpu::stream_sync(cs)) {
             err = std::string("nemochonk: embedding copy: ") + gpu::last_error();
