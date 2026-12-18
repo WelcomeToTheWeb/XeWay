@@ -621,7 +621,9 @@ struct NcStage {
         embd_row = ggml_row_size((ggml_type) te->type, N);
         n_vocab = (int64_t) te->shape[1];
         // the first stage's embedding rows on its GPU: the host's took 14 ms a 1024-token chunk with their copy
-        if (lb == 0 && embd_type == GGML_TYPE_Q8_0 && N % 32 == 0 && std::getenv("NC_EMBED_HOST") == nullptr) {
+        // (and the last stage's with the MTP head, which embeds its own rows: mtp_rows)
+        if ((lb == 0 || (le == s.n_layer && !opt.mtp.empty())) && embd_type == GGML_TYPE_Q8_0 && N % 32 == 0 &&
+            std::getenv("NC_EMBED_HOST") == nullptr) {
             const TensorInfo* tq = nullptr;
             embd_dev = static_cast<const uint8_t*>(raw("token_embd.weight", tq, err));
             if (embd_dev == nullptr || !(d_tok = dalloc<int32_t>(opt.chunk, err))) return false;
