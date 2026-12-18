@@ -95,6 +95,12 @@ struct NcStage {
     uint8_t* staging = nullptr;   // pinned: a mapped file's pages are not a Level Zero copy's source (gpu.hpp)
     static constexpr int64_t kIdxRows = 512;   // the indexer's rows a pass (mqa)
     static constexpr size_t kStaging = 128ull << 20;   // a 2048-token chunk's streams: 72 MiB
+    // a pipelined prompt's next chunk taken in ahead (take_ahead, on ps while cs computes the chunk before) into
+    // st_ahead; ahead_chunk: which chunk it holds (-1 none).  NC_AHEAD=0: none
+    void* ps = nullptr;
+    float* st_ahead = nullptr;
+    std::mutex ahead_mu;
+    int64_t ahead_chunk = -1;
     Dump dump;
 
     std::vector<Layer> layers;
@@ -183,6 +189,10 @@ struct NcStage {
     ~NcStage() {
         set_current_device(dev);
         if (cs != nullptr) gpu::stream_sync(cs);
+        if (ps != nullptr) {
+            gpu::stream_sync(ps);
+            gpu::stream_destroy(ps);
+        }
         for (void* p : owned) gpu::free(p);
         if (staging != nullptr) gpu::free(staging);
         if (cs != nullptr) gpu::stream_destroy(cs);
@@ -657,6 +667,10 @@ struct NcStage {
                 !(d_pick = dalloc<int32_t>(opt.max_t, err)) || !(d_hist = dalloc<int32_t>(k::kPenaltyWindowCap, err)))
                 return false;
         }
+        if (lb > 0 && (std::getenv("NC_AHEAD") == nullptr || std::getenv("NC_AHEAD")[0] != '0')) {
+            ps = gpu::stream_create();
+            if (ps == nullptr || !(st_ahead = dalloc<float>(T * N * 3, err))) return false;
+        }
         if ((size_t) (T * N * 3) * 4 > kStaging) { err = "nemochonk: a chunk's streams outgrow the staging buffer"; return false; }
         return reset(err);
     }
@@ -1002,8 +1016,19 @@ struct NcStage {
     // T rows: the tokens' (the first stage) or the streams in_st (host, [T][N][3]) the stage before left; out_st
     // (host): the streams after this stage's layers, for the next.  The last stage: nrows (0, 1 or T) rows' logits,
     // sampled into picks (host; null: none) and copied to out_logits (host; null: none)
+    // chunk `cid` of a pipelined prompt's (T rows of pinned streams at src) onto this stage's GPU ahead of its turn,
+    // on ps; nothing when a chunk taken ahead is still waiting for its turn
+    void take_ahead(const float* src, int64_t T, int64_t cid) {
+        std::lock_guard<std::mutex> lk(ahead_mu);
+        if (ps == nullptr || ahead_chunk >= 0) return;
+        set_current_device(dev);
+        if (gpu::copy_async(st_ahead, src, (size_t) (T * N * 3) * 4, ps, "nemochonk streams ahead")) ahead_chunk = cid;
+    }
+
+    // cid >= 0: chunk cid of a pipelined prompt, in_st and out_st pinned (the device copies them directly; the chunk
+    // may have been taken ahead)
     bool chunk(const int32_t* tokens, const float* in_st, float* out_st, int64_t T, int64_t nrows, int32_t* picks,
-               float* out_logits, std::string& err) {
+               float* out_logits, std::string& err, int64_t cid = -1) {
         set_current_device(dev);
         if (pos + T > opt.cells) { err = "nemochonk: the sequence is longer than the cache"; return false; }
         if (snapping && T > opt.max_t) { err = "nemochonk: a window is wider than max_t"; return false; }
@@ -1017,8 +1042,18 @@ struct NcStage {
             if (!embed_rows(tokens, T, x, err)) return false;
             k::nc_hc_init(x, st, T * N, cs);
         } else {
-            std::memcpy(staging, in_st, sb);
-            if (!gpu::copy_async(st, staging, sb, cs, "nemochonk streams in")) {
+            bool ahead = false;
+            if (cid >= 0) {
+                std::lock_guard<std::mutex> lk(ahead_mu);
+                if (ahead_chunk == cid) {
+                    ahead_chunk = -1;
+                    if (!gpu::stream_sync(ps)) { err = std::string("nemochonk: streams ahead: ") + gpu::last_error(); return false; }
+                    ahead = true;
+                }
+            }
+            if (!(ahead ? gpu::copy_async(st, st_ahead, sb, cs, "nemochonk streams ahead in")
+                        : cid >= 0 ? gpu::copy_async(st, in_st, sb, cs, "nemochonk streams in")
+                                   : (std::memcpy(staging, in_st, sb), gpu::copy_async(st, staging, sb, cs, "nemochonk streams in")))) {
                 err = std::string("nemochonk: streams copy: ") + gpu::last_error();
                 return false;
             }
@@ -1048,11 +1083,12 @@ struct NcStage {
         tick(1);
         pos += T;
         if (out_st != nullptr) {
-            if (!gpu::copy_async(staging, st, sb, cs, "nemochonk streams out") || !gpu::stream_sync(cs)) {
+            if (!gpu::copy_async(cid >= 0 ? (void*) out_st : (void*) staging, st, sb, cs, "nemochonk streams out") ||
+                !gpu::stream_sync(cs)) {
                 err = std::string("nemochonk: streams copy: ") + gpu::last_error();
                 return false;
             }
-            std::memcpy(out_st, staging, sb);
+            if (cid < 0) std::memcpy(out_st, staging, sb);
         }
         if (head_logits != nullptr && (nrows > 0 || mtp)) {
             // the head's rows: every row's with the MTP head (its input), else the ones asked for
@@ -1158,7 +1194,10 @@ struct NemoChonk::Impl {
     std::vector<float> xfer;   // the streams between two stages, a chunk's rows
     // a prompt of several chunks over several stages: each stage on its own thread, two buffers between two stages
     // (stage i writes chunk c into pipe[i][c % 2] once stage i + 1 has taken chunk c - 2 from it)
-    std::vector<std::vector<float>> pipe;
+    std::vector<float*> pipe;   // pinned (the stages' copies take them directly)
+    ~Impl() {
+        for (float* p : pipe) gpu::free(p);
+    }
     bool pipelined = std::getenv("NC_PIPELINE") == nullptr || std::getenv("NC_PIPELINE")[0] != '0';
     NcStage& last() { return *stages.back(); }
     // a forward's chunk: opt.chunk (the most, the buffers') halved down to 256 while the tokens make fewer than 3
@@ -1182,7 +1221,23 @@ bool NemoChonk::Impl::forward_pipelined(const int32_t* tokens, int64_t T, int32_
     const int64_t nc = (T + ch - 1) / ch;
     const bool want = picks != nullptr || logits != nullptr;
     const size_t width = xfer.size();
-    if (pipe.size() != 2 * (ns - 1)) pipe.assign(2 * (ns - 1), std::vector<float>(width));
+    if (pipe.size() != 2 * (ns - 1)) {
+        for (float* p : pipe) gpu::free(p);
+        pipe.assign(2 * (ns - 1), nullptr);
+        for (float*& p : pipe)
+            if (!(p = static_cast<float*>(gpu::alloc_host(width * 4)))) {
+                err = std::string("nemochonk: the stages' pinned buffers: ") + gpu::last_error();
+                return false;
+            }
+    }
+    for (auto& st : stages) {   // a chunk a failed forward took ahead is not this forward's
+        std::lock_guard<std::mutex> lk(st->ahead_mu);
+        if (st->ahead_chunk >= 0) {
+            set_current_device(st->dev);
+            gpu::stream_sync(st->ps);
+            st->ahead_chunk = -1;
+        }
+    }
     std::mutex mu;
     std::condition_variable cv;
     std::vector<int64_t> done(ns, 0);   // the chunks stage i has finished
@@ -1200,11 +1255,13 @@ bool NemoChonk::Impl::forward_pipelined(const int32_t* tokens, int64_t T, int32_
             }
             const int64_t at = c * ch, n = std::min(ch, T - at);
             const bool end = c + 1 == nc;
-            const float* in = i > 0 ? pipe[2 * (i - 1) + (size_t) (c % 2)].data() : nullptr;
-            float* out = i + 1 < ns ? pipe[2 * i + (size_t) (c % 2)].data() : nullptr;
+            const float* in = i > 0 ? pipe[2 * (i - 1) + (size_t) (c % 2)] : nullptr;
+            float* out = i + 1 < ns ? pipe[2 * i + (size_t) (c % 2)] : nullptr;
             bool ok = false;
             try {
-                ok = stages[i]->chunk(tokens + at, in, out, n, i + 1 == ns && end && want ? 1 : 0, picks, logits, e);
+                ok = stages[i]->chunk(tokens + at, in, out, n, i + 1 == ns && end && want ? 1 : 0, picks, logits, e, c);
+                // the next stage takes this chunk in now if it is still busy with the one before
+                if (ok && out != nullptr) stages[i + 1]->take_ahead(out, n, c);
             } catch (const std::exception& x) {
                 e = std::string("nemochonk: forward: ") + x.what();
             }
