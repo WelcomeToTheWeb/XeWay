@@ -1781,6 +1781,22 @@ CATALOG = [
      "drafter_local": ["Hy4-Flash-mtp-Q8e5.gguf", "Hy4-Flash-mtp-Q8_0.gguf"],
      "quants": {"Maya-XS": "IQ2_XXS, 44.8 + 63.4 GB", "Maya-S": "IQ2_S, 53.0 + 63.4 GB",
                 "Maya-M": "IQ3_XXS, 68.4 + 63.4 GB", "Maya-L": "IQ4_XS, 89.5 + 63.4 GB"}},
+    # ---- NemoChonk Nano (Mistral 5 Nano, llama.cpp's `nemochonk`): every weight resident on the cards (two 32 GB cards
+    #      at IQ2_M: a layer split at 20), its MTP head a GGUF of its own from another repository ("drafter_repo")
+    {"family": "nemochonk-atomicchat", "group": "nemochonk", "title": "NemoChonk Nano 95B-A7B Preview (AtomicChat)",
+     "arch": "nemochonk", "kind": "gguf", "by": "Mistral AI; GGUFs by AtomicChat; MTP head by ox-ox",
+     "engine": "(XeWay: nemochonk runner)",
+     "about": "7B active of 512 experts; gated delta-product layers with 8 sparse-attention layers; text only; "
+              "one chat at a time; MTP drafts (2 a window)",
+     "repo": "AtomicChat/NemoChonk-Nano-95B-A7B-Preview-GGUF",
+     "pattern": r"^NemoChonk-Nano-95B-A7B-Preview-(?P<tier>[A-Za-z0-9_]+)/NemoChonk-Nano-95B-A7B-Preview-(?P=tier)"
+                r"(?:-(?P<i>\d{5})-of-(?P<n>\d{5}))?\.gguf$",
+     "dir": "atomicchat-NemoChonk-Nano-95B-A7B-{tier}", "pack": None, "pack_args": [],
+     "id": "xeway-nemochonk-{tl}", "ple": 0, "kv_token": 10.2e3, "seq_gib": 0.05, "max_ctx": 1048576, "max_par": 1,
+     "vision": False, "match": "NemoChonk-Nano", "drafter": "mtp-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf",
+     "drafter_repo": "ox-ox/NemoChonk-Nano-95B-A7B-Preview-GGUF",
+     "drafter_path": "mtp-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf",
+     "quants": {"IQ2_M": "IQ2_S experts, 32 GB: two 32 GB cards"}},
     # ---- Inkling-2-Mini (Thinking Machines, Apache-2.0): the engine's .strata path (setup.py 1530-1558, 1606-1621):
     #      the pack is one .strata file, its tokenizer.json and chat_template.jinja go beside it, and the QSA variant
     #      adds tamanekokoro's indexer.  "card_gb" is the engine's measured card that holds every expert at 32K.
@@ -1884,6 +1900,7 @@ CATALOG = [
 # 1911-1928: Inkling's step, SenseNova's, then the Qwen3.8 line; Hy4 is XeWay's).
 GROUPS = [("qwen38", "Qwen 3.8 Flash-Next", "the 512-expert MoE: 66-94 GB, one or two cards plus RAM, MTP drafts"),
           ("hy4", "Hy4-Flash (Project Maya)", "a large MoE on two cards, one chat at a time"),
+          ("nemochonk", "NemoChonk Nano (Mistral 5)", "95B, 7B active, on two 32 GB cards; MTP drafts; one chat at a time"),
           ("inkling", "Inkling-2-Mini", "1.8B of 128 experts, 32K, fits on one card"),
           ("sensenova", "SenseNova-Loop-9B", "9B dense, a 32-layer loop run 56 times, 512K, text and images"),
           ("qwen36", "Qwen3.6-35B-A3B", "35B, 3B active: one card, or two (layer split); MTP drafts; up to 256K"),
@@ -2582,7 +2599,7 @@ def extra_files(e: dict, t: dict) -> list[dict]:
     if e.get("mmproj"):
         want.append((e["mmproj"]["repo"], e["mmproj"]["path"], t["dir"] / Path(e["mmproj"]["path"]).name))
     if t.get("drafter") and not t["drafter"].is_file():
-        want.append((e["repo"], t["drafter_path"], t["drafter"]))
+        want.append((e.get("drafter_repo") or e["repo"], t["drafter_path"], t["drafter"]))
     for repo, path, dst in want:
         if dst.is_file():
             continue
@@ -2733,7 +2750,7 @@ def hub_files_of(e: dict, t: dict) -> list[dict]:
     if e.get("mmproj"):
         want.append((e["mmproj"]["repo"], e["mmproj"]["path"], t["dir"] / Path(e["mmproj"]["path"]).name))
     if t.get("drafter") and t["drafter"].is_file():
-        want.append((e["repo"], t["drafter_path"], t["drafter"]))
+        want.append((e.get("drafter_repo") or e["repo"], t["drafter_path"], t["drafter"]))
     for repo, path, dst in want:
         rec = next((f for f in hf_files(repo) if f["path"] == path), None)
         if rec:
@@ -3631,6 +3648,8 @@ def vision_modes(cfg: dict) -> tuple[list[str], str]:
     if v is None:
         if fam.get("arch") == "hy4":
             return ["off"], "Hy4-Flash reads no pictures (it has no vision tower)"
+        if fam.get("arch") == "nemochonk":
+            return ["off"], "NemoChonk's pictures are not read by this engine yet (text only)"
         return ["off"], "no picture reader in this config (no \"vision\" section with an mmproj)"
     mm = v.get("mmproj")
     if isinstance(mm, str) and mm and not Path(mm).exists():
