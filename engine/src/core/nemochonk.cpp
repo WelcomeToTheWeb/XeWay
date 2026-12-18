@@ -323,7 +323,18 @@ struct NcStage {
         w.n_in = n_in;
         w.n_out = n_out;
         if (w.data == nullptr) return false;
-        return prompt_copies(name, n_in, n_out, w, err);
+        return prompt_copies(name, n_in, n_out, w, err) && q8_to_rows(w, err);
+    }
+
+    // a Q8_0 matrix in kNativeQ8Rows' layout (each row's int8 values, then its scales), the one the decode products
+    // are tuned for, the same sums in the same order; its GGUF bytes in place.  NC_Q8_ROWS=0: GGUF order
+    bool q8_to_rows(Mat& w, std::string& err) {
+        static const bool on = [] { const char* v = std::getenv("NC_Q8_ROWS"); return v == nullptr || v[0] != '0'; }();
+        if (!on || w.type != GGML_TYPE_Q8_0 || w.n_in % 64 != 0) return true;
+        k::native_q8_0_to_rows(const_cast<void*>(w.data), (int) w.n_in, (int) w.n_out, cs);
+        if (!gpu::stream_sync(cs)) { err = std::string("nemochonk: Q8_0 rows: ") + gpu::last_error(); return false; }
+        w.type = k::kNativeQ8Rows;
+        return true;
     }
 
     // a matrix's copies for a prompt's rows (proj): FP16 for xmx_gemm, F32 for a narrow one
@@ -419,7 +430,7 @@ struct NcStage {
         w.type = GGML_TYPE_Q8_0;
         w.n_in = n_in;
         w.n_out = n_out;
-        return w.data != nullptr && prompt_copies(name, n_in, n_out, w, err);
+        return w.data != nullptr && prompt_copies(name, n_in, n_out, w, err) && q8_to_rows(w, err);
     }
     bool kv_cells(Layer& b, std::string& err) {
         b.idx = (int) kc.size();
