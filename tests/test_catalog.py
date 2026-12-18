@@ -186,7 +186,8 @@ class NemoChonk(unittest.TestCase):
         t = X.hf_sizes(self.e)[0]
         t["dir"].mkdir()
         t["drafter"].touch()
-        with mock.patch.object(X, "default_release", lambda: old):
+        cards = [("0000:03:00.0", "B70"), ("0000:07:00.0", "B70")]
+        with mock.patch.object(X, "default_release", lambda: old), mock.patch.object(X, "_intel_cards", lambda: cards):
             self.assertEqual(X.write_config(self.e, t, say=lambda s: None), t["id"])
         import json
         cfg = json.loads((self.root / "configs" / f"{t['id']}.json").read_text())
@@ -195,6 +196,7 @@ class NemoChonk(unittest.TestCase):
         self.assertEqual(X.arg_of(cfg, "--mtp-gguf"), str(t["drafter"]))
         self.assertEqual(X.arg_of(cfg, "--max-context"), "131072")
         self.assertEqual(cfg["xeway"]["family"], "nemochonk-unsloth")
+        self.assertEqual((X.gpus_of(cfg), X.arg_of(cfg, "--split-device")), (2, "0000:07:00.0"))
 
     def test_the_fit_is_what_the_engine_took(self):
         # 2026-12-18, two B70s, 131,072 tokens, without the optional FP16 copies: 57.4 and 40.0 GiB

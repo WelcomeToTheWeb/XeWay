@@ -7,6 +7,8 @@
     "131072",
     "--layer-split",
     "21",
+    "--split-device",
+    "@CARD1@",
     "--mtp-gguf",
     "@MODELS@/MODEL-mtp.gguf",
     "--spec",
