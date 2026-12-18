@@ -583,12 +583,20 @@ void nc_moe_groups(const int32_t* bounds, int64_t E, const void* base, size_t by
 }
 
 namespace {
-// the slices of nc_mqa_split.  A decode window (T <= kMqaFixedRows) takes slices of kMqaSpan keys whatever T is, so a
+// the slices of nc_mqa_split.  A decode window (T <= kMqaFixedRows) takes slices of mqa_span() keys whatever T is, so a
 // row's sum is the same bits in a window of any width (the verify windows' widths follow the drafts accepted: the
 // output may not depend on the drafter).  A prompt's chunk: enough (row, head, slice) sub-groups to fill the GPU,
 // slices of at least 64 keys.
-constexpr int64_t kMqaFixedRows = 8, kMqaSpan = 256;
+constexpr int64_t kMqaFixedRows = 8;
+int64_t mqa_span() {   // a decode slice's keys: 64 (256: 133 against 139 tok/s after 32K tokens); NC_MQA_SPAN to tune
+    static const int64_t v = [] {
+        const char* e = std::getenv("NC_MQA_SPAN");
+        return e != nullptr && std::atoi(e) >= 16 ? (int64_t) std::atoi(e) : (int64_t) 64;
+    }();
+    return v;
+}
 std::pair<int64_t, int64_t> mqa_slices(int64_t T, int NH, int64_t n) {   // {slices, keys a slice}
+    const int64_t kMqaSpan = mqa_span();
     if (T <= kMqaFixedRows) return {std::max<int64_t>(1, (n + kMqaSpan - 1) / kMqaSpan), kMqaSpan};
     const int64_t rows = T * NH;
     const int64_t by_keys = std::max<int64_t>(1, (n + 63) / 64);
@@ -693,8 +701,9 @@ void nc_mqa_split(const float* q, const uint16_t* kc, const uint16_t* vc, const 
         return;
     }
     need(HD % 16 == 0 && HD <= 256, "nc_mqa_split: head width a multiple of 16, at most 256");
-    // the most keys a row sees: the selection's, or the last row's causal count
-    const int64_t nmax = sel != nullptr ? std::max<int64_t>(top, pos0 + T) : pos0 + T;
+    // the most keys a row sees: the selection's (a row of top or fewer keys is not picked: its causal count, no more
+    // than top), or the last row's causal count
+    const int64_t nmax = sel != nullptr ? (int64_t) top : pos0 + T;
     const std::pair<int64_t, int64_t> sl = mqa_slices(T, NH, nmax);
     const int64_t S = sl.first, span = sl.second;
     const int E = HD / 16, W = HD + 2;

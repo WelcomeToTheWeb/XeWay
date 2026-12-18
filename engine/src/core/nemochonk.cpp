@@ -667,8 +667,8 @@ struct NcStage {
             !(vv = dalloc<float>(T * HD, err)) || !(att = dalloc<float>(T * NH * HD, err)) || !(ik = dalloc<float>(T * ID, err)) ||
             !(xn = dalloc<float>(T * N, err)) || !(iq = dalloc<float>(T * IH * ID, err)) || !(iw = dalloc<float>(T * IH, err)) ||
             !(scores = dalloc<float>(std::min<int64_t>(T, kIdxRows) * opt.cells, err)) || !(sel = dalloc<int32_t>(T * top, err)) ||
-            !(mpart = dalloc<float>((int64_t) std::max(k::nc_mqa_part_floats(T, (int) NH, (int) HD, opt.cells),
-                                                       k::nc_mqa_part_floats(8, (int) NH, (int) HD, opt.cells)), err)) ||
+            !(mpart = dalloc<float>((int64_t) std::max(k::nc_mqa_part_floats(T, (int) NH, (int) HD, std::min(opt.cells, top)),
+                                                       k::nc_mqa_part_floats(8, (int) NH, (int) HD, std::min(opt.cells, top))), err)) ||
             !(h = dalloc<float>(T * std::max<int64_t>(Fmax, 1), err)))
             return false;
         if (f16_dense && !(xh = dalloc<uint16_t>(T * maxin, err))) return false;
