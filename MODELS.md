@@ -40,6 +40,7 @@ machine). From the command line: `xeway families`, `xeway sizes FAMILY` and `xew
 | [Qwen3.6-35B-A3B](#qwen36-35b-a3b) | `engine/` | 1 | 32 GB+ | 116–118 sampled, 178–189 greedy | 2,680–2,885 tok/s | images | 256K |
 | [Qwen3.8 Flash-Next](#qwen38-flash-next) | `engine/` | 1–2 | 48–64 GB | 71–94 tok/s (MTP) | 1,567–1,700 tok/s | images + video* | 256K |
 | [Hy4-Flash (Maya)](#hy4-flash-maya) | `engine/` | 2 | 64 GB+ | 41–44 tok/s | 644–669 tok/s | — | 1M |
+| [NemoChonk Nano](#nemochonk-nano) | `engine/` (1.2.0) | 2 | 16 GB+ | 79–93 tok/s (MTP) | 2,146–2,929 tok/s | — | 128K |
 | [Inkling-2-Mini](#inkling-2-mini) | `engine/` | 1 | 16 GB+ | 26–29 tok/s | 150–171 tok/s | — | 32K |
 | [SenseNova-Loop-9B](#sensenova-loop-9b) | `engine/` | 1 | 16 GB+ | not measured | not measured | images | 512K |
 | [GLM-5.3-Flash](#glm-53-flash-experimental) (experimental) | `engine/` | 2 | 96 GB | 13 tok/s | 152 tok/s | — | — |
@@ -425,6 +426,36 @@ Text only (no vision tower); its MTP drafter is the sub-variant's file; Strata o
 
 **Measured** (Maya-M, 2 cards, MTP drafter Q8, `--spec 3`): layer split 23 gave prefill 652–669 tok/s and decode
 41 tok/s; split 24 gave 644 tok/s and 44 tok/s. A 2-hour soak test served 384 requests with no failures.
+
+## NemoChonk Nano
+
+Mistral AI's 95B mixture-of-experts model (Mistral 5 Nano, 7B active): 32 gated delta-product layers, 8
+sparse-attention layers and 512 experts, with thinking and tool calls. XeWay's own runner keeps every weight on the
+cards, so a size that does not fit in VRAM does not run. One chat at a time, text only. Needs a release whose
+BUILDINFO features list `nemochonk` (1.2.0 on).
+
+`nemochonk-unsloth` · GGUFs by Unsloth · [huggingface.co/unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF](https://huggingface.co/unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF)
+
+`nemochonk-atomicchat` · GGUFs by AtomicChat · [huggingface.co/AtomicChat/NemoChonk-Nano-95B-A7B-GGUF](https://huggingface.co/AtomicChat/NemoChonk-Nano-95B-A7B-GGUF)
+
+– Vision · – Video · – Image gen · ✓ MTP drafts (a 5.1 GB file by ox-ox, fetched with the model) · – Batching
+
+| Quant | Download | VRAM at 128K | 2 cards | Notes |
+| --- | ---: | ---: | --- | --- |
+| Unsloth UD-Q4_K_XL | 53.4 GB | 57.4 GiB | ✓ 128K × 1 | experts in their own 4-bit MXFP4 |
+| AtomicChat IQ2_M | 34.7 GB | 40.0 GiB | ✓ 128K × 1 | IQ2_S / IQ3_S experts |
+
+**Needs:** two 32 GB cards. Spare VRAM, where there is some, holds FP16 copies that speed up prompts.
+
+**Measured** (2026-12-18, two B70s, layer split 21, greedy, `--spec 3`; 128K context, the chats 8K):
+
+| | UD-Q4_K_XL | IQ2_M |
+| --- | ---: | ---: |
+| Prefill, 31,901 tokens | 2,929 tok/s | 2,838 tok/s |
+| Decode after it (repetitive text, every draft accepted) | 153 tok/s | 152 tok/s |
+| Decode, three 600-token chats | 79–93 tok/s | 80–112 tok/s |
+
+Through the server UD-Q4_K_XL found a code hidden in a 116,907-token prompt and decoded at 43 tok/s at that length.
 
 ## Inkling-2-Mini
 

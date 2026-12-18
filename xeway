@@ -1568,6 +1568,9 @@ KV_SHARE_MAX = 0.30       # past this the KV eats the expert cache noticeably
 # concurrency recommended at most (Hy4: Strata offers no batch slots for it - settable, untested).  "kv_token": KV bytes a token (Qwen: 12 full-attention layers of
 # 2 int8 heads, setup.py's ~2.8 GB at 200K; Hy4: 12 of 42 layers full MLA, 576 + a 128 indexer key, fp16 - the other
 # 30 keep 512 tokens); "seq_gib": the state each running request keeps besides (Qwen's linear-attention layers).
+# "fixed_gib": VRAM beside the weights and the KV whatever the context (draft layer, token tables, buffers);
+# "all_vram": the family's runner holds every weight on the cards, so a size that does not fit there does not run;
+# "needs": the BUILDINFO feature its release must list (release_for).
 # Qwen3.6's flags past --native/--max-context (setup.py 9575-9600).  --mmap-experts: never a page-locked copy of the
 # experts in RAM (all are in VRAM, and another server needs the RAM); the conversation cache is set, as by default it
 # takes its size from the free RAM.
@@ -1781,18 +1784,36 @@ CATALOG = [
      "drafter_local": ["Hy4-Flash-mtp-Q8e5.gguf", "Hy4-Flash-mtp-Q8_0.gguf"],
      "quants": {"Maya-XS": "IQ2_XXS, 44.8 + 63.4 GB", "Maya-S": "IQ2_S, 53.0 + 63.4 GB",
                 "Maya-M": "IQ3_XXS, 68.4 + 63.4 GB", "Maya-L": "IQ4_XS, 89.5 + 63.4 GB"}},
-    # ---- NemoChonk Nano (Mistral 5 Nano, llama.cpp's `nemochonk`): every weight resident on the cards (two 32 GB cards
-    #      at IQ2_M: a layer split at 20), its MTP head a GGUF of its own from another repository ("drafter_repo")
+    # ---- NemoChonk Nano (Mistral 5 Nano, llama.cpp's `nemochonk`): every weight resident on the cards (two 32 GB cards:
+    #      a layer split at 21), its MTP head a GGUF of its own from another repository ("drafter_repo").  Measured
+    #      2026-12-18 on two B70s without the optional FP16 copies: IQ2_M 40.0 GiB and UD-Q4_K_XL 57.4 GiB at 131,072
+    #      tokens, 15.6 KB a token, so 5.8 GiB beside the weights and the KV for both.
+    # Unsloth's UD-Q8_K_XL has the same experts with BF16 dense weights: not offered until it has been run.
+    {"family": "nemochonk-unsloth", "group": "nemochonk", "title": "NemoChonk Nano 95B-A7B Preview (Unsloth UD)",
+     "arch": "nemochonk", "kind": "gguf", "by": "Mistral AI; GGUFs by Unsloth; MTP head by ox-ox",
+     "engine": "(XeWay: nemochonk runner)",
+     "about": "7B active of 512 experts kept in their own 4-bit MXFP4; fills two 32 GB cards; text only; one chat at a "
+              "time; MTP drafts (2 a window)",
+     "repo": "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF",
+     "pattern": r"^(?P<tier>UD-Q4_K_XL)/NemoChonk-Nano-95B-A7B-Preview-(?P=tier)-(?P<i>\d{5})-of-(?P<n>\d{5})\.gguf$",
+     "dir": "unsloth-NemoChonk-Nano-95B-A7B-{tier}", "pack": None, "pack_args": [],
+     "id": "xeway-nemochonk-unsloth-{tl}", "ple": 0, "kv_token": 15.6e3, "seq_gib": 0.05, "fixed_gib": 5.8,
+     "all_vram": True, "needs": "nemochonk", "max_ctx": 131072, "max_par": 1,
+     "vision": False, "match": "unsloth-NemoChonk-Nano", "drafter": "mtp-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf",
+     "drafter_repo": "ox-ox/NemoChonk-Nano-95B-A7B-Preview-GGUF",
+     "drafter_path": "mtp-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf",
+     "quants": {"UD-Q4_K_XL": "MXFP4 experts, 53 GB: two 32 GB cards, 128K context"}},
     {"family": "nemochonk-atomicchat", "group": "nemochonk", "title": "NemoChonk Nano 95B-A7B Preview (AtomicChat)",
      "arch": "nemochonk", "kind": "gguf", "by": "Mistral AI; GGUFs by AtomicChat; MTP head by ox-ox",
      "engine": "(XeWay: nemochonk runner)",
      "about": "7B active of 512 experts; gated delta-product layers with 8 sparse-attention layers; text only; "
               "one chat at a time; MTP drafts (2 a window)",
-     "repo": "AtomicChat/NemoChonk-Nano-95B-A7B-Preview-GGUF",
+     "repo": "AtomicChat/NemoChonk-Nano-95B-A7B-GGUF",
      "pattern": r"^NemoChonk-Nano-95B-A7B-Preview-(?P<tier>[A-Za-z0-9_]+)/NemoChonk-Nano-95B-A7B-Preview-(?P=tier)"
                 r"(?:-(?P<i>\d{5})-of-(?P<n>\d{5}))?\.gguf$",
      "dir": "atomicchat-NemoChonk-Nano-95B-A7B-{tier}", "pack": None, "pack_args": [],
-     "id": "xeway-nemochonk-{tl}", "ple": 0, "kv_token": 10.2e3, "seq_gib": 0.05, "max_ctx": 1048576, "max_par": 1,
+     "id": "xeway-nemochonk-{tl}", "ple": 0, "kv_token": 15.6e3, "seq_gib": 0.05, "fixed_gib": 5.8,
+     "all_vram": True, "needs": "nemochonk", "max_ctx": 1048576, "max_par": 1,
      "vision": False, "match": "NemoChonk-Nano", "drafter": "mtp-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf",
      "drafter_repo": "ox-ox/NemoChonk-Nano-95B-A7B-Preview-GGUF",
      "drafter_path": "mtp-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf",
@@ -2403,15 +2424,18 @@ def fit(need: dict, host: dict, ctx: int, par: int) -> dict:
     ram = max(0, host["ram_use"] - need["conv_cache"])
     card = host["vram_use"]                  # the KV share rule is against the card's VRAM, reserve or not
     share = kv / card if card else 1.0
+    resident = need["resident"] + e.get("fixed_gib", 0) * GiB
     if kv + 8 * GiB > vram:
         tier, words = 3, "the KV does not fit in VRAM"
-    elif need["resident"] + kv <= vram:
+    elif resident + kv <= vram:
         tier, words = 0, "all in VRAM"
+    elif e.get("all_vram"):
+        tier, words = 3, f"{(resident + kv - vram) / GiB:.1f} GiB too big for the cards, and it cannot use RAM"
     elif need["resident"] + kv <= vram + ram:
         tier, words = 1, "VRAM + RAM"
     else:
         tier, words = 2, "streams from the SSD"
-    over, fits = max(0, need["resident"] + kv - vram), tier < 2
+    over, fits = max(0, resident + kv - vram), tier < 2
     if host.get("one_card") and tier < 3:
         if (e["arch"] == "qwen" or e.get("solo")) and par > 1:     # the solo session stays beside the batch slots' (measured 2026-12-01)
             kv += kv_token * ctx + e["seq_gib"] * GiB + par * ONE_SLOT
@@ -2581,8 +2605,13 @@ def config_geometry(cfg: dict) -> str:
 
 def release_for(e: dict) -> Path | None:
     """The release a family's new config runs: a family that names a "geometry" (Qwen4 sizes) needs a release built
-    for that shape, the newest one; the others take default_release().  None: no release for that shape yet."""
+    for that shape, the newest one; one whose runner not every release has ("needs", a BUILDINFO feature) the newest
+    that lists it; the others take default_release().  None: no such release yet."""
     g = e.get("geometry")
+    if e.get("needs"):
+        cands = [r for r in (HERE / "release").glob("*") if r.is_dir() and release_lists(r, e["needs"])
+                 and (engine_dir(r, g or "flash_next") / "strata").is_file()]
+        return max(cands, key=lambda r: ((r / "BUILDINFO").stat().st_mtime, str(r))) if cands else None
     if not g:
         return default_release()
     cands = [r for r in (HERE / "release").glob("*") if r.is_dir() and g in release_geometries(r)
@@ -3303,6 +3332,12 @@ def write_config(e: dict, t: dict, say=print) -> str | None:
             "config written")
         return None
     cfg = all_cards_cfg(tmpl["cfg"])        # never a one-card budget (or its kept paths) sized for another model
+    if e.get("needs"):                      # the template's release is the other models', which may not have its runner
+        rel = release_for(e)
+        if rel is None:
+            say(f"no release under release/ runs {e['title']} (./install.sh builds one): no config written")
+            return None
+        cfg["exe"] = str(engine_dir(rel, "flash_next") / "strata")
     new = t["id"]
     old = tmpl["id"]
     shards = [t["dir"] / x["name"] for x in t["files"]]

@@ -129,5 +129,92 @@ class Qwen4Variants(unittest.TestCase):
             self.assertEqual(X.quant_of(m), tier)
 
 
+NEMO = "{0}/NemoChonk-Nano-95B-A7B-Preview-{0}-0000{1}-of-00002.gguf"
+NEMO_HUB = {
+    "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF":
+        [rec(NEMO.format("UD-Q4_K_XL", 1), 49524185280), rec(NEMO.format("UD-Q4_K_XL", 2), 3858659584),
+         rec(NEMO.format("UD-Q8_K_XL", 1), 49963182176), rec(NEMO.format("UD-Q8_K_XL", 2), 8061577568),
+         rec("mmproj-F16.gguf", 3), rec("mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf", 4)],
+    "ox-ox/NemoChonk-Nano-95B-A7B-Preview-GGUF": [rec("mtp-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf", 5)],
+}
+
+
+class NemoChonk(unittest.TestCase):
+    """Unsloth's NemoChonk: the one size that has run, the release that has its runner, and a fit in VRAM alone."""
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        for d in ("models", "configs", "state"):
+            (self.root / d).mkdir()
+        for name, val in (("HERE", self.root), ("MODELS_DIR", self.root / "models"), ("CONFIGS", self.root / "configs"),
+                          ("STATE", self.root / "state"), ("models", list),
+                          ("hf_files", lambda repo, refresh=False: NEMO_HUB[repo])):
+            p = mock.patch.object(X, name, val)
+            p.start()
+            self.addCleanup(p.stop)
+        self.e = X.variant("nemochonk-unsloth")
+        self.host = {"cards": 2, "vram_use": 2 * (31.9 - 1.5) * X.GiB, "ram_use": 84 * X.GiB}
+
+    def release(self, name: str, features: str) -> Path:
+        r = self.root / "release" / name
+        (r / "engine").mkdir(parents=True)
+        (r / "engine/strata").touch()
+        (r / "BUILDINFO").write_text(f"geometry:     flash_next qwen4_35b_a3b\nfeatures:     {features}\n")
+        return r
+
+    def need(self, e: dict, resident: float) -> dict:
+        return {"family": e, "resident": resident, "conv_cache": 2 * X.GiB}
+
+    def test_only_the_size_that_has_run_is_offered(self):
+        ts = X.hf_sizes(self.e)
+        self.assertEqual([t["tier"] for t in ts], ["UD-Q4_K_XL"])
+        self.assertEqual(ts[0]["id"], "xeway-nemochonk-unsloth-ud-q4-k-xl")
+        self.assertEqual([x["path"] for x in X.extra_files(self.e, ts[0])],
+                         ["mtp-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf"])
+
+    def test_its_release_is_one_with_the_runner(self):
+        self.release("xeway-1.1.4", "shared-pass mixed-experts")
+        self.assertIsNone(X.release_for(self.e))
+        self.assertIsNone(X.write_config(self.e, X.hf_sizes(self.e)[0], say=lambda s: None))
+        new = self.release("xeway-1.2.0", "shared-pass nemochonk")
+        self.assertEqual(X.release_for(self.e), new)
+
+    def test_its_config_runs_there_whatever_the_other_models_use(self):
+        old = self.release("xeway-1.1.4", "shared-pass")
+        new = self.release("xeway-1.2.0", "shared-pass nemochonk")
+        t = X.hf_sizes(self.e)[0]
+        t["dir"].mkdir()
+        t["drafter"].touch()
+        with mock.patch.object(X, "default_release", lambda: old):
+            self.assertEqual(X.write_config(self.e, t, say=lambda s: None), t["id"])
+        import json
+        cfg = json.loads((self.root / "configs" / f"{t['id']}.json").read_text())
+        self.assertEqual(cfg["exe"], str(new / "engine/strata"))
+        self.assertEqual(X.arg_of(cfg, "--native"), str(t["dir"] / t["files"][0]["name"]))
+        self.assertEqual(X.arg_of(cfg, "--mtp-gguf"), str(t["drafter"]))
+        self.assertEqual(X.arg_of(cfg, "--max-context"), "131072")
+        self.assertEqual(cfg["xeway"]["family"], "nemochonk-unsloth")
+
+    def test_the_fit_is_what_the_engine_took(self):
+        # 2026-12-18, two B70s, 131,072 tokens, without the optional FP16 copies: 57.4 and 40.0 GiB
+        for e, size, took in ((self.e, 53382844864, 57.4), (X.variant("nemochonk-atomicchat"), 34709497440, 40.0)):
+            ft = X.fit(self.need(e, size), self.host, 131072, 1)
+            self.assertAlmostEqual((size + ft["kv"]) / X.GiB + e["fixed_gib"], took, delta=0.3)
+            self.assertEqual((ft["tier"], ft["fits"]), (0, True))
+
+    def test_a_size_past_the_cards_never_goes_to_ram(self):
+        e = X.variant("nemochonk-atomicchat")
+        ft = X.fit(self.need(e, 59.05e9), self.host, 131072, 1)          # Q4_K_M
+        self.assertFalse(ft["fits"] or ft["ok"])
+        self.assertIn("too big for the cards", ft["words"])
+
+    def test_the_installed_files_are_their_own_variants(self):
+        for folder, want in (("unsloth-NemoChonk-Nano-95B-A7B-UD-Q4_K_XL", "nemochonk-unsloth"),
+                             ("atomicchat-NemoChonk-Nano-95B-A7B-IQ2_M", "nemochonk-atomicchat")):
+            m = {"id": "x", "cfg": {"args": ["--native", f"/m/{folder}/NemoChonk-Nano-95B-A7B-Preview-x.gguf"]}}
+            self.assertEqual(X.family_of(m)["family"], want)
+
+
 if __name__ == "__main__":
     unittest.main()
