@@ -4,7 +4,7 @@
 // src/reference/nc_host.cpp - NemoChonk (Mistral 5 Nano, `nemochonk`) on the host, in F32: the whole model's forward
 // pass over one sequence, as a deterministic reference for the engine's port.  No GPU, no SYCL.
 //
-//   nc_host MODEL.gguf IDS OUT.f32 [--from P] [--threads N] [--dump] [--layers L] [--ggml-acts]
+//   nc_host MODEL.gguf IDS OUT.f32 [--from P] [--threads N] [--dump] [--layers L] [--ggml-acts] [--dense]
 //
 // IDS: comma-separated token ids (positions 0 .. T-1).  OUT.f32: the logits [T - P][n_vocab] of positions P .. T-1
 // (default P = T - 1), raw little-endian floats (tools/xemaya/compare_ref.py --forced compares them with llama.cpp's).
@@ -12,6 +12,7 @@
 // l_out, result_norm: tools/xemaya/compare_evalcb.py against llama-eval-callback).  --layers L stops after L layers.
 // --ggml-acts: each product's activations rounded as ggml's CPU backend rounds them for the weight's type (int8 blocks
 // for quantized weights, FP16 for the F16 stream mixes): llama.cpp's CPU answers rather than the model's exact floats.
+// --dense: no indexer (every token attends every earlier key), the control for a prompt past top-k.
 //
 // The arithmetic follows llama.cpp at 80ca635e13fe (PR #35028): src/models/nemochonk.cpp (the graph), src/models/
 // models.h (build_gdn_l2_norm), src/llama-graph.cpp (build_moe_ffn, build_ffn's RELU_SQR with build_relu_clamp) and
@@ -51,6 +52,7 @@ using strata::TensorInfo;
 int g_threads = 8;
 bool g_dump = false;
 bool g_ggml_acts = false;
+bool g_dense = false;   // --dense: every token attends every earlier key (the indexer off; a control)
 int64_t g_layers = -1;
 
 template <class F> void parallel_for(int64_t n, F f) {
@@ -375,7 +377,7 @@ struct Model {
         for (auto& f : k) f = f16r(f);   // the caches are FP16
         for (auto& f : v) f = f16r(f);
         std::vector<std::vector<int32_t>> sel((size_t) T);   // empty: every earlier cell
-        if (T > top) {
+        if (T > top && !g_dense) {
             const int64_t IH = s.idx_n_head, ID = s.idx_key_length;
             const float eps = (float) s.norm_eps;
             std::vector<float> ik = mul(m, p + "indexer.attn_k.weight", N, ID, x.data(), T);
@@ -488,17 +490,19 @@ struct Model {
             if (tk.empty()) continue;
             rows_of(m, p + "ffn_up_exps.weight", e * F, F, L, wu.data());
             rows_of(m, p + "ffn_down_exps.weight", e * L, L, F, wd.data());
-            for (const auto& [t, w] : tk) {
-                std::vector<float> xu((size_t) L), h((size_t) F);
-                ggml_acts(tu, latent.data() + t * L, xu.data(), L);
-                parallel_for(F, [&](int64_t f) {
-                    h[(size_t) f] = relu2(dot(wu.data() + f * L, xu.data(), L), (float) s.relu_clamp);
-                });
-                ggml_acts(td, h.data(), h.data(), F);
-                const int64_t tt = t;
-                const float wt = w;
-                parallel_for(L, [&](int64_t n) { out[(size_t) (tt * L + n)] += dot(wd.data() + n * F, h.data(), F) * wt; });
-            }
+            // the expert's tokens together (a token takes an expert once, so their output rows never collide)
+            const int64_t nt = (int64_t) tk.size();
+            std::vector<float> xu((size_t) (nt * L)), h((size_t) (nt * F));
+            for (int64_t i = 0; i < nt; ++i) ggml_acts(tu, latent.data() + tk[(size_t) i].first * L, xu.data() + i * L, L);
+            parallel_for(nt * F, [&](int64_t r) {
+                const int64_t i = r / F, f = r % F;
+                h[(size_t) r] = relu2(dot(wu.data() + f * L, xu.data() + i * L, L), (float) s.relu_clamp);
+            });
+            for (int64_t i = 0; i < nt; ++i) ggml_acts(td, h.data() + i * F, h.data() + i * F, F);
+            parallel_for(nt * L, [&](int64_t r) {
+                const int64_t i = r / L, n = r % L;
+                out[(size_t) (tk[(size_t) i].first * L + n)] += dot(wd.data() + n * F, h.data() + i * F, F) * tk[(size_t) i].second;
+            });
         }
         rms_norm(out.data(), T, L, vec(m, p + "ffn_routed_norm.weight", L).data(), (float) s.rms_eps);
         std::vector<float> y = mul(m, p + "ffn_latent_up.weight", L, N, out.data(), T);
@@ -550,7 +554,7 @@ int main(int argc, char** argv) {
     try {
         if (argc < 4) {
             std::fprintf(stderr, "usage: nc_host MODEL.gguf IDS OUT.f32 [--from P] [--threads N] [--dump] [--layers L] "
-                                 "[--ggml-acts]\n");
+                                 "[--ggml-acts] [--dense]\n");
             return 2;
         }
         int64_t from = -1;
@@ -561,6 +565,7 @@ int main(int argc, char** argv) {
             else if (a == "--dump") g_dump = true;
             else if (a == "--layers" && i + 1 < argc) g_layers = std::atoll(argv[++i]);
             else if (a == "--ggml-acts") g_ggml_acts = true;
+            else if (a == "--dense") g_dense = true;
             else throw std::runtime_error("unknown argument " + a);
         }
         const GgufModel gm = GgufModel::open(argv[1]);
