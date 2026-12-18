@@ -38,7 +38,7 @@ namespace k = strata::kernels;
 struct Mat {
     const void* data = nullptr;
     const uint16_t* f16 = nullptr;   // an FP16 copy for a prompt's rows (xmx_gemm; NC_F16_DENSE=0: none)
-    const float* f32 = nullptr;      // a narrow matrix's (n_out < 16) F32 copy for a prompt's rows (f32_gemm_rows)
+    const float* f32 = nullptr;      // a narrow matrix's F32 copy for a prompt's rows (f32_gemm_rows)
     int type = -1;
     int64_t n_in = 0, n_out = 0;
 };
@@ -314,7 +314,9 @@ struct NcStage {
             w.f16 = f16_rows(name, n_in, n_out, err);
             if (w.f16 == nullptr) return false;
         }
-        if (n_out < 16) {   // the indexer's head weights (4 outputs): the MMVQ took a 1024-token chunk 8 rows a pass
+        // a narrow matrix xmx_gemm does not take (outputs not a multiple of 16): the indexer's head weights (4), the
+        // recurrent layers' beta (72) and alpha (24); the MMVQ took a 1024-token chunk 8 rows a pass
+        if (n_out % 16 != 0 && n_out <= 256) {
             const TensorInfo* ti2 = find(name, sh);
             std::vector<float> f((size_t) (n_in * n_out));
             const size_t in_row = ggml_row_size((ggml_type) ti2->type, n_in);
