@@ -47,6 +47,9 @@ struct Layer {
     // a recurrent layer's q, k and v FP16 copies as one [q; k; v] matrix (their f16 point into it): a prompt's rows
     // in one product straight into qkv
     const uint16_t* qkv16 = nullptr;
+    // and their kNativeQ8Rows rows as one [q; k; v] matrix (their data point into it): a window's rows in one product
+    // straight into qkv
+    const void* qkv8 = nullptr;
     bool rec = false, routes = false, ffn = false;
     int idx = -1;   // the layer's recurrent state or K/V cache
     const float *attn_norm = nullptr, *a_read = nullptr, *a_mix = nullptr, *a_write = nullptr;
@@ -535,6 +538,30 @@ struct NcStage {
                 b.v.f16 = f + (QW + KW) * N;
                 b.qkv16 = f;
             }
+            if (b.q.type == k::kNativeQ8Rows && b.k.type == k::kNativeQ8Rows && b.v.type == k::kNativeQ8Rows) {
+                // the layout keeps each row's bytes together (its int8 values, then its scales): rows concatenate
+                const size_t row = k::native_mmvq_weight_bytes(GGML_TYPE_Q8_0, (int) N, 1);
+                auto* f = dalloc<uint8_t>((int64_t) (row * (size_t) C), err);
+                if (f == nullptr) return false;
+                size_t at = 0;
+                for (Mat* w : {&b.q, &b.k, &b.v}) {
+                    const size_t n = row * (size_t) w->n_out;
+                    if (!gpu::copy_async(f + at, w->data, n, cs, "nemochonk qkv8")) {
+                        err = std::string("nemochonk: qkv8: ") + gpu::last_error();
+                        return false;
+                    }
+                    at += n;
+                }
+                if (!gpu::stream_sync(cs)) { err = std::string("nemochonk: qkv8: ") + gpu::last_error(); return false; }
+                at = 0;
+                for (Mat* w : {&b.q, &b.k, &b.v}) {
+                    const size_t n = row * (size_t) w->n_out;
+                    release(w->data, n);
+                    w->data = f + at;
+                    at += n;
+                }
+                b.qkv8 = f;
+            }
             b.idx = (int) gdp_state.size();
             float* stt = dalloc<float>(H * V * D, err);
             float* hist = dalloc<float>((KC - 1) * C, err);
@@ -761,6 +788,9 @@ struct NcStage {
         if (T > kNativeRows && b.qkv16 != nullptr && xh != nullptr) {
             k::nc_to_f16(cur, xh, T * N, cs);
             k::xmx_gemm(k::XmxType::f16, xh, b.qkv16, qkv, T, C, N, C, cs);
+        } else if (T <= kNativeRows && b.qkv8 != nullptr) {
+            k::quantize_q8_1(cur, xq, (int) N, (int) T, k::Q81Rule::Decode, cs);
+            k::native_mmvq(k::kNativeQ8Rows, b.qkv8, xq, qkv, (int) N, (int) C, (int) T, cs);
         } else {
             proj(b.q, cur, gq, T);
             proj(b.k, cur, gk, T);
