@@ -24,6 +24,8 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <condition_variable>
+#include <mutex>
 #include <stdexcept>
 #include <thread>
 
@@ -1052,8 +1054,76 @@ struct NemoChonk::Impl {
     std::unique_ptr<GgufModel> mtp_model;
     std::vector<std::unique_ptr<NcStage>> stages;
     std::vector<float> xfer;   // the streams between two stages, a chunk's rows
+    // a prompt of several chunks over several stages: each stage on its own thread, two buffers between two stages
+    // (stage i writes chunk c into pipe[i][c % 2] once stage i + 1 has taken chunk c - 2 from it)
+    std::vector<std::vector<float>> pipe;
+    bool pipelined = std::getenv("NC_PIPELINE") == nullptr || std::getenv("NC_PIPELINE")[0] != '0';
     NcStage& last() { return *stages.back(); }
+    bool forward_pipelined(const int32_t* tokens, int64_t T, int32_t* picks, float* logits, std::string& err);
 };
+
+bool NemoChonk::Impl::forward_pipelined(const int32_t* tokens, int64_t T, int32_t* picks, float* logits,
+                                        std::string& err) {
+    const size_t ns = stages.size();
+    const int64_t nc = (T + opt.chunk - 1) / opt.chunk;
+    const bool want = picks != nullptr || logits != nullptr;
+    const size_t width = xfer.size();
+    if (pipe.size() != 2 * (ns - 1)) pipe.assign(2 * (ns - 1), std::vector<float>(width));
+    std::mutex mu;
+    std::condition_variable cv;
+    std::vector<int64_t> done(ns, 0);   // the chunks stage i has finished
+    bool failed = false;
+    std::string first_err;
+    auto run = [&](size_t i) {
+        std::string e;
+        for (int64_t c = 0; c < nc; ++c) {
+            {
+                std::unique_lock<std::mutex> lk(mu);
+                cv.wait(lk, [&] {
+                    return failed || ((i == 0 || done[i - 1] > c) && (i + 1 == ns || done[i + 1] >= c - 1));
+                });
+                if (failed) return;
+            }
+            const int64_t at = c * opt.chunk, n = std::min(opt.chunk, T - at);
+            const bool end = c + 1 == nc;
+            const float* in = i > 0 ? pipe[2 * (i - 1) + (size_t) (c % 2)].data() : nullptr;
+            float* out = i + 1 < ns ? pipe[2 * i + (size_t) (c % 2)].data() : nullptr;
+            bool ok = false;
+            try {
+                ok = stages[i]->chunk(tokens + at, in, out, n, i + 1 == ns && end && want ? 1 : 0, picks, logits, e);
+            } catch (const std::exception& x) {
+                e = std::string("nemochonk: forward: ") + x.what();
+            }
+            std::lock_guard<std::mutex> lk(mu);
+            if (!ok) {
+                if (!failed) first_err = e;
+                failed = true;
+            } else {
+                done[i] = c + 1;
+            }
+            cv.notify_all();
+            if (!ok) return;
+        }
+    };
+    std::vector<std::thread> th;
+    try {
+        for (size_t i = 1; i < ns; ++i) th.emplace_back(run, i);
+    } catch (const std::exception& e) {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            failed = true;
+            first_err = std::string("nemochonk: a stage's thread: ") + e.what();
+        }
+        cv.notify_all();
+        for (auto& t : th) t.join();
+        err = first_err;
+        return false;
+    }
+    run(0);
+    for (auto& t : th) t.join();
+    if (failed) err = first_err;
+    return !failed;
+}
 
 NemoChonk::NemoChonk() : p_(new Impl) {}
 NemoChonk::~NemoChonk() = default;
@@ -1102,6 +1172,8 @@ bool NemoChonk::forward(const int32_t* tokens, int64_t T, bool all_rows, int32_t
         }
         const bool want = picks != nullptr || logits != nullptr;
         for (auto& st : p_->stages) st->snapping = snap;
+        if (ns > 1 && !snap && !all_rows && T > p_->opt.chunk && p_->pipelined)
+            return p_->forward_pipelined(tokens, T, picks, logits, err);
         for (int64_t at = 0; at < T; at += p_->opt.chunk) {
             const int64_t n = std::min(p_->opt.chunk, T - at);
             const bool end = at + n == T;
