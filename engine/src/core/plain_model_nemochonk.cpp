@@ -18,7 +18,7 @@ namespace strata::core {
 
 struct PlainModel::NcState {
     NemoChonk nc;
-    int64_t chunk = 256;   // the runner's prompt chunk
+    int64_t chunk = 512;   // the runner's prompt chunk
     int32_t pending_tok = -1;
     int64_t pending_pos = 0;
     std::vector<int32_t> drafts;
@@ -59,7 +59,7 @@ bool PlainModel::load_nemochonk(std::string& err) {
             opt_.max_cells = std::min<int64_t>(ctx, 65536);
         }
         o.cells = opt_.max_cells;
-        o.chunk = 256;   // NC_CHUNK: a prompt chunk's tokens (64 to 1024; more rows an expert, more scratch)
+        o.chunk = 512;   // NC_CHUNK: a prompt chunk's tokens (64 to 1024; 512 measured best on two B70s)
         if (const char* c = std::getenv("NC_CHUNK")) o.chunk = std::clamp<int64_t>(std::atoll(c), 64, 1024) / 64 * 64;
         nc_->chunk = o.chunk;
         o.max_t = std::max(1, std::min(opt_.max_t, 8));
