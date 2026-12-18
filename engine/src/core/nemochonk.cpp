@@ -44,6 +44,9 @@ struct Mat {
 };
 
 struct Layer {
+    // a recurrent layer's q, k and v FP16 copies as one [q; k; v] matrix (their f16 point into it): a prompt's rows
+    // in one product straight into qkv
+    const uint16_t* qkv16 = nullptr;
     bool rec = false, routes = false, ffn = false;
     int idx = -1;   // the layer's recurrent state or K/V cache
     const float *attn_norm = nullptr, *a_read = nullptr, *a_mix = nullptr, *a_write = nullptr;
@@ -502,6 +505,25 @@ struct NcStage {
                 !(b.conv = vec(p + "ssm_conv1d.weight", KC * C, err)) || !(b.dt = vec(p + "ssm_dt.bias", H, err)) ||
                 !(b.a = vec(p + "ssm_a.weight", H, err)) || !(b.ssm_norm = vec(p + "ssm_norm.weight", H * V, err)))
                 return false;
+            if (b.q.f16 != nullptr && b.k.f16 != nullptr && b.v.f16 != nullptr) {
+                uint16_t* f = dalloc<uint16_t>(C * N, err);
+                if (f == nullptr) return false;
+                const Mat* parts[3] = {&b.q, &b.k, &b.v};
+                int64_t at = 0;
+                for (const Mat* w : parts) {
+                    if (!gpu::copy_async(f + at * N, w->f16, (size_t) (w->n_out * N) * 2, cs, "nemochonk qkv16")) {
+                        err = std::string("nemochonk: qkv16: ") + gpu::last_error();
+                        return false;
+                    }
+                    at += w->n_out;
+                }
+                if (!gpu::stream_sync(cs)) { err = std::string("nemochonk: qkv16: ") + gpu::last_error(); return false; }
+                for (Mat* w : {&b.q, &b.k, &b.v}) release(w->f16, (size_t) (w->n_out * N) * 2);
+                b.q.f16 = f;
+                b.k.f16 = f + QW * N;
+                b.v.f16 = f + (QW + KW) * N;
+                b.qkv16 = f;
+            }
             b.idx = (int) gdp_state.size();
             float* stt = dalloc<float>(H * V * D, err);
             float* hist = dalloc<float>((KC - 1) * C, err);
@@ -723,12 +745,17 @@ struct NcStage {
     }
 
     void gdp(const Layer& b, int64_t l, int64_t T) {
-        proj(b.q, cur, gq, T);
-        proj(b.k, cur, gk, T);
-        proj(b.v, cur, gv, T);
-        gpu::copy2d_async(qkv, (size_t) C * 4, gq, (size_t) QW * 4, (size_t) QW * 4, (size_t) T, cs);
-        gpu::copy2d_async(qkv + QW, (size_t) C * 4, gk, (size_t) KW * 4, (size_t) KW * 4, (size_t) T, cs);
-        gpu::copy2d_async(qkv + QW + KW, (size_t) C * 4, gv, (size_t) VW * 4, (size_t) VW * 4, (size_t) T, cs);
+        if (T > kNativeRows && b.qkv16 != nullptr && xh != nullptr) {
+            k::nc_to_f16(cur, xh, T * N, cs);
+            k::xmx_gemm(k::XmxType::f16, xh, b.qkv16, qkv, T, C, N, C, cs);
+        } else {
+            proj(b.q, cur, gq, T);
+            proj(b.k, cur, gk, T);
+            proj(b.v, cur, gv, T);
+            gpu::copy2d_async(qkv, (size_t) C * 4, gq, (size_t) QW * 4, (size_t) QW * 4, (size_t) T, cs);
+            gpu::copy2d_async(qkv + QW, (size_t) C * 4, gk, (size_t) KW * 4, (size_t) KW * 4, (size_t) T, cs);
+            gpu::copy2d_async(qkv + QW + KW, (size_t) C * 4, gv, (size_t) VW * 4, (size_t) VW * 4, (size_t) T, cs);
+        }
         tick(14);
         k::nc_gdp_conv(qkv, gdp_hist[(size_t) b.idx], b.conv, mixed, T, C, (int) KC, cs,
                        snapping ? hist_snap[(size_t) b.idx] : nullptr);
