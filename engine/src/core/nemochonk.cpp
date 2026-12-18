@@ -1121,12 +1121,15 @@ struct NemoChonk::Impl {
     std::vector<std::vector<float>> pipe;
     bool pipelined = std::getenv("NC_PIPELINE") == nullptr || std::getenv("NC_PIPELINE")[0] != '0';
     NcStage& last() { return *stages.back(); }
-    // a forward's chunk: opt.chunk (the most, the buffers') halved down to 256 while the tokens make fewer than 6
-    // chunks, so a prompt keeps the stages' pipeline busy and a long one the experts' rows many (their weights are
-    // decoded once a chunk: 2 B70s at 32K, 512 -> 1024 tokens a chunk, the experts 326 -> 206 ms a 1024 tokens)
+    // a forward's chunk: opt.chunk (the most, the buffers') halved down to 256 while the tokens make fewer than 3
+    // chunks (NC_MINCH): the experts' weights are decoded once a chunk, so their rows a decode count for more than the
+    // stages' pipeline filling and draining (two B70s, 3,191 tokens: 3 chunks of 1024 + the rest 1401 tok/s, 6 of 512
+    // + the rest 1293; 8,000 tokens: 4 of 2048 1814, 8 of 1024 1743; a first and a last chunk of 256 around them
+    // was slower either way)
     int64_t chunk_for(int64_t T) const {
+        static const int64_t min_chunks = std::getenv("NC_MINCH") != nullptr ? std::atoll(std::getenv("NC_MINCH")) : 3;
         int64_t c = opt.chunk;
-        while (c > 256 && T < 6 * c) c /= 2;
+        while (c > 256 && T < min_chunks * c) c /= 2;
         return c;
     }
     bool forward_pipelined(const int32_t* tokens, int64_t T, int32_t* picks, float* logits, std::string& err);
