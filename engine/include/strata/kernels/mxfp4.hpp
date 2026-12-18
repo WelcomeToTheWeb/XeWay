@@ -99,4 +99,24 @@ inline void dequant_bf16(const uint8_t* codes, const uint8_t* scales, int64_t n,
         dequant_row_bf16(codes + r * (k / 2), scales + r * (k / kBlock), k, out + r * k, order);
 }
 
+/// Eight of ggml's block_mxfp4 (a scale byte, 16 code bytes; split_half) as one block of 256 values: the scales, then
+/// the codes, each block's 16 bytes as they were (kNativeMxfp4).  The same 136 bytes, every 32-bit load aligned.
+struct BlockX8 {
+    uint8_t e[8];
+    uint8_t qs[128];
+};
+static_assert(sizeof(BlockX8) == 136);
+inline void regroup_x8(const uint8_t* ggml_blocks, BlockX8* out, int64_t n) {
+    for (int64_t b = 0; b < n; ++b)
+        for (int i = 0; i < 8; ++i) {
+            const uint8_t* src = ggml_blocks + (b * 8 + i) * 17;
+            out[b].e[i] = src[0];
+            std::memcpy(out[b].qs + i * 16, src + 1, 16);
+        }
+}
+/// Half an E8M0 scale, for codes read doubled (exact int8): ggml's ggml_e8m0_to_fp32_half.
+constexpr float e8m0_half(uint8_t e) {
+    return std::bit_cast<float>(e < 2 ? 0x00200000u << e : (uint32_t) (e - 1) << 23);
+}
+
 }  // namespace strata::kernels::mxfp4

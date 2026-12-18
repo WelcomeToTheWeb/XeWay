@@ -11,6 +11,7 @@
 #include "strata/kernels/expert_act.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/moe_route.hpp"
+#include "strata/kernels/mxfp4.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/native_moe.hpp"
 #include "strata/kernels/native_qsa.hpp"
@@ -224,6 +225,51 @@ struct NcStage {
         bytes -= std::min(bytes, n);
     }
 
+    // a routed layer's MXFP4 experts as kNativeMxfp4, straight into native_expert_grouped's blobs (to_native's
+    // layout, with no second copy on the device): the same values, regrouped on the host
+    bool mx4_experts(Layer& b, const std::string& up, const std::string& dn, std::string& err) {
+        size_t su = 0, sd = 0;
+        const TensorInfo *tu = find(up, su), *td = find(dn, sd);
+        if (tu == nullptr || td == nullptr || tu->elements() != (uint64_t) (L * b.Fe * E) ||
+            td->elements() != (uint64_t) (L * b.Fe * E) || L % 256 != 0 || b.Fe % 256 != 0) {
+            err = "nemochonk: " + up + ": MXFP4 experts of an unexpected shape";
+            return false;
+        }
+        const size_t ub = k::nc_mmq_row_bytes(k::kNativeMxfp4, L) * (size_t) b.Fe;
+        const size_t db = k::nc_mmq_row_bytes(k::kNativeMxfp4, b.Fe) * (size_t) L, eb = ub + db;
+        auto* blob = dalloc<uint8_t>(E * (int64_t) eb, err);
+        if (blob == nullptr) return false;
+        using Block = k::mxfp4::BlockX8;
+        const uint8_t *pu = m->shard(su).tensor_data(*tu), *pd = m->shard(sd).tensor_data(*td);
+        constexpr int64_t kBatch = 16;
+        std::vector<uint8_t> host((size_t) kBatch * eb);
+        for (int64_t e0 = 0; e0 < E; e0 += kBatch) {
+            const int64_t n = std::min(kBatch, E - e0);
+            std::vector<std::thread> th;
+            for (int64_t i = 0; i < n; ++i)
+                th.emplace_back([&, i] {
+                    uint8_t* h = host.data() + (size_t) i * eb;
+                    k::mxfp4::regroup_x8(pu + (size_t) (e0 + i) * ub, reinterpret_cast<Block*>(h), (int64_t) (ub / sizeof(Block)));
+                    k::mxfp4::regroup_x8(pd + (size_t) (e0 + i) * db, reinterpret_cast<Block*>(h + ub), (int64_t) (db / sizeof(Block)));
+                });
+            for (auto& x : th) x.join();
+            if (!put(blob + (size_t) e0 * eb, host.data(), (size_t) n * eb, err)) return false;
+        }
+        b.up_type = b.dn_type = k::kNativeMxfp4;
+        b.up_exps = blob;
+        b.dn_exps = blob + ub;
+        b.up_bytes = b.dn_bytes = eb;
+        static const bool off = [] { const char* v = std::getenv("NC_NATIVE_EXPERTS"); return v != nullptr && v[0] == '0'; }();
+        if (off || !k::native_expert_supported(b.up_type, b.dn_type, L, b.Fe)) return true;
+        b.nl = k::native_expert_layout(b.up_type, b.dn_type, L, b.Fe, -1, false);
+        if (b.nl.up_off != 0 || b.nl.down_off != ub || b.nl.bytes != eb) { err = "nemochonk: the MXFP4 experts' layout"; return false; }
+        b.nl.act = k::kActRelu2;
+        b.nl.relu_clamp = clamp;
+        b.native = true;
+        ++n_native;
+        return true;
+    }
+
     // a routed layer's experts laid out as native_expert_grouped's blobs, the same bytes: expert e's up rows then its
     // down rows at blob + e * nl.bytes.  The prompt's grouped products read them in place (an expert's stride the
     // blob's).  A type or shape the native kernels do not take keeps the two tensors.  NC_NATIVE_EXPERTS=0: never;
@@ -317,6 +363,9 @@ struct NcStage {
             err = "nemochonk: " + name + " is not {" + std::to_string(n_in) + ", " + std::to_string(n_out) + "}";
             return false;
         }
+        // a float matrix (Unsloth's F32 indexer.proj, the BF16 dense ones of a UD-Q8 file) as Q8_0
+        if (ti->type == GGML_TYPE_F32 || ti->type == GGML_TYPE_F16 || ti->type == GGML_TYPE_BF16)
+            return mat_q8(name, n_in, n_out, w, err);
         if (!k::native_mmvq_supported((int) ti->type)) {
             err = "nemochonk: " + name + " is " + ti->type_name() + ", which the native MMVQ does not take";
             return false;
@@ -344,8 +393,7 @@ struct NcStage {
     bool prompt_copies(const std::string& name, int64_t n_in, int64_t n_out, Mat& w, std::string& err) {
         size_t sh = 0;
         if (f16_dense && n_out <= 65536 && n_out % 16 == 0 && n_in % 32 == 0) {
-            w.f16 = f16_rows(name, n_in, n_out, err);
-            if (w.f16 == nullptr) return false;
+            f16_want.push_back({m, name, &w});   // fp16_copies, once all the stage needs is on its GPU
         }
         // a narrow matrix xmx_gemm does not take (outputs not a multiple of 16): the indexer's head weights (4), the
         // recurrent layers' beta (72) and alpha (24); the MMVQ took a 1024-token chunk 8 rows a pass
@@ -362,15 +410,75 @@ struct NcStage {
         return true;
     }
 
-    // a tensor's rows as FP16 on the device
-    uint16_t* f16_rows(const std::string& name, int64_t cols, int64_t nrows, std::string& err) {
+    // the FP16 copies of a prompt's dense products, as many as the GPU's free memory takes past kF16Spare: they only
+    // make a prompt faster (proj's int8 products otherwise), so the weights, the cache and the buffers come first.
+    // The recurrent layers' q, k and v first, as one [q; k; v] matrix a layer
+    static constexpr size_t kF16Spare = (size_t) 1536 << 20;
+    struct F16Want { const GgufModel* m; std::string name; Mat* w; };
+    std::vector<F16Want> f16_want;
+    bool fp16_copies(std::string& err) {
+        size_t free_b = 0, copied = 0, left = 0;
+        if (f16_want.empty()) return true;
+        if (!gpu::mem_info(&free_b, nullptr)) {
+            std::fprintf(stderr, "nemochonk: GPU %d: free memory unknown, no FP16 copies (%s)\n", dev, gpu::last_error());
+            return true;
+        }
+        size_t room = free_b > kF16Spare ? free_b - kF16Spare : 0;
+        const GgufModel* keep = m;
+        const auto want_of = [&](const Mat* w) {
+            return std::find_if(f16_want.begin(), f16_want.end(), [w](const F16Want& x) { return x.w == w; });
+        };
+        const auto size_of = [](const Mat& w) { return (size_t) (w.n_in * w.n_out) * 2; };
+        bool ok = true;
+        for (Layer& b : layers) {
+            if (!b.rec || want_of(&b.q) == f16_want.end() || want_of(&b.k) == f16_want.end() ||
+                want_of(&b.v) == f16_want.end())
+                continue;
+            const size_t n = (size_t) (C * N) * 2;
+            if (n > room) continue;
+            auto* f = dalloc<uint16_t>(C * N, err);
+            if (f == nullptr) return false;
+            int64_t at = 0;
+            for (Mat* w : {&b.q, &b.k, &b.v}) {
+                const auto it = want_of(w);
+                m = it->m;
+                ok = ok && f16_rows(it->name, N, w->n_out, f + at * N, err);
+                w->f16 = f + at * N;
+                at += w->n_out;
+            }
+            m = keep;
+            if (!ok) return false;
+            b.qkv16 = f;
+            room -= n;
+            copied += n;
+        }
+        for (const F16Want& x : f16_want) {
+            if (x.w->f16 != nullptr) continue;
+            const size_t n = size_of(*x.w);
+            if (n > room) { left += n; continue; }
+            auto* f = dalloc<uint16_t>(x.w->n_in * x.w->n_out, err);
+            if (f == nullptr) return false;
+            m = x.m;
+            ok = f16_rows(x.name, x.w->n_in, x.w->n_out, f, err);
+            m = keep;
+            if (!ok) return false;
+            x.w->f16 = f;
+            room -= n;
+            copied += n;
+        }
+        std::fprintf(stderr, "nemochonk: GPU %d: FP16 copies for prompts %.2f GiB, %.2f GiB left out (%.2f GiB were free)\n",
+                     dev, copied / 1073741824.0, left / 1073741824.0, free_b / 1073741824.0);
+        f16_want.clear();
+        return true;
+    }
+
+    // a tensor's rows as FP16 at d on the device
+    bool f16_rows(const std::string& name, int64_t cols, int64_t nrows, uint16_t* d, std::string& err) {
         size_t sh = 0;
         const TensorInfo* t = find(name, sh);
-        if (t == nullptr) { err = "nemochonk: no tensor " + name; return nullptr; }
+        if (t == nullptr) { err = "nemochonk: no tensor " + name; return false; }
         const uint8_t* src = m->shard(sh).tensor_data(*t);
         const size_t in_row = ggml_row_size((ggml_type) t->type, cols), out_row = (size_t) cols * 2;
-        auto* d = dalloc<uint16_t>(nrows * cols, err);
-        if (d == nullptr) return nullptr;
         const int nth = (int) std::clamp<unsigned>(std::thread::hardware_concurrency(), 1, 16);
         const int64_t batch = std::max<int64_t>(1, (int64_t) (kStaging / out_row));
         std::vector<uint16_t> hb((size_t) (std::min(batch, nrows) * cols));
@@ -386,9 +494,9 @@ struct NcStage {
                     }
                 });
             for (auto& x : th) x.join();
-            if (!put(d + r0 * cols, hb.data(), (size_t) n * out_row, err)) return nullptr;
+            if (!put(d + r0 * cols, hb.data(), (size_t) n * out_row, err)) return false;
         }
-        return d;
+        return true;
     }
 
     // a tensor's rows (any type ggml dequantizes: the MTP head's BF16 and MXFP4) as Q8_0 on the device
@@ -487,14 +595,19 @@ struct NcStage {
             !mat_q8(p + "nextn.eh_proj.weight", 2 * N, N, ehp, err) || !(enorm = vec(p + "nextn.enorm.weight", N, err)) ||
             !(hnorm = vec(p + "nextn.hnorm.weight", N, err)) || !(shn = vec(p + "nextn.shared_head_norm.weight", N, err)))
             return false;
-        std::fprintf(stderr, "nemochonk: the MTP head's experts to Q8_0 on GPU %d ...\n", dev);
-        if (!(b.up_exps = q8_rows(p + "ffn_up_exps.weight", L, b.Fe * E, err)) ||
-            !(b.dn_exps = q8_rows(p + "ffn_down_exps.weight", b.Fe, L * E, err)))
-            return false;
-        b.up_type = b.dn_type = GGML_TYPE_Q8_0;
-        b.up_bytes = k::nc_mmq_row_bytes(GGML_TYPE_Q8_0, L) * (size_t) b.Fe;
-        b.dn_bytes = k::nc_mmq_row_bytes(GGML_TYPE_Q8_0, b.Fe) * (size_t) L;
-        if (!to_native(b, err)) return false;
+        static const bool mx4 = [] { const char* v = std::getenv("NC_MTP_MXFP4"); return v == nullptr || v[0] != '0'; }();
+        if (mx4 && teu->type == GGML_TYPE_MXFP4) {   // as the file has them (NC_MTP_MXFP4=0: to Q8_0, twice the bytes)
+            if (!mx4_experts(b, p + "ffn_up_exps.weight", p + "ffn_down_exps.weight", err)) return false;
+        } else {
+            std::fprintf(stderr, "nemochonk: the MTP head's experts to Q8_0 on GPU %d ...\n", dev);
+            if (!(b.up_exps = q8_rows(p + "ffn_up_exps.weight", L, b.Fe * E, err)) ||
+                !(b.dn_exps = q8_rows(p + "ffn_down_exps.weight", b.Fe, L * E, err)))
+                return false;
+            b.up_type = b.dn_type = GGML_TYPE_Q8_0;
+            b.up_bytes = k::nc_mmq_row_bytes(GGML_TYPE_Q8_0, L) * (size_t) b.Fe;
+            b.dn_bytes = k::nc_mmq_row_bytes(GGML_TYPE_Q8_0, b.Fe) * (size_t) L;
+            if (!to_native(b, err)) return false;
+        }
         if (!kv_cells(b, err) || !(pend = dalloc<float>(N, err)) || !(mg = dalloc<float>((opt.chunk + 1) * N, err)) ||
             !(mout = dalloc<float>(opt.chunk * N, err)))
             return false;
@@ -519,25 +632,6 @@ struct NcStage {
                 !(b.conv = vec(p + "ssm_conv1d.weight", KC * C, err)) || !(b.dt = vec(p + "ssm_dt.bias", H, err)) ||
                 !(b.a = vec(p + "ssm_a.weight", H, err)) || !(b.ssm_norm = vec(p + "ssm_norm.weight", H * V, err)))
                 return false;
-            if (b.q.f16 != nullptr && b.k.f16 != nullptr && b.v.f16 != nullptr) {
-                uint16_t* f = dalloc<uint16_t>(C * N, err);
-                if (f == nullptr) return false;
-                const Mat* parts[3] = {&b.q, &b.k, &b.v};
-                int64_t at = 0;
-                for (const Mat* w : parts) {
-                    if (!gpu::copy_async(f + at * N, w->f16, (size_t) (w->n_out * N) * 2, cs, "nemochonk qkv16")) {
-                        err = std::string("nemochonk: qkv16: ") + gpu::last_error();
-                        return false;
-                    }
-                    at += w->n_out;
-                }
-                if (!gpu::stream_sync(cs)) { err = std::string("nemochonk: qkv16: ") + gpu::last_error(); return false; }
-                for (Mat* w : {&b.q, &b.k, &b.v}) release(w->f16, (size_t) (w->n_out * N) * 2);
-                b.q.f16 = f;
-                b.k.f16 = f + QW * N;
-                b.v.f16 = f + (QW + KW) * N;
-                b.qkv16 = f;
-            }
             if (b.q.type == k::kNativeQ8Rows && b.k.type == k::kNativeQ8Rows && b.v.type == k::kNativeQ8Rows) {
                 // the layout keeps each row's bytes together (its int8 values, then its scales): rows concatenate
                 const size_t row = k::native_mmvq_weight_bytes(GGML_TYPE_Q8_0, (int) N, 1);
@@ -599,8 +693,16 @@ struct NcStage {
                     !(b.routed_norm = vec(p + "ffn_routed_norm.weight", L, err)) ||
                     !mat(p + "ffn_latent_down.weight", N, L, b.lat_down, err) ||
                     !mat(p + "ffn_latent_up.weight", L, N, b.lat_up, err) ||
-                    !mat(p + "ffn_up_shexp.weight", N, b.F, b.up, err) || !mat(p + "ffn_down_shexp.weight", b.F, N, b.down, err) ||
-                    !(b.up_exps = raw(p + "ffn_up_exps.weight", tu, err)) || !(b.dn_exps = raw(p + "ffn_down_exps.weight", td, err)))
+                    !mat(p + "ffn_up_shexp.weight", N, b.F, b.up, err) || !mat(p + "ffn_down_shexp.weight", b.F, N, b.down, err))
+                    return false;
+                size_t sx = 0;
+                tu = find(p + "ffn_up_exps.weight", sx);
+                td = find(p + "ffn_down_exps.weight", sx);
+                if (tu != nullptr && td != nullptr && tu->type == GGML_TYPE_MXFP4 && td->type == GGML_TYPE_MXFP4) {
+                    if (!mx4_experts(b, p + "ffn_up_exps.weight", p + "ffn_down_exps.weight", err)) return false;
+                    return true;
+                }
+                if (!(b.up_exps = raw(p + "ffn_up_exps.weight", tu, err)) || !(b.dn_exps = raw(p + "ffn_down_exps.weight", td, err)))
                     return false;
                 if (tu->shape.size() < 3 || (int64_t) tu->shape[0] != L || (int64_t) tu->shape[1] != b.Fe ||
                     (int64_t) tu->shape[2] != E || td->shape.size() < 3 || (int64_t) td->shape[0] != b.Fe ||
@@ -734,7 +836,7 @@ struct NcStage {
             if (ps == nullptr || !(st_ahead = dalloc<float>(T * N * 3, err))) return false;
         }
         if ((size_t) (T * N * 3) * 4 > kStaging) { err = "nemochonk: a chunk's streams outgrow the staging buffer"; return false; }
-        return reset(err);
+        return reset(err) && fp16_copies(err);
     }
 
     bool reset(std::string& err) {

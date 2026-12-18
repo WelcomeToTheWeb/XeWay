@@ -42,6 +42,8 @@
 #include "iq_gemv.hpp"
 #include "strata/kernels/iq_mmq.hpp"
 #include "strata/kernels/matrix_report.hpp"
+#include "strata/kernels/mxfp4.hpp"
+#include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/nvfp4.hpp"
 #include "strata/kernels/swiglu_clamp.hpp"
 #include "strata/core/gpu.hpp"
@@ -976,6 +978,29 @@ template<> struct Split<40> {
     }
 };
 
+// MXFP4 regrouped (mxfp4.hpp's BlockX8): a call is one block of 32 values and its scale against one q8_1 block (iqs the
+// block's first word); word k holds values 4 k .. (low nibbles, the q8_1 block's int k) and 4 k + 16 .. (high, int k + 4)
+template<> struct Split<kNativeMxfp4> {
+    struct W { Int2 v[4]; float sc; };
+    static W load(const void* vbq, int kbx, int iqs) {
+        const auto* b = (const mxfp4::BlockX8*) vbq + kbx;
+        W r{};
+        for (int k = 0; k < 4; ++k) r.v[k] = nvfp4_unpack(get_int_b4(b->qs, iqs + k));
+        r.sc = mxfp4::e8m0_half(b->e[iqs >> 2]);
+        return r;
+    }
+    static float apply(const W& r, const block_q8_1* bq8_1, int iqs) {
+        const block_q8_1* bq8 = bq8_1 + (iqs >> 2);
+        const int* q8 = (const int*) bq8->qs;
+        int sumi = 0;
+        for (int k = 0; k < 4; ++k) {
+            sumi = dp4a(r.v[k].x, q8[k], sumi);
+            sumi = dp4a(r.v[k].y, q8[k + 4], sumi);
+        }
+        return r.sc * low_half(bq8->ds) * (float) sumi;
+    }
+};
+
 // ---------------------------------------------------------------- the formats
 // bsz = bytes per block, qk = values per block, ipb = dot calls per block (qi / vdr), step = the iqs stride between calls.
 // ---------------------------------------------------------------- APR trellis types (ggml 144 TQ2_T, 145 TQK6,
@@ -1116,6 +1141,7 @@ template<> struct Fmt<149> : FmtOf<149, (int) sizeof(block_tqp7), 128, 8, 4> {};
 template<> struct Fmt<10> : FmtOf<10, (int) sizeof(block_q2_K), 256, QI2_K / 2, 2> {};   // two words a call
 template<> struct Fmt<11> : FmtOf<11, (int) sizeof(block_q3_K), 256, QI3_K / VDR_Q3_K, VDR_Q3_K> {};
 template<> struct Fmt<40> : FmtOf<40, (int) sizeof(block_nvfp4), 64, 2, 4> {};   // NVFP4: two calls of 32 values
+template<> struct Fmt<kNativeMxfp4> : FmtOf<kNativeMxfp4, (int) sizeof(mxfp4::BlockX8), 256, 8, 4> {};
 
 // A grid format's codebook, for a work-group's copy in local memory (the Volta experts below): its word, its length
 // and the global table.  N = 0: no codebook.  IQ4_XS: its byte table kIq4Pairs (Split<23>).
@@ -1705,9 +1731,9 @@ sycl::event launch_native_gu(sycl::queue& q, size_t cap_groups, const unsigned l
 // The other forms are built only for the latent A's gate/up types (Q3_K: the Edge0 q3k packs), not for every
 // type: each form is one more kernel a type.
 // (and NemoChonk-Nano's latent experts: IQ2_S and IQ3_S up rows of 768)
-template<int TG> constexpr bool latent_a_tuned() { return TG == 11 || TG == nvfp4::kType || TG == 21 || TG == 22; }
+template<int TG> constexpr bool latent_a_tuned() { return TG == 11 || TG == nvfp4::kType || TG == 21 || TG == 22 || TG == kNativeMxfp4; }
 std::vector<std::pair<int, int>> latent_a_forms(int type) {
-    if (type == 11 || type == nvfp4::kType || type == 21 || type == 22)
+    if (type == 11 || type == nvfp4::kType || type == 21 || type == 22 || type == kNativeMxfp4)
         return {{8, 4}, {8, 8}, {16, 4}, {16, 8}, {32, 4}, {32, 8}};
     return {{GU_LPR, kEntriesPass}};
 }
@@ -1746,7 +1772,7 @@ int latent_a_ne_env() { static const int value = latent_a_env("LATENT_A_ENTRIES"
 // B70s, a 3-row window 20.9 -> 20.1 ms; not timed, so a run's sums do not depend on its timing), else GU_LPR
 std::pair<int, int> latent_a_default(const NativeExpertLayout& L) {
     const int ty = L.up_type >= 0 ? L.up_type : L.gu_type;
-    if (!L.has_gate && (ty == 21 || ty == 22) && L.n_embd <= 1024) return {8, kEntriesPass};
+    if (!L.has_gate && (ty == 21 || ty == 22 || ty == kNativeMxfp4) && L.n_embd <= 1024) return {8, kEntriesPass};
     return {GU_LPR, kEntriesPass};
 }
 std::pair<int, int> latent_a_choice(sycl::queue& q, const NativeExpertLayout& L) {
@@ -1768,7 +1794,7 @@ void launch_gu_rows(sycl::queue& q, int ty, size_t cg, const unsigned long long*
         EDGE_GU_TYPE(29); EDGE_GU_TYPE(19); EDGE_GU_TYPE(42); EDGE_GU_TYPE(12); EDGE_GU_TYPE(13); EDGE_GU_TYPE(8);
         EDGE_GU_TYPE(6); EDGE_GU_TYPE(2); EDGE_GU_TYPE(3); EDGE_GU_TYPE(14); EDGE_GU_TYPE(10); EDGE_GU_TYPE(11);
         EDGE_GU_TYPE(144); EDGE_GU_TYPE(145); EDGE_GU_TYPE(146); EDGE_GU_TYPE(147); EDGE_GU_TYPE(148); EDGE_GU_TYPE(149);
-        EDGE_GU_TYPE(40);
+        EDGE_GU_TYPE(40); EDGE_GU_TYPE(kNativeMxfp4);
         default: throw core::DeviceError("native_expert_grouped: gate/up type " + std::to_string(ty));
     }
 #undef EDGE_GU_TYPE
@@ -3160,6 +3186,7 @@ size_t iq_row_bytes(int t, int64_t n) noexcept {
         case 11: return (size_t) (n / 256) * sizeof(block_q3_K);
         case 42: return (size_t) (n / 64) * sizeof(block_q2_0);
         case 40: return (size_t) (n / 64) * sizeof(block_nvfp4);
+        case kNativeMxfp4: return (size_t) (n / 256) * sizeof(mxfp4::BlockX8);
         case 12: return (size_t) (n / 256) * sizeof(block_q4_K);
         case 13: return (size_t) (n / 256) * sizeof(block_q5_K);
         case 7: return (size_t) (n / 32) * sizeof(block_q5_1);
@@ -4508,9 +4535,9 @@ bool native_expert_supported(int gu_type, int d_type, int64_t n_embd, int64_t n_
     const bool gu = in_iq_gemm(gu_type) ? gu_type != 20
                                         : gu_type == 12 || gu_type == 13 || gu_type == 14 || gu_type == 8 ||
                                           gu_type == 6 || gu_type == 2 || gu_type == 3 || gu_type == 10 || gu_type == 11 ||
-                                          gu_type == nvfp4::kType;
+                                          gu_type == nvfp4::kType || gu_type == kNativeMxfp4;
     const bool d = d_type == 20 || d_type == 23 || d_type == 42 || d_type == 6 || d_type == 7 || d_type == 8 ||
-                   d_type == nvfp4::kType ||
+                   d_type == nvfp4::kType || d_type == kNativeMxfp4 ||
                    d_type == 2 || d_type == 3 || d_type == 14 || d_type == 10 || d_type == 11 || d_type == 12 ||
                    d_type == 13 || d_type == 16 || d_type == 17 || d_type == 18 || d_type == 19 || d_type == 21 ||
                    d_type == 22 || d_type == 29 || is_tq(d_type);
@@ -4808,6 +4835,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         case 148: e = launch_native_down<148, down_lpr<148>()>(q, cg, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
         case 149: e = launch_native_down<149, down_lpr<149>()>(q, cg, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
         case 40: e = launch_native_down<40, down_lpr<40>()>(q, cg, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;   // NVFP4
+        case kNativeMxfp4: e = launch_native_down<kNativeMxfp4, down_lpr<kNativeMxfp4>()>(q, cg, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
         default: throw core::DeviceError("native_expert_grouped: down type " + std::to_string(L.d_type));
     }
     sync_if_needed(stream, e, "native_expert_grouped");

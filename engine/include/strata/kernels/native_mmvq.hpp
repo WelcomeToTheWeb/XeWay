@@ -121,5 +121,9 @@ constexpr int kNativeQ8Rows = kXeTypeBase + 2;
 // kNativeQ8Rows layout.  Throws on an odd block count; the caller then keeps GGUF order.
 bool native_q8_0_rows_ok(int n_in) noexcept;
 void native_q8_0_to_rows(void* weights, int n_in, int n_out, void* stream);
+// ggml's MXFP4 (type 39, blocks of 17 bytes) with each eight blocks' scales and codes together: mxfp4.hpp's
+// BlockX8, 256 values in the same 136 bytes with every load aligned.  Expert rows only (native_expert_grouped, the
+// grouped int8 products); the engine's own ID, never written to a file.
+constexpr int kNativeMxfp4 = kXeTypeBase + 5;   // + 3 and + 4: iq_mmq.hpp's kBih3Planes and kBih3Code
 
 } // namespace strata::kernels
