@@ -76,6 +76,35 @@ void nc_gdp_conv(const float* x, float* hist, const float* cw, float* out, int64
     if (T <= 0 || C <= 0) return;
     need(x && hist && cw && out, "nc_gdp_conv: null pointer");
     need(kc >= 1 && kc <= 8, "nc_gdp_conv: kernel width 1..8");
+    static const bool serial = std::getenv("NC_CONV_SERIAL") != nullptr;   // a work-item a channel over the tokens
+    if (!serial) {
+        // an output reads inputs only (positions t - kc + 1 .. t; those before the chunk from hist), so every (t, c)
+        // at once; then hist takes the chunk's last kc - 1 inputs, a work-item a channel (its old values read first)
+        sycl::queue& q = queue_for(stream);
+        const sycl::event e1 = q.parallel_for(sycl::range<2>((size_t) T, (size_t) C), [=](sycl::id<2> id) {
+            const int64_t t = (int64_t) id[0], c = (int64_t) id[1];
+            auto in_at = [&](int64_t p) { return p >= 0 ? x[p * C + c] : hist[(kc - 1 + p) * C + c]; };
+            float sum = 0.0f;
+            for (int i = 0; i < kc; ++i) sum += in_at(t - (kc - 1) + i) * cw[c * kc + i];
+            out[t * C + c] = dev_silu(sum);
+            if (snap != nullptr)
+                for (int i = 0; i < kc - 1; ++i) snap[(t * (kc - 1) + i) * C + c] = in_at(t - (kc - 2) + i);
+        });
+        const sycl::event e2 = q.submit([&](sycl::handler& h) {
+            h.depends_on(e1);
+            h.parallel_for(sycl::range<1>((size_t) C), [=](sycl::id<1> id) {
+                const int64_t c = (int64_t) id[0];
+                float nw[8];
+                for (int i = 0; i < kc - 1; ++i) {
+                    const int64_t p = T - (kc - 1) + i;
+                    nw[i] = p >= 0 ? x[p * C + c] : hist[(kc - 1 + p) * C + c];
+                }
+                for (int i = 0; i < kc - 1; ++i) hist[(int64_t) i * C + c] = nw[i];
+            });
+        });
+        done(stream, e2, "nc_gdp_conv");
+        return;
+    }
     const sycl::event e = queue_for(stream).parallel_for(sycl::range<1>((size_t) C), [=](sycl::id<1> id) {
         const int64_t c = (int64_t) id[0];
         float win[8];
@@ -396,8 +425,11 @@ void nc_topk_rows(const float* scores, int32_t* sel, int64_t T, int64_t pos0, in
     if (T <= 0) return;
     need(scores && sel && top > 0, "nc_topk_rows: null pointer or no top-k");
     constexpr int G = 256;
-    const sycl::event e = queue_for(stream).parallel_for(
-        sycl::nd_range<1>(sycl::range<1>((size_t) T * G), sycl::range<1>(G)), [=](sycl::nd_item<1> it) {
+    static const bool bits_env = std::getenv("NC_TOPK_BITS") != nullptr;   // the threshold a bit a pass (32 passes)
+    const bool bitwise = bits_env;
+    const sycl::event e = queue_for(stream).submit([&](sycl::handler& hd) {
+        sycl::local_accessor<int32_t, 1> hist(sycl::range<1>(257), hd);
+        hd.parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) T * G), sycl::range<1>(G)), [=](sycl::nd_item<1> it) {
             const int64_t t = (int64_t) it.get_group(0);
             const int l = (int) it.get_local_id(0);
             const int64_t n = pos0 + t + 1;
@@ -412,14 +444,49 @@ void nc_topk_rows(const float* scores, int32_t* sel, int64_t T, int64_t pos0, in
                 const uint32_t u = sycl::bit_cast<uint32_t>(row[c]);
                 return (u & 0x80000000u) != 0u ? ~u : (u | 0x80000000u);
             };
-            // the top-th largest key, a bit at a time from the top
+            // the top-th largest key: 8 bits a pass from the top, a histogram of the keys that share the bits found so
+            // far (the same key as a bit a pass, in 4 passes instead of 32)
             uint32_t thr = 0;
-            for (int b = 31; b >= 0; --b) {
-                const uint32_t cand = thr | (1u << b);
-                int32_t cnt = 0;
-                for (int64_t c = l; c < n; c += G) cnt += key(c) >= cand ? 1 : 0;
-                cnt = sycl::reduce_over_group(it.get_group(), cnt, sycl::plus<int32_t>());
-                if (cnt >= top) thr = cand;
+            if (bitwise) {
+                for (int b = 31; b >= 0; --b) {
+                    const uint32_t cand = thr | (1u << b);
+                    int32_t cnt = 0;
+                    for (int64_t c = l; c < n; c += G) cnt += key(c) >= cand ? 1 : 0;
+                    cnt = sycl::reduce_over_group(it.get_group(), cnt, sycl::plus<int32_t>());
+                    if (cnt >= top) thr = cand;
+                }
+            } else {
+                uint32_t mask = 0;
+                int32_t want = top;   // the keys still to find among those that share thr's bits under mask
+                for (int shift = 24; shift >= 0; shift -= 8) {
+                    hist[l] = 0;
+                    it.barrier(sycl::access::fence_space::local_space);
+                    for (int64_t c = l; c < n; c += G) {
+                        const uint32_t k = key(c);
+                        if ((k & mask) == thr) {
+                            sycl::atomic_ref<int32_t, sycl::memory_order::relaxed, sycl::memory_scope::work_group,
+                                             sycl::access::address_space::local_space>
+                                h(hist[(int) ((k >> shift) & 255u)]);
+                            h.fetch_add(1);
+                        }
+                    }
+                    it.barrier(sycl::access::fence_space::local_space);
+                    if (l == 0) {
+                        int32_t cum = 0, b = 255;
+                        for (; b > 0; --b) {
+                            if (cum + hist[b] >= want) break;
+                            cum += hist[b];
+                        }
+                        hist[256] = b;
+                        hist[b] = cum;   // the keys above bin b (the bins are read no more this pass)
+                    }
+                    it.barrier(sycl::access::fence_space::local_space);
+                    const int b = hist[256];
+                    want -= hist[b];
+                    thr |= (uint32_t) b << shift;
+                    mask |= 255u << shift;
+                    it.barrier(sycl::access::fence_space::local_space);
+                }
             }
             // each work-item a contiguous range of cells: those above the threshold, and those at it while the
             // budget lasts (the lowest cells first), written in cell order
@@ -443,6 +510,7 @@ void nc_topk_rows(const float* scores, int32_t* sel, int64_t T, int64_t pos0, in
                 }
             }
         });
+    });
     done(stream, e, "nc_topk_rows");
 }
 
