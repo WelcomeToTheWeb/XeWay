@@ -106,6 +106,8 @@ struct NcStage {
     // the embedding (dequantized on the host a row at a time) and the head
     const uint8_t* embd = nullptr;
     uint32_t embd_type = 0;
+    const uint8_t* embd_dev = nullptr;   // the first stage's Q8_0 table on its GPU (NC_EMBED_HOST=1: none)
+    int32_t* d_tok = nullptr;            // a chunk's tokens there
     size_t embd_row = 0;
     const float *head_read = nullptr, *out_norm = nullptr;
     Mat out;
@@ -578,6 +580,12 @@ struct NcStage {
         embd_type = te->type;
         embd_row = ggml_row_size((ggml_type) te->type, N);
         n_vocab = (int64_t) te->shape[1];
+        // the first stage's embedding rows on its GPU: the host's took 14 ms a 1024-token chunk with their copy
+        if (lb == 0 && embd_type == GGML_TYPE_Q8_0 && N % 32 == 0 && std::getenv("NC_EMBED_HOST") == nullptr) {
+            const TensorInfo* tq = nullptr;
+            embd_dev = static_cast<const uint8_t*>(raw("token_embd.weight", tq, err));
+            if (embd_dev == nullptr || !(d_tok = dalloc<int32_t>(opt.chunk, err))) return false;
+        }
         layers.resize((size_t) (le - lb));
         for (int64_t l = lb; l < le; ++l) {
             if (!load_layer(l, layers[(size_t) (l - lb)], err)) return false;
@@ -850,6 +858,15 @@ struct NcStage {
         auto* hx = reinterpret_cast<float*>(staging);
         for (int64_t t = 0; t < n; ++t)
             if (tokens[t] < 0 || tokens[t] >= n_vocab) { err = "nemochonk: a token is out of the vocabulary"; return false; }
+        if (embd_dev != nullptr && n <= opt.chunk) {
+            std::memcpy(staging, tokens, (size_t) n * 4);
+            if (!gpu::copy_async(d_tok, staging, (size_t) n * 4, cs, "nemochonk tokens") || !gpu::stream_sync(cs)) {
+                err = std::string("nemochonk: tokens copy: ") + gpu::last_error();
+                return false;
+            }
+            k::nc_embed_q8_0(embd_dev, embd_row, d_tok, dst, n, (int) N, cs);
+            return true;
+        }
         // a prompt chunk's rows on several threads (one thread: 32 ms for 256 rows)
         const int nth = n >= 32 ? (int) std::clamp<unsigned>(std::thread::hardware_concurrency(), 1, 8) : 1;
         auto rows_of = [&](int64_t a, int64_t e) {

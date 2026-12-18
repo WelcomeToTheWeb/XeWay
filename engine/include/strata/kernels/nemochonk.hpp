@@ -76,6 +76,9 @@ void nc_mqa_split(const float* q, const uint16_t* kc, const uint16_t* vc, const 
 void nc_iota(int32_t* x, int64_t n, void* stream);
 /// y = x as FP16 (n values)
 void nc_to_f16(const float* x, uint16_t* y, int64_t n, void* stream);
+/// dst[t] = row tok[t] of a Q8_0 table (rows of n values, row_bytes apart), as floats; tok on the device
+void nc_embed_q8_0(const uint8_t* table, size_t row_bytes, const int32_t* tok, float* dst, int64_t T, int n,
+                   void* stream);
 
 /// The routed experts' products through iq_mmq (iq_mmq.hpp) on a stream: the activations' bytes for `rows` rows of
 /// `cols`; row i of xq from row ids[i] of x (null: row i), `cols` floats a row, with the sums where ggml_type's

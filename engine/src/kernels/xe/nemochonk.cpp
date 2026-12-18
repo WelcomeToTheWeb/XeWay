@@ -743,6 +743,20 @@ void nc_mqa_split(const float* q, const uint16_t* kc, const uint16_t* vc, const 
     done(stream, e2, "nc_mqa_split");
 }
 
+void nc_embed_q8_0(const uint8_t* table, size_t row_bytes, const int32_t* tok, float* dst, int64_t T, int n,
+                   void* stream) {
+    if (T <= 0) return;
+    need(table && tok && dst && n % 32 == 0, "nc_embed_q8_0: null pointer or a row not of 32s");
+    const sycl::event e = queue_for(stream).parallel_for(sycl::range<2>((size_t) T, (size_t) n), [=](sycl::id<2> id) {
+        const int64_t t = (int64_t) id[0];
+        const int i = (int) id[1];
+        const uint8_t* blk = table + (size_t) tok[t] * row_bytes + (size_t) (i / 32) * 34;   // a block: f16 d, 32 int8
+        const float d = (float) sycl::bit_cast<sycl::half>((uint16_t) (blk[0] | (blk[1] << 8)));
+        dst[t * n + i] = d * (float) static_cast<int8_t>(blk[2 + i % 32]);
+    });
+    done(stream, e, "nc_embed_q8_0");
+}
+
 void nc_to_f16(const float* x, uint16_t* y, int64_t n, void* stream) {
     if (n <= 0) return;
     need(x && y, "nc_to_f16: null pointer");
