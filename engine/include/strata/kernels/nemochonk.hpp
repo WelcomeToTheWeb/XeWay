@@ -76,6 +76,10 @@ void nc_mqa_split(const float* q, const uint16_t* kc, const uint16_t* vc, const 
 void nc_iota(int32_t* x, int64_t n, void* stream);
 /// y = x as FP16 (n values)
 void nc_to_f16(const float* x, uint16_t* y, int64_t n, void* stream);
+/// nc_mqa_split's prompt rows on the matrix engines (nemochonk_attn_xmx.cpp): 16 heads of 256, q and p as FP16 hi + lo;
+/// false (nothing launched) where it does not apply
+bool nc_mqa_xmx(const float* q, const uint16_t* kc, const uint16_t* vc, const int32_t* sel, int top, float* o,
+                int64_t T, int64_t pos0, int NH, int HD, float scale, void* stream);
 /// dst[t] = row tok[t] of a Q8_0 table (rows of n values, row_bytes apart), as floats; tok on the device
 void nc_embed_q8_0(const uint8_t* table, size_t row_bytes, const int32_t* tok, float* dst, int64_t T, int n,
                    void* stream);

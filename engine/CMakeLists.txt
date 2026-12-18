@@ -688,7 +688,7 @@ if(STRATA_ENABLE_XE)
                                     src/kernels/xe/mamba2.cpp
                                     src/kernels/xe/ernie5_5.cpp
                                     src/kernels/xe/suzume.cpp
-                                    src/kernels/xe/nemochonk.cpp
+                                    src/kernels/xe/nemochonk.cpp src/kernels/xe/nemochonk_attn_xmx.cpp
                                     src/kernels/xe/draft_head.cpp src/kernels/xe/dflash2.cpp
                                     src/kernels/xe/dfly2.cpp src/kernels/xe/shead.cpp
                                     src/kernels/xe/rad_ops.cpp

@@ -672,6 +672,9 @@ void nc_mqa_split(const float* q, const uint16_t* kc, const uint16_t* vc, const 
     need(q && kc && vc && o && part, "nc_mqa_split: null pointer");
     static const bool split_only = std::getenv("NC_MQA_SPLIT") != nullptr;   // a prompt's rows the split form too
     if (!split_only && T > kMqaFixedRows && NH == kMbH && HD == kMbD) {
+        // the matrix engines' form first (NC_MQA_XMX=0: the block form)
+        static const bool xmx = [] { const char* v = std::getenv("NC_MQA_XMX"); return v == nullptr || v[0] != '0'; }();
+        if (xmx && nc_mqa_xmx(q, kc, vc, sel, top, o, T, pos0, NH, HD, scale, stream)) return;
         sycl::event ev;
         mqa_block(queue_for(stream), q, kc, vc, sel, top, o, T, pos0, scale, ev);
         done(stream, ev, "nc_mqa_split");
