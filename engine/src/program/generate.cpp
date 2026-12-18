@@ -10253,7 +10253,8 @@ int main(int argc, char** argv) {
                     if (prefill_auto_req) {
                         const char* lm_env = strata::env_get("PREFILL_LAYER_MAJOR");
                         const bool lm_off =
-                            lm_env != nullptr && (std::strcmp(lm_env, "0") == 0 || std::strcmp(lm_env, "off") == 0 ||
+                            lm_env == nullptr || lm_env[0] == '\0' ||   // XeWay: layer-major off by default
+                            (std::strcmp(lm_env, "0") == 0 || std::strcmp(lm_env, "off") == 0 ||
                                                   (std::strcmp(lm_env, "auto") != 0 && std::strcmp(lm_env, "on") != 0 &&
                                                    lm_env[0] != '\0' && std::strtol(lm_env, nullptr, 10) == 0));
                         const bool mix_lm_overflow =
@@ -19626,7 +19627,8 @@ int main(int argc, char** argv) {
                     if (prefill_auto_req) {
                         const char* lm_env = strata::env_get("PREFILL_LAYER_MAJOR");
                         const bool lm_off =
-                            lm_env != nullptr && (std::strcmp(lm_env, "0") == 0 || std::strcmp(lm_env, "off") == 0 ||
+                            lm_env == nullptr || lm_env[0] == '\0' ||   // XeWay: layer-major off by default
+                            (std::strcmp(lm_env, "0") == 0 || std::strcmp(lm_env, "off") == 0 ||
                                                   (std::strcmp(lm_env, "auto") != 0 && std::strcmp(lm_env, "on") != 0 &&
                                                    lm_env[0] != '\0' && std::strtol(lm_env, nullptr, 10) == 0));
                         const bool mix_lm_overflow =

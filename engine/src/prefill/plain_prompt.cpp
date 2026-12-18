@@ -140,7 +140,8 @@ enum class PlainLmMode { Off, Auto, Force };
 PlainLmMode plain_lm_mode() {
     static const PlainLmMode v = [] {
         const char* e = strata::env_get("PREFILL_LAYER_MAJOR");
-        if (e == nullptr || e[0] == '\0' || std::strcmp(e, "auto") == 0) return PlainLmMode::Auto;
+        if (e == nullptr || e[0] == '\0') return PlainLmMode::Off;   // XeWay: off unless asked for (prefill.cpp's lm_mode)
+        if (std::strcmp(e, "auto") == 0) return PlainLmMode::Auto;
         if (std::strcmp(e, "0") == 0 || std::strcmp(e, "off") == 0) return PlainLmMode::Off;
         if (std::strcmp(e, "1") == 0 || std::strcmp(e, "on") == 0) return PlainLmMode::Force;
         return std::strtol(e, nullptr, 10) != 0 ? PlainLmMode::Force : PlainLmMode::Off;

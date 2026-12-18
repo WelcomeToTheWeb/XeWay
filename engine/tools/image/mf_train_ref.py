@@ -25,7 +25,11 @@ import subprocess
 import sys
 from pathlib import Path
 
-import numpy as np
+try:
+    import numpy as np
+except ImportError:            # CTest skips where numpy is not the interpreter's own
+    sys.stderr.write("mf_train_ref: no numpy in this interpreter (CTest skips on exit 77)\n")
+    sys.exit(77)
 
 EPS_LN = 1e-6        # the LayerNorm's and the q/k norms' eps, as dit_rows takes it
 ROW_LIM = 16384.0    # dit_rows' kRowLim: a row's power-of-two scale brings its largest value under this

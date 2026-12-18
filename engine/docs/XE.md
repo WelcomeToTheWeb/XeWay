@@ -72,6 +72,14 @@ What the merge broke and had to be re-derived, in case a later sync repeats it:
   the decode row products and the fused hyper-connection update follow upstream's kernels (+3% belonged to the
   older unrolled ones), and `kLinkScaleMin` — upstream's is 4.0 in this release, XeWay's 3.0 (measured on this card
   pair for the x4 link in 1.1.4) is kept for Xe.
+- Upstream's layer-major prefill is on by default (`XESTRATA_PREFILL_LAYER_MAJOR` unset = auto).  On XeWay's layer
+  split (shared pass, GPU grouping) it read wrong K/V: non-finite logits at ~31K tokens on Flash-Next UD-Q3_K_XL
+  over the two B70 (split 28), with the engine reloading 18,726 expert L1 slots, and a lost device on Qwen4-35B-A3B
+  UD-IQ3_XXS.  Unset now means off in all three places that read it (`prefill.cpp` `lm_mode`, `plain_prompt.cpp`,
+  `generate.cpp`'s two auto-prefill checks); `=auto` or `=1` still turns it on.  The root cause is not found yet.
+- Upstream's `expert_layout` parsed a `gate,up` type pair in any table again; XeWay's rule is xs3 only, as before.
+  `expert_layout_test`'s fixtures do not catch the loss, so check `gate_up` in `expert_layout.cpp` after a merge.
+  Both fixes were in the build tested on 2026-12-16 (a clone of this tree) but only reached the branch on 12-17.
 - `serve/test_monitor.py`'s MonitorI18n checked that the nine catalogs carry the old monitor page's keys.  XeWay
   replaced that page with a redirect to the Monitor tab, so it checks the keys the page really uses instead.
 

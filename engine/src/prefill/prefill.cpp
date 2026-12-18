@@ -7098,7 +7098,11 @@ enum class LmMode { Off, Auto, Force };
 LmMode lm_mode() {
     static const LmMode v = [] {
         const char* e = strata::env_get("PREFILL_LAYER_MAJOR");
-        if (e == nullptr || e[0] == '\0' || std::strcmp(e, "auto") == 0) return LmMode::Auto;
+        // XeWay: off unless asked for (=auto or =1).  Upstream's auto layer-major read wrong K/V on XeWay's prefill
+        // (its layer split's shared pass and GPU grouping): non-finite logits after a 12K-31K prompt on Flash-Next
+        // UD-Q3_K_XL over two B70 (split 28), a lost device on Qwen4-35B-A3B UD-IQ3_XXS; both run with it off.
+        if (e == nullptr || e[0] == '\0') return LmMode::Off;
+        if (std::strcmp(e, "auto") == 0) return LmMode::Auto;
         if (std::strcmp(e, "0") == 0 || std::strcmp(e, "off") == 0) return LmMode::Off;
         if (std::strcmp(e, "1") == 0 || std::strcmp(e, "on") == 0) return LmMode::Force;
         return std::strtol(e, nullptr, 10) != 0 ? LmMode::Force : LmMode::Off;

@@ -386,6 +386,7 @@ bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n
     L.native = true;
     std::ifstream kinds(pack_dir + "/experts_k.txt");
     const bool sync_v6 = (bool) kinds;
+    bool gate_up = false;                     // xs3 (and only xs3): gu_type may name two types, "gate,up"
     std::ifstream scales_file(pack_dir + "/r1q2.txt");
     if (sync_v6 != (bool) scales_file) {
         err = "experts_k.txt and r1q2.txt must both be present for a mixed R1Q2 pack";
@@ -447,6 +448,7 @@ bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n
                     // xs2: xs1's lines with Hadamard-folded experts (hadamard.txt), what upstream's v5 says;
                     // xs3: xs1's lines allowing mixed gate,up types in column 2 (no Hadamard)
                     L.version = up ? v : (v == 2 ? 5 : 4);
+                    gate_up = !up && v == 3;
                     if (v > (up ? 6 : 3)) {
                         err = std::string("native_experts.txt is ") + (up ? "v" : "xs") + std::to_string(v) +
                               "; this engine reads upstream's v2-v6 and XeStrata's xs1-xs3 (repack with this "
@@ -494,7 +496,8 @@ bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n
             }
             ut = gt;
         } else {
-            if (sync_v6 || !parse_i64(gt_tok.substr(0, gt_comma), gt) || !parse_i64(gt_tok.substr(gt_comma + 1), ut)) {
+            if (sync_v6 || !gate_up || !parse_i64(gt_tok.substr(0, gt_comma), gt) ||
+                !parse_i64(gt_tok.substr(gt_comma + 1), ut)) {
                 err = "native_experts.txt: a malformed line: " + line;
                 return false;
             }

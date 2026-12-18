@@ -21,6 +21,9 @@
                            another card keeps running (each needs its own port, and the RAM must be enough for both)
     xeway stop [ID]       stop that model's server, its engine and its picture reader; without ID, every server
     xeway log [ID] [N]    each running server's log (or ID's), its last N lines (default 40)
+    xeway clear-hang      remove the engine's GPU hang markers (after an unrecoverable GPU fault the server will not
+                           start again until a reboot or this; check the card answers first: xeway xpu). Refused
+                           while a server runs
     xeway router [on [PORT] [local|network] | off]
                            one address for every running model (default port 32123): a request goes to the model its
                            "model" field names; a server set to that port moves behind it at its next start
@@ -857,6 +860,26 @@ def log_path(id_: str) -> Path:
     return STATE / f"server-{id_}.log"
 
 
+def hang_markers() -> list[Path]:
+    """The engine's per-card GPU hang markers (gpu_hang_<pci>.txt, engine/src/core/watchdog.cpp hang_marker_dir): a
+    card with one from this boot is probed at the next start, and a failed probe halts the server's restarts (exit 4)
+    until a reboot or until they are cleared - what the engine's --clear-hang does, and xeway clear-hang."""
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    d = Path(xdg) / "xestrata" if xdg else Path.home() / ".config" / "xestrata"
+    try:
+        return sorted(d.glob("gpu_hang_*.txt"))
+    except OSError:
+        return []
+
+
+def gpu_fatal_in_log(id_: str) -> bool:
+    """Whether model id_'s last start ended with the engine's unrecoverable GPU fault (exit code 4)."""
+    try:
+        return any("exit code 4" in x and ("GPU fault" in x or "device-lost" in x) for x in log_tail(60, log_path(id_)))
+    except OSError:
+        return False
+
+
 def launch_gap(m: dict) -> str | None:
     """What launch() would find missing before it starts anything: the release's python, its server.py and the config's
     engine.  start() asks it before stopping the old server, so a start that cannot run leaves it alone."""
@@ -1282,6 +1305,9 @@ def start(m: dict, allow: list | None = None, say=print, wait=True) -> bool:
                 m2.pop("moved", None)
                 return start(m2, allow, say, wait)
             say(f"{m['id']}: the server exited (code {proc.returncode}): see {log_path(m['id'])}")
+            if gpu_fatal_in_log(m["id"]):
+                say("  the engine stopped on an unrecoverable GPU fault and keeps a hang marker for the card: reboot, "
+                    "or once the card answers again (xeway xpu), xeway clear-hang and start it again")
             return False
         if loaded(port, config_key(m["cfg"])):
             say(f"{m['id']} is ready on port {port} ({time.monotonic() - t0:.0f} s)")
@@ -5653,6 +5679,28 @@ def main(argv: list[str]) -> int:
         print(f"(from {source}" + (f"; dashboards: {GRAFANA_URL})" if source == "xpumd" else
                                    f"; start the monitoring stack for XPU Manager's figures: {XPUMD_URL})"))
         return 0
+    if cmd == "clear-hang":
+        marks = hang_markers()
+        if not marks:
+            print("no GPU hang marker: nothing to clear")
+            return 0
+        for p in marks:
+            try:
+                print(f"{p.name}: " + "; ".join(x.strip() for x in p.read_text(errors="replace").splitlines()[:4]))
+            except OSError:
+                print(p.name)
+        if servers():
+            print("not clearing while a server runs (its engine may be the one that wrote them): xeway stop first")
+            return 1
+        gone = 0
+        for p in marks:
+            try:
+                p.unlink()
+                gone += 1
+            except OSError as e:
+                print(f"could not remove {p}: {e}")
+        print(f"cleared {gone} GPU hang marker(s); the next start opens the card(s) without the probe")
+        return 0 if gone == len(marks) else 1
     if cmd == "stop":
         only = None
         if len(argv) > 2:

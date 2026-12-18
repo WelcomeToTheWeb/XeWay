@@ -24,7 +24,11 @@ import subprocess
 import sys
 from pathlib import Path
 
-import numpy as np
+try:
+    import numpy as np
+except ImportError:            # CTest skips where numpy is not the interpreter's own
+    sys.stderr.write("mf_train_torch_ref: no numpy in this interpreter (CTest skips on exit 77)\n")
+    sys.exit(77)
 
 try:
     import torch
