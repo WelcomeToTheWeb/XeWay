@@ -69,10 +69,15 @@ def log_tail(path: str | None, start: int | None, after: int | None = None) -> d
     return out
 
 
-def read_ranking(path: str | None):
-    """(layers, experts a layer, [(layer, expert), ...] best first) of an expert profile, or None."""
+def read_ranking(path: str | None, with_usage: bool = False):
+    """(layers, experts a layer, [(layer, expert), ...] best first) of an expert profile, or None.
+
+    With `with_usage`, a fourth item holds the optional FREQ routing histogram, flattened layer-major, or None when
+    the profile has no complete histogram.  The rank table between the pairs and that trailer is skipped here.
+    """
     if not path:
         return None
+    heat = None
     try:
         with open(path, "rb") as f:
             head = f.read(24)
@@ -82,6 +87,14 @@ def read_ranking(path: str | None):
             if not 0 < layers <= 1024 or not 0 < experts <= 65536 or pairs > layers * experts:
                 return None
             body = f.read(pairs * 4)
+            if with_usage:
+                bytes_per_table = layers * experts * 4
+                table = f.read(bytes_per_table)
+                if len(table) == bytes_per_table and f.read(4) == b"FREQ":
+                    counts = f.read(bytes_per_table)
+                    if len(counts) != bytes_per_table:
+                        return None
+                    heat = [v[0] for v in struct.iter_unpack("<I", counts)]
     except OSError:
         return None
     if len(body) != pairs * 4:
@@ -89,7 +102,7 @@ def read_ranking(path: str | None):
     ranked = [p for p in struct.iter_unpack("<HH", body)]
     if any(la >= layers or e >= experts for la, e in ranked):
         return None
-    return layers, experts, ranked
+    return (layers, experts, ranked, heat) if with_usage else (layers, experts, ranked)
 
 
 def start_counts(text: str) -> dict | None:
@@ -113,17 +126,26 @@ def whole_layers(text: str) -> dict | None:
         own = [(la, gib) for la, g, gib in found if g == gpu]
         cards.append({"first": min(la for la, _ in own), "last": max(la for la, _ in own), "gib": own[-1][1]})
     return {"known": True, "whole": True, "ranked_at": None, "tensor": False, "by_layer": None, "experts": None,
-            "total": None, "layers": max(la for la, _, _ in found) + 1, "cards": cards, "ram": 0, "disk": 0}
+            "total": None, "layers": max(la for la, _, _ in found) + 1, "cards": cards, "ram": 0, "disk": 0,
+            "usage": "none", "units": []}
 
 
 def place(counts: dict, ranking) -> dict:
-    """Where each expert lives.  by_layer: a row a layer, [on each card..., in RAM, on disk]."""
+    """Where each expert lives.  by_layer: a row a layer, [on each card..., in RAM, on disk].
+
+    units holds [layer, expert, location, rank, uses] for every ranked pair.  location is a card index, len(cards)
+    for RAM or len(cards) + 1 for disk; uses is None when the profile has no FREQ histogram.
+    """
     later = sorted(counts["later"], key=lambda c: c["first"])
-    layers, experts, ranked = ranking if ranking else (None, None, [])
+    layers, experts, ranked = ranking[:3] if ranking else (None, None, [])
+    heat = ranking[3] if ranking and len(ranking) > 3 else None
+    if heat is not None and len(heat) != layers * experts:
+        heat = None
     cards = [{"first": 0, "last": later[0]["first"] - 1 if later else (layers - 1 if layers else None),
               "slots": counts["slots"]}] + later
     total = layers * experts if ranking else counts["pairs"]
-    out = {"layers": layers, "experts": experts, "total": total, "tensor": counts["tensor"], "by_layer": None}
+    out = {"layers": layers, "experts": experts, "total": total, "tensor": counts["tensor"], "by_layer": None,
+           "usage": "none", "units": []}
     if not ranking:
         held = [c["slots"] for c in cards]
         vram = sum(held)
@@ -132,21 +154,26 @@ def place(counts: dict, ranking) -> dict:
                 "disk": None if total is None else max(0, total - vram - ram)}
     rows = [[0] * (len(cards) + 2) for _ in range(layers)]
     room, ram = [c["slots"] for c in cards], counts["ram"]
-    for la, _ in ranked:
+    units = []
+    for rank, (la, expert) in enumerate(ranked):
         k = next((i for i in range(len(cards) - 1, 0, -1) if la >= cards[i]["first"]), 0)
         if room[k] > 0:
             room[k] -= 1
+            loc = k
             rows[la][k] += 1
         elif ram > 0:
             ram -= 1
+            loc = len(cards)
             rows[la][-2] += 1
         else:
+            loc = len(cards) + 1
             rows[la][-1] += 1
+        units.append([la, expert, loc, rank, heat[la * experts + expert] if heat is not None else None])
     for r in rows:                               # pairs the ranking leaves out were never used: on disk
         r[-1] += experts - sum(r)
     sums = [sum(r[i] for r in rows) for i in range(len(cards) + 2)]
     return {**out, "by_layer": rows, "cards": [{**c, "held": n} for c, n in zip(cards, sums)],
-            "ram": sums[-2], "disk": sums[-1]}
+            "ram": sums[-2], "disk": sums[-1], "usage": "counts" if heat is not None else "rank", "units": units}
 
 
 def profile_path(args) -> str | None:
@@ -196,5 +223,5 @@ class Experts:
                 path = at = None
             full = (key, path, at, tuple(sorted((k, str(v)) for k, v in self.counts.items())))
             if full != self.key:
-                self.key, self.view = full, {"known": True, "ranked_at": at, **place(self.counts, read_ranking(path))}
+                self.key, self.view = full, {"known": True, "ranked_at": at, **place(self.counts, read_ranking(path, True))}
             return self.view

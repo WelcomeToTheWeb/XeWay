@@ -138,28 +138,52 @@ function wayCards() {
 const sideBySide = (cards) => cards.length > 1 && (S.experts?.tensor || cards.every((c) => !/^\d/.test(c.layers || "")));
 const layersOf = (c, i) => (S.experts?.tensor || c.layers === "half" ? tr("c.halfLayers", "half of each layer") : !c.layers ? "" : c.layers === "all" ? tr("c.allLayers", "all layers")
   : tr("c.layers", "layers {r}", {r: c.layers.replace("end", S.experts?.cards?.[i]?.last ?? "").replace("-", "–")}));
+const expertsOf = (c, i) => {
+  const x = S.experts;
+  if (!x?.known || (x.by_layer && !x.units)) return layersOf(c, i);
+  if (x.usage === "counts" || x.usage === "rank")
+    return tr("c.expertHeat", "{n} experts · usage heat", {n: fmt((x.units || []).filter((u) => u[2] === i).length)});
+  return x.whole ? tr("c.noExpertUsage", "expert usage not reported") : tr("c.expertTotals", "expert totals · no usage ranking");
+};
+const expertHeat = (uses, peak, rank, ranked) => uses == null
+  ? Math.max(0.12, 1 - 0.88 * rank / Math.max(1, ranked - 1))
+  : uses > 0 && peak > 0 ? 0.2 + 0.8 * Math.sqrt(uses / peak) : 0.12;
 const linkOf = (c) => (c.link_gen ? `Gen${c.link_gen} x${c.link_width}` : null);
 const bar = (v) => el("div", {class: "bar"}, el("i", {style: {width: Math.max(0, Math.min(100, (v || 0) * 100)) + "%"}}));
 const gauge = (name, v, words) => el("div", {class: "gauge"}, el("span", null, name), bar(v), el("span", null, words));
 
-// a chip's core: a column for each of its layers, filled with where the layer's experts are
+// a chip's core: resident experts as a heat grid, brighter with real use (or with rank when counts are unavailable)
 function die(i) {
   const x = S.experts, c = x?.cards?.[i] || x?.cards?.[0], vram = x?.cards?.length || 0;
   if (!x?.known) return el("span", {class: "none"}, x ? tr("c.noExperts", "This engine reports no expert placement.") : "");
   const name = (la) => tr("c.layer", "Layer {n}", {n: la});
-  if (x.whole) {
-    return Array.from({length: c.last - c.first + 1}, (_, k) => el("div", {class: "col", tip: `${name(c.first + k)}\n${tr("c.whole", "whole in VRAM")}`}, el("i", {class: "v", style: {flex: "1"}})));
-  }
+  if (x.whole)
+    return el("span", {class: "none", tip: tr("c.whole", "whole in VRAM")},
+      tr("c.wholeNoUsage", "Whole layers are in VRAM; no per-expert usage is reported."));
   if (!x.by_layer) {
     const parts = [["v", c.held], ["r", x.ram], ["d", x.disk]].filter((p) => p[1]);
     return el("div", {class: "one", tip: tr("c.noRanking", "The engine keeps no ranking for this model, so this is the sum over all layers.")}, parts.map(([k, n]) => el("i", {class: k, style: {flex: String(n)}})));
   }
-  const last = x.tensor || c.last == null ? x.layers - 1 : c.last;
-  return x.by_layer.slice(c.first, last + 1).map((row, k) => {
-    const held = row.slice(0, vram).reduce((a, b) => a + b, 0), parts = [["v", "VRAM", held], ["r", tr("c.ram", "RAM"), row[vram]], ["d", tr("c.disk", "Disk"), row[vram + 1]]].filter((p) => p[2]);
-    return el("div", {class: "col", tip: [name(c.first + k), ...parts.map((p) => `${p[1]}: ${tr("c.expertsOf", "{n} of {of} experts", {n: fmt(p[2]), of: fmt(x.experts)})}`)].join("\n")},
-      parts.map((p) => el("i", {class: p[0], style: {flex: String(p[2])}})));
-  });
+  if (!x.units) {   // an older server: keep its layer placement until the page and API are updated together
+    const last = x.tensor || c.last == null ? x.layers - 1 : c.last;
+    return x.by_layer.slice(c.first, last + 1).map((row, k) => {
+      const held = row.slice(0, vram).reduce((a, b) => a + b, 0), parts = [["v", "VRAM", held], ["r", tr("c.ram", "RAM"), row[vram]], ["d", tr("c.disk", "Disk"), row[vram + 1]]].filter((p) => p[2]);
+      return el("div", {class: "col", tip: [name(c.first + k), ...parts.map((p) => `${p[1]}: ${tr("c.expertsOf", "{n} of {of} experts", {n: fmt(p[2]), of: fmt(x.experts)})}`)].join("\n")},
+        parts.map((p) => el("i", {class: p[0], style: {flex: String(p[2])}})));
+    });
+  }
+  const units = x.units.filter((u) => u[2] === i);
+  if (!units.length) return el("span", {class: "none"}, tr("c.noResidentExperts", "No resident experts are reported for this card."));
+  const counts = x.usage === "counts", peak = Math.max(1, ...units.map((u) => u[4] || 0));
+  return el("div", {class: "expert-grid", role: "list", tabindex: "0",
+      "aria-label": tr("c.expertHeatAria", "{n} experts in VRAM. Brighter cells are used more.", {n: fmt(units.length)})},
+    units.map((u) => {
+      const [la, expert, , rank, uses] = u;
+      const use = counts ? tr("c.expertUses", "{n} uses", {n: fmt(uses)}) : tr("c.expertRank", "usage rank {n}", {n: fmt(rank + 1)});
+      const label = `${name(la)} · ${tr("c.expertN", "Expert {n}", {n: expert})}\n${use}\nVRAM`;
+      return el("i", {class: "expert", role: "listitem", "aria-label": label, tip: label,
+        style: {opacity: expertHeat(counts ? uses : null, peak, rank, x.units.length)}});
+    }));
 }
 
 function renderBoard() {
@@ -172,7 +196,7 @@ function renderBoard() {
     S.boardKey = key;
     const trace = () => el("div", {class: "trace", "aria-hidden": "true"}, el("i"), el("i"), el("i"));
     const chip = (c, i) => el("div", {class: "card"},
-      el("article", {class: "chip"}, el("header", null, el("h3", null, cardName(c.index ?? i)), el("span", null, [c.name, layersOf(c, i)].filter(Boolean).join(" · ")), el("span", {"data-env": i})),
+      el("article", {class: "chip"}, el("header", null, el("h3", null, cardName(c.index ?? i)), el("span", null, [c.name, expertsOf(c, i)].filter(Boolean).join(" · ")), el("span", {"data-env": i})),
         el("div", {class: "die"}, die(i)), el("div", {"data-gauges": i, class: "gauges"})),
       // the card's own PCIe link: a line for every four lanes
       beside ? null : el("div", {class: "link", "data-link": i}, Array.from({length: Math.max(1, Math.round((c.link_width || 4) / 4))}, () => el("i")), linkOf(c) && el("span", null, linkOf(c))));
@@ -334,7 +358,7 @@ function renderHardware() {
   if (S.tab !== "hardware") return;
   const deg = (v) => (num(v) ? fmt(v) + " °C" : null);
   $("p-hardware").replaceChildren(el("div", {class: "cards"}, cards.map((c, i) => el("section", null,
-    el("h3", null, cardName(c.index ?? i), el("small", null, [c.name, layersOf(c, i)].filter(Boolean).join(" · "))),
+    el("h3", null, cardName(c.index ?? i), el("small", null, [c.name, expertsOf(c, i)].filter(Boolean).join(" · "))),
     el("div", {class: "row"}, el("span", {class: "soft"}, tr("c.load", "Load")), el("span", null, num(c.busy) ? fmt(c.busy) + "%" : "–")), bar((c.busy || 0) / 100),
     el("div", {class: "row"}, el("span", {class: "soft"}, "VRAM"), el("span", null, `${gib(c.mem_used)} / ${gib(c.mem_total)} GiB`)), bar(c.mem_used / c.mem_total),
     facts([[tr("c.temp", "Temperature"), deg(c.temp)], [tr("c.memTemp", "Memory temperature"), deg(c.mem_temp)], [tr("c.power", "Power"), num(c.power) ? fmt(c.power) + " W" : null],
@@ -476,7 +500,7 @@ $("theme").addEventListener("click", () => {
   const t = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
   document.documentElement.dataset.theme = t; store.set("theme", t);
 });
-document.documentElement.dataset.theme = store.get("theme") || (matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark");
+document.documentElement.dataset.theme = store.get("theme") || "dark";
 $("lock").addEventListener("submit", (e) => { e.preventDefault(); store.set("apikey", $("key").value.trim()); jobs.forEach((j) => j.run(true)); });
 $("rq-close").addEventListener("click", () => $("request").close());
 document.querySelector(".tabs").addEventListener("click", (e) => { const b = e.target.closest("[role=tab]"); if (b) show(b.id.slice(2)); });

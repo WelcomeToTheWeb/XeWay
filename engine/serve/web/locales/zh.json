@@ -53,12 +53,8 @@
   "c.log": "日志",
   "c.memTemp": "显存温度",
   "c.model": "模型",
-  "c.nCards": {
-    "other": "{n} 张显卡"
-  },
-  "c.nErrors": {
-    "other": "{n} 个错误"
-  },
+  "c.nCards": {"other": "{n} 张显卡"},
+  "c.nErrors": {"other": "{n} 个错误"},
   "c.name": "名称",
   "c.needKey": "此服务器需要 API 密钥。密钥只保存在此浏览器中。",
   "c.no": "否",
@@ -121,5 +117,14 @@
   "c.writing": "正在写",
   "c.written": "已写",
   "c.writtenTotal": "已写 token",
-  "c.yes": "是"
+  "c.yes": "是",
+  "c.expertHeat": {"pending": "{n} 個のエキスパート · 使用ヒート"},
+  "c.expertHeatAria": {"pending": "VRAM 内の {n} 個のエキスパート。明るいセルほど使用頻度が高いです。"},
+  "c.expertN": {"pending": "エキスパート {n}"},
+  "c.expertRank": {"pending": "使用ランク {n}"},
+  "c.expertTotals": {"pending": "エキスパート合計 · 使用ランキングなし"},
+  "c.expertUses": {"pending": "使用回数 {n}"},
+  "c.noExpertUsage": {"pending": "エキスパートの使用状況は報告されていません"},
+  "c.noResidentExperts": {"pending": "このカードに常駐するエキスパートは報告されていません"},
+  "c.wholeNoUsage": {"pending": "全レイヤーは VRAM にあります。エキスパートごとの使用状況は報告されていません。"}
 }

@@ -29,19 +29,26 @@ xestrata generate: resident CPU experts: 1.00 GiB, 3 experts
 """
 
 
-def profile(layers: int, experts: int, ranked) -> bytes:
-    return (b"STRP" + struct.pack("<IIIII", 1, layers, experts, len(ranked), len(ranked))
-            + b"".join(struct.pack("<HH", *p) for p in ranked))
+def profile(layers: int, experts: int, ranked, heat=None) -> bytes:
+    head = b"STRP" + struct.pack("<IIIII", 1, layers, experts, len(ranked), len(ranked))
+    pairs = b"".join(struct.pack("<HH", *p) for p in ranked)
+    if heat is None:
+        return head + pairs                       # the short form the original reader accepted
+    table = [-1] * (layers * experts)
+    for rank, (layer, expert) in enumerate(ranked):
+        table[layer * experts + expert] = rank
+    return (head + pairs + struct.pack("<" + "i" * len(table), *table) + b"FREQ"
+            + struct.pack("<" + "I" * len(heat), *heat))
 
 
 class Placement(unittest.TestCase):
     RANKED = [(0, 0), (1, 3), (0, 1), (1, 0), (0, 2), (1, 1), (0, 3), (1, 2)]
 
-    def view(self, start=START, ranked=None, args=True):
+    def view(self, start=START, ranked=None, args=True, heat=None):
         with tempfile.TemporaryDirectory() as d:
             log, prof = Path(d) / "e.log", Path(d) / "p.bin"
             log.write_text("expert cache 99 slots, of an earlier start\n" + start, encoding="utf-8")
-            prof.write_bytes(profile(2, 4, self.RANKED if ranked is None else ranked))
+            prof.write_bytes(profile(2, 4, self.RANKED if ranked is None else ranked, heat))
             return C.Experts().get(str(log), log.read_text().index("\n") + 1,
                                    ["--expert-profile", str(prof)] if args else [])
 
@@ -55,6 +62,26 @@ class Placement(unittest.TestCase):
         v = self.view(ranked=self.RANKED[:5])             # the ranking leaves three out: on disk
         self.assertEqual([sum(r) for r in v["by_layer"]], [4, 4])
         self.assertEqual(sum(c["held"] for c in v["cards"]) + v["ram"] + v["disk"], 8)
+
+    def test_frequency_counts_and_locations_reach_the_page(self):
+        v = self.view(heat=list(range(8)))
+        self.assertEqual(v["usage"], "counts")
+        self.assertEqual(v["units"][0], [0, 0, 0, 0, 0])       # zero uses is data, not a missing value
+        self.assertEqual(v["units"][1], [1, 3, 1, 1, 7])
+        self.assertEqual(v["units"][3], [1, 0, 2, 3, 4])       # len(cards) = RAM
+        self.assertEqual(v["units"][-1], [1, 2, 3, 7, 6])      # len(cards) + 1 = disk
+
+    def test_rank_is_the_fallback_without_a_frequency_trailer(self):
+        v = self.view()
+        self.assertEqual(v["usage"], "rank")
+        self.assertEqual(v["units"][0], [0, 0, 0, 0, None])
+        self.assertTrue(all(u[4] is None for u in v["units"]))
+
+    def test_a_short_frequency_trailer_is_refused(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "p.bin"
+            p.write_bytes(profile(2, 4, self.RANKED, list(range(8)))[:-2])
+            self.assertIsNone(C.read_ranking(str(p), True))
 
     def test_without_a_ranking_the_sums_alone(self):
         v = self.view(args=False)
@@ -78,6 +105,7 @@ class Placement(unittest.TestCase):
         v = self.view(start + "xestrata (nemochonk): warm-up window 2.07 s\n")
         self.assertTrue(v["known"] and v["whole"])
         self.assertEqual((v["layers"], v["ram"], v["disk"]), (3, 0, 0))
+        self.assertEqual((v["usage"], v["units"]), ("none", []))
         self.assertEqual(v["cards"], [{"first": 0, "last": 1, "gib": 2.5}, {"first": 2, "last": 2, "gib": 0.87}])
 
     def test_the_tensor_layout_names_every_card_it_runs_on(self):
@@ -214,6 +242,17 @@ class Page(unittest.TestCase):
         out = subprocess.run(["node", "-e", f"{line}console.log(JSON.stringify({calls}))"],
                              capture_output=True, text=True, check=True).stdout
         self.assertEqual(json.loads(out), [50, None, None, None])
+
+    @unittest.skipUnless(shutil.which("node"), "node is not installed")
+    def test_expert_heat_brightens_with_use_and_keeps_zero_visible(self):
+        line = re.search(r"const expertHeat = .*?;", self.JS, re.S).group(0)
+        calls = "[[null, null, 0, 8], [null, null, 7, 8], [0, 100, 0, 8], [25, 100, 0, 8], [100, 100, 0, 8]]"
+        out = subprocess.run(["node", "-e", f"{line}console.log(JSON.stringify({calls}.map((a) => expertHeat(...a))))"],
+                             capture_output=True, text=True, check=True).stdout
+        best_rank, last_rank, zero, quarter, peak = json.loads(out)
+        self.assertEqual((best_rank, last_rank, zero, peak), (1, 0.12, 0.12, 1))
+        self.assertGreater(quarter, zero)
+        self.assertLess(quarter, peak)
 
 
 if __name__ == "__main__":

@@ -53,14 +53,8 @@
   "c.log": "Registro",
   "c.memTemp": "Temperatura de la memoria",
   "c.model": "Modelo",
-  "c.nCards": {
-    "one": "{n} tarjeta",
-    "other": "{n} tarjetas"
-  },
-  "c.nErrors": {
-    "one": "{n} error",
-    "other": "{n} errores"
-  },
+  "c.nCards": {"one": "{n} tarjeta", "other": "{n} tarjetas"},
+  "c.nErrors": {"one": "{n} error", "other": "{n} errores"},
   "c.name": "Nombre",
   "c.needKey": "Este servidor pide su clave de API. Se queda en este navegador.",
   "c.no": "No",
@@ -123,5 +117,14 @@
   "c.writing": "Escribiendo",
   "c.written": "Escritos",
   "c.writtenTotal": "Tokens escritos",
-  "c.yes": "Sí"
+  "c.yes": "Sí",
+  "c.expertHeat": {"pending": "{n} 個のエキスパート · 使用ヒート"},
+  "c.expertHeatAria": {"pending": "VRAM 内の {n} 個のエキスパート。明るいセルほど使用頻度が高いです。"},
+  "c.expertN": {"pending": "エキスパート {n}"},
+  "c.expertRank": {"pending": "使用ランク {n}"},
+  "c.expertTotals": {"pending": "エキスパート合計 · 使用ランキングなし"},
+  "c.expertUses": {"pending": "使用回数 {n}"},
+  "c.noExpertUsage": {"pending": "エキスパートの使用状況は報告されていません"},
+  "c.noResidentExperts": {"pending": "このカードに常駐するエキスパートは報告されていません"},
+  "c.wholeNoUsage": {"pending": "全レイヤーは VRAM にあります。エキスパートごとの使用状況は報告されていません。"}
 }

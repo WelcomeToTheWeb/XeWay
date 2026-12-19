@@ -53,12 +53,8 @@
   "c.log": "ログ",
   "c.memTemp": "メモリ温度",
   "c.model": "モデル",
-  "c.nCards": {
-    "other": "{n}枚"
-  },
-  "c.nErrors": {
-    "other": "エラー{n}件"
-  },
+  "c.nCards": {"other": "{n}枚"},
+  "c.nErrors": {"other": "エラー{n}件"},
   "c.name": "名前",
   "c.needKey": "このサーバーにはAPIキーが必要です。キーはこのブラウザーにだけ保存されます。",
   "c.no": "いいえ",
@@ -121,5 +117,14 @@
   "c.writing": "生成中",
   "c.written": "生成",
   "c.writtenTotal": "生成したトークン数",
-  "c.yes": "はい"
+  "c.yes": "はい",
+  "c.expertHeat": "{n} 個のエキスパート · 使用ヒート",
+  "c.expertHeatAria": "VRAM 内の {n} 個のエキスパート。明るいセルほど使用頻度が高いです。",
+  "c.expertN": "エキスパート {n}",
+  "c.expertRank": "使用ランク {n}",
+  "c.expertTotals": "エキスパート合計 · 使用ランキングなし",
+  "c.expertUses": "使用回数 {n}",
+  "c.noExpertUsage": "エキスパートの使用状況は報告されていません",
+  "c.noResidentExperts": "このカードに常駐するエキスパートは報告されていません",
+  "c.wholeNoUsage": "全レイヤーは VRAM にあります。エキスパートごとの使用状況は報告されていません。"
 }

@@ -53,18 +53,8 @@
   "c.log": "Журнал",
   "c.memTemp": "Температура памяти",
   "c.model": "Модель",
-  "c.nCards": {
-    "one": "{n} карта",
-    "few": "{n} карты",
-    "many": "{n} карт",
-    "other": "{n} карты"
-  },
-  "c.nErrors": {
-    "one": "{n} ошибка",
-    "few": "{n} ошибки",
-    "many": "{n} ошибок",
-    "other": "{n} ошибки"
-  },
+  "c.nCards": {"one": "{n} карта", "few": "{n} карты", "many": "{n} карт", "other": "{n} карты"},
+  "c.nErrors": {"one": "{n} ошибка", "few": "{n} ошибки", "many": "{n} ошибок", "other": "{n} ошибки"},
   "c.name": "Название",
   "c.needKey": "Серверу нужен ключ API. Он хранится только в этом браузере.",
   "c.no": "Нет",
@@ -127,5 +117,14 @@
   "c.writing": "Пишет",
   "c.written": "Написано",
   "c.writtenTotal": "Написано токенов",
-  "c.yes": "Да"
+  "c.yes": "Да",
+  "c.expertHeat": {"pending": "{n} 個のエキスパート · 使用ヒート"},
+  "c.expertHeatAria": {"pending": "VRAM 内の {n} 個のエキスパート。明るいセルほど使用頻度が高いです。"},
+  "c.expertN": {"pending": "エキスパート {n}"},
+  "c.expertRank": {"pending": "使用ランク {n}"},
+  "c.expertTotals": {"pending": "エキスパート合計 · 使用ランキングなし"},
+  "c.expertUses": {"pending": "使用回数 {n}"},
+  "c.noExpertUsage": {"pending": "エキスパートの使用状況は報告されていません"},
+  "c.noResidentExperts": {"pending": "このカードに常駐するエキスパートは報告されていません"},
+  "c.wholeNoUsage": {"pending": "全レイヤーは VRAM にあります。エキスパートごとの使用状況は報告されていません。"}
 }

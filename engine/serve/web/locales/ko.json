@@ -53,12 +53,8 @@
   "c.log": "로그",
   "c.memTemp": "메모리 온도",
   "c.model": "모델",
-  "c.nCards": {
-    "other": "카드 {n}개"
-  },
-  "c.nErrors": {
-    "other": "오류 {n}개"
-  },
+  "c.nCards": {"other": "카드 {n}개"},
+  "c.nErrors": {"other": "오류 {n}개"},
   "c.name": "이름",
   "c.needKey": "이 서버는 API 키가 필요합니다. 키는 이 브라우저에만 저장됩니다.",
   "c.no": "아니요",
@@ -121,5 +117,14 @@
   "c.writing": "작성 중",
   "c.written": "작성",
   "c.writtenTotal": "작성한 토큰",
-  "c.yes": "예"
+  "c.yes": "예",
+  "c.expertHeat": {"pending": "{n} 個のエキスパート · 使用ヒート"},
+  "c.expertHeatAria": {"pending": "VRAM 内の {n} 個のエキスパート。明るいセルほど使用頻度が高いです。"},
+  "c.expertN": {"pending": "エキスパート {n}"},
+  "c.expertRank": {"pending": "使用ランク {n}"},
+  "c.expertTotals": {"pending": "エキスパート合計 · 使用ランキングなし"},
+  "c.expertUses": {"pending": "使用回数 {n}"},
+  "c.noExpertUsage": {"pending": "エキスパートの使用状況は報告されていません"},
+  "c.noResidentExperts": {"pending": "このカードに常駐するエキスパートは報告されていません"},
+  "c.wholeNoUsage": {"pending": "全レイヤーは VRAM にあります。エキスパートごとの使用状況は報告されていません。"}
 }

@@ -1,24 +1,24 @@
 /* SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors */
 /* SPDX-License-Identifier: LGPL-3.0-or-later */
-/* The web console, in the logo's colours: its navy ground, indigo to sky for what the cards do.  One scale says where
-   the experts are, the brighter the closer to the GPU: VRAM, RAM, disk.  Sky is reading, indigo is writing.  Green, amber
-   and red only ever mean a status.  Every connection is drawn as lines between pins, as the logo's chip has them.
-   Light is the default, dark is <html data-theme="dark">. */
+/* The web console, in the logo's colours: a black ground and blue secondary light.  Expert heat cells brighten with
+   use; the host's placement scale stays VRAM, RAM, disk.  Sky is reading, blue is writing.  Green, amber and red only
+   ever mean a status.  Every connection is drawn as lines between pins, as the logo's chip has them.
+   Dark is the default, light is <html data-theme="light">. */
 /* Outfit (SIL Open Font License 1.1, third_party/main/outfit/OFL.txt) */
 @font-face{font-family:"Outfit";src:url("../fonts/outfit-latin-wght.woff2") format("woff2");font-weight:100 900;font-display:swap}
 :root{
   --bg:#f3f6fd; --board:#dfe9fc; --glow:#c3d8fb; --raised:#fff; --line:#cbd6ee; --ink:#0a1a45; --soft:#4d5f8c; --accent:#1b5fd6; --tint:#e3ecfd;
   --ok:#00805a; --warn:#8a5300; --bad:#b3261e; --bad-tint:#fdeaea;
-  --pin-a:#4338ff; --pin-b:#4f9cf0; --vram:#3f6df2; --ram:#93a9d8; --disk:#cdd8ef; --track:#d3def4; --trace:#a9bce4;
-  --read:#4a9df0; --write:#4338ff;
+  --pin-a:#1b5fd6; --pin-b:#4f9cf0; --vram:#2f80ed; --ram:#93a9d8; --disk:#cdd8ef; --track:#d3def4; --trace:#a9bce4;
+  --read:#4a9df0; --write:#1b5fd6;
   --mono:ui-monospace,"SF Mono","Cascadia Code",Consolas,"Liberation Mono",monospace;
   color-scheme:light;
 }
 [data-theme="dark"]{
-  --bg:#050b1f; --board:#071436; --glow:#0b3a8c; --raised:#091636; --line:#1c2d5e; --ink:#eaf0ff; --soft:#94a6d3; --accent:#7ab5ff; --tint:rgba(90,120,255,.14);
+  --bg:#000; --board:#02050c; --glow:#062a55; --raised:#050a14; --line:#12263f; --ink:#edf4ff; --soft:#91a4c2; --accent:#62b0ff; --tint:rgba(40,130,246,.16);
   --ok:#2fe0a0; --warn:#ffc74d; --bad:#ff9490; --bad-tint:rgba(255,95,95,.13);
-  --pin-a:#4f46ff; --pin-b:#6aa8f5; --vram:#6d8dff; --ram:#3f5596; --disk:#1a2a5c; --track:#15244f; --trace:#2b4282;
-  --read:#7ac0ff; --write:#6a5cff;
+  --pin-a:#1769e0; --pin-b:#55b8ff; --vram:#2f80ed; --ram:#1d3657; --disk:#070d18; --track:#0b1628; --trace:#173a63;
+  --read:#55b8ff; --write:#2f80ed;
   color-scheme:dark;
 }
 *{box-sizing:border-box}
@@ -91,6 +91,10 @@ main{flex:1;min-width:0;display:flex;flex-direction:column}
 .die .col:hover{outline:2px solid var(--ink)}
 .die .none{margin:auto;color:var(--soft);font-size:13px}
 .die .one{flex:1;display:flex;gap:2px;border-radius:3px;overflow:hidden}
+.die .expert-grid{width:100%;max-height:100%;overflow:auto;display:grid;grid-template-columns:repeat(auto-fill,minmax(9px,1fr));gap:3px;align-content:start;padding:1px}
+.die .expert{display:block;aspect-ratio:1;min-width:5px;border:1px solid var(--line);border-radius:2px;background:var(--vram)}
+.die .expert:hover{outline:2px solid var(--ink);outline-offset:1px}
+.expert-grid:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 .v{background:var(--vram)} .r{background:var(--ram)} .d{background:var(--disk)}
 .gauges{display:grid;grid-template-columns:max-content minmax(0,1fr) max-content;gap:3px 12px;align-items:center;font-size:13px}
 .gauge{display:contents}
