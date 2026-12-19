@@ -3,6 +3,8 @@ model server (figures, the config put back byte for byte, what is restarted), st
 the TUI's Bench section.  Nothing here touches a real server or ~/.local/state."""
 import http.client
 import http.server
+import importlib.machinery
+import importlib.util
 import json
 import os
 import sys
@@ -12,10 +14,15 @@ import time
 import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import xeway_bench as B            # noqa: E402
 import xeway_router as R           # noqa: E402
+
+_loader = importlib.machinery.SourceFileLoader("xeway_cli_bench", str(Path(__file__).resolve().parents[1] / "xeway"))
+X = importlib.util.module_from_spec(importlib.util.spec_from_loader("xeway_cli_bench", _loader))
+_loader.exec_module(X)
 
 
 def fake_model_server(delay=0.0):
@@ -277,6 +284,19 @@ class RouterOnlyShows(unittest.TestCase):
         for path, to in (("/bench", "./#about"), ("/settings", "./#about"), ("/settings/", "../#about")):
             st, headers, _ = self.req("GET", path)
             self.assertEqual((st, headers["Location"]), (302, to), path)
+
+    def test_serve_takes_what_xeway_router_run_gives_it(self):
+        made = []
+
+        class Server(http.server.ThreadingHTTPServer):
+            def serve_forever(self, poll_interval=0.5):
+                made.append(self.server_address[0])
+                self.server_close()
+        with mock.patch.object(X, "router_settings", lambda: {"on": True, "port": 0, "network": False}), \
+                mock.patch.object(X, "default_signals", lambda: None), \
+                mock.patch.object(R.http.server, "ThreadingHTTPServer", Server):
+            self.assertEqual(X.router_run(), 0)
+        self.assertEqual(made, ["127.0.0.1"])
 
     def test_nothing_is_changed_through_the_router(self):
         for path in R.PAGE_WRITES + ("/config/",):

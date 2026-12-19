@@ -5670,7 +5670,7 @@ def bench_cli(rest: list[str]) -> int:
         print("\n".join(B.report(B.job(jid))))
         return 0
     print("usage: xeway bench [run ID [--test decode|prompt|reasoning] [--at 1,2,4] [--repeat N] [--vs K=V[,K=V]]...]"
-          " | show RUN | stop | rm RUN | options ID | lan on|off")
+          " | show RUN | stop | rm RUN | options ID")
     return 2
 
 

@@ -268,7 +268,7 @@ def make_handler(table: Table, fetch_models):
     return Handler
 
 
-def serve(host: str, port: int, table: Table, fetch_models, bench=None) -> None:
-    srv = http.server.ThreadingHTTPServer((host, port), make_handler(table, fetch_models, bench))
+def serve(host: str, port: int, table: Table, fetch_models) -> None:
+    srv = http.server.ThreadingHTTPServer((host, port), make_handler(table, fetch_models))
     srv.daemon_threads = True
     srv.serve_forever()
