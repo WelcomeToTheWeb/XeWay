@@ -425,6 +425,8 @@ public:
     /// The options as loaded (the --kv format auto_gpu_layers chose)
     const PlainOptions& options() const { return opt_; }
     int max_window() const { return opt_.max_t; }   ///< XeMaya: the largest window (PlainOptions::max_t)
+    /// The largest copy proposal the model can actually verify in one call (NemoChonk currently caps this at max_t).
+    int copy_verify_rows() const;
     /// The prompt's chunk (0: the prompt runs in windows; GLM-5.3-Flash's for now, whatever the options asked).
     int64_t prompt_chunk() const { return opt_.prompt_chunk; }
     /// --vision: the M-RoPE positions (t, h, w) of cells 0 .. n - 1, `pos3` 3 n of them on the host
@@ -980,11 +982,16 @@ private:
     std::unique_ptr<NcState, void (*)(NcState*)> nc_{nullptr, &nc_free};
     bool load_nemochonk(std::string& err);
     bool nc_reset(std::string& err);
-    bool nc_forward(const int32_t* tokens, int T, int64_t pos, int32_t* out, float* logits, std::string& err);
+    bool nc_forward(const int32_t* tokens, int T, int64_t pos, int32_t* out, float* logits, std::string& err,
+                    bool snap = false);
     bool nc_prompt(const int32_t* tokens, int64_t n, int64_t pos, int32_t* out, float* logits, std::string& err);
     bool nc_spec_start(int32_t first, int64_t pos, std::string& err, bool no_mtp);
     bool nc_spec_step(const std::vector<int32_t>& stop, int64_t limit, int32_t* emitted, int& n_emit, float* logits,
                       std::string& err, const int32_t* follow, const int32_t* ext, int n_ext, bool ext_only);
+    bool nc_spec_step_wide(const int32_t* ext, int n_ext, const std::vector<int32_t>& stop, int64_t limit,
+                           int32_t* emitted, int& n_emit, std::string& err, bool ext_only);
+    int nc_verify_rows() const;
+    void nc_set_wide_exact(int width);
     bool nc_save_state(int64_t tokens, Snapshot& snap, std::string& err);
     bool nc_restore_state(const Snapshot& snap, std::string& err);
     size_t nc_state_bytes(int64_t tokens) const;

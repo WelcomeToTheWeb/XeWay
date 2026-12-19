@@ -69,8 +69,9 @@ bool iq_mmq_type_dup(int ggml_type);
 sycl::event iq_mmq_quantize(sycl::queue& q, const float* x, const int32_t* ids, void* xq, int64_t cols, int64_t ld,
                             int64_t rows, bool sums, bool dup = false, int canon = 0, const float* col_scale = nullptr);
 /// The rows iq_mmq_quantize(x, src, ...) writes for `tokens` x `k_used` rows, written token by token: token t's row of
-/// x is quantized once and its blocks stored at rows slot[t * k_used + k] (`slot` the inverse of `src`): the same bytes,
-/// a k_used-th of the quantizations (upstream c675f5b7, llama.cpp's quantize_scatter_mmq_q8_1).
+/// x is quantized once and its blocks stored at rows slot[t * k_used + k] (`slot` the inverse of `src`; a negative slot
+/// owns no row): the same bytes, a k_used-th of the quantizations (upstream c675f5b7, llama.cpp's
+/// quantize_scatter_mmq_q8_1).
 sycl::event iq_mmq_quantize_scatter(sycl::queue& q, const float* x, const int32_t* slot, void* xq, int64_t cols,
                                     int64_t ld, int64_t tokens, int k_used, bool sums, bool dup = false,
                                     int canon = 0);

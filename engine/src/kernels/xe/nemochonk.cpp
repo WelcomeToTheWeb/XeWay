@@ -16,6 +16,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <type_traits>
 #include <utility>
 
 namespace strata::kernels {
@@ -328,18 +329,29 @@ namespace {
 // a head in local memory; groups wholly after the causal edge return at once
 constexpr int kIsTT = 64, kIsTC = 128, kIsDK = 32, kIsRT = 4, kIsRC = 8;
 
+template <bool kKeyTile>
 void index_scores_tiled(sycl::queue& q, const float* iq, const float* iw, const uint16_t* ik, float* scores, int64_t T,
                         int64_t pos0, int64_t ld, int IH, int ID, sycl::event& ev) {
+    using Key = std::conditional_t<kKeyTile, uint16_t, float>;
     const int64_t cells = pos0 + T;
     const size_t gt = (size_t) ((T + kIsTT - 1) / kIsTT), gc = (size_t) ((cells + kIsTC - 1) / kIsTC);
     ev = q.submit([&](sycl::handler& h) {
         sycl::local_accessor<float, 1> qs(sycl::range<1>(kIsDK * kIsTT), h);
-        sycl::local_accessor<float, 1> ks(sycl::range<1>(kIsDK * kIsTC), h);
+        sycl::local_accessor<Key, 1> ks(sycl::range<1>(kKeyTile ? ID * kIsTC : kIsDK * kIsTC), h);
         h.parallel_for(sycl::nd_range<2>(sycl::range<2>(gt * 16, gc * 16), sycl::range<2>(16, 16)),
                        [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(16)]] {
             const int64_t t0 = (int64_t) it.get_group(0) * kIsTT, c0 = (int64_t) it.get_group(1) * kIsTC;
             if (c0 > pos0 + std::min<int64_t>(t0 + kIsTT, T) - 1) return;   // the whole tile after the causal edge
             const int ly = (int) it.get_local_id(0), lx = (int) it.get_local_id(1), lid = ly * 16 + lx;
+            if constexpr (kKeyTile) {
+                // Cell-major keeps the global loads consecutive; the full head is shared by all IH query heads.
+                for (int idx = lid; idx < ID * kIsTC; idx += 256) {
+                    const int cc = idx / ID, dd = idx % ID;
+                    const int64_t c = c0 + cc;
+                    ks[idx] = c < cells ? ik[c * ID + dd] : 0;
+                }
+                it.barrier(sycl::access::fence_space::local_space);
+            }
             float sc[kIsRT][kIsRC] = {};
             for (int hh = 0; hh < IH; ++hh) {
                 float acc[kIsRT][kIsRC] = {};
@@ -351,11 +363,13 @@ void index_scores_tiled(sycl::queue& q, const float* iq, const float* iw, const 
                         const int64_t t = t0 + tt;
                         qs[dd * kIsTT + tt] = t < T && d0 + dd < ID ? iq[(t * IH + hh) * ID + d0 + dd] : 0.0f;
                     }
-                    #pragma unroll
-                    for (int r = 0; r < kIsTC * kIsDK / 256; ++r) {
-                        const int idx = lid + 256 * r, cc = idx / kIsDK, dd = idx % kIsDK;
-                        const int64_t c = c0 + cc;
-                        ks[dd * kIsTC + cc] = c < cells && d0 + dd < ID ? h2f(ik[c * ID + d0 + dd]) : 0.0f;
+                    if constexpr (!kKeyTile) {
+                        #pragma unroll
+                        for (int r = 0; r < kIsTC * kIsDK / 256; ++r) {
+                            const int idx = lid + 256 * r, cc = idx / kIsDK, dd = idx % kIsDK;
+                            const int64_t c = c0 + cc;
+                            ks[dd * kIsTC + cc] = c < cells && d0 + dd < ID ? h2f(ik[c * ID + d0 + dd]) : 0.0f;
+                        }
                     }
                     it.barrier(sycl::access::fence_space::local_space);
 #pragma unroll 4
@@ -364,7 +378,12 @@ void index_scores_tiled(sycl::queue& q, const float* iq, const float* iw, const 
                         #pragma unroll
                         for (int i = 0; i < kIsRT; ++i) qv[i] = qs[dd * kIsTT + ly * kIsRT + i];
                         #pragma unroll
-                        for (int j = 0; j < kIsRC; ++j) kv[j] = ks[dd * kIsTC + lx + 16 * j];
+                        for (int j = 0; j < kIsRC; ++j) {
+                            if constexpr (kKeyTile)
+                                kv[j] = d0 + dd < ID ? h2f(ks[(lx + 16 * j) * ID + d0 + dd]) : 0.0f;
+                            else
+                                kv[j] = ks[dd * kIsTC + lx + 16 * j];
+                        }
                         #pragma unroll
                         for (int i = 0; i < kIsRT; ++i)
                             #pragma unroll
@@ -402,7 +421,16 @@ void nc_index_scores(const float* iq, const float* iw, const uint16_t* ik, float
     static const bool old = std::getenv("NC_IDX_OLD") != nullptr;   // the first form (a work-item a score)
     if (!old) {
         sycl::event ev;
-        index_scores_tiled(queue_for(stream), iq, iw, ik, scores, T, pos0, ld, IH, ID, ev);
+        sycl::queue& q = queue_for(stream);
+        static const bool key_tile = [] {
+            const char* v = std::getenv("NC_IDX_SLM");
+            return v != nullptr && v[0] == '1';
+        }();
+        const size_t slm_bytes = (size_t) kIsDK * kIsTT * sizeof(float) + (size_t) ID * kIsTC * sizeof(uint16_t);
+        if (key_tile && q.get_device().get_info<sycl::info::device::local_mem_size>() >= slm_bytes)
+            index_scores_tiled<true>(q, iq, iw, ik, scores, T, pos0, ld, IH, ID, ev);
+        else
+            index_scores_tiled<false>(q, iq, iw, ik, scores, T, pos0, ld, IH, ID, ev);
         done(stream, ev, "nc_index_scores");
         return;
     }
@@ -414,7 +442,7 @@ void nc_index_scores(const float* iq, const float* iw, const uint16_t* ik, float
         for (int h = 0; h < IH; ++h) {
             const float* qr = iq + (t * IH + h) * ID;
             float d = 0.0f;
-            for (int i = 0; i < ID; ++i) d += qr[i] * h2f(kr[i]);
+            for (int i = 0; i < ID; ++i) d = sycl::fma(qr[i], h2f(kr[i]), d);
             score += sycl::fmax(d, 0.0f) * iw[t * IH + h];
         }
         scores[t * ld + c] = score;
@@ -588,11 +616,10 @@ void nc_moe_groups(const int32_t* bounds, int64_t E, const void* base, size_t by
 }
 
 namespace {
-// the slices of nc_mqa_split.  A decode window (T <= kMqaFixedRows) takes slices of mqa_span() keys whatever T is, so a
+// the slices of nc_mqa_split.  A decode window (T <= fixed_rows) takes slices of mqa_span() keys whatever T is, so a
 // row's sum is the same bits in a window of any width (the verify windows' widths follow the drafts accepted: the
 // output may not depend on the drafter).  A prompt's chunk: enough (row, head, slice) sub-groups to fill the GPU,
 // slices of at least 64 keys.
-constexpr int64_t kMqaFixedRows = 8;
 int64_t mqa_span() {   // a decode slice's keys: 64 (256: 133 against 139 tok/s after 32K tokens); NC_MQA_SPAN to tune
     static const int64_t v = [] {
         const char* e = std::getenv("NC_MQA_SPAN");
@@ -600,9 +627,9 @@ int64_t mqa_span() {   // a decode slice's keys: 64 (256: 133 against 139 tok/s 
     }();
     return v;
 }
-std::pair<int64_t, int64_t> mqa_slices(int64_t T, int NH, int64_t n) {   // {slices, keys a slice}
+std::pair<int64_t, int64_t> mqa_slices(int64_t T, int NH, int64_t n, int64_t fixed_rows) {   // {slices, keys a slice}
     const int64_t kMqaSpan = mqa_span();
-    if (T <= kMqaFixedRows) return {std::max<int64_t>(1, (n + kMqaSpan - 1) / kMqaSpan), kMqaSpan};
+    if (T <= fixed_rows) return {std::max<int64_t>(1, (n + kMqaSpan - 1) / kMqaSpan), kMqaSpan};
     const int64_t rows = T * NH;
     const int64_t by_keys = std::max<int64_t>(1, (n + 63) / 64);
     const int64_t by_rows = std::max<int64_t>(1, 2048 / std::max<int64_t>(rows, 1));
@@ -611,12 +638,12 @@ std::pair<int64_t, int64_t> mqa_slices(int64_t T, int NH, int64_t n) {   // {sli
 }
 }  // namespace
 
-size_t nc_mqa_part_floats(int64_t T, int NH, int HD, int64_t n) {
-    return (size_t) (T * NH * mqa_slices(T, NH, n).first) * (size_t) (HD + 2);
+size_t nc_mqa_part_floats(int64_t T, int NH, int HD, int64_t n, int64_t fixed_rows) {
+    return (size_t) (T * NH * mqa_slices(T, NH, n, fixed_rows).first) * (size_t) (HD + 2);
 }
 
 namespace {
-// a prompt's rows (T > kMqaFixedRows) for 16 heads of 256: a work-group (16 sub-groups, a head each) a token, its
+// a prompt's rows (T > fixed_rows) for 16 heads of 256: a work-group (16 sub-groups, a head each) a token, its
 // keys 32 at a time gathered into local memory (the keys transposed, so a sub-group's lanes read 16 keys' same
 // element), each key read once a token (the split form read it once a head); a head's softmax online in its
 // sub-group: no barrier but the block's
@@ -692,11 +719,12 @@ void mqa_block(sycl::queue& qu, const float* q, const uint16_t* kc, const uint16
 }  // namespace
 
 void nc_mqa_split(const float* q, const uint16_t* kc, const uint16_t* vc, const int32_t* sel, int top, float* o,
-                  int64_t T, int64_t pos0, int NH, int HD, float scale, float* part, void* stream) {
+                  int64_t T, int64_t pos0, int NH, int HD, float scale, float* part, void* stream,
+                  int64_t fixed_rows) {
     if (T <= 0) return;
     need(q && kc && vc && o && part, "nc_mqa_split: null pointer");
     static const bool split_only = std::getenv("NC_MQA_SPLIT") != nullptr;   // a prompt's rows the split form too
-    if (!split_only && T > kMqaFixedRows && NH == kMbH && HD == kMbD) {
+    if (!split_only && T > fixed_rows && NH == kMbH && HD == kMbD) {
         // the matrix engines' form first (NC_MQA_XMX=0: the block form)
         static const bool xmx = [] { const char* v = std::getenv("NC_MQA_XMX"); return v == nullptr || v[0] != '0'; }();
         if (xmx && nc_mqa_xmx(q, kc, vc, sel, top, o, T, pos0, NH, HD, scale, stream)) return;
@@ -709,7 +737,7 @@ void nc_mqa_split(const float* q, const uint16_t* kc, const uint16_t* vc, const 
     // the most keys a row sees: the selection's (a row of top or fewer keys is not picked: its causal count, no more
     // than top), or the last row's causal count
     const int64_t nmax = sel != nullptr ? (int64_t) top : pos0 + T;
-    const std::pair<int64_t, int64_t> sl = mqa_slices(T, NH, nmax);
+    const std::pair<int64_t, int64_t> sl = mqa_slices(T, NH, nmax, fixed_rows);
     const int64_t S = sl.first, span = sl.second;
     const int E = HD / 16, W = HD + 2;
     sycl::queue& qu = queue_for(stream);
@@ -812,6 +840,14 @@ void nc_mmq_quantize(int ggml_type, const float* x, const int32_t* ids, void* xq
     if (rows <= 0) return;
     const sycl::event e = iq_mmq_quantize(queue_for(stream), x, ids, xq, cols, cols, rows, iq_mmq_type_sums(ggml_type));
     done(stream, e, "nc_mmq_quantize");
+}
+
+void nc_mmq_quantize_scatter(int ggml_type, const float* x, const int32_t* slot, void* xq, int64_t cols,
+                             int64_t tokens, int k_used, void* stream) {
+    if (tokens <= 0 || k_used <= 0) return;
+    const sycl::event e = iq_mmq_quantize_scatter(queue_for(stream), x, slot, xq, cols, cols, tokens, k_used,
+                                                  iq_mmq_type_sums(ggml_type));
+    done(stream, e, "nc_mmq_quantize_scatter");
 }
 
 namespace {

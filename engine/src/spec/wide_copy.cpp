@@ -31,7 +31,7 @@ bool wide_calib_enabled() noexcept {
 WideCalibResult calibrate_wide_copy(
     int max_t, int64_t max_cells, int32_t vocab_size,
     const std::function<bool(const int32_t* toks, int n, int64_t pos0, int32_t* out, std::string& err)>& run_chunk,
-    const std::function<bool(std::string& err)>& reset_fn, std::string& err) {
+    const std::function<bool(std::string& err)>& reset_fn, std::string& err, bool every_width) {
     WideCalibResult res;
     if (!wide_copy_enabled() || max_t < 2 || max_cells < kWideCopyMaxTokens + 8 || vocab_size < 4) {
         return res;
@@ -73,9 +73,13 @@ WideCalibResult calibrate_wide_copy(
 
     // 2. Check candidate verify sub-window widths for 100% bitwise argmax identity against width 1.
     std::vector<int> cand_widths;
-    if (max_t >= 4) cand_widths.push_back(4);
-    if (max_t >= 8) cand_widths.push_back(8);
-    if (max_t > 8) cand_widths.push_back(max_t);
+    if (every_width) {
+        for (int w = 4; w <= max_t; ++w) cand_widths.push_back(w);
+    } else {
+        if (max_t >= 4) cand_widths.push_back(4);
+        if (max_t >= 8) cand_widths.push_back(8);
+        if (max_t > 8) cand_widths.push_back(max_t);
+    }
     std::sort(cand_widths.begin(), cand_widths.end());
     cand_widths.erase(std::unique(cand_widths.begin(), cand_widths.end()), cand_widths.end());
 
@@ -103,6 +107,7 @@ WideCalibResult calibrate_wide_copy(
             base_chunk_ms = ms / (double) chunks;
         } else {
             res.mismatches += diff;
+            if (every_width) break;   // a later pass cannot approve widths below an earlier failure
         }
     }
 

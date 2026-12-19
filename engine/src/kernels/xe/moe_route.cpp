@@ -94,10 +94,7 @@ sycl::event submit_scatter(sycl::queue& q, const int32_t* idx, const float* wt, 
     return q.parallel_for(sycl::range<1>(static_cast<size_t>(n)), [=](sycl::id<1> id) {
         const int64_t i = static_cast<int64_t>(id[0]);
         const int32_t ex = idx[i];
-        if (ex == -1) {
-            if (slot != nullptr) slot[i] = 0;
-            return;
-        }
+        if (slot != nullptr) slot[i] = -1;
         if (ex < 0 || ex >= E) return;
         const int32_t at = dev_ref(cursor[ex]).fetch_add(1);
         if (rows != nullptr) rows[at] = static_cast<int32_t>(i / K);
@@ -245,8 +242,8 @@ sycl::event submit_ordered_scatter(sycl::queue& q, const int32_t* idx, const flo
                     if (w != nullptr && wt != nullptr) w[at] = wt[i];
                     if (slot != nullptr) slot[i] = at;
                     if (entry != nullptr) entry[at] = static_cast<int32_t>(i);
-                } else if (ex == -1 && slot != nullptr) {
-                    slot[i] = 0;
+                } else if (i < end && slot != nullptr) {
+                    slot[i] = -1;
                 }
                 sycl::group_barrier(it.get_group());   // the step's reads of step[] and cur[] done
                 if (in && last) cur[ex] = at + 1;

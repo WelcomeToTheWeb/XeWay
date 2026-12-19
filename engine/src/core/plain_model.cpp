@@ -11493,6 +11493,10 @@ bool PlainModel::mtp_chain(int want, int64_t pos, std::string& err, bool all) {
     return true;
 }
 
+int PlainModel::copy_verify_rows() const {
+    return nc_ ? nc_verify_rows() : strata::spec::DraftPolicy::kCopyMaxRows;
+}
+
 bool PlainModel::spec_start(int32_t first, int64_t pos, std::string& err, bool no_mtp) {
     if (ernie_) return ernie_spec_start(first, pos, err, no_mtp);
     if (nc_) return nc_spec_start(first, pos, err, no_mtp);
@@ -12058,6 +12062,9 @@ bool PlainModel::spec_step_wide(const int32_t* ext, int n_ext, const std::vector
                                 int32_t* emitted, int& n_emit, std::string& err, bool ext_only) {
     n_emit = 0;
     if (ernie_ || nc_ || loop_) {
+        const char* wide = nc_ ? std::getenv("NC_WIDE_COPY") : nullptr;
+        if (nc_ && wide != nullptr && wide[0] == '1' && opt_.max_t > k::kVerifyNarrowT)
+            return nc_spec_step_wide(ext, n_ext, stop, limit, emitted, n_emit, err, ext_only);
         return spec_step(stop, limit, emitted, n_emit, nullptr, err, nullptr, ext, n_ext, 8, ext_only);
     }
     if (!next_.empty()) {   // a split: spec_start set the last stage's cur_, not this one's (as spec_step, #100)
@@ -12115,15 +12122,23 @@ bool PlainModel::spec_step_wide(const int32_t* ext, int n_ext, const std::vector
 }
 
 strata::spec::WideCalibResult PlainModel::calibrate_wide_copy(std::string& err, uint64_t cvec_digest) {
-    if (ernie_ || nc_ || loop_ || cpu_ != nullptr || opt_.max_t < 4 || opt_.max_cells < strata::spec::kWideCopyMaxTokens + 8) {
+    if (ernie_ || loop_ || cpu_ != nullptr || opt_.max_t < 4 || opt_.max_cells < strata::spec::kWideCopyMaxTokens + 8) {
         return {};
     }
+    if (nc_) {
+        const char* wide = std::getenv("NC_WIDE_COPY");
+        if (opt_.max_t <= k::kVerifyNarrowT || wide == nullptr || wide[0] != '1') return {};
+    }
     auto run_chunk = [&](const int32_t* toks, int n, int64_t pos0, int32_t* out, std::string& e) -> bool {
+        // NemoChonk's real verify windows snapshot their rows; calibration must take that same wide dispatch, while
+        // ordinary prompts keep the narrow one even when the run's max_t is wider.
+        if (nc_) return nc_forward(toks, n, pos0, out, nullptr, e, true);
         return forward(toks, n, pos0, out, nullptr, e, false);
     };
     auto do_reset = [&](std::string& e) -> bool { return reset(e); };
     std::string key;
-    if (next_.empty() && !cpu_tail_ && strata::spec::wide_calib_enabled() && strata::env_auto("TUNE_CACHE") != 0) {
+    if (next_.empty() && !cpu_tail_ && !nc_ && strata::spec::wide_calib_enabled() &&
+        strata::env_auto("TUNE_CACHE") != 0) {
         std::vector<SessionModelFile> files;
         for (auto& path : strata::gguf_split_paths(opt_.gguf)) files.push_back({"weights", std::move(path)});
         uint64_t fp = 0;
@@ -12138,8 +12153,12 @@ strata::spec::WideCalibResult PlainModel::calibrate_wide_copy(std::string& err, 
     auto& queue = Runtime::get().stream(cs_);
     strata::spec::WideCalibResult result;
     if (load_wide_probe(queue, key, opt_.max_t, result)) return result;
-    result = strata::spec::calibrate_wide_copy(opt_.max_t, opt_.max_cells, (int32_t) n_vocab_, run_chunk, do_reset, err);
+    // NemoChonk probes every width and stops at the first mismatch; disabling calibration approves no wide width.
+    result = strata::spec::calibrate_wide_copy(opt_.max_t, opt_.max_cells, (int32_t) n_vocab_, run_chunk, do_reset, err,
+                                               nc_ != nullptr);
+    if (nc_ && !strata::spec::wide_calib_enabled()) result = {};
     if (err.empty()) save_wide_probe(queue, key, result);
+    if (nc_) nc_set_wide_exact(result.calibrated ? result.max_exact_width : k::kVerifyNarrowT);
     return result;
 }
 

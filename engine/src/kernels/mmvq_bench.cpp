@@ -32,13 +32,23 @@ struct Shape {
     int n_in, n_out, layers;
 };
 // card 1 of the 20/20 split: GDN layers carry qkv_gate, beta_alpha, ssm_out; attention layers q, k, v, output
-Shape kShapes[] = {
+std::vector<Shape> kShapes = {
     {"gdn qkv_gate", 2048, 12288, 15}, {"gdn beta_alpha", 2048, 64, 15},  {"gdn ssm_out", 4096, 2048, 15},
     {"attn q", 2048, 8192, 5},         {"attn k", 2048, 512, 5},          {"attn v", 2048, 512, 5},
     {"attn output", 4096, 2048, 5},    {"shexp gate", 2048, 512, 20},     {"shexp up", 2048, 512, 20},
     {"shexp down", 512, 2048, 20},
 };
-constexpr int kShapeCount = sizeof(kShapes) / sizeof(kShapes[0]);
+// XESTRATA_MMVQB_NC=1: NemoChonk-Nano's instead (N 3072), about one card of a two-card split: 16 recurrent layers, 4
+// attention layers, 20 routed FFNs (latent down/up, shared up/down) and the output head
+const std::vector<Shape> kNcShapes = {
+    {"gdp q", 3072, 3072, 16},    {"gdp k", 3072, 9216, 16},     {"gdp v", 3072, 4608, 16},
+    {"gdp gate", 3072, 1536, 16}, {"gdp beta", 3072, 72, 16},    {"gdp alpha", 3072, 24, 16},
+    {"gdp o", 1536, 3072, 16},    {"mqa q", 3072, 4096, 4},      {"mqa k", 3072, 256, 4},
+    {"mqa v", 3072, 256, 4},      {"mqa o", 4096, 3072, 4},      {"idx q", 3072, 512, 4},
+    {"idx k", 3072, 128, 4},      {"lat down", 3072, 768, 20},   {"lat up", 768, 3072, 20},
+    {"shexp up", 3072, 4096, 20}, {"shexp down", 4096, 3072, 20}, {"head", 3072, 262144, 1},
+};
+int kShapeCount = 0;
 
 std::vector<uint8_t> q8_blocks(size_t bytes, std::mt19937& rng) {   // GGUF Q8_0 blocks: fp16 scale, 32 int8
     std::vector<uint8_t> out(bytes);
@@ -80,6 +90,8 @@ int main(int argc, char** argv) {
     const int reps = rv != nullptr ? std::atoi(rv) : 30;
     void* st = P::stream();
     if (strata::env_get("MMVQB_GGUF") != nullptr) kType = kQ8_0;
+    if (strata::env_get("MMVQB_NC") != nullptr) kShapes = kNcShapes;
+    kShapeCount = (int) kShapes.size();
     // XESTRATA_MMVQB_TP=1: one card's share of a two-card tensor-parallel window instead: all 40 layers, each matrix
     // at half width (column splits halve the rows: qkv_gate, beta_alpha, q, k, v, shared gate/up; row splits halve the
     // input: ssm_out, attention output, shared down)

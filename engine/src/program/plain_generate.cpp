@@ -3649,7 +3649,9 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                         hreq.copy_k = copy_prop.n;
                         hreq.copy_match = copy_prop.match_len;
                         hreq.copy_contiguous = copy_prop.contiguous;
-                        hreq.max_verify_rows = std::min(strata::spec::SuffixDrafter::kMaxCopyRows, room_rows);
+                        hreq.max_verify_rows =
+                            std::min(strata::spec::SuffixDrafter::kMaxCopyRows,
+                                     std::min(room_rows, model.copy_verify_rows()));
                         hreq.neural_already_ran = d2_have;
                         if (d2_have && n_ext > 0) {
                             double en = 1.0, pc = 1.0;
@@ -3944,7 +3946,9 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                             hreq.copy_k = copy_prop.n;
                             hreq.copy_match = copy_prop.match_len;
                             hreq.copy_contiguous = copy_prop.contiguous;
-                            hreq.max_verify_rows = std::min(strata::spec::SuffixDrafter::kMaxCopyRows, room_rows);
+                            hreq.max_verify_rows =
+                            std::min(strata::spec::SuffixDrafter::kMaxCopyRows,
+                                     std::min(room_rows, model.copy_verify_rows()));
                             hreq.neural_already_ran = !mtp_d.empty();
                             hdec = hybrid_ctrl.decide(model.draft_policy(), hreq);
                             const bool agree_ok = mtp_d.empty() || copy64_buf[0] == mtp_d[0];
@@ -5292,6 +5296,7 @@ int plain_main(int argc, char** argv) {
     if (!model.load(opt, err) || (serve && !model.enable_logit_guard(err)) || !model.prompt_warm(err))
         return start_failed(err);
     opt.max_cells = model.max_cells();
+    opt.max_t = model.max_window();   // the model may clamp or benchmark-override its verify width during load
     if (!serve && !selfcheck && !spill_scan && (int64_t) prompt.size() + n_new + opt.max_t > opt.max_cells) {
         return start_failed("plain model: prompt + --max-new (" +
                             std::to_string((long long) prompt.size() + n_new + opt.max_t) +
@@ -5666,7 +5671,9 @@ int plain_main(int argc, char** argv) {
                     hreq.copy_k = copy_prop.n;
                     hreq.copy_match = copy_prop.match_len;
                     hreq.copy_contiguous = copy_prop.contiguous;
-                    hreq.max_verify_rows = std::min(strata::spec::SuffixDrafter::kMaxCopyRows, room_rows);
+                    hreq.max_verify_rows =
+                            std::min(strata::spec::SuffixDrafter::kMaxCopyRows,
+                                     std::min(room_rows, model.copy_verify_rows()));
                     hreq.neural_already_ran = !mtp_d.empty();
                     hdec = hybrid_ctrl.decide(model.draft_policy(), hreq);
                     const bool agree_ok = mtp_d.empty() || copy64_buf[0] == mtp_d[0];

@@ -1532,7 +1532,7 @@ bool PlainModel::prompt_routed(int64_t ml, int64_t T, bool cpu_share, bool large
         for (int64_t i = 0; i < T * K; ++i) {
             const int32_t e = P.h_ids[i];
             if (e == -1) {
-                P.h_slot[i] = 0;
+                P.h_slot[i] = -1;
                 continue;
             }
             const int32_t row = fill[(size_t) e]++;

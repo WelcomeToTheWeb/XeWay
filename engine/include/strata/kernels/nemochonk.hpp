@@ -69,10 +69,12 @@ void nc_moe_groups(const int32_t* bounds, int64_t E, const void* base, size_t by
                    int32_t* gstart, int32_t* ng, void* stream);
 /// nc_mqa's split form (flash decoding): a sub-group of 16 a (row, head, slice of the keys) with its own online softmax,
 /// then the slices merged.  HD a multiple of 16, at most 256.  `part` the scratch of nc_mqa_part_floats(T, NH, HD, n)
-/// floats, n the most keys a row sees.
-size_t nc_mqa_part_floats(int64_t T, int NH, int HD, int64_t n);
+/// floats, n the most keys a row sees.  Rows through `fixed_rows` keep the decode slices whatever the window's width;
+/// wider prompt rows use the prompt form.  The default preserves the original eight-row dispatch.
+size_t nc_mqa_part_floats(int64_t T, int NH, int HD, int64_t n, int64_t fixed_rows = 8);
 void nc_mqa_split(const float* q, const uint16_t* kc, const uint16_t* vc, const int32_t* sel, int top, float* o,
-                  int64_t T, int64_t pos0, int NH, int HD, float scale, float* part, void* stream);
+                  int64_t T, int64_t pos0, int NH, int HD, float scale, float* part, void* stream,
+                  int64_t fixed_rows = 8);
 void nc_iota(int32_t* x, int64_t n, void* stream);
 /// y = x as FP16 (n values)
 void nc_to_f16(const float* x, uint16_t* y, int64_t n, void* stream);
@@ -95,6 +97,9 @@ std::size_t nc_mmq_row_bytes(int ggml_type, int64_t cols);
 bool nc_mmq_type_ok(int ggml_type);
 void nc_mmq_quantize(int ggml_type, const float* x, const int32_t* ids, void* xq, int64_t cols, int64_t rows,
                      void* stream);
+/// The same rows as nc_mmq_quantize with ids=rows, but each token is quantized once and scattered to its K slots.
+void nc_mmq_quantize_scatter(int ggml_type, const float* x, const int32_t* slot, void* xq, int64_t cols,
+                             int64_t tokens, int k_used, void* stream);
 void nc_mmq_grouped(int ggml_type, const void* w, std::size_t expert_bytes, int64_t w_rows, int64_t w_cols, int n,
                     const void* xq, int64_t total_rows, const int32_t* bounds, int64_t max_rows, const int32_t* ids,
                     float* dst, void* stream);

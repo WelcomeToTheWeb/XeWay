@@ -4,12 +4,14 @@
 // generate run it: the model is core::NemoChonk (core/nemochonk.cpp), this file the serve loop's contract around it
 // (the sampler, the masks, the snapshots, and the MTP head's drafts checked in windows, as ERNIE's spec_step does).
 #include "strata/core/nemochonk.hpp"
+#include "strata/core/nemochonk_draft.hpp"
 #include "strata/core/plain_model.hpp"
 #include "strata/core/runtime.hpp"
 #include "strata/program/phase_sampling.hpp"
 
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -25,9 +27,22 @@ struct PlainModel::NcState {
     int n_draft = 0;
     int64_t windows = 0, drafted = 0, accepted = 0;
     double ms_check = 0, ms_draft = 0;
+    NemoChonkDraftGate draft_gate;
+    int wide_exact = strata::kernels::kVerifyNarrowT;   // calibrated verify-row cap; narrow until calibration passes
+    bool lazy_mtp = false;   // NC_MTP_LAZY=1: skip the chain only after a sustained, fully accepted copy streak
 };
 
-void PlainModel::nc_free(NcState* s) { delete s; }
+void PlainModel::nc_free(NcState* s) {
+    if (s != nullptr && std::getenv("NC_SERVE_STATS") != nullptr) {
+        std::fprintf(stderr,
+                     "NCSTATS_SUMMARY windows=%lld drafted=%lld accepted=%lld copy_windows=%lld copy_draft_skips=%lld "
+                     "ms_check=%.3f ms_draft=%.3f\n",
+                     (long long) s->windows, (long long) s->drafted, (long long) s->accepted,
+                     (long long) s->draft_gate.copy_windows, (long long) s->draft_gate.copy_draft_skips,
+                     s->ms_check, s->ms_draft);
+    }
+    delete s;
+}
 
 namespace {
 using Clock = std::chrono::steady_clock;
@@ -63,8 +78,17 @@ bool PlainModel::load_nemochonk(std::string& err) {
         o.chunk = 2048;
         if (const char* c = std::getenv("NC_CHUNK")) o.chunk = std::clamp<int64_t>(std::atoll(c), 64, 2048) / 64 * 64;
         nc_->chunk = o.chunk;
-        o.max_t = std::max(1, std::min(opt_.max_t, 8));
+        // NC_MAX_T is a benchmark override, not a production default.  Widths past the narrow eight-row path still
+        // need on-device parity and rollback validation; the decode and native-expert buffers follow the capped width.
+        const char* max_t_env = std::getenv("NC_MAX_T");
+        const int requested_max_t = max_t_env != nullptr ? std::atoi(max_t_env) : opt_.max_t;
+        const int max_t_cap = max_t_env != nullptr ? strata::kernels::kWindowMaxT : strata::kernels::kVerifyNarrowT;
+        o.max_t = std::max(1, std::min(requested_max_t, max_t_cap));
         opt_.max_t = (int) o.max_t;
+        nc_->wide_exact = std::min(opt_.max_t, strata::kernels::kVerifyNarrowT);
+        if (max_t_env != nullptr && opt_.max_t > strata::kernels::kVerifyNarrowT)
+            policy_ = strata::spec::DraftPolicy(opt_.max_t);
+        if (const char* lazy = std::getenv("NC_MTP_LAZY")) nc_->lazy_mtp = lazy[0] == '1';
         const int ndev = Runtime::count();
         if (ndev > 1) {
             std::vector<int64_t> cut = opt_.split_at;
@@ -85,18 +109,19 @@ bool PlainModel::load_nemochonk(std::string& err) {
         nc_->n_draft = nc_->nc.has_mtp() ? std::max(0, std::min(opt_.spec - 1, (int) o.max_t - 1)) : 0;
         n_vocab_ = nc_->nc.vocab();
         has_mtp_ = nc_->nc.has_mtp();
-        n_mtp_ = nc_->n_draft;
+        n_mtp_ = nc_drafts();
         // a warm-up window, then a clean state: the decode kernels' first-use costs (the MMVQ's layout timing, the
         // window's kernels' first launches) at load, not in a first reply's first windows (12-18: 9 ms more a window
         // for the first 64).  NC_WARMUP=0: none.
         if (const char* w = std::getenv("NC_WARMUP"); w == nullptr || w[0] != '0') {
             const auto t0 = std::chrono::steady_clock::now();
-            std::vector<int32_t> toks((size_t) o.max_t, 1), picks((size_t) o.max_t);
+            const int warm_t = nc_verify_rows();
+            std::vector<int32_t> toks((size_t) warm_t, 1), picks((size_t) warm_t);
             std::vector<int32_t> drafts;
             std::string werr;
-            bool ok = nc_->nc.forward(toks.data(), o.max_t, true, picks.data(), nullptr, o.max_t > 1, werr) &&
-                      (o.max_t <= 1 || nc_->nc.rollback(0, 1, werr)) &&
-                      (!nc_->nc.has_mtp() || nc_->n_draft <= 0 || nc_->nc.draft(1, nc_->n_draft, drafts, werr)) &&
+            bool ok = nc_->nc.forward(toks.data(), warm_t, true, picks.data(), nullptr, warm_t > 1, werr) &&
+                      (warm_t <= 1 || nc_->nc.rollback(0, 1, werr)) &&
+                      (!nc_->nc.has_mtp() || nc_drafts() <= 0 || nc_->nc.draft(1, nc_drafts(), drafts, werr)) &&
                       nc_->nc.forward(toks.data(), 1, true, picks.data(), nullptr, false, werr);
             if (!nc_->nc.reset(err)) {
                 nc_.reset();
@@ -111,7 +136,7 @@ bool PlainModel::load_nemochonk(std::string& err) {
         std::fprintf(stderr,
                      "xestrata (nemochonk): %.2f GiB on %d GPU(s), %lld cells, window %d rows, %d draft(s) a window\n",
                      nc_->nc.device_bytes() / 1073741824.0, std::max(ndev, 1), (long long) o.cells, (int) o.max_t,
-                     nc_->n_draft);
+                     nc_drafts());
         return true;
     } catch (const std::exception& e) {
         err = std::string("nemochonk: ") + e.what();
@@ -125,6 +150,7 @@ bool PlainModel::nc_reset(std::string& err) {
     S.pending_tok = -1;
     S.pending_pos = 0;
     S.drafts.clear();
+    S.draft_gate.reset_streak();
     return S.nc.reset(err);
 }
 
@@ -137,15 +163,16 @@ static bool nc_seek(NemoChonk& nc, int64_t pos, std::string& err) {
     return false;
 }
 
-bool PlainModel::nc_forward(const int32_t* tokens, int T, int64_t pos, int32_t* out, float* logits, std::string& err) {
+bool PlainModel::nc_forward(const int32_t* tokens, int T, int64_t pos, int32_t* out, float* logits, std::string& err,
+                            bool snap) {
     NemoChonk& nc = nc_->nc;
     if (!nc_seek(nc, pos, err)) return false;
-    if (T <= opt_.max_t) return nc.forward(tokens, T, true, out, logits, false, err);
+    if (T <= opt_.max_t) return nc.forward(tokens, T, true, out, logits, snap && T > 1, err);
     // wider than a window: all but the last max_t rows as a prompt
     const int lead = T - opt_.max_t;
     if (!nc.forward(tokens, lead, false, nullptr, nullptr, false, err)) return false;
     return nc.forward(tokens + lead, opt_.max_t, true, out ? out + lead : nullptr,
-                      logits ? logits + (size_t) lead * (size_t) n_vocab_ : nullptr, false, err);
+                      logits ? logits + (size_t) lead * (size_t) n_vocab_ : nullptr, snap && opt_.max_t > 1, err);
 }
 
 bool PlainModel::nc_prompt(const int32_t* tokens, int64_t n, int64_t pos, int32_t* out, float* logits,
@@ -168,9 +195,11 @@ bool PlainModel::nc_spec_start(int32_t first, int64_t pos, std::string& err, boo
     S.pending_tok = first;
     S.pending_pos = pos;
     S.drafts.clear();
-    if (no_mtp || S.n_draft < 1 || S.nc.pos() != pos) return true;
+    S.draft_gate.reset_streak();
+    const int n_draft = nc_drafts();
+    if (no_mtp || n_draft < 1 || S.nc.pos() != pos) return true;
     const auto t0 = Clock::now();
-    if (!S.nc.draft(first, S.n_draft, S.drafts, err)) return false;
+    if (!S.nc.draft(first, n_draft, S.drafts, err)) return false;
     S.ms_draft += ms_since(t0);
     return true;
 }
@@ -182,7 +211,7 @@ bool PlainModel::nc_spec_step(const std::vector<int32_t>& stop, int64_t limit, i
     n_emit = 0;
     if (S.pending_tok < 0 || limit <= 0) return true;
     std::vector<int32_t> win{S.pending_tok};
-    const int room = std::max(0, opt_.max_t - 1);
+    const int room = std::max(0, std::min(opt_.max_t, S.wide_exact) - 1);
     if (ext != nullptr && n_ext > 0) {
         for (int i = 0; i < std::min(n_ext, room); ++i) win.push_back(ext[i]);
     } else if (!ext_only) {
@@ -198,6 +227,7 @@ bool PlainModel::nc_spec_step(const std::vector<int32_t>& stop, int64_t limit, i
     if (!nc_seek(S.nc, pos0, err)) return false;
     T = (int) std::min<int64_t>(T, opt_.max_cells - pos0);
     if (T < 1) return true;
+    const bool copy_filled = ext != nullptr && n_ext > 0 && T > 1;
     std::vector<int32_t> picked((size_t) T, 0);
     const auto t0 = Clock::now();
     if (!S.nc.forward(win.data(), T, true, picked.data(), logits, T > 1, err)) return false;
@@ -217,14 +247,63 @@ bool PlainModel::nc_spec_step(const std::vector<int32_t>& stop, int64_t limit, i
         S.accepted += accepted;
         if (!S.nc.rollback(pos0, accepted + 1, err)) return false;
     }
+    const bool copy_confirmed = S.draft_gate.observe(copy_filled, T, accepted);
     advance_phase(emitted, n_emit);
     S.pending_pos = pos0 + accepted + 1;
     S.pending_tok = emitted[n_emit - 1];
     S.drafts.clear();
-    if (!ext_only && S.n_draft > 0) {
+    const int n_draft = std::min(S.n_draft, room);
+    const bool skip_draft = n_draft > 0 && !ext_only && S.draft_gate.should_skip(S.lazy_mtp, copy_confirmed);
+    if (!ext_only && !skip_draft && n_draft > 0) {
         const auto td = Clock::now();
-        if (!S.nc.draft(S.pending_tok, S.n_draft, S.drafts, err)) return false;
+        if (!S.nc.draft(S.pending_tok, n_draft, S.drafts, err)) return false;
         S.ms_draft += ms_since(td);
+    }
+    return true;
+}
+
+bool PlainModel::nc_spec_step_wide(const int32_t* ext, int n_ext, const std::vector<int32_t>& stop, int64_t limit,
+                                   int32_t* emitted, int& n_emit, std::string& err, bool ext_only) {
+    NcState& S = *nc_;
+    n_emit = 0;
+    const int room = std::max(0, std::min(opt_.max_t, S.wide_exact) - 1);
+    if (limit <= 0) return true;
+    if (ext == nullptr || n_ext <= 0 || room < 1 || n_ext <= room)
+        return nc_spec_step(stop, limit, emitted, n_emit, nullptr, err, nullptr, ext, n_ext, ext_only);
+
+    // A wide copy proposal is a sequence of ordinary bounded verify windows.  Intermediate windows suppress only the
+    // PlainModel draft chain; mtp_feed still runs in every forward, so the head never develops a feed gap.
+    int offset = 0;
+    while (offset < n_ext && n_emit < limit && S.pending_pos < opt_.max_cells) {
+        const int64_t rem_limit = limit - n_emit;
+        const int64_t rem_ctx = opt_.max_cells - S.pending_pos - 1;
+        const int take = (int) std::min<int64_t>({(int64_t) (n_ext - offset), (int64_t) room,
+                                                  rem_limit - 1, rem_ctx});
+        if (take <= 0) {
+            if (n_emit == 0)
+                return nc_spec_step(stop, limit, emitted, n_emit, nullptr, err, nullptr, nullptr, 0, ext_only);
+            break;
+        }
+        const bool is_last_sub = offset + take + 1 >= n_ext || n_emit + take + 1 >= limit;
+        const auto prev_phase = cur_phase_;
+        int sub_emit = 0;
+        if (!nc_spec_step(stop, rem_limit, emitted + n_emit, sub_emit, nullptr, err, nullptr, ext + offset, take,
+                          ext_only || !is_last_sub))
+            return false;
+        n_emit += sub_emit;
+        if (sub_emit <= 0) break;
+        const bool full_sub = sub_emit == take + 1;
+        const bool hit_stop = std::find(stop.begin(), stop.end(), emitted[n_emit - 1]) != stop.end();
+        const bool bonus_matches_next = full_sub && offset + take < n_ext && cur_phase_ == prev_phase &&
+                                        emitted[n_emit - 1] == ext[offset + take];
+        offset += take + 1;   // the bonus token is the next window's pending token
+        if (!bonus_matches_next || hit_stop || offset >= n_ext) {
+            // An early exit after an intermediate ext_only window still owes one chain for the next ordinary round.
+            if (!ext_only && !is_last_sub && !hit_stop && n_emit < limit && S.pending_pos < opt_.max_cells &&
+                nc_drafts() > 0 && !nc_spec_start(S.pending_tok, S.pending_pos, err, false))
+                return false;
+            break;
+        }
     }
     return true;
 }
@@ -238,6 +317,7 @@ bool PlainModel::nc_save_state(int64_t tokens, Snapshot& snap, std::string& err)
 bool PlainModel::nc_restore_state(const Snapshot& snap, std::string& err) {
     nc_->pending_tok = -1;
     nc_->drafts.clear();
+    nc_->draft_gate.reset_streak();
     return nc_->nc.restore(snap.tokens, snap.parts, err);
 }
 
@@ -255,7 +335,15 @@ bool PlainModel::nc_set_history(const int32_t* tokens, int n, std::string& err) 
     nc_->nc.set_history(tokens, n);
     return true;
 }
-int PlainModel::nc_drafts() const { return nc_ ? nc_->n_draft : 0; }
+int PlainModel::nc_drafts() const {
+    return nc_ ? std::max(0, std::min(nc_->n_draft, nc_->wide_exact - 1)) : 0;
+}
+int PlainModel::nc_verify_rows() const { return nc_ ? nc_->wide_exact : 0; }
+void PlainModel::nc_set_wide_exact(int width) {
+    if (nc_ == nullptr) return;
+    nc_->wide_exact = std::clamp(width, 1, opt_.max_t);
+    n_mtp_ = nc_drafts();
+}
 const std::vector<int32_t>& PlainModel::nc_pending_drafts() const { return nc_->drafts; }
 int64_t PlainModel::nc_pending_pos() const { return nc_->pending_pos; }
 int64_t PlainModel::nc_spec_windows() const { return nc_->windows; }

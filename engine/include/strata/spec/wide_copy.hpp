@@ -38,10 +38,12 @@ bool wide_calib_enabled() noexcept;
 /// Startup GPU bitwise auto-calibration (no GPU/model name branching).
 /// `run_chunk(toks, n, pos0, out, err)` runs `n` tokens starting at `pos0` and writes greedy argmax into `out[0..n-1]`.
 /// `reset_fn(err)` resets KV/recurrent state before each calibration pass and once more before returning.
+/// `every_width` probes each width from 4 through `max_t` and stops at the first mismatch, rather than using the
+/// default sparse candidate set; the result then caps only a contiguous, tested range.
 WideCalibResult calibrate_wide_copy(
     int max_t, int64_t max_cells, int32_t vocab_size,
     const std::function<bool(const int32_t* toks, int n, int64_t pos0, int32_t* out, std::string& err)>& run_chunk,
-    const std::function<bool(std::string& err)>& reset_fn, std::string& err);
+    const std::function<bool(std::string& err)>& reset_fn, std::string& err, bool every_width = false);
 
 /// Per-request adaptive controller for 32/48/64-token Wide Copy Passes (shared by both engines).
 class WideCopyController {

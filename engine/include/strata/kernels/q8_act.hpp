@@ -138,7 +138,7 @@ struct Q8_0 {
 };
 /// MMQ's rows (iq_mmq_quantize): row r's int8 values at x8 + r oc, then a FP32 scale a block (onb a row), then, with
 /// SUMS, d times the block's int8 sum; each block written `rep` times (Q2_K's dup: rows of twice the values).
-/// SCATTER: row r is a token's, stored at rows slot[r k_used + k] for each of its k_used.  HALF_D: the scale's fp16
+/// SCATTER: row r is a token's, stored at rows slot[r k_used + k] for each nonnegative slot.  HALF_D: the scale's fp16
 /// value (the canonical rows', canon_math.hpp: the values from the FP32 scale, the products from its fp16).
 template<bool SUMS, bool SCATTER = false, bool HALF_D = false>
 struct Rows {
@@ -160,6 +160,9 @@ struct Rows {
             for (int k = 0; k < V; ++k) w[k / 4] |= (uint32_t) (uint8_t) q[k] << (8 * (k % 4));
         for (int k = 0; k < (SCATTER ? k_used : 1); ++k) {
             const int64_t row = row_of(r, k);
+            if constexpr (SCATTER) {
+                if (row < 0) continue;   // a deferred or invalid route owns no grouped row
+            }
             for (int e = 0; e < rep; ++e) {
                 int8_t* o = x8 + row * oc + (c * rep + e) * kBlock + j0;
                 if constexpr (V == 8) *reinterpret_cast<u32x2*>(o) = u32x2{w[0], w[1]};
@@ -172,6 +175,9 @@ struct Rows {
     void head(int64_t, int64_t r, int64_t c, float d, float, int qsum) const {
         for (int k = 0; k < (SCATTER ? k_used : 1); ++k) {
             const int64_t row = row_of(r, k);
+            if constexpr (SCATTER) {
+                if (row < 0) continue;
+            }
             for (int e = 0; e < rep; ++e) {
                 const int64_t ob = row * onb + c * rep + e;
                 xs[ob] = HALF_D ? canon::f16_value(d) : d;

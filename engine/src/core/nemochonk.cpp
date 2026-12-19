@@ -17,6 +17,7 @@
 #include "strata/kernels/native_qsa.hpp"
 #include "strata/kernels/nemochonk.hpp"
 #include "strata/kernels/sampler.hpp"
+#include "strata/kernels/window_limits.hpp"
 #include "strata/kernels/xmx_gemm.hpp"
 
 #include "ggml.h"
@@ -38,7 +39,7 @@ namespace k = strata::kernels;
 
 struct Mat {
     const void* data = nullptr;
-    const uint16_t* f16 = nullptr;   // an FP16 copy for a prompt's rows (xmx_gemm; NC_F16_DENSE=0: none)
+    const uint16_t* f16 = nullptr;   // an opt-in FP16 copy for a prompt's rows (xmx_gemm; NC_F16_DENSE=1)
     const float* f32 = nullptr;      // a narrow matrix's F32 copy for a prompt's rows (f32_gemm_rows)
     int type = -1;
     int64_t n_in = 0, n_out = 0;
@@ -138,10 +139,15 @@ struct NcStage {
           *iw = nullptr, *scores = nullptr;
     int32_t* sel = nullptr;
     float* mpart = nullptr;   // nc_mqa_split's scratch
-    // native_expert_grouped's for a window (kNativeRows rows at most): groups, q8_1 rows, scratch
+    // native_expert_grouped's narrow-window capacity; a wide decode window sizes it from opt.max_t below
     static constexpr int64_t kNativeRows = 8;
-    // the most rows native_expert_grouped takes: a window's, or with NC_NATIVE_PROMPT=1 a prompt chunk's too
+    // rows through the row-exact decode products: always the old eight, extended only by an opt-in wider max_t
+    int64_t decode_rows = kNativeRows;
+    // the most rows native_expert_grouped takes: a decode window's, or with NC_NATIVE_PROMPT=1 a prompt chunk's too
     int64_t native_rows = kNativeRows;
+    bool native_prompt = false;
+    // Only a snapshotting verify window takes the opt-in wide path; a prompt tail keeps the old narrow dispatch.
+    int64_t row_exact_rows() const { return snapping ? decode_rows : kNativeRows; }
     unsigned long long* gptr = nullptr;
     int32_t *gstart = nullptr, *ngrp = nullptr;
     uint8_t *xq81 = nullptr, *nscr = nullptr;
@@ -154,10 +160,11 @@ struct NcStage {
     int32_t *idx = nullptr, *bounds = nullptr, *rows = nullptr, *cursor = nullptr, *slot = nullptr, *entry = nullptr,
             *iota = nullptr;
     void* xqm = nullptr;
-    // a prompt's dense products in FP16 on the XMX engines (xmx_gemm), each matrix's FP16 copy beside its Q8_0 (the
-    // decode windows'): two B70s at 32K, q/k/v 116 -> 40 ms a 2048-token chunk, +6.3 GiB.  NC_F16_DENSE=0: the MMQ
+    // opt-in FP16 prompt products on the XMX engines (xmx_gemm), each matrix's FP16 copy beside its Q8_0 (the decode
+    // windows'): two B70s at 32K, q/k/v 116 -> 40 ms a 2048-token chunk, +6.3 GiB.  NC_F16_DENSE=1 enables the copies;
+    // the default MMQ path keeps every verify cap on the same numerics instead of sizing the set from free VRAM.
     uint16_t* xh = nullptr;   // a prompt's rows as FP16
-    bool f16_dense = std::getenv("NC_F16_DENSE") == nullptr || std::getenv("NC_F16_DENSE")[0] != '0';
+    bool f16_dense = std::getenv("NC_F16_DENSE") != nullptr && std::getenv("NC_F16_DENSE")[0] == '1';
     float* head_logits = nullptr;
     // the last stage: the head's normed rows, the sampler's
     float* hn = nullptr;
@@ -177,21 +184,47 @@ struct NcStage {
     bool pend_ok = false;
     int64_t mtp_done = 0;
     int64_t chk_n = 0, chk_hit = 0;
-    // NC_PROFILE=1: the stream synced after each part of a chunk, its time added up (ms), printed every 64 chunks
+    // NC_PROFILE=1: the stream synced after each part of a chunk, its time added up (ms), printed every 64 chunks.
+    // MTP has its own timer and inner bins: its mqa()/moe() calls must not inflate the trunk's bins or shorten bin 6.
     bool prof = std::getenv("NC_PROFILE") != nullptr;
     bool prof_prompt = prof && std::getenv("NC_PROFILE")[0] == '2';
     int64_t prof_every = prof_prompt ? 8 : 64;
     double prof_ms[24] = {};
+    double prof_mtp_ms[24] = {};
     int64_t prof_n = 0;
     std::chrono::steady_clock::time_point prof_t;
+    std::chrono::steady_clock::time_point prof_mtp_t;
+    bool prof_in_mtp = false;
     bool prof_on = false;   // this chunk is a decode window (T <= max_t): the profile counts those only
     void tick(int part) {
         if (!prof_on) return;
+        auto& previous = prof_in_mtp ? prof_mtp_t : prof_t;
+        double* bins = prof_in_mtp ? prof_mtp_ms : prof_ms;
         gpu::stream_sync(cs);
         const auto now = std::chrono::steady_clock::now();
-        if (part >= 0) prof_ms[part] += std::chrono::duration<double, std::milli>(now - prof_t).count();
-        prof_t = now;
+        if (part >= 0) bins[part] += std::chrono::duration<double, std::milli>(now - previous).count();
+        previous = now;
     }
+    struct MtpProfileScope {
+        NcStage& stage;
+        bool previous;
+        explicit MtpProfileScope(NcStage& s) : stage(s), previous(s.prof_in_mtp) {
+            stage.prof_in_mtp = true;
+            if (!previous && stage.prof_on) {
+                gpu::stream_sync(stage.cs);
+                stage.prof_mtp_t = std::chrono::steady_clock::now();
+            }
+        }
+        ~MtpProfileScope() { stage.prof_in_mtp = previous; }
+    };
+    struct ChunkProfileScope {
+        NcStage& stage;
+        explicit ChunkProfileScope(NcStage& s) : stage(s) {}
+        ~ChunkProfileScope() {
+            stage.prof_on = false;
+            stage.prof_in_mtp = false;
+        }
+    };
 
     ~NcStage() {
         set_current_device(dev);
@@ -410,8 +443,9 @@ struct NcStage {
         return true;
     }
 
-    // the FP16 copies of a prompt's dense products, as many as the GPU's free memory takes past kF16Spare: they only
-    // make a prompt faster (proj's int8 products otherwise), so the weights, the cache and the buffers come first.
+    // the opt-in FP16 copies of a prompt's dense products, as many as the GPU's free memory takes past kF16Spare: they
+    // only make a prompt faster (proj's int8 products otherwise), so the weights, the cache and the buffers come first.
+    // Their free-memory-sized set can change prompt numerics; the default path keeps every verify cap identical.
     // The recurrent layers' q, k and v first, as one [q; k; v] matrix a layer
     static constexpr size_t kF16Spare = (size_t) 1536 << 20;
     struct F16Want { const GgufModel* m; std::string name; Mat* w; };
@@ -734,6 +768,8 @@ struct NcStage {
         m = &model;
         s = spec;
         opt = o_;
+        decode_rows = std::max(kNativeRows, std::min(opt.max_t, (int64_t) k::kWindowMaxT));
+        native_rows = decode_rows;
         lb = lb_;
         le = le_;
         dev = dev_;
@@ -796,8 +832,10 @@ struct NcStage {
             !(vv = dalloc<float>(T * HD, err)) || !(att = dalloc<float>(T * NH * HD, err)) || !(ik = dalloc<float>(T * ID, err)) ||
             !(xn = dalloc<float>(T * N, err)) || !(iq = dalloc<float>(T * IH * ID, err)) || !(iw = dalloc<float>(T * IH, err)) ||
             !(scores = dalloc<float>(std::min<int64_t>(T, kIdxRows) * opt.cells, err)) || !(sel = dalloc<int32_t>(T * top, err)) ||
-            !(mpart = dalloc<float>((int64_t) std::max(k::nc_mqa_part_floats(T, (int) NH, (int) HD, std::min(opt.cells, top)),
-                                                       k::nc_mqa_part_floats(8, (int) NH, (int) HD, std::min(opt.cells, top))), err)) ||
+            !(mpart = dalloc<float>((int64_t) std::max(k::nc_mqa_part_floats(T, (int) NH, (int) HD, std::min(opt.cells, top),
+                                                                       decode_rows),
+                                                       k::nc_mqa_part_floats(decode_rows, (int) NH, (int) HD,
+                                                                       std::min(opt.cells, top), decode_rows)), err)) ||
             !(h = dalloc<float>(T * std::max<int64_t>(Fmax, 1), err)))
             return false;
         if (f16_dense && !(xh = dalloc<uint16_t>(T * maxin, err))) return false;
@@ -819,7 +857,10 @@ struct NcStage {
                 pb[(size_t) (2 * r + 1)] = (int32_t) r;
             }
             if (!(pbounds = dalloc<int32_t>(2 * (T + 1), err)) || !put(pbounds, pb.data(), pb.size() * 4, err)) return false;
-            if (const char* v = std::getenv("NC_NATIVE_PROMPT"); v != nullptr && v[0] == '1') native_rows = T;
+            if (const char* v = std::getenv("NC_NATIVE_PROMPT"); v != nullptr && v[0] == '1') {
+                native_prompt = true;
+                native_rows = T;
+            }
             const int64_t ne = native_rows * K;
             if (!(gptr = dalloc<unsigned long long>(ne, err)) || !(gstart = dalloc<int32_t>(ne + 1, err)) ||
                 !(ngrp = dalloc<int32_t>(1, err)) || !(xq81 = dalloc<uint8_t>(native_rows * L / 32 * 36, err)) ||
@@ -858,19 +899,20 @@ struct NcStage {
     }
 
     void proj(const Mat& w, const float* in, float* out_, int64_t T) {
-        // a prompt's rows: the grouped MMQ (XMX) as one expert of T rows, each weight row read once (MMVQ takes 8
-        // rows a pass, so 256 rows read the matrix 32 times); a window's: the MMVQ.  NC_PROMPT_MMVQ=1: the MMVQ always
+        // a prompt's rows (wider than this run's decode window): the grouped MMQ (XMX) as one expert of T rows, each
+        // weight row read once; a window's: the MMVQ, whose 9..16-row forms keep every column bit-identical to one row.
+        // NC_PROMPT_MMVQ=1: the MMVQ always
         static const bool mmvq_only = std::getenv("NC_PROMPT_MMVQ") != nullptr;
-        if (T > kNativeRows && w.f32 != nullptr) {
+        if (T > row_exact_rows() && w.f32 != nullptr) {
             k::f32_gemm_rows(in, w.n_in, w.f32, out_, w.n_out, w.n_in, w.n_out, T, cs);
             return;
         }
-        if (T > kNativeRows && w.f16 != nullptr && xh != nullptr) {
+        if (T > row_exact_rows() && w.f16 != nullptr && xh != nullptr) {
             k::nc_to_f16(in, xh, T * w.n_in, cs);
             k::xmx_gemm(k::XmxType::f16, xh, w.f16, out_, T, w.n_out, w.n_in, w.n_out, cs);
             return;
         }
-        if (T > kNativeRows && !mmvq_only && pbounds != nullptr && w.n_out % 128 == 0 && w.n_in % 32 == 0 &&
+        if (T > row_exact_rows() && !mmvq_only && pbounds != nullptr && w.n_out % 128 == 0 && w.n_in % 32 == 0 &&
             k::nc_mmq_type_ok(w.type)) {
             k::nc_mmq_quantize(w.type, in, nullptr, xqm, w.n_in, T, cs);
             k::nc_mmq_grouped(w.type, w.data, 0, w.n_out, w.n_in, 1, xqm, T, pbounds + 2 * T, T, iota, out_, cs);
@@ -887,10 +929,10 @@ struct NcStage {
     }
 
     void gdp(const Layer& b, int64_t l, int64_t T) {
-        if (T > kNativeRows && b.qkv16 != nullptr && xh != nullptr) {
+        if (T > row_exact_rows() && b.qkv16 != nullptr && xh != nullptr) {
             k::nc_to_f16(cur, xh, T * N, cs);
             k::xmx_gemm(k::XmxType::f16, xh, b.qkv16, qkv, T, C, N, C, cs);
-        } else if (T <= kNativeRows && b.qkv8 != nullptr) {
+        } else if (T <= row_exact_rows() && b.qkv8 != nullptr) {
             k::quantize_q8_1(cur, xq, (int) N, (int) T, k::Q81Rule::Decode, cs);
             k::native_mmvq(k::kNativeQ8Rows, b.qkv8, xq, qkv, (int) N, (int) C, (int) T, cs);
         } else {
@@ -955,7 +997,7 @@ struct NcStage {
                       1.0f / std::sqrt((float) HD), cs);
         else
             k::nc_mqa_split(q, kc[a], vc[a], select ? sel : nullptr, (int) top, att, T, p0, (int) NH, (int) HD,
-                            1.0f / std::sqrt((float) HD), mpart, cs);
+                            1.0f / std::sqrt((float) HD), mpart, cs, row_exact_rows());
         out_dump("kqv_out", l, att, NH * HD, T);
         proj(b.o, att, upd, T);
         tick(23);
@@ -968,15 +1010,16 @@ struct NcStage {
     }
 
     void moe(const Layer& b, int64_t T) {
-        // the router in F32: the MMVF up to 8 tokens, the row product for a prompt's
-        if (T <= 8) k::f32_gemv_fp32_mmvf_multi(rt, N, b.router, logits, E, N, E, (int) T, cs);
+        // the router in F32: the row-exact MMVF through the decode width (it splits 9..16 into 8 + the rest), the
+        // row product for a prompt's
+        if (T <= row_exact_rows()) k::f32_gemv_fp32_mmvf_multi(rt, N, b.router, logits, E, N, E, (int) T, cs);
         else k::f32_gemm_rows(rt, N, b.router, logits, E, N, E, T, cs);
         k::moe_route_sigmoid(logits, b.bias, T, E, K, s.expert_weights_norm, (float) s.expert_weights_scale, idx, wt, cs);
         k::moe_route_lists(idx, wt, T, K, E, bounds, rows, wgrp, cursor, cs, slot, entry);
         tick(8);
         proj(b.lat_down, rt, lat, T);
         tick(9);
-        if (b.native && T <= native_rows) {
+        if (b.native && T <= native_rows && (T <= row_exact_rows() || native_prompt)) {
             // a window: each picked expert's rows once, for its few tokens (no tiles of a prompt's rows)
             // the Canon rule's blocks: what native_expert_grouped's rows read (the Decode rule's put its gate/up 21% off)
             k::quantize_q8_1(lat, xq81, L, T, k::Q81Rule::Canon, cs);
@@ -986,7 +1029,16 @@ struct NcStage {
             static const bool check = std::getenv("NC_NATIVE_CHECK") != nullptr;
             if (check) native_check(b, T);
         } else {
-            k::nc_mmq_quantize(b.up_type, lat, rows, xqm, L, T * K, cs);
+            // NC_MMQ_SCATTER=1: quantize each token once, then scatter its blocks to the K grouped expert rows.
+            // The gather form remains the default until the byte-identity and whole-window A/B have run on the cards.
+            static const bool scatter = [] {
+                const char* v = std::getenv("NC_MMQ_SCATTER");
+                return v != nullptr && v[0] == '1';
+            }();
+            if (scatter)
+                k::nc_mmq_quantize_scatter(b.up_type, lat, slot, xqm, L, T, (int) K, cs);
+            else
+                k::nc_mmq_quantize(b.up_type, lat, rows, xqm, L, T * K, cs);
             k::nc_mmq_grouped(b.up_type, b.up_exps, b.up_bytes, b.Fe, L, (int) E, xqm, T * K, bounds, T, iota, eh, cs);
             tick(10);
             k::nc_mmq_quantize_relu2(b.dn_type, eh, xqm, b.Fe, T * K, clamp, cs);   // eh keeps the up rows
@@ -1112,6 +1164,7 @@ struct NcStage {
     // the MTP head over R rows: h rows mg (device), the next tokens toks (host), cells [c0, c0 + R); the head's
     // normed rows in mout; with pick, the last row's greedy token
     bool mtp_rows(const int32_t* toks, int64_t R, int64_t c0, int32_t* pick, std::string& err) {
+        MtpProfileScope profile_scope(*this);
         if (c0 + R > opt.cells) { err = "nemochonk: the MTP head's cells are full"; return false; }
         if (!embed_rows(toks, R, x, err)) return false;
         k::native_qsa_rms_norm_weighted(x, enorm, aux, (int) N, (int) R, eps, cs);
@@ -1202,12 +1255,13 @@ struct NcStage {
                float* out_logits, std::string& err, int64_t cid = -1) {
         set_current_device(dev);
         if (pos + T > opt.cells) { err = "nemochonk: the sequence is longer than the cache"; return false; }
-        if (snapping && T > opt.max_t) { err = "nemochonk: a window is wider than max_t"; return false; }
+        if (snapping && T > decode_rows) { err = "nemochonk: a window is wider than max_t"; return false; }
         if (!gpu::stream_sync(cs)) { err = std::string("nemochonk: ") + gpu::last_error(); return false; }
         const size_t sb = (size_t) (T * N * 3) * 4;
         const int64_t p0 = pos;
         // NC_PROFILE=1: decode windows (T <= max_t); NC_PROFILE=2: a prompt's chunks (wider)
         prof_on = prof && ((T <= std::max<int64_t>(opt.max_t, 1)) != prof_prompt);
+        ChunkProfileScope prof_scope(*this);
         tick(-1);
         if (lb == 0) {
             if (!embed_rows(tokens, T, x, err)) return false;
@@ -1297,7 +1351,22 @@ struct NcStage {
                          dev, prof_ms[18] / (double) prof_every, prof_ms[19] / (double) prof_every,
                          prof_ms[20] / (double) prof_every, prof_ms[21] / (double) prof_every,
                          prof_ms[22] / (double) prof_every, prof_ms[23] / (double) prof_every);
+            bool mtp_detail = false;
+            for (double v : prof_mtp_ms) mtp_detail = mtp_detail || v != 0.0;
+            if (mtp_detail) {
+                std::fprintf(stderr, "NC_PROFILE GPU %d mtp-inner moe: route %.2f lat_down %.2f up %.2f down %.2f "
+                                     "combine+lat_up %.2f shared %.2f\n",
+                             dev, prof_mtp_ms[8] / (double) prof_every, prof_mtp_ms[9] / (double) prof_every,
+                             prof_mtp_ms[10] / (double) prof_every, prof_mtp_ms[11] / (double) prof_every,
+                             prof_mtp_ms[12] / (double) prof_every, prof_mtp_ms[13] / (double) prof_every);
+                std::fprintf(stderr, "NC_PROFILE GPU %d mtp-inner mqa: qkv+stores %.2f idx keys %.2f idx q+w %.2f "
+                                     "scores %.2f topk %.2f attn+o %.2f\n",
+                             dev, prof_mtp_ms[18] / (double) prof_every, prof_mtp_ms[19] / (double) prof_every,
+                             prof_mtp_ms[20] / (double) prof_every, prof_mtp_ms[21] / (double) prof_every,
+                             prof_mtp_ms[22] / (double) prof_every, prof_mtp_ms[23] / (double) prof_every);
+            }
             std::fill(prof_ms, prof_ms + 24, 0.0);
+            std::fill(prof_mtp_ms, prof_mtp_ms + 24, 0.0);
         }
         return true;
     }

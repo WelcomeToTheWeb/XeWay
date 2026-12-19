@@ -27,7 +27,8 @@ void moe_route_histogram(const int32_t* idx, int64_t n, int64_t E, int32_t* coun
 ///   - `w` (`T * K` float, optional): corresponding routing weight `wt[i]`.
 ///   - `cursor` (`E` int32): device scratch buffer, used where the ordered scatter does not fit (`E > 2048` or too
 ///     little local memory): initialized from `offsets` and incremented atomically, the order within an expert lost.
-///   - `slot` (`T * K` int32, optional): inverse map `slot[t * K + k] = grouped_pos` (`0` for `-1` sentinel).
+///   - `slot` (`T * K` int32, optional): inverse map `slot[t * K + k] = grouped_pos` (`-1` for an invalid/deferred
+///     route).
 ///   - `entry` (`T * K` int32, optional): forward map `entry[grouped_pos] = t * K + k`.
 ///
 /// Within an expert the entries keep their order `i = t * K + k` (as `moe_route_lists`).
@@ -46,7 +47,8 @@ void moe_route_scatter_from_offsets(const int32_t* idx, const float* wt, int64_t
 ///   - `cursor` (`E` int32): device scratch buffer for the atomic scatter, taken where the ordered one does not fit
 ///     (`E > 2048` or too little local memory; the order within an expert is then the atomics').
 ///   - `slot` (`T * K` int32, optional): inverse map `slot[t * K + k] = grouped_pos`, so callers can map per-token
-///     assignments directly to grouped expert slots (e.g. `moe_combine` / `quantize_scatter`).
+///     assignments directly to grouped expert slots (e.g. `moe_combine` / `quantize_scatter`); invalid/deferred routes
+///     map to `-1` and own no grouped row.
 ///   - `entry` (`T * K` int32, optional): forward map `entry[grouped_pos] = t * K + k`.
 ///   - `routed_acc` (`E` int32, optional): accumulates each expert's routed count on device.
 ///
