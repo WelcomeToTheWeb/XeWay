@@ -30,8 +30,9 @@ Version **1.2.0** · Linux · Intel Arc (Battlemage and Alchemist) · [model lis
 - **One or more cards.** Split one model across cards, run a copy per card, or run a different model on each card,
   each on its own port.
 - **A terminal UI.** Pick a model, a size, a context length and a number of parallel chats. XeWay checks what fits,
-  then downloads, verifies, prepares and starts it. Live GPU load, VRAM, temperatures and power are shown too.
-- **A web console.** Each server has a read-only page of its own: speed, where the experts live, requests, hardware and log.
+  then downloads, verifies, prepares and starts it. A Review step shows every setting in one panel, with speed/quality
+  trade-offs marked. Live GPU load, VRAM, temperatures and power are shown too.
+- **A web console.** Each server has a read-only page of its own: a live board of the request's path through the cards, speed, where the experts live, requests, hardware and log.
 
 ## Screenshots
 
@@ -44,15 +45,17 @@ its rated link (xe1 here sits in an x4 slot).
 
 ![The terminal UI's Running section: one model answering two chats at 117 tok/s on two cards](docs/screenshots/tui-running.png)
 
-**Terminal UI: Models.** The catalog as Families › Models › Quants, with sizes from Hugging Face. Each quant gets a fit
-badge worked out for this machine's cards and RAM, and the panel below spells the fit out ("fits on 1 card, all in
-VRAM: 256K context x 1 chat") along with what the model can do.
+**Terminal UI: Models.** The catalog as Families › Models › Quants, with sizes from Hugging Face. Model names drop the
+family prefix, leaving the maker or fine-tune. Each quant gets a fit badge worked out for this machine's cards and RAM,
+and the panel below spells the fit out ("fits on 1 card, all in VRAM: 256K context x 1 chat") along with what the model
+can do.
 
 ![The Models section: Qwen4-35B-A3B quants with download sizes and fit badges](docs/screenshots/tui-models.png)
 
 **Setup.** `n` walks through a new model. You pick where it runs: one card, a copy on each card, one engine with the
-layers split across cards, or one card plus a helper card for extra expert cache. Then context, parallel chats and
-KV cache, with the VRAM the KV will take and whether everything still fits, before anything downloads.
+layers split across cards, one card plus a helper card for extra expert cache, or tensor parallel. Then context,
+parallel chats and KV cache, with the VRAM the KV will take and whether everything still fits, before anything
+downloads. A Review step lists every setting in one panel, with speed/quality trade-offs marked.
 
 | Where it runs | What fits |
 | --- | --- |
@@ -60,7 +63,7 @@ KV cache, with the VRAM the KV will take and whether everything still fits, befo
 
 **Web console.** The way a request takes through the machine: the prompt comes in on the left, goes through each card and
 leaves as the answer on the right, and the traces run while it does. A chip's columns are its layers, filled by where their
-experts live (VRAM, RAM, disk); the lines below it are its PCIe link, one for every four lanes. Under the board is an
+experts live (VRAM, RAM, disk; resident experts on black); the lines below it are its PCIe link, one for every four lanes. Under the board is an
 overview with a tile for each section: requests, slots, totals, hardware, the engine's log and the versions. A tile opens
 its section, as the keys 1 to 7 do. It only shows; settings and benchmarks are in the
 terminal UI.
@@ -124,17 +127,19 @@ xeway
 
 Press **n** for a new setup. It walks you through each choice, one step at a time:
 
-1. **Family**: the architecture (Qwen4-35B-A3B, Qwen 3.8 Flash-Next, Qwen3.6, Hy4-Flash, NemoChonk, Inkling, SenseNova).
-2. **Model**: whose build of it (Unsloth, Swift 1.5, AtomicChat, huihui-ai, ISTA-DASLab, ...).
+1. **Family**: the architecture (Qwen4-35B-A3B, Qwen 3.8 Flash-Next, Qwen3.6, Hy4-Flash, NemoChonk, Inkling, SenseNova, GLM-5.3-Flash).
+2. **Model**: whose build of it (Unsloth, Swift 1.5, AtomicChat, huihui-ai, ISTA-DASLab, ...). Names drop the family prefix, leaving the maker or fine-tune.
 3. **Quant**: every size on Hugging Face, each marked **✓ fits**, **~ RAM** (runs, partly from RAM) or
    **✗ too big** for your machine.
 4. **Cards**: one card, or two in a *layout*: a layer split (one engine, its layers split at a point you choose),
-   a copy of the model on each card (replicas), or a helper card that holds more of its experts.
+   a copy of the model on each card (replicas), a helper card that holds more of its experts, or tensor parallel.
 5. **Parameters**: context length, chats at once, KV cache type, custom engine flags, with a live memory gauge.
-6. **Vision**: pictures and video, when the model reads them.
-7. **Image gen**: Qwen-Image-2.1-Turbo beside the chat model, when the model supports it.
-8. **Access**: this machine only or your local network, the port, and an API key (on or off).
-9. **Finish**: save it as a preset, start it now, or both.
+6. **Engine options**: the engine's own switches, each labeled with what it costs (same answers, same quality, or less accurate).
+7. **Vision**: pictures and video, when the model reads them.
+8. **Image gen**: Qwen-Image-2.1-Turbo beside the chat model, when the model supports it.
+9. **Access**: this machine only or your local network, the port, and an API key (on or off).
+10. **Review**: every setting in one panel. Speed/quality trade-offs are marked (⚡ leans faster, blue leans better); Enter on a row jumps to its step.
+11. **Finish**: save it as a preset, start it now, or both.
 
 Steps that don't apply to a model are skipped. Nothing is written until **Finish**: then XeWay downloads the files
 (resumable, checked against Hugging Face's SHA-256), prepares them for the engine, writes the config and starts the
@@ -144,13 +149,14 @@ server. The first download takes a while; later starts take seconds to a few min
 
 | Section | What it shows | Keys |
 | --- | --- | --- |
-| **1 Running** | each server: state, speed, slots, last request, cache reuse; each card: load, VRAM, power, temperature, clock, PCIe link, history | `s` stop, `r` restart, `e` settings, `l` log |
+| **1 Running** | each server: state, speed, slots, last request, cache reuse; each card: load, VRAM, power, temperature, clock, PCIe link, history | `s` stop, `r` restart, `e` settings, `l` log, `o` router on/off |
 | **2 Presets** | the ways to run a model: settings, cards and layout | `Enter` start, `e` edit, `x` delete |
-| **3 Models** | the catalog as columns: Families › Models › Quants, with fit badges and install state | `←→` columns, `Enter` set up, `i` install, `r` refresh |
-| **4 Installed** | each downloaded model and quant, once | `Enter` start, `s` stop, `e` settings, `p` save as preset, `x` remove |
-| **5 Log** | this session's activity and each server's log | `←→` switch, `↑↓` scroll, `G` end |
+| **3 Models** | the catalog as columns: Families › Models › Quants, with fit badges and install state | `←→` switch pane, `Enter` set up, `i` install, `r` refresh |
+| **4 Installed** | each downloaded model and quant, once | `Enter` start, `s` stop, `e` settings, `p` save preset, `u` update, `c` check Hub, `x` remove |
+| **5 Log** | this session's activity and each server's log | `←→` log source, `↑↓` scroll, `G` end |
+| **6 Bench** | benchmark a model: pick a test, compare one setting, see tok/s and TTFT | `←→` change, `Space` pick value, `Enter` start, `s` stop |
 
-Everywhere: `1`-`5` jump to a section, `Tab` moves between the sidebar and the content, `n` starts a setup, `?` lists
+Everywhere: `1`-`6` jump to a section, `Tab` moves between the sidebar and the content, `n` starts a setup, `?` lists
 every key, `q` quits (servers keep running). Starting, stopping and removing always ask first. The UI needs at least
 80 x 24; it follows `NO_COLOR` and falls back to plain symbols on terminals without UTF-8.
 
@@ -211,7 +217,7 @@ terminal UI or with `xeway set`. `xeway router off` turns it off.
 
 | Command | What it does |
 | --- | --- |
-| `xeway` | the terminal UI (Running, Presets, Models, Installed, Log; press `?` for the keys) |
+| `xeway` | the terminal UI (Running, Presets, Models, Installed, Log, Bench; press `?` for the keys) |
 | `xeway status` | what is running, each server's state and every GPU |
 | `xeway start ID` / `xeway stop [ID]` | start a model / stop one (or every server, without ID) |
 | `xeway log [ID] [N]` | the last N lines of a server's log |
@@ -363,7 +369,8 @@ Models and packs go to `~/.local/share/xestrata/` (models/, packs/, mtp/). Logs 
 Every server has a read-only console at its address (`http://127.0.0.1:<port>/`, or `http://HOST:32123/` with the router):
 - **The board:** prompt reading and decode speed, live or of the last request, and between them the cards the model runs
   on, in the order a request takes them (beside each other in the tensor layout). Each chip shows its layers with their
-  experts by where they live: VRAM, RAM or disk. The order is the engine's own ranking by use, saved every few minutes.
+  experts by where they live: VRAM, RAM or disk; resident experts (kept on the card) show on black. The order is the
+  engine's own ranking by use, saved every few minutes.
 - **Overview:** a tile for each section below, with the essentials; a click opens the section.
 - **Requests:** the recent ones with their speeds and how their time split; open one for its prompt and answer.
 - **Slots, Hardware, Totals, Log, About:** what each slot does, each card's load, VRAM, temperature and PCIe link, the
