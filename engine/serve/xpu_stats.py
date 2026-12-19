@@ -295,6 +295,12 @@ def layer_roles(config_path: str | None, first_pci: str | None, cards: list[str]
     first = first_pci if first_pci in cards else next((p for p in sorted(cards, key=integrated) if p != dev), None)
     if not first:
         return {}
+    # the tensor layout: every card the engine is shown runs half of each layer
+    if str(cfg.get("exe") or "").endswith("-tp2"):
+        shown = re.search(r"level_zero:([\d,]+)", str((cfg.get("env") or {}).get("ONEAPI_DEVICE_SELECTOR") or ""))
+        own = [p for p in sorted(cards) if not integrated(p)]
+        both = [own[int(i)] for i in shown.group(1).split(",") if i and int(i) < len(own)] if shown else own
+        return {p: {"role": "text", "layers": "half", "stage": 0} for p in both}
     if not (split and split.isdigit() and dev):
         return {first: {"role": "text", "layers": "all"}}
     return {first: {"role": "text", "layers": f"0-{int(split) - 1}", "stage": 0},

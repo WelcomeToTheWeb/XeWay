@@ -3,11 +3,11 @@
   "c.address": "APIアドレス",
   "c.ago": "{n}秒前",
   "c.allLayers": "全レイヤー",
+  "c.allVram": "全 {l} レイヤーがそのまま VRAM にあります",
   "c.answer": "回答",
   "c.api": "APIでの名前",
   "c.asked": "リクエスト",
   "c.averages": "平均",
-  "c.bothCards": "xe0 + xe1、半分ずつ",
   "c.built": "ビルド",
   "c.cached": "キャッシュ",
   "c.change": "変更するには",
@@ -34,9 +34,9 @@
   "c.firstToken": "最初のトークン",
   "c.fromCache": "うちキャッシュから",
   "c.gone": "サーバーが応答しません。このページは毎秒再試行します。",
+  "c.halfLayers": "各レイヤーの半分",
   "c.hardware": "ハードウェア",
   "c.held": "次のターン用に保持",
-  "c.hero": "速度とエキスパートの配置",
   "c.hits": "直近のリクエストで{p}がVRAMにヒット",
   "c.idle": "待機中",
   "c.kv": "K/Vキャッシュ",
@@ -51,9 +51,14 @@
   "c.load": "使用率",
   "c.loading": "読み込み中",
   "c.log": "ログ",
-  "c.mapNote": "1列が1レイヤーです（{l}レイヤー、各{e}エキスパート）。使用頻度の順位は{t}時点。",
   "c.memTemp": "メモリ温度",
   "c.model": "モデル",
+  "c.nCards": {
+    "other": "{n}枚"
+  },
+  "c.nErrors": {
+    "other": "エラー{n}件"
+  },
   "c.name": "名前",
   "c.needKey": "このサーバーにはAPIキーが必要です。キーはこのブラウザーにだけ保存されます。",
   "c.no": "いいえ",
@@ -97,6 +102,7 @@
   "c.thinking": "思考",
   "c.threads": "コア / スレッド",
   "c.time": "時刻",
+  "c.timeOther": "待機その他",
   "c.timeReading": "読み取り時間",
   "c.timeWriting": "生成時間",
   "c.took": "所要時間",
@@ -106,15 +112,10 @@
   "c.unlock": "コンソールを表示",
   "c.version": "バージョン",
   "c.waiting": "{n}件待機中",
+  "c.way": "リクエストが通る道",
+  "c.whole": "全体が VRAM にあります",
   "c.writing": "生成中",
   "c.written": "生成",
   "c.writtenTotal": "生成したトークン数",
-  "c.yes": "はい",
-  "c.nCards": {
-    "other": "{n}枚"
-  },
-  "c.nErrors": {
-    "other": "エラー{n}件"
-  },
-  "c.halfLayers": "各レイヤーの半分"
+  "c.yes": "はい"
 }

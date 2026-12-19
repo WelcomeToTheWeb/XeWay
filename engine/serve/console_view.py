@@ -25,6 +25,7 @@ CACHE = re.compile(r"expert cache (\d+) slots")
 SPLIT = re.compile(r"layer split: \w+? ?runs layers (\d+)-(\d+), expert cache (\d+) slots")
 IN_RAM = re.compile(r"resident CPU experts: [\d.]+ GiB, (\d+) experts")
 OTHER_HALF = re.compile(r"tensor parallel: \w+ holds all (\d+) experts of its half")
+WHOLE = re.compile(r"layer (\d+) loaded on GPU (\d+) \(([\d.]+) GiB")     # NemoChonk's: a layer whole on one card
 PAIRS = re.compile(r"profile .*: (\d+) ranked pairs")
 BAD = re.compile(r"\b(fatal|error|failed|failure|device_lost|non-finite|out of memory|refused)\b", re.I)
 WARN = re.compile(r"\b(warning|warn|falls? back|stalled|retry|retrying|does not fit)\b", re.I)
@@ -102,6 +103,19 @@ def start_counts(text: str) -> dict | None:
             "tensor": half is not None, "pairs": int(pairs.group(1)) if pairs else None, "done": ram is not None}
 
 
+def whole_layers(text: str) -> dict | None:
+    """The placement of an engine that loads every layer whole onto a card and says so, or None."""
+    found = [(int(la), int(gpu), float(gib)) for la, gpu, gib in WHOLE.findall(text)]
+    if not found:
+        return None
+    cards = []
+    for gpu in sorted({g for _, g, _ in found}):
+        own = [(la, gib) for la, g, gib in found if g == gpu]
+        cards.append({"first": min(la for la, _ in own), "last": max(la for la, _ in own), "gib": own[-1][1]})
+    return {"known": True, "whole": True, "ranked_at": None, "tensor": False, "by_layer": None, "experts": None,
+            "total": None, "layers": max(la for la, _, _ in found) + 1, "cards": cards, "ram": 0, "disk": 0}
+
+
 def place(counts: dict, ranking) -> dict:
     """Where each expert lives.  by_layer: a row a layer, [on each card..., in RAM, on disk]."""
     later = sorted(counts["later"], key=lambda c: c["first"])
@@ -152,21 +166,29 @@ class Experts:
     def __init__(self):
         self.lock = threading.Lock()
         self.counts_key = self.counts = None
-        self.key = self.view = None
+        self.key = self.view = self.whole = None
 
     def get(self, log: str | None, start: int | None, args) -> dict:
         with self.lock:
             key = (log, start)
             if key != self.counts_key or not (self.counts and self.counts["done"]):
+                if key != self.counts_key:
+                    self.whole = None
                 self.counts_key, self.counts = key, None
+                if self.whole and self.whole[1]:
+                    return self.whole[0]
                 try:
                     with open(log or "", "rb") as f:
                         f.seek(int(start or 0))
-                        self.counts = start_counts(f.read(HEAD_BYTES).decode("utf-8", "replace"))
+                        text = f.read(HEAD_BYTES).decode("utf-8", "replace")
+                    self.counts = start_counts(text)
+                    if not self.counts:
+                        view = whole_layers(text)
+                        self.whole = (view, "warm-up window" in text) if view else None      # (all layers are in)
                 except OSError:
                     pass
             if not self.counts:
-                return {"known": False}
+                return self.whole[0] if self.whole else {"known": False}
             path = profile_path(args)
             try:
                 at = os.path.getmtime(path) if path else None

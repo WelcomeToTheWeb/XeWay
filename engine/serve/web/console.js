@@ -49,7 +49,7 @@ const short = (v) => (!num(v) ? "–" : v >= 1e6 ? fmt(v / 1e6, 1) + "M" : v >= 
 const speed = (v) => fmt(v, v < 1000 ? 1 : 0);
 const pct = (v, d = 0) => (num(v) ? fmt(100 * v, d) + "%" : "–");
 const gib = (b) => fmt(b / 1073741824, 1);
-const secs = (s) => (!num(s) ? "–" : s < 60 ? fmt(s, 1) + " s" : s < 3600 ? `${Math.floor(s / 60)} min ${Math.round(s % 60)} s` : `${Math.floor(s / 3600)} h ${Math.round((s % 3600) / 60)} min`);
+const secs = (s) => (!num(s) ? "–" : s < 60 ? fmt(s, 1) + "\u00a0s" : s < 3600 ? `${Math.floor(s / 60)} min ${Math.round(s % 60)} s` : `${Math.floor(s / 3600)} h ${Math.round((s % 3600) / 60)} min`);
 const clock = (t) => (num(t) ? new Date(t * 1000).toLocaleTimeString(StrataI18n.lang, {hour12: false}) : "–");
 const text = (id, v) => { const n = $(id); if (n.textContent !== String(v)) n.textContent = v; };
 const mean = (tokens, ms) => (tokens > 0 && ms > 0 ? tokens / (ms / 1000) : null);
@@ -113,13 +113,12 @@ function renderHero() {
   text("pre-when", liveRead ? now : read ? was : "");
   $("pre").parentNode.classList.toggle("live", liveRead);
   text("pre-sub", reading && live.prompt_total ? tr("c.readSoFar", "{n} of {of} tokens read", {n: fmt(live.prompt_read), of: fmt(live.prompt_total)})
-    : read ? tr("c.readLast", "{n} tokens in {s}, {p} from the cache", {n: fmt(readTokens(read)), s: secs(read.prompt_ms / 1000), p: pct((read.reused || 0) / read.prompt_tokens)}) : tr("c.noRequest", "No request yet"));
+    : reading ? tr("c.reading", "Reading a prompt") : read ? tr("c.readLast", "{n} tokens in {s}, {p} from the cache", {n: fmt(readTokens(read)), s: secs(read.prompt_ms / 1000), p: pct((read.reused || 0) / read.prompt_tokens)}) : tr("c.noRequest", "No request yet"));
   const push = (a, v) => { a.push(v || 0); if (a.length > POINTS) a.shift(); };
   if (!S.dec.length) { S.dec = (m.history?.tok_s || []).map((v) => v || 0); S.pre = (m.history?.prefill_tok_s_mean || []).map((v) => v || 0); }
   push(S.dec, decoding ? live.tok_s : 0); push(S.pre, liveRead ? live.prefill_tok_s_mean : 0);
   drawChart("dec-chart", S.dec); drawChart("pre-chart", S.pre);
-  const hit = lastRequest((r) => num(r.hit_rate));
-  text("exp-when", hit ? tr("c.hits", "{p} found in VRAM, last request", {p: pct(hit.hit_rate, 1)}) : "");
+  S.flow = liveRead || reading ? "reading" : busy || decoding ? "writing" : "";
 
   const st = {reading: tr("c.reading", "Reading a prompt"), generating: tr("c.writing", "Writing"), idle: tr("c.ready", "Ready"), unloaded: tr("c.unloaded", "Not loaded")};
   text("state", live.loading ? tr("c.loading", "Loading") : busy && live.state === "idle" ? st.generating : st[live.state] || live.state);
@@ -129,31 +128,84 @@ function renderHero() {
   text("sum", tr("c.sum", "{r} requests · {p} prompt · {o} written", {r: fmt(t.requests), p: short(t.prompt_tokens), o: short(t.output_tokens)}));
 }
 
-function renderExperts() {
-  const x = S.experts, box = $("exp-map");
-  if (!x || !x.known) {
-    $("exp-legend").replaceChildren(); box.replaceChildren();
-    text("exp-note", x ? tr("c.noExperts", "This engine reports no expert placement.") : "");
-    return;
+// ---------------------------------------------------------------- the board: the cards a request goes through
+// the cards this model runs on, in the order a request takes them
+function wayCards() {
+  const all = S.xpu?.cards || [], own = all.filter((c) => c.layers), many = S.experts?.cards?.length || 1;
+  return own.length ? own : all.slice(0, many);
+}
+// cards beside each other (each runs every layer, or half of each) instead of one after the other
+const sideBySide = (cards) => cards.length > 1 && (S.experts?.tensor || cards.every((c) => !/^\d/.test(c.layers || "")));
+const layersOf = (c, i) => (S.experts?.tensor || c.layers === "half" ? tr("c.halfLayers", "half of each layer") : !c.layers ? "" : c.layers === "all" ? tr("c.allLayers", "all layers")
+  : tr("c.layers", "layers {r}", {r: c.layers.replace("end", S.experts?.cards?.[i]?.last ?? "").replace("-", "–")}));
+const linkOf = (c) => (c.link_gen ? `Gen${c.link_gen} x${c.link_width}` : null);
+const bar = (v) => el("div", {class: "bar"}, el("i", {style: {width: Math.max(0, Math.min(100, (v || 0) * 100)) + "%"}}));
+const gauge = (name, v, words) => el("div", {class: "gauge"}, el("span", null, name), bar(v), el("span", null, words));
+
+// a chip's core: a column for each of its layers, filled with where the layer's experts are
+function die(i) {
+  const x = S.experts, c = x?.cards?.[i] || x?.cards?.[0], vram = x?.cards?.length || 0;
+  if (!x?.known) return el("span", {class: "none"}, x ? tr("c.noExperts", "This engine reports no expert placement.") : "");
+  const name = (la) => tr("c.layer", "Layer {n}", {n: la});
+  if (x.whole) {
+    return Array.from({length: c.last - c.first + 1}, (_, k) => el("div", {class: "col", tip: `${name(c.first + k)}\n${tr("c.whole", "whole in VRAM")}`}, el("i", {class: "v", style: {flex: "1"}})));
   }
-  const n = x.cards.length, names = x.cards.map((c, i) => (x.tensor ? tr("c.bothCards", "xe0 + xe1, half each") : cardName(i)));
-  const parts = [...x.cards.map((c, i) => ({name: names[i], held: c.held, color: `var(--c${i % 4})`})),
-                 {name: tr("c.ram", "RAM"), held: x.ram, color: "var(--ram)"}, {name: tr("c.disk", "Disk"), held: x.disk, color: "var(--disk)"}];
-  $("exp-legend").replaceChildren(...parts.filter((p, i) => i < n || p.held).map((p) =>
-    el("div", {tip: tr("c.expertsOf", "{n} of {of} experts", {n: fmt(p.held), of: fmt(x.total)})}, el("i", {style: {background: p.color}}), el("span", null, p.name), el("b", null, x.total ? pct(p.held / x.total, 1) : fmt(p.held)))));
   if (!x.by_layer) {
-    box.replaceChildren(el("div", {class: "one"}, parts.filter((p) => p.held).map((p) => el("i", {style: {flex: String(p.held), background: p.color, borderRadius: "3px"}}))));
-    text("exp-note", tr("c.noRanking", "The engine keeps no ranking for this model, so this is the sum over all layers."));
-    return;
+    const parts = [["v", c.held], ["r", x.ram], ["d", x.disk]].filter((p) => p[1]);
+    return el("div", {class: "one", tip: tr("c.noRanking", "The engine keeps no ranking for this model, so this is the sum over all layers.")}, parts.map(([k, n]) => el("i", {class: k, style: {flex: String(n)}})));
   }
-  const cols = [];
-  x.by_layer.forEach((row, la) => {
-    if (x.cards.some((c, i) => i && c.first === la)) cols.push(el("div", {class: "cut"}));
-    cols.push(el("div", {class: "col", tip: [tr("c.layer", "Layer {n}", {n: la}), ...row.map((v, i) => (v ? `${parts[i].name}: ${fmt(v)}` : null)).filter(Boolean)].join("\n")},
-      row.map((v, i) => (v ? el("i", {style: {flex: String(v), background: parts[i].color}}) : null))));
+  const last = x.tensor || c.last == null ? x.layers - 1 : c.last;
+  return x.by_layer.slice(c.first, last + 1).map((row, k) => {
+    const held = row.slice(0, vram).reduce((a, b) => a + b, 0), parts = [["v", "VRAM", held], ["r", tr("c.ram", "RAM"), row[vram]], ["d", tr("c.disk", "Disk"), row[vram + 1]]].filter((p) => p[2]);
+    return el("div", {class: "col", tip: [name(c.first + k), ...parts.map((p) => `${p[1]}: ${tr("c.expertsOf", "{n} of {of} experts", {n: fmt(p[2]), of: fmt(x.experts)})}`)].join("\n")},
+      parts.map((p) => el("i", {class: p[0], style: {flex: String(p[2])}})));
   });
-  box.replaceChildren(...cols);
-  text("exp-note", tr("c.mapNote", "A column is a layer, {l} layers of {e} experts. Ranked by use at {t}.", {l: x.layers, e: x.experts, t: clock(x.ranked_at)}));
+}
+
+function renderBoard() {
+  const cards = wayCards(), x = S.experts, beside = sideBySide(cards);
+  if (!cards.length) return;
+  // the chips are built when the cards, the placement or the language change; between that only their figures do, so
+  // the traces keep moving
+  const key = JSON.stringify([cards.map((c) => [c.pci, c.layers, linkOf(c)]), beside, x, StrataI18n.lang]);
+  if (key !== S.boardKey) {
+    S.boardKey = key;
+    const trace = () => el("div", {class: "trace", "aria-hidden": "true"}, el("i"), el("i"), el("i"));
+    const chip = (c, i) => el("div", {class: "card"},
+      el("article", {class: "chip"}, el("header", null, el("h3", null, cardName(c.index ?? i)), el("span", null, [c.name, layersOf(c, i)].filter(Boolean).join(" · ")), el("span", {"data-env": i})),
+        el("div", {class: "die"}, die(i)), el("div", {"data-gauges": i, class: "gauges"})),
+      // the card's own PCIe link: a line for every four lanes
+      beside ? null : el("div", {class: "link", "data-link": i}, Array.from({length: Math.max(1, Math.round((c.link_width || 4) / 4))}, () => el("i")), linkOf(c) && el("span", null, linkOf(c))));
+    $("way").replaceChildren(...(beside ? cards.map((c, i) => el("div", {class: "lane"}, trace(), chip(c, i), trace()))
+      : [el("div", {class: "lane"}, trace(), cards.flatMap((c, i) => (i ? [trace(), chip(c, i)] : [chip(c, i)])), trace())]));
+    $("board").classList.toggle("beside", beside);
+  }
+  cards.forEach((c, i) => {
+    document.querySelector(`[data-env="${i}"]`).textContent = [num(c.temp) ? fmt(c.temp) + " °C" : null, num(c.power) ? fmt(c.power) + " W" : null, beside ? linkOf(c) : null].filter(Boolean).join(" · ");
+    document.querySelector(`[data-gauges="${i}"]`).replaceChildren(gauge(tr("c.load", "Load"), (c.busy || 0) / 100, num(c.busy) ? fmt(c.busy) + "%" : "–"),
+      gauge("VRAM", c.mem_used / c.mem_total, `${gib(c.mem_used)} / ${gib(c.mem_total)} GiB`));
+    document.querySelector(`[data-link="${i}"]`)?.classList.toggle("on", (c.pcie_rx || 0) + (c.pcie_tx || 0) > 5e7);
+  });
+  renderFlow(); renderHost();
+}
+// the traces a request is on now: while its prompt is read nothing leaves the last card yet
+function renderFlow() {
+  for (const lane of document.querySelectorAll(".lane")) {
+    const t = [...lane.querySelectorAll(".trace")];
+    t.forEach((n, i) => n.classList.toggle("on", S.flow === "writing" || (S.flow === "reading" && i < t.length - 1)));
+  }
+}
+function renderHost() {
+  const x = S.experts, h = S.metrics?.hardware || {}, hit = lastRequest((r) => num(r.hit_rate));
+  const part = (cls, name, n) => (n ? el("span", {tip: x.total ? tr("c.expertsOf", "{n} of {of} experts", {n: fmt(n), of: fmt(x.total)}) : null}, el("i", {class: cls}), el("span", {class: "soft"}, name), el("b", null, x.total ? pct(n / x.total, 1) : fmt(n))) : null);
+  const held = x?.known && !x.whole ? x.cards.reduce((a, c) => a + c.held, 0) : 0;
+  $("host").replaceChildren(...[el("strong", null, tr("c.computer", "Computer")),
+    num(h.ram_used) ? el("span", null, el("span", {class: "soft"}, tr("c.ram", "RAM")), `${gib(h.ram_used)} / ${gib(h.ram_total)} GiB`) : null,
+    num(h.cpu) ? el("span", null, el("span", {class: "soft"}, tr("c.cpu", "Processor")), fmt(h.cpu) + "%") : null,
+    held ? el("span", {class: "soft"}, tr("c.experts", "Where the experts live")) : null,
+    held ? part("v", "VRAM", held) : null, held ? part("r", tr("c.ram", "RAM"), x.ram) : null, held ? part("d", tr("c.disk", "Disk"), x.disk) : null,
+    el("span", {class: "note"}, x?.whole ? tr("c.allVram", "All {l} layers are whole in VRAM", {l: x.layers})
+      : hit ? tr("c.hits", "{p} found in VRAM, last request", {p: pct(hit.hit_rate, 1)}) : "")].filter(Boolean));
 }
 
 // ---------------------------------------------------------------- the panes
@@ -169,7 +221,8 @@ function requestRows() {
   if (!S.requests) return done.map((r) => ({time: r.time, state: r.finish, took: r.duration_s, prompt: r.prompt_tokens, reused: r.reused, promptMs: r.prompt_ms, out: r.output_tokens, rate: r.decode_tok_s, offered: r.drafts_offered, accepted: r.drafts_accepted}));
   return S.requests.map((q) => {
     const u = q.usage || {}, t = q.timings || {};
-    const e = done.find((r) => q.finished_at && Math.abs(r.time + (r.time < q.finished_at - 1 ? r.duration_s || 0 : 0) - q.finished_at) < 1.5) || {};
+    // a request the engine never saw (refused, or still running) has no figures there; its neighbour's are not its own
+    const e = (!q.error || u.completion_tokens != null) && done.find((r) => q.finished_at && Math.abs(r.time + (r.time < q.finished_at - 1 ? r.duration_s || 0 : 0) - q.finished_at) < 1.5) || {};
     return {id: q.id, time: q.started_at, path: q.path, state: q.state, error: q.error, took: q.wallclock_s, first: q.first_token_s,
             prompt: u.prompt_tokens ?? u.input_tokens ?? e.prompt_tokens, reused: t.cache_n ?? e.reused, promptMs: t.prompt_ms ?? e.prompt_ms,
             out: u.completion_tokens ?? u.output_tokens ?? e.output_tokens, rate: t.predicted_per_second ?? e.decode_tok_s,
@@ -177,6 +230,9 @@ function requestRows() {
   });
 }
 const endpoint = (p) => (p ? p.replace(/^\/v1\//, "") : "–");
+// an error as words: the API's errors are objects
+const why = (e) => (e && typeof e === "object" ? e.message || e.code || e.type || "error" : String(e || ""));
+const cutTo = (t, n) => (t.length > n ? t.slice(0, n - 1).trimEnd() + "…" : t);
 const isBad = (r) => Boolean(r.error) || r.state === "failed" || r.state === "error";
 
 function renderRequests() {
@@ -184,14 +240,17 @@ function renderRequests() {
   text("n-requests", S.metrics?.totals ? fmt(S.metrics.totals.requests) : "");
   if (S.tab !== "requests") return;
   if (!rows.length) return $("p-requests").replaceChildren(el("p", {class: "soft"}, tr("c.noRequests", "No request since the server started. Programs reach it at {url}.", {url: location.origin + "/v1"})));
-  const focused = document.activeElement?.closest?.("tr")?.dataset.id;
+  const focused = document.activeElement?.closest?.("tr")?.dataset.id, seen = rows.slice(0, 40), longest = Math.max(0.001, ...seen.map((r) => r.took || 0));
+  const write = (r) => (r.out && r.rate ? r.out / r.rate : 0), read = (r) => (r.promptMs || 0) / 1000, part = (k, v) => (v > longest / 200 ? el("i", {class: k, style: {width: (100 * v) / longest + "%"}}) : null);
+  const split = (r) => el("div", {class: "split", tip: `${tr("c.read", "Read")}: ${secs(read(r))}\n${tr("c.written", "Written")}: ${secs(write(r))}`}, part("read", Math.min(read(r), r.took)), part("write", Math.min(write(r), r.took - read(r))), part("wait", r.took - read(r) - write(r)));
   $("p-requests").replaceChildren(
     live.queued ? el("p", {class: "soft"}, tr("c.waiting", "{n} waiting", {n: live.queued})) : "",
+    el("div", {class: "key"}, el("span", null, el("i", {class: "read"}), tr("c.timeReading", "Time reading")), el("span", null, el("i", {class: "write"}), tr("c.timeWriting", "Time writing")), el("span", null, el("i", {class: "wait"}), tr("c.timeOther", "Waiting and the rest"))),
     table([[tr("c.time", "Time"), 1], [tr("c.endpoint", "Endpoint"), 1], [tr("c.status", "Status"), 1], [tr("c.took", "Took")], [tr("c.promptTokens", "Prompt")], [tr("c.cached", "Cached")],
            [tr("c.promptSpeed", "Read tok/s")], [tr("c.firstToken", "First token")], [tr("c.written", "Written")], [tr("c.decodeSpeed", "Decode tok/s")], [tr("c.drafts", "Drafts kept")]],
-      rows.slice(0, 40).map((r) => el("tr", {"data-id": r.id, onclick: r.id && (() => openRequest(r.id))},
+      seen.map((r) => el("tr", {"data-id": r.id, onclick: r.id && (() => openRequest(r.id))},
         cell(r.id ? el("button", {type: "button", title: tr("c.open", "Show this request")}, clock(r.time)) : clock(r.time), "l"), cell(endpoint(r.path), "l"),
-        cell(r.error ? String(r.error).slice(0, 60) : r.state || "–", isBad(r) ? "l bad-text" : "l"), cell(secs(r.took)), cell(short(r.prompt)),
+        el("td", {class: isBad(r) ? "l bad-text" : "l", tip: r.error && why(r.error)}, r.error ? cutTo(why(r.error), 26) : r.state || "–"), el("td", {class: "took"}, el("div", null, secs(r.took), split(r))), cell(short(r.prompt)),
         cell(r.prompt ? pct((r.reused || 0) / r.prompt) : "–"), cell(speed(r.prompt - (r.reused || 0) >= READ_MIN ? mean(r.prompt - (r.reused || 0), r.promptMs) : null)),
         cell(secs(r.first)), cell(short(r.out)), cell(speed(r.rate)), cell(r.offered ? pct(r.accepted / r.offered) : "–")))));
   if (focused) document.querySelector(`tr[data-id="${CSS.escape(focused)}"] button`)?.focus();
@@ -203,7 +262,7 @@ async function openRequest(id) {
   text("rq-title", `${endpoint(r.path)} · ${clock(r.started_at)}`);
   const block = (name, v, cut) => (v ? el("section", null, el("h3", null, name + (cut ? " " + tr("c.cut", "(shortened)") : "")), el("pre", {tabindex: "0"}, v)) : null);
   const u = r.usage || {};
-  $("rq-body").replaceChildren(...[facts([[tr("c.model", "Model"), r.model], [tr("c.status", "Status"), r.error ? String(r.error) : r.state], [tr("c.took", "Took"), secs(r.wallclock_s)],
+  $("rq-body").replaceChildren(...[facts([[tr("c.model", "Model"), r.model], [tr("c.status", "Status"), r.error ? why(r.error) : r.state], [tr("c.took", "Took"), secs(r.wallclock_s)],
       [tr("c.firstToken", "First token"), num(r.first_token_s) ? secs(r.first_token_s) : null], [tr("c.promptTokens", "Prompt"), num(u.prompt_tokens) ? fmt(u.prompt_tokens) : null],
       [tr("c.written", "Written"), num(u.completion_tokens) ? fmt(u.completion_tokens) : null]]),
     block(tr("c.thinking", "Thinking"), r.reasoning, r.reasoning_truncated), block(tr("c.answer", "Answer"), r.output, r.output_truncated),
@@ -230,18 +289,17 @@ function renderHardware() {
   const cards = S.xpu?.cards || [], h = S.metrics?.hardware || {}, st = S.metrics?.hardware_static || {};
   if (cards.length) text("n-hardware", tr("c.nCards", {one: "{n} card", other: "{n} cards"}, {n: cards.length}));
   if (S.tab !== "hardware") return;
-  const bar = (v, k) => el("div", {class: "bar " + k}, el("i", {style: {width: Math.max(0, Math.min(100, v * 100)) + "%"}}));
   const deg = (v) => (num(v) ? fmt(v) + " °C" : null);
   $("p-hardware").replaceChildren(el("div", {class: "cards"}, cards.map((c, i) => el("section", null,
-    el("h3", null, cardName(c.index ?? i), el("small", null, [c.name, S.experts?.tensor ? tr("c.halfLayers", "half of each layer") : c.layers && (c.layers === "all" ? tr("c.allLayers", "all layers") : tr("c.layers", "layers {r}", {r: c.layers.replace("end", S.experts?.cards?.[i]?.last ?? "").replace("-", "–")}))].filter(Boolean).join(" · "))),
-    el("div", {class: "row"}, el("span", {class: "soft"}, tr("c.load", "Load")), el("span", null, num(c.busy) ? fmt(c.busy) + "%" : "–")), bar((c.busy || 0) / 100, "k" + (i % 4)),
-    el("div", {class: "row"}, el("span", {class: "soft"}, "VRAM"), el("span", null, `${gib(c.mem_used)} / ${gib(c.mem_total)} GiB`)), bar(c.mem_used / c.mem_total, "k" + (i % 4)),
+    el("h3", null, cardName(c.index ?? i), el("small", null, [c.name, layersOf(c, i)].filter(Boolean).join(" · "))),
+    el("div", {class: "row"}, el("span", {class: "soft"}, tr("c.load", "Load")), el("span", null, num(c.busy) ? fmt(c.busy) + "%" : "–")), bar((c.busy || 0) / 100),
+    el("div", {class: "row"}, el("span", {class: "soft"}, "VRAM"), el("span", null, `${gib(c.mem_used)} / ${gib(c.mem_total)} GiB`)), bar(c.mem_used / c.mem_total),
     facts([[tr("c.temp", "Temperature"), deg(c.temp)], [tr("c.memTemp", "Memory temperature"), deg(c.mem_temp)], [tr("c.power", "Power"), num(c.power) ? fmt(c.power) + " W" : null],
-      [tr("c.clock", "Clock"), num(c.freq) ? `${fmt(c.freq)} / ${fmt(c.freq_max)} MHz` : null], [tr("c.link", "PCIe link"), c.link_gen ? `Gen${c.link_gen} x${c.link_width}` : null],
+      [tr("c.clock", "Clock"), num(c.freq) ? `${fmt(c.freq)} / ${fmt(c.freq_max)} MHz` : null], [tr("c.link", "PCIe link"), linkOf(c)],
       [tr("c.traffic", "PCIe in / out"), num(c.pcie_rx) ? `${fmt(c.pcie_rx / 1e6)} / ${fmt(c.pcie_tx / 1e6)} MB/s` : null]]))),
     el("section", null, el("h3", null, tr("c.computer", "Computer"), el("small", null, st.cpu_name || "")),
-      el("div", {class: "row"}, el("span", {class: "soft"}, tr("c.cpu", "Processor")), el("span", null, num(h.cpu) ? fmt(h.cpu) + "%" : "–")), bar((h.cpu || 0) / 100, "n"),
-      el("div", {class: "row"}, el("span", {class: "soft"}, tr("c.ram", "RAM")), el("span", null, `${gib(h.ram_used)} / ${gib(h.ram_total)} GiB`)), bar(h.ram_used / h.ram_total, "n"),
+      el("div", {class: "row"}, el("span", {class: "soft"}, tr("c.cpu", "Processor")), el("span", null, num(h.cpu) ? fmt(h.cpu) + "%" : "–")), bar((h.cpu || 0) / 100),
+      el("div", {class: "row"}, el("span", {class: "soft"}, tr("c.ram", "RAM")), el("span", null, `${gib(h.ram_used)} / ${gib(h.ram_total)} GiB`)), bar(h.ram_used / h.ram_total),
       facts([[tr("c.threads", "Cores / threads"), st.cores ? `${st.cores} / ${st.threads}` : null], [tr("c.diskRead", "Disk read"), num(h.disk_read_mb) ? fmt(h.disk_read_mb, 1) + " MB/s" : null]]))));
 }
 
@@ -252,7 +310,7 @@ function renderTotals() {
     el("section", null, el("h3", null, tr("c.perRequest", "Tokens per request"), el("small", null, tr("c.lastN", "last {n}, up to {m}", {n: rows.length, m: short(top)}))),
       el("div", {class: "bars"}, rows.map((r) => el("div", {tip: `${clock(r.time)}\n${tr("c.read", "Read")}: ${fmt(readTokens(r))}\n${tr("c.written", "Written")}: ${fmt(r.output_tokens)}`},
         el("i", {class: "out", style: {height: (100 * (r.output_tokens || 0)) / top + "%"}}), el("i", {style: {height: (100 * readTokens(r)) / top + "%"}})))),
-      el("div", {class: "key"}, el("span", null, el("i", {style: {background: "var(--ram)"}}), tr("c.read", "Read")), el("span", null, el("i", {style: {background: "var(--c0)"}}), tr("c.written", "Written")))),
+      el("div", {class: "key"}, el("span", null, el("i", {class: "read"}), tr("c.read", "Read")), el("span", null, el("i", {class: "write"}), tr("c.written", "Written")))),
     el("section", null, el("h3", null, tr("c.sinceStart", "Since {t}", {t: num(t.since) ? new Date(t.since * 1000).toLocaleString(StrataI18n.lang, {dateStyle: "medium", timeStyle: "short"}) : "–"})),
       facts([[tr("c.requests", "Requests"), fmt(t.requests)], [tr("c.promptTotal", "Prompt tokens"), fmt(t.prompt_tokens)], [tr("c.fromCache", "Of those from the cache"), t.prompt_tokens ? `${fmt(t.reused)} (${pct(t.reused / t.prompt_tokens)})` : "–"],
         [tr("c.writtenTotal", "Written tokens"), fmt(t.output_tokens)], [tr("c.timeReading", "Time reading"), secs(t.prompt_ms / 1000)], [tr("c.timeWriting", "Time writing"), secs(t.decode_ms / 1000)]])),
@@ -309,7 +367,7 @@ document.addEventListener("mouseover", (e) => {
 
 function renderAll() {
   if (S.metrics) { renderHero(); renderPanes(); }
-  renderExperts();
+  renderBoard();
 }
 function renderPanes() { renderRequests(); renderChats(); renderHardware(); renderTotals(); renderAbout(); }
 function show(tab, keep) {
@@ -340,16 +398,16 @@ const metricsJob = every(1000, async () => {
     if (e.message !== "locked") { problem(tr("c.gone", "The server does not answer. This page tries again every second.")); $("dot").dataset.state = "bad"; text("state", ""); }
     throw e;
   }
-  S.metrics && renderHero(); renderPanes();
+  renderHero(); renderFlow(); renderPanes();
 });
 const requestsJob = every(2000, async () => {
   if (S.tab !== "requests") return;
   try { S.requests = (await get("api/requests")).requests.filter((r) => r.kind !== "image"); } catch (e) { S.requests = null; }
   renderRequests();
 });
-const xpuJob = every(2000, async () => { if (S.tab === "hardware" || !S.xpu) { S.xpu = await get("api/xpu"); renderHardware(); } });
+const xpuJob = every(2000, async () => { S.xpu = await get("api/xpu"); renderBoard(); renderHardware(); });
 every(2000, pollLog);
-every(30000, async () => { S.experts = await get("api/experts"); renderExperts(); });
+every(30000, async () => { S.experts = await get("api/experts"); renderBoard(); });
 every(30000, async () => {
   S.health = await get("health"); S.about = await get("api/xeway");
   text("model", S.health.model_label || S.health.model);
@@ -380,9 +438,15 @@ $("lock").addEventListener("submit", (e) => { e.preventDefault(); store.set("api
 $("rq-close").addEventListener("click", () => $("request").close());
 document.querySelector(".tabs").addEventListener("click", (e) => { const b = e.target.closest("[role=tab]"); if (b) show(b.id.slice(2)); });
 document.querySelector(".tabs").addEventListener("keydown", (e) => {
-  const step = {ArrowRight: 1, ArrowLeft: -1}[e.key];
+  const step = {ArrowDown: 1, ArrowRight: 1, ArrowUp: -1, ArrowLeft: -1}[e.key];
   if (!step) return;
+  e.preventDefault();
   show(TABS[(TABS.indexOf(S.tab) + step + TABS.length) % TABS.length]); $("t-" + S.tab).focus();
+});
+// 1 to 6, as in the terminal UI
+document.addEventListener("keydown", (e) => {
+  const t = TABS[Number(e.key) - 1];
+  if (t && !e.ctrlKey && !e.metaKey && !e.altKey && !$("request").open && !e.target.closest?.("input, select, textarea")) show(t);
 });
 addEventListener("hashchange", () => show(fromHash(), true));
 document.addEventListener("visibilitychange", () => { if (!document.hidden) jobs.forEach((j) => j.run(true)); });

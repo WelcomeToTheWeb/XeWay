@@ -3,11 +3,11 @@
   "c.address": "API-Adresse",
   "c.ago": "vor {n} s",
   "c.allLayers": "alle Schichten",
+  "c.allVram": "Alle {l} Schichten liegen ganz im VRAM",
   "c.answer": "Antwort",
   "c.api": "Name in der API",
   "c.asked": "Anfrage",
   "c.averages": "Durchschnitt",
-  "c.bothCards": "xe0 + xe1, je zur Hälfte",
   "c.built": "Gebaut",
   "c.cached": "Im Cache",
   "c.change": "Etwas ändern",
@@ -34,9 +34,9 @@
   "c.firstToken": "Erstes Token",
   "c.fromCache": "Davon aus dem Cache",
   "c.gone": "Der Server antwortet nicht. Diese Seite versucht es jede Sekunde erneut.",
+  "c.halfLayers": "die Hälfte jeder Schicht",
   "c.hardware": "Hardware",
   "c.held": "Für die nächste Runde behalten",
-  "c.hero": "Geschwindigkeit und Lage der Experten",
   "c.hits": "{p} im VRAM gefunden, letzte Anfrage",
   "c.idle": "Frei",
   "c.kv": "K/V-Cache",
@@ -51,9 +51,16 @@
   "c.load": "Auslastung",
   "c.loading": "Lädt",
   "c.log": "Protokoll",
-  "c.mapNote": "Eine Spalte ist eine Schicht: {l} Schichten mit je {e} Experten. Nach Nutzung geordnet um {t}.",
   "c.memTemp": "Speichertemperatur",
   "c.model": "Modell",
+  "c.nCards": {
+    "one": "{n} Karte",
+    "other": "{n} Karten"
+  },
+  "c.nErrors": {
+    "one": "{n} Fehler",
+    "other": "{n} Fehler"
+  },
   "c.name": "Name",
   "c.needKey": "Dieser Server verlangt seinen API-Schlüssel. Er bleibt in diesem Browser.",
   "c.no": "Nein",
@@ -97,6 +104,7 @@
   "c.thinking": "Überlegung",
   "c.threads": "Kerne / Threads",
   "c.time": "Zeit",
+  "c.timeOther": "Warten und Übriges",
   "c.timeReading": "Lesezeit",
   "c.timeWriting": "Schreibzeit",
   "c.took": "Dauer",
@@ -106,17 +114,10 @@
   "c.unlock": "Konsole anzeigen",
   "c.version": "Version",
   "c.waiting": "{n} warten",
+  "c.way": "Der Weg einer Anfrage",
+  "c.whole": "ganz im VRAM",
   "c.writing": "Schreibt",
   "c.written": "Geschrieben",
   "c.writtenTotal": "Geschriebene Tokens",
-  "c.yes": "Ja",
-  "c.nCards": {
-    "one": "{n} Karte",
-    "other": "{n} Karten"
-  },
-  "c.nErrors": {
-    "one": "{n} Fehler",
-    "other": "{n} Fehler"
-  },
-  "c.halfLayers": "die Hälfte jeder Schicht"
+  "c.yes": "Ja"
 }

@@ -13,7 +13,7 @@
 </head>
 <body>
 <header class="top">
-  <h1 class="brand"><img src="web/xeway-icon.svg" alt="" width="24" height="24">Xe<span>Way</span></h1>
+  <h1 class="brand"><img src="web/xeway-icon.svg" alt="" width="34" height="34">XeWay</h1>
   <div class="model">
     <span class="dot" id="dot" data-state="off"></span>
     <strong id="model"></strong>
@@ -34,42 +34,40 @@
 <p class="notice bad" id="problem" role="alert" hidden></p>
 
 <main>
-  <section class="hero" aria-label="Speed and expert placement" data-i18n-label="c.hero">
-    <div class="fig">
-      <h2><span data-i18n="c.decode">Decode</span> <small id="dec-when"></small></h2>
-      <p class="big"><b id="dec">–</b> <i>tok/s</i></p>
-      <p class="soft" id="dec-sub"></p>
-      <div class="chart" id="dec-chart"></div>
-    </div>
-    <div class="fig">
+  <section class="board" id="board" aria-label="The way a request takes" data-i18n-label="c.way">
+    <div class="end in">
       <h2><span data-i18n="c.prompt">Prompt reading</span> <small id="pre-when"></small></h2>
       <p class="big"><b id="pre">–</b> <i>tok/s</i></p>
-      <p class="soft" id="pre-sub"></p>
       <div class="chart" id="pre-chart"></div>
+      <p class="soft" id="pre-sub"></p>
     </div>
-    <div class="fig wide">
-      <h2><span data-i18n="c.experts">Where the experts live</span> <small id="exp-when"></small></h2>
-      <div class="legend" id="exp-legend"></div>
-      <div class="layers" id="exp-map"></div>
-      <p class="soft" id="exp-note"></p>
+    <div class="way" id="way"></div>
+    <div class="end out">
+      <h2><span data-i18n="c.decode">Decode</span> <small id="dec-when"></small></h2>
+      <p class="big"><b id="dec">–</b> <i>tok/s</i></p>
+      <div class="chart" id="dec-chart"></div>
+      <p class="soft" id="dec-sub"></p>
     </div>
+    <div class="host" id="host"></div>
   </section>
 
   <section class="detail">
-    <div class="tabs" role="tablist" aria-label="Details" data-i18n-label="c.details">
-      <button type="button" role="tab" id="t-requests" aria-controls="p-requests"><span data-i18n="c.requests">Requests</span> <em id="n-requests"></em></button>
-      <button type="button" role="tab" id="t-chats" aria-controls="p-chats"><span data-i18n="c.slots">Slots</span> <em id="n-chats"></em></button>
-      <button type="button" role="tab" id="t-hardware" aria-controls="p-hardware"><span data-i18n="c.hardware">Hardware</span> <em id="n-hardware"></em></button>
-      <button type="button" role="tab" id="t-totals" aria-controls="p-totals"><span data-i18n="c.totals">Totals</span></button>
-      <button type="button" role="tab" id="t-log" aria-controls="p-log"><span data-i18n="c.log">Log</span> <em id="n-log"></em></button>
-      <button type="button" role="tab" id="t-about" aria-controls="p-about"><span data-i18n="c.about">About</span></button>
+    <div class="tabs" role="tablist" aria-orientation="vertical" aria-label="Details" data-i18n-label="c.details">
+      <button type="button" role="tab" id="t-requests" aria-controls="p-requests" aria-keyshortcuts="1"><kbd>1</kbd><span data-i18n="c.requests">Requests</span><em id="n-requests"></em></button>
+      <button type="button" role="tab" id="t-chats" aria-controls="p-chats" aria-keyshortcuts="2"><kbd>2</kbd><span data-i18n="c.slots">Slots</span><em id="n-chats"></em></button>
+      <button type="button" role="tab" id="t-hardware" aria-controls="p-hardware" aria-keyshortcuts="3"><kbd>3</kbd><span data-i18n="c.hardware">Hardware</span><em id="n-hardware"></em></button>
+      <button type="button" role="tab" id="t-totals" aria-controls="p-totals" aria-keyshortcuts="4"><kbd>4</kbd><span data-i18n="c.totals">Totals</span></button>
+      <button type="button" role="tab" id="t-log" aria-controls="p-log" aria-keyshortcuts="5"><kbd>5</kbd><span data-i18n="c.log">Log</span><em id="n-log"></em></button>
+      <button type="button" role="tab" id="t-about" aria-controls="p-about" aria-keyshortcuts="6"><kbd>6</kbd><span data-i18n="c.about">About</span></button>
     </div>
+    <div class="panes">
     <div class="pane" id="p-requests" role="tabpanel" aria-labelledby="t-requests" hidden></div>
     <div class="pane" id="p-chats" role="tabpanel" aria-labelledby="t-chats" hidden></div>
     <div class="pane" id="p-hardware" role="tabpanel" aria-labelledby="t-hardware" hidden></div>
     <div class="pane" id="p-totals" role="tabpanel" aria-labelledby="t-totals" hidden></div>
     <div class="pane" id="p-log" role="tabpanel" aria-labelledby="t-log" hidden><div id="log" tabindex="0"></div></div>
     <div class="pane" id="p-about" role="tabpanel" aria-labelledby="t-about" hidden></div>
+    </div>
   </section>
 </main>
 

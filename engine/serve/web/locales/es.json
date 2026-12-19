@@ -3,11 +3,11 @@
   "c.address": "Dirección de la API",
   "c.ago": "hace {n} s",
   "c.allLayers": "todas las capas",
+  "c.allVram": "Las {l} capas están enteras en la VRAM",
   "c.answer": "Respuesta",
   "c.api": "Nombre en la API",
   "c.asked": "Solicitud",
   "c.averages": "Promedios",
-  "c.bothCards": "xe0 + xe1, mitad cada una",
   "c.built": "Compilado",
   "c.cached": "En caché",
   "c.change": "Cambiar algo",
@@ -34,9 +34,9 @@
   "c.firstToken": "Primer token",
   "c.fromCache": "De ellos, de la caché",
   "c.gone": "El servidor no responde. Esta página lo reintenta cada segundo.",
+  "c.halfLayers": "la mitad de cada capa",
   "c.hardware": "Hardware",
   "c.held": "Guardado para el próximo turno",
-  "c.hero": "Velocidad y ubicación de los expertos",
   "c.hits": "{p} encontrados en VRAM, última solicitud",
   "c.idle": "Libre",
   "c.kv": "Caché K/V",
@@ -51,9 +51,16 @@
   "c.load": "Carga",
   "c.loading": "Cargando",
   "c.log": "Registro",
-  "c.mapNote": "Cada columna es una capa: {l} capas de {e} expertos. Ordenados por uso a las {t}.",
   "c.memTemp": "Temperatura de la memoria",
   "c.model": "Modelo",
+  "c.nCards": {
+    "one": "{n} tarjeta",
+    "other": "{n} tarjetas"
+  },
+  "c.nErrors": {
+    "one": "{n} error",
+    "other": "{n} errores"
+  },
   "c.name": "Nombre",
   "c.needKey": "Este servidor pide su clave de API. Se queda en este navegador.",
   "c.no": "No",
@@ -97,6 +104,7 @@
   "c.thinking": "Razonamiento",
   "c.threads": "Núcleos / hilos",
   "c.time": "Hora",
+  "c.timeOther": "Espera y el resto",
   "c.timeReading": "Tiempo de lectura",
   "c.timeWriting": "Tiempo de escritura",
   "c.took": "Duración",
@@ -106,17 +114,10 @@
   "c.unlock": "Mostrar la consola",
   "c.version": "Versión",
   "c.waiting": "{n} en espera",
+  "c.way": "El camino de una petición",
+  "c.whole": "entera en la VRAM",
   "c.writing": "Escribiendo",
   "c.written": "Escritos",
   "c.writtenTotal": "Tokens escritos",
-  "c.yes": "Sí",
-  "c.nCards": {
-    "one": "{n} tarjeta",
-    "other": "{n} tarjetas"
-  },
-  "c.nErrors": {
-    "one": "{n} error",
-    "other": "{n} errores"
-  },
-  "c.halfLayers": "la mitad de cada capa"
+  "c.yes": "Sí"
 }

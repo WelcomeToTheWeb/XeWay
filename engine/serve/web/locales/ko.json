@@ -3,11 +3,11 @@
   "c.address": "API 주소",
   "c.ago": "{n}초 전",
   "c.allLayers": "모든 레이어",
+  "c.allVram": "{l}개 레이어가 모두 통째로 VRAM에 있습니다",
   "c.answer": "답변",
   "c.api": "API에서의 이름",
   "c.asked": "요청",
   "c.averages": "평균",
-  "c.bothCards": "xe0 + xe1, 절반씩",
   "c.built": "빌드",
   "c.cached": "캐시",
   "c.change": "변경하려면",
@@ -34,9 +34,9 @@
   "c.firstToken": "첫 토큰",
   "c.fromCache": "그중 캐시에서",
   "c.gone": "서버가 응답하지 않습니다. 이 페이지는 매초 다시 시도합니다.",
+  "c.halfLayers": "각 레이어의 절반",
   "c.hardware": "하드웨어",
   "c.held": "다음 차례용 보관",
-  "c.hero": "속도와 전문가 배치",
   "c.hits": "최근 요청에서 {p}를 VRAM에서 찾음",
   "c.idle": "대기 중",
   "c.kv": "K/V 캐시",
@@ -51,9 +51,14 @@
   "c.load": "사용률",
   "c.loading": "불러오는 중",
   "c.log": "로그",
-  "c.mapNote": "한 열이 한 레이어입니다(레이어 {l}개, 각 전문가 {e}개). 사용 순위는 {t} 기준.",
   "c.memTemp": "메모리 온도",
   "c.model": "모델",
+  "c.nCards": {
+    "other": "카드 {n}개"
+  },
+  "c.nErrors": {
+    "other": "오류 {n}개"
+  },
   "c.name": "이름",
   "c.needKey": "이 서버는 API 키가 필요합니다. 키는 이 브라우저에만 저장됩니다.",
   "c.no": "아니요",
@@ -97,6 +102,7 @@
   "c.thinking": "생각",
   "c.threads": "코어 / 스레드",
   "c.time": "시각",
+  "c.timeOther": "대기 및 기타",
   "c.timeReading": "읽은 시간",
   "c.timeWriting": "작성 시간",
   "c.took": "소요 시간",
@@ -106,15 +112,10 @@
   "c.unlock": "콘솔 보기",
   "c.version": "버전",
   "c.waiting": "{n}개 대기 중",
+  "c.way": "요청이 지나가는 길",
+  "c.whole": "통째로 VRAM에 있음",
   "c.writing": "작성 중",
   "c.written": "작성",
   "c.writtenTotal": "작성한 토큰",
-  "c.yes": "예",
-  "c.nCards": {
-    "other": "카드 {n}개"
-  },
-  "c.nErrors": {
-    "other": "오류 {n}개"
-  },
-  "c.halfLayers": "각 레이어의 절반"
+  "c.yes": "예"
 }

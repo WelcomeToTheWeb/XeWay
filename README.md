@@ -58,13 +58,15 @@ KV cache, with the VRAM the KV will take and whether everything still fits, befo
 | --- | --- |
 | ![Setup step 4: card layouts, tensor parallel among them](docs/screenshots/tui-setup-cards.png) | ![Setup step 5: context, chats and the fit check](docs/screenshots/tui-setup-fit.png) |
 
-**Web console.** What the model does right now and what it runs on: decode and prompt speed, where each layer's experts
-live (each card, RAM, disk), and tabs for requests, slots, hardware, totals and the engine's log. It only shows; settings
-and benchmarks are in the terminal UI.
+**Web console.** The way a request takes through the machine: the prompt comes in on the left, goes through each card and
+leaves as the answer on the right, and the traces run while it does. A chip's columns are its layers, filled by where their
+experts live (VRAM, RAM, disk); the lines below it are its PCIe link, one for every four lanes. Under the board are the
+requests, slots, hardware, totals and the engine's log (keys 1 to 6). It only shows; settings and benchmarks are in the
+terminal UI.
 
 | Requests | Hardware |
 | --- | --- |
-| ![The web console: decode speed, prompt speed, the experts by layer and the recent requests](docs/screenshots/web-requests.png) | ![The web console's Hardware tab: each card's load, VRAM, temperature and PCIe link](docs/screenshots/web-hardware.png) |
+| ![The web console: a request on its way through two cards, with prompt and decode speed, and the recent requests](docs/screenshots/web-requests.png) | ![The web console's Hardware tab: each card's load, VRAM, temperature and PCIe link](docs/screenshots/web-hardware.png) |
 
 To refresh these after a UI change, run `python3 tools/screenshots/tui_shot.py` and
 `node tools/screenshots/web_shot.mjs` with a model running behind the router. Both write to `docs/screenshots/`.
@@ -358,9 +360,10 @@ Models and packs go to `~/.local/share/xestrata/` (models/, packs/, mtp/). Logs 
 ## Monitoring
 
 Every server has a read-only console at its address (`http://127.0.0.1:<port>/`, or `http://HOST:32123/` with the router):
-- **At the top:** decode and prompt reading speed, live or of the last request, and the model's layers with their experts
-  by where they live: each card, RAM or disk. The order is the engine's own ranking by use, saved every few minutes.
-- **Requests:** the recent ones with their speeds; open one for its prompt and answer.
+- **The board:** prompt reading and decode speed, live or of the last request, and between them the cards the model runs
+  on, in the order a request takes them (beside each other in the tensor layout). Each chip shows its layers with their
+  experts by where they live: VRAM, RAM or disk. The order is the engine's own ranking by use, saved every few minutes.
+- **Requests:** the recent ones with their speeds and how their time split; open one for its prompt and answer.
 - **Slots, Hardware, Totals, Log, About:** what each slot does, each card's load, VRAM, temperature and PCIe link, the
   sums since the start, the engine's log, and the versions.
 

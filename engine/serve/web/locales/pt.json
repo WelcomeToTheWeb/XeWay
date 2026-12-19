@@ -3,11 +3,11 @@
   "c.address": "Endereço da API",
   "c.ago": "há {n} s",
   "c.allLayers": "todas as camadas",
+  "c.allVram": "As {l} camadas estão inteiras na VRAM",
   "c.answer": "Resposta",
   "c.api": "Nome na API",
   "c.asked": "Requisição",
   "c.averages": "Médias",
-  "c.bothCards": "xe0 + xe1, metade cada",
   "c.built": "Compilado",
   "c.cached": "Em cache",
   "c.change": "Alterar algo",
@@ -34,9 +34,9 @@
   "c.firstToken": "Primeiro token",
   "c.fromCache": "Desses, do cache",
   "c.gone": "O servidor não responde. Esta página tenta de novo a cada segundo.",
+  "c.halfLayers": "metade de cada camada",
   "c.hardware": "Hardware",
   "c.held": "Mantido para o próximo turno",
-  "c.hero": "Velocidade e localização dos especialistas",
   "c.hits": "{p} encontrados na VRAM, última requisição",
   "c.idle": "Livre",
   "c.kv": "Cache K/V",
@@ -51,9 +51,16 @@
   "c.load": "Carga",
   "c.loading": "Carregando",
   "c.log": "Registro",
-  "c.mapNote": "Cada coluna é uma camada: {l} camadas de {e} especialistas. Ordenados por uso às {t}.",
   "c.memTemp": "Temperatura da memória",
   "c.model": "Modelo",
+  "c.nCards": {
+    "one": "{n} placa",
+    "other": "{n} placas"
+  },
+  "c.nErrors": {
+    "one": "{n} erro",
+    "other": "{n} erros"
+  },
   "c.name": "Nome",
   "c.needKey": "Este servidor pede a chave de API. Ela fica neste navegador.",
   "c.no": "Não",
@@ -97,6 +104,7 @@
   "c.thinking": "Raciocínio",
   "c.threads": "Núcleos / threads",
   "c.time": "Hora",
+  "c.timeOther": "Espera e o resto",
   "c.timeReading": "Tempo de leitura",
   "c.timeWriting": "Tempo de escrita",
   "c.took": "Duração",
@@ -106,17 +114,10 @@
   "c.unlock": "Mostrar o console",
   "c.version": "Versão",
   "c.waiting": "{n} em espera",
+  "c.way": "O caminho de um pedido",
+  "c.whole": "inteira na VRAM",
   "c.writing": "Escrevendo",
   "c.written": "Escritos",
   "c.writtenTotal": "Tokens escritos",
-  "c.yes": "Sim",
-  "c.nCards": {
-    "one": "{n} placa",
-    "other": "{n} placas"
-  },
-  "c.nErrors": {
-    "one": "{n} erro",
-    "other": "{n} erros"
-  },
-  "c.halfLayers": "metade de cada camada"
+  "c.yes": "Sim"
 }

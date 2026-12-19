@@ -3,11 +3,11 @@
   "c.address": "Adresse de l'API",
   "c.ago": "il y a {n} s",
   "c.allLayers": "toutes les couches",
+  "c.allVram": "Les {l} couches sont entières en VRAM",
   "c.answer": "Réponse",
   "c.api": "Nom dans l'API",
   "c.asked": "Requête",
   "c.averages": "Moyennes",
-  "c.bothCards": "xe0 + xe1, moitié chacune",
   "c.built": "Compilé",
   "c.cached": "En cache",
   "c.change": "Modifier quelque chose",
@@ -34,9 +34,9 @@
   "c.firstToken": "Premier token",
   "c.fromCache": "Dont issus du cache",
   "c.gone": "Le serveur ne répond pas. Cette page réessaie chaque seconde.",
+  "c.halfLayers": "la moitié de chaque couche",
   "c.hardware": "Matériel",
   "c.held": "Gardé pour le tour suivant",
-  "c.hero": "Vitesse et emplacement des experts",
   "c.hits": "{p} trouvés en VRAM, dernière requête",
   "c.idle": "Libre",
   "c.kv": "Cache K/V",
@@ -51,9 +51,16 @@
   "c.load": "Charge",
   "c.loading": "Chargement",
   "c.log": "Journal",
-  "c.mapNote": "Une colonne est une couche : {l} couches de {e} experts. Classés par usage à {t}.",
   "c.memTemp": "Température mémoire",
   "c.model": "Modèle",
+  "c.nCards": {
+    "one": "{n} carte",
+    "other": "{n} cartes"
+  },
+  "c.nErrors": {
+    "one": "{n} erreur",
+    "other": "{n} erreurs"
+  },
   "c.name": "Nom",
   "c.needKey": "Ce serveur demande sa clé d'API. Elle reste dans ce navigateur.",
   "c.no": "Non",
@@ -97,6 +104,7 @@
   "c.thinking": "Réflexion",
   "c.threads": "Cœurs / threads",
   "c.time": "Heure",
+  "c.timeOther": "Attente et le reste",
   "c.timeReading": "Temps de lecture",
   "c.timeWriting": "Temps d'écriture",
   "c.took": "Durée",
@@ -106,17 +114,10 @@
   "c.unlock": "Afficher la console",
   "c.version": "Version",
   "c.waiting": "{n} en attente",
+  "c.way": "Le chemin d'une requête",
+  "c.whole": "entière en VRAM",
   "c.writing": "Écrit",
   "c.written": "Écrits",
   "c.writtenTotal": "Tokens écrits",
-  "c.yes": "Oui",
-  "c.nCards": {
-    "one": "{n} carte",
-    "other": "{n} cartes"
-  },
-  "c.nErrors": {
-    "one": "{n} erreur",
-    "other": "{n} erreurs"
-  },
-  "c.halfLayers": "la moitié de chaque couche"
+  "c.yes": "Oui"
 }

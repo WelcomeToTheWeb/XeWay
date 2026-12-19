@@ -3,11 +3,11 @@
   "c.address": "API 地址",
   "c.ago": "{n} 秒前",
   "c.allLayers": "所有层",
+  "c.allVram": "全部 {l} 层都完整位于显存中",
   "c.answer": "回答",
   "c.api": "API 中的名称",
   "c.asked": "请求",
   "c.averages": "平均值",
-  "c.bothCards": "xe0 + xe1，各一半",
   "c.built": "构建时间",
   "c.cached": "缓存",
   "c.change": "更改设置",
@@ -34,9 +34,9 @@
   "c.firstToken": "首个 token",
   "c.fromCache": "其中来自缓存",
   "c.gone": "服务器没有响应。此页面每秒重试一次。",
+  "c.halfLayers": "每层的一半",
   "c.hardware": "硬件",
   "c.held": "为下一轮保留",
-  "c.hero": "速度与专家位置",
   "c.hits": "上次请求 {p} 在显存中命中",
   "c.idle": "空闲",
   "c.kv": "K/V 缓存",
@@ -51,9 +51,14 @@
   "c.load": "负载",
   "c.loading": "正在加载",
   "c.log": "日志",
-  "c.mapNote": "每列为一层，共 {l} 层，每层 {e} 个专家。使用排名更新于 {t}。",
   "c.memTemp": "显存温度",
   "c.model": "模型",
+  "c.nCards": {
+    "other": "{n} 张显卡"
+  },
+  "c.nErrors": {
+    "other": "{n} 个错误"
+  },
   "c.name": "名称",
   "c.needKey": "此服务器需要 API 密钥。密钥只保存在此浏览器中。",
   "c.no": "否",
@@ -97,6 +102,7 @@
   "c.thinking": "思考",
   "c.threads": "核心 / 线程",
   "c.time": "时间",
+  "c.timeOther": "等待及其他",
   "c.timeReading": "读取用时",
   "c.timeWriting": "写作用时",
   "c.took": "用时",
@@ -106,15 +112,10 @@
   "c.unlock": "显示控制台",
   "c.version": "版本",
   "c.waiting": "{n} 个等待中",
+  "c.way": "请求经过的路径",
+  "c.whole": "完整位于显存中",
   "c.writing": "正在写",
   "c.written": "已写",
   "c.writtenTotal": "已写 token",
-  "c.yes": "是",
-  "c.nCards": {
-    "other": "{n} 张显卡"
-  },
-  "c.nErrors": {
-    "other": "{n} 个错误"
-  },
-  "c.halfLayers": "每层的一半"
+  "c.yes": "是"
 }

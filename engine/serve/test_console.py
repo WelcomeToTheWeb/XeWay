@@ -14,6 +14,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from serve import console_view as C  # noqa: E402
@@ -69,6 +70,25 @@ class Placement(unittest.TestCase):
     def test_an_engine_without_an_expert_cache(self):
         self.assertEqual(self.view("ready\n"), {"known": False})
         self.assertEqual(C.Experts().get(None, None, None), {"known": False})
+
+    def test_layers_loaded_whole_are_all_on_their_cards(self):
+        start = ("nemochonk: layer 0 loaded on GPU 0 (0.94 GiB there so far)\n"
+                 "nemochonk: layer 1 loaded on GPU 0 (2.50 GiB there so far)\n"
+                 "nemochonk: layer 2 loaded on GPU 1 (0.87 GiB there so far)\n")
+        v = self.view(start + "xestrata (nemochonk): warm-up window 2.07 s\n")
+        self.assertTrue(v["known"] and v["whole"])
+        self.assertEqual((v["layers"], v["ram"], v["disk"]), (3, 0, 0))
+        self.assertEqual(v["cards"], [{"first": 0, "last": 1, "gib": 2.5}, {"first": 2, "last": 2, "gib": 0.87}])
+
+    def test_the_tensor_layout_names_every_card_it_runs_on(self):
+        from serve import xpu_stats
+        cards = ["0000:03:00.0", "0000:07:00.0", "0000:0b:00.0"]
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(xpu_stats, "integrated", lambda p: False):
+            cfg = Path(d) / "c.json"
+            cfg.write_text(json.dumps({"exe": "/r/engine/xestrata-engine-tp2", "args": [],
+                                       "env": {"ONEAPI_DEVICE_SELECTOR": "level_zero:0,1"}}), encoding="utf-8")
+            roles = xpu_stats.layer_roles(str(cfg), None, cards)
+        self.assertEqual({p: r["layers"] for p, r in roles.items()}, {cards[0]: "half", cards[1]: "half"})
 
     def test_a_damaged_ranking_is_refused(self):
         with tempfile.TemporaryDirectory() as d:
