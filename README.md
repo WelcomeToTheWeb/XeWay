@@ -57,9 +57,9 @@ layers split across cards, one card plus a helper card for extra expert cache, o
 parallel chats and KV cache, with the VRAM the KV will take and whether everything still fits, before anything
 downloads. A Review step lists every setting in one panel, with speed/quality trade-offs marked.
 
-| Where it runs | What fits |
-| --- | --- |
-| ![Setup step 4: card layouts, tensor parallel among them](docs/screenshots/tui-setup-cards.png) | ![Setup step 5: context, chats and the fit check](docs/screenshots/tui-setup-fit.png) |
+| Where it runs | What fits | Review |
+| --- | --- | --- |
+| ![Setup step 4: card layouts, tensor parallel among them](docs/screenshots/tui-setup-cards.png) | ![Setup step 5: context, chats and the fit check](docs/screenshots/tui-setup-fit.png) | ![Setup step 10: every setting in one panel, speed/quality trade-offs marked](docs/screenshots/tui-setup-review.png) |
 
 **Web console.** The way a request takes through the machine: the prompt comes in on the left, goes through each card and
 leaves as the answer on the right, and the traces run while it does. A chip's columns are its layers, filled by where their

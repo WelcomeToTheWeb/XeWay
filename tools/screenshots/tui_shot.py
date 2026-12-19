@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """The README's TUI screenshots: the real TUI on this machine's servers, drawn on a Canvas and rendered to PNG in the
-TUI's own 256-colour theme.  Nothing it presses changes anything (the setup stops at step 5).  Two chats go to the
+TUI's own 256-colour theme.  Nothing it presses changes anything (the setup stops before Finish).  Two chats go to the
 router (:32123, model WebAI-Max, or XEWAY_SHOT_MODEL) so the Running screen shows a model at work.
 
     python3 tools/screenshots/tui_shot.py [OUTDIR]      (default docs/screenshots)"""
@@ -130,7 +130,15 @@ def main(out: Path):
         app.key("DOWN"); app.tick()
     app.key("ENTER"); settle(app, 4); snap(app, out, "setup-cards", 24)
     app.key("ENTER"); settle(app, 4); snap(app, out, "setup-fit", 24)
-    for _ in range(4):
+    # Walk forward to the Review step (step 10 of 11), past the steps between Parameters and it.
+    # Steps that do not apply are skipped, so press Enter until the Review step shows.
+    for _ in range(8):
+        if app.wizard is not None and app.wizard.name == "review":
+            break
+        app.key("ENTER"); settle(app, 2)
+    if app.wizard is not None and app.wizard.name == "review":
+        snap(app, out, "setup-review", 28)
+    for _ in range(6):
         app.key("ESC"); app.tick()
 
 
