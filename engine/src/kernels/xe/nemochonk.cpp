@@ -427,7 +427,9 @@ void nc_topk_rows(const float* scores, int32_t* sel, int64_t T, int64_t pos0, in
     need(scores && sel && top > 0, "nc_topk_rows: null pointer or no top-k");
     constexpr int G = 256;
     static const bool bits_env = std::getenv("NC_TOPK_BITS") != nullptr;   // the threshold a bit a pass (32 passes)
+    static const bool old_env = std::getenv("NC_TOPK_OLD") != nullptr;     // the 256-cells-a-step selection (A/B)
     const bool bitwise = bits_env;
+    const bool old_sel = old_env;
     const sycl::event e = queue_for(stream).submit([&](sycl::handler& hd) {
         sycl::local_accessor<int32_t, 1> hist(sycl::range<1>(257), hd);
         hd.parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) T * G), sycl::range<1>(G)), [=](sycl::nd_item<1> it) {
@@ -484,21 +486,24 @@ void nc_topk_rows(const float* scores, int32_t* sel, int64_t T, int64_t pos0, in
                     mask |= 255u << shift;
                     it.barrier(sycl::access::fence_space::local_space);
                 }
-                // the keys above thr: top - want of them; at thr: want to take, the lowest cells first.  256 cells a
-                // step (each a work-item's), in cell order
-                int32_t base = 0, eq_seen = 0;
-                for (int64_t j0 = 0; j0 < n && base < top; j0 += G) {
-                    const int64_t c = j0 + l;
-                    const uint32_t k = c < n ? key(c) : 0u;
-                    const int32_t is_eq = c < n && k == thr ? 1 : 0;
-                    const int32_t eq_pre = sycl::exclusive_scan_over_group(it.get_group(), is_eq, sycl::plus<int32_t>());
-                    const int32_t take = (c < n && k > thr) || (is_eq != 0 && eq_seen + eq_pre < want) ? 1 : 0;
-                    const int32_t at = sycl::exclusive_scan_over_group(it.get_group(), take, sycl::plus<int32_t>());
-                    if (take != 0) out[base + at] = (int32_t) c;
-                    base += sycl::reduce_over_group(it.get_group(), take, sycl::plus<int32_t>());
-                    eq_seen += sycl::reduce_over_group(it.get_group(), is_eq, sycl::plus<int32_t>());
+                if (old_sel) {
+                    // the keys above thr: top - want of them; at thr: want to take, the lowest cells first.  256 cells a
+                    // step (each a work-item's), in cell order.  Kept for A/B (NC_TOPK_OLD=1): its per-step group
+                    // collectives cost ~n/256 rounds a row, which is what the contiguous-chunk selection below avoids.
+                    int32_t base = 0, eq_seen = 0;
+                    for (int64_t j0 = 0; j0 < n && base < top; j0 += G) {
+                        const int64_t c = j0 + l;
+                        const uint32_t k = c < n ? key(c) : 0u;
+                        const int32_t is_eq = c < n && k == thr ? 1 : 0;
+                        const int32_t eq_pre = sycl::exclusive_scan_over_group(it.get_group(), is_eq, sycl::plus<int32_t>());
+                        const int32_t take = (c < n && k > thr) || (is_eq != 0 && eq_seen + eq_pre < want) ? 1 : 0;
+                        const int32_t at = sycl::exclusive_scan_over_group(it.get_group(), take, sycl::plus<int32_t>());
+                        if (take != 0) out[base + at] = (int32_t) c;
+                        base += sycl::reduce_over_group(it.get_group(), take, sycl::plus<int32_t>());
+                        eq_seen += sycl::reduce_over_group(it.get_group(), is_eq, sycl::plus<int32_t>());
+                    }
+                    return;
                 }
-                return;
             }
             // each work-item a contiguous range of cells: those above the threshold, and those at it while the
             // budget lasts (the lowest cells first), written in cell order
