@@ -294,10 +294,10 @@ def installed_state(t: dict) -> tuple[str, str]:
 
 # ---------------------------------------------------------------------------------------------------- wizard
 IMAGE_GB = {"Q8_0": 20, "Q6_K": 16, "Q4_K_M": 12}     # Qwen-Image-2.1-Turbo's download, about, per quant
-STEPS = ["family", "model", "quant", "cards", "params", "options", "vision", "images", "access", "finish"]
+STEPS = ["family", "model", "quant", "cards", "params", "options", "vision", "images", "access", "review", "finish"]
 STEP_TITLE = {"family": "Family", "model": "Model", "quant": "Quant", "cards": "Cards", "params": "Parameters",
               "options": "Engine options",
-              "vision": "Vision", "images": "Image gen", "access": "Access", "finish": "Finish"}
+              "vision": "Vision", "images": "Image gen", "access": "Access", "review": "Review", "finish": "Finish"}
 
 
 class Wizard:
@@ -328,7 +328,7 @@ class Wizard:
         self.had_images = False
         if self.m is not None:
             self.take_model(self.m, preset)
-            self.step = STEPS.index("finish" if preset else "cards")
+            self.step = STEPS.index("review" if preset else "cards")
 
     # -- where we are
     @property
@@ -388,7 +388,63 @@ class Wizard:
             return f["images"] or "off"
         if step == "access":
             return f"{'network' if f['network'] else 'local'} :{f['port']}" + (" key" if f["api_key"] else "")
+        if step == "review":
+            n = len(self.tradeoffs())
+            return f"{n} trade-off{'s' if n != 1 else ''} to weigh" if n else "all set"
         return ""
+
+    def tradeoffs(self) -> list[dict]:
+        """The settings that trade speed against quality (or memory), each with which way it leans.
+        Used by the Review step to highlight them: {"key", "label", "value", "lean", "words", "step"}.
+        lean: "speed" (faster, costs quality/memory), "quality" (better, costs speed/memory), "memory"."""
+        f, X, out = self.f, self.X, []
+
+        def quant_lean(label: str) -> str:
+            """Which way a quant label leans: lower bits faster, higher bits better."""
+            low = label.lower()
+            # Lower-bit quants: faster decode, less accurate
+            if any(b in low for b in ("iq1", "iq2", "q2_", "q2k", "-q2", "q3_", "q3k", "-q3", "iq3")):
+                return "speed"
+            # Higher-bit quants: better quality, slower
+            if any(b in low for b in ("q8", "q6", "bf16", "fp16", "f32", "q5")):
+                return "quality"
+            return "memory"       # mid-range (q4, iq4): balanced, memory-bound
+
+        # The quant: a smaller download decodes faster but answers less well.
+        qlabel = self.t["label"] if self.t is not None else (self.quant_label() if self.m is not None else "")
+        if qlabel:
+            out.append({"key": "quant", "label": "Quant", "value": qlabel,
+                        "lean": quant_lean(qlabel),
+                        "words": "Smaller quants decode faster; larger ones answer better.",
+                        "step": "quant"})
+        # KV cache type: lower precision holds more context but is lossy.
+        if f.get("kv") and len(self.kv_choices()) > 1:
+            acc = getattr(X, "KV_ACCURACY", {}).get(f["kv"], "")
+            out.append({"key": "kv", "label": "KV cache", "value": f["kv"],
+                        "lean": "memory" if acc == "lossy" else "quality",
+                        "words": getattr(X, "KV_WORDS", {}).get(f["kv"], ""),
+                        "step": "params"})
+        # Engine options with a non-exact accuracy rating.
+        for o in self.options():
+            v = f["options"].get(o["key"], o["current"])
+            if o.get("accuracy") in ("bits", "lossy") and v != o["current"]:
+                short, _long = X.ACCURACY.get(o["accuracy"], ("", ""))
+                out.append({"key": ("opt", o["key"]), "label": o["title"], "value": X.option_words(o, v),
+                            "lean": "speed" if o["accuracy"] == "lossy" else "memory",
+                            "words": short, "step": "options"})
+        # N-gram table in RAM: prompts start sooner, costs RAM.
+        if f.get("ple") == "ram":
+            out.append({"key": "ple", "label": "N-gram table", "value": "held in RAM",
+                        "lean": "speed",
+                        "words": "Prompts start a little sooner (2-9%); takes the table's size in RAM.",
+                        "step": "params"})
+        # Image generation quant: Q8_0 is best quality, Q4_K_M fastest.
+        if f.get("images"):
+            out.append({"key": "images", "label": "Image gen", "value": f["images"],
+                        "lean": "quality" if f["images"] == "Q8_0" else "speed",
+                        "words": "Q8_0 is the best quality; Q4_K_M is the fastest.",
+                        "step": "images"})
+        return out
 
     def go(self, d: int) -> None:
         """Next (+1) or back (-1), past the steps that do not apply."""
@@ -400,17 +456,6 @@ class Wizard:
 
     def goto(self, step: str) -> None:
         self.step, self.idx, self.err, self.edit = STEPS.index(step), 0, "", None
-
-    def where(self) -> str:
-        """The choices so far, as a breadcrumb."""
-        bits = []
-        if self.e is not None:
-            bits.append(self.e["title"])
-        if self.t is not None:
-            bits.append(self.t["label"])
-        elif self.m is not None:
-            bits.append(self.quant_label())
-        return " > ".join(b for b in bits if b)
 
     def quant_label(self) -> str:
         """The quant of the installed model being set up (UD-IQ3_XXS), its config id when the name gives none."""

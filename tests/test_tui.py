@@ -424,7 +424,7 @@ class Wizard(Fixture):
     def test_full_walk_new_model(self):
         self.keys("n")
         self.assertIsNotNone(self.app.wizard)
-        self.assertIn("Step 1 of 10", self.screen())
+        self.assertIn("Step 1 of 11", self.screen())
         self.walk_to("quant")
         self.keys("DOWN", "ENTER")                              # Q8_0, not here yet
         self.assertEqual(self.app.wizard.name, "cards")
@@ -583,6 +583,33 @@ class Wizard(Fixture):
         self.keys("ENTER")
         self.assertEqual(wz.name, "params")
         self.assertIn("does not fit", wz.err)
+
+    def test_review_step_lists_all_settings_with_tradeoffs(self):
+        self.keys("n")
+        self.walk_to("review")
+        wz = self.app.wizard
+        self.assertEqual(wz.name, "review")
+        rows = V.wiz_rows(self.app, wz)
+        labels = [r["label"] for r in rows]
+        # All major settings are listed
+        self.assertTrue(any("Model" in l for l in labels), labels)
+        self.assertTrue(any("Quant" in l for l in labels), labels)
+        self.assertTrue(any("Cards" in l for l in labels), labels)
+        self.assertTrue(any("Context" in l for l in labels), labels)
+        self.assertTrue(any("Access" in l for l in labels), labels)
+        # Trade-off indicators are present
+        tradeoffs = wz.tradeoffs()
+        self.assertTrue(len(tradeoffs) > 0, "expected at least one trade-off")
+        # Enter on a row jumps to its step
+        r = next(x for x in rows if x["key"] == ("goto", "params"))
+        wz.idx = rows.index(r)
+        self.keys("ENTER")
+        self.assertEqual(wz.name, "params")
+
+    def test_preset_edit_opens_on_review(self):
+        p = self.X.presets()[0]
+        self.app.open_wizard(model=self.X.installed[0], preset=p)
+        self.assertEqual(self.app.wizard.name, "review")
 
 
 class Cleanup(Fixture):

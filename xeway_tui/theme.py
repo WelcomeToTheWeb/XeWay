@@ -38,6 +38,8 @@ class Glyphs:
         self.left = "‹" if u else "<"
         self.dash = "–" if u else "-"
         self.full = "█" if u else "#"
+        self.trade = "↔" if u else "<>"      # a speed/quality trade-off
+        self.fast = "⚡" if u else "!"        # leans toward speed
         self.empty = "░" if u else "."
         self.spark = "▁▂▃▄▅▆▇█" if u else " .:-=+*#"
         self.spin = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏" if u else "|/-\\"

@@ -528,13 +528,13 @@ def models(app, cv, top, bottom, x0, cw) -> None:
     rows = [[(t, "text"), (f"  {inst[gk]}" if inst.get(gk) else "", "ok")] for gk, t, _ in groups]
     app.gi = max(0, min(app.gi, len(rows) - 1))
     rows_list(app, cv, top + 1, xs[0], ws[0], ch, rows, app.gi, col == 0, "m0")
-    gk = groups[app.gi][0]
+    gk, gtitle, _ = groups[app.gi]
     vs = cat.models(gk)
     rows = []
     for v in vs:
         mark = sum(1 for m in app.live_view["models"] if not m.get("error") and
                    (X.family_of(m) or {}).get("family") == v["family"])
-        rows.append([(model_name(v), "text"), (f"  {g.on}" if mark else "", "ok")])
+        rows.append([(model_name(v, gtitle), "text"), (f"  {g.on}" if mark else "", "ok")])
     app.vi = max(0, min(app.vi, len(rows) - 1))
     rows_list(app, cv, top + 1, xs[1], ws[1], ch, rows, app.vi, col == 1, "m1")
     e = vs[app.vi] if vs else None
@@ -566,13 +566,32 @@ def models(app, cv, top, bottom, x0, cw) -> None:
                  sizes[app.ti] if sizes and app.mcol == 2 and app.ti < len(sizes) else None)
 
 
-def model_name(v: dict) -> str:
-    """A model's short name in the catalog: its maker's name for it."""
+def model_name(v: dict, group_title: str = "") -> str:
+    """A model's short name in the catalog: what distinguishes this build from others in the same
+    family (the maker, fine-tune or quantizer).  The family name is stripped, since it is already
+    shown in the family column and the header; a parenthetical keeps only its first part."""
     t = v["title"]
-    for cut in ("Qwen3.8-Flash-Next ", "Qwen 3.8 Flash-Next ", "Qwen4-35B-A3B ", "Qwen3.6-35B-A3B "):
-        if t.startswith(cut) and len(t) > len(cut) + 2:
-            t = t[len(cut):]
-    return t.strip("() ") if t.startswith("(") else t
+    if group_title:
+        for prefix in (group_title, group_title.replace("-", " "), group_title.replace(" ", "-"),
+                       group_title.replace(".", " ").replace("-", " ")):
+            if t.startswith(prefix):
+                t = t[len(prefix):].strip(" -")
+                break
+        else:
+            t = t.replace(group_title, " ").strip()
+    t = " ".join(t.split()).strip(" -,")
+    if not t:
+        return v["title"]
+    if "(" in t and t.endswith(")"):
+        paren_at = t.index("(")
+        before = t[:paren_at].strip()
+        inside = t[paren_at + 1:-1].split(",")[0].strip()
+        if before:
+            return f"{before} ({inside})" if inside else before
+        return inside
+    if t.startswith("(") and t.endswith(")"):
+        return t[1:-1].split(",")[0].strip()
+    return t
 
 
 def feature_parts(app, e) -> list:
@@ -603,7 +622,7 @@ def model_detail(app, cv, y, bottom, x0, cw, grp, e, t) -> None:
         return
     ft = app.fit_of(e, t)
     state, sst = M.installed_state(t)
-    cv.segs(y, x0, [(t["label"], "head"), (f"   {model_name(e)}", "text"), (f"   {t.get('about', '')}", "mute")], cw)
+    cv.segs(y, x0, [(t["label"], "head"), (f"   {model_name(e, grp[1])}", "text"), (f"   {t.get('about', '')}", "mute")], cw)
     cv.segs(y + 1, x0, [("Download ", "mute"), (f"{t['download'] / 1e9:.1f} GB", "text"),
                         ("   in memory ", "mute"), (fmt_bytes(t.get("resident")), "text"),
                         ("   ", "mute"), (f"{g.on if t.get('config') else g.off} {state}", sst)], cw)
@@ -920,10 +939,10 @@ def wiz_rows(app, wz) -> list[dict]:
                                                                             else ""),
                          "style": "mute", "kind": "choice", "help": "Enter takes this family and lists its models."})
     elif step == "model":
-        group = app.cat.groups()[wz.gi][0]
-        for i, v in enumerate(app.cat.models(group)):
+        gkey, gtitle, _ = app.cat.groups()[wz.gi]
+        for i, v in enumerate(app.cat.models(gkey)):
             feats = " ".join(n for n, yes in M.features(X, v)[:3] if yes)
-            rows.append({"key": ("variant", i), "label": model_name(v), "value": feats.lower() or "text only",
+            rows.append({"key": ("variant", i), "label": model_name(v, gtitle), "value": feats.lower() or "text only",
                          "style": "mute", "kind": "choice", "help": v.get("about", "")})
     elif step == "quant":
         q = app.cat.quants(wz.e)
@@ -1070,6 +1089,49 @@ def wiz_rows(app, wz) -> list[dict]:
         rows += [{"key": "aliases", "label": "Other names", "value": f["aliases"] or "(none)",
                   "style": "text" if f["aliases"] else "mute", "kind": "text",
                   "help": "Model names clients may ask for besides its own, comma-separated."}, cont]
+    elif step == "review":
+        # All settings in one panel; the ones that trade speed against quality are marked.
+        trade_keys = {t["key"] for t in wz.tradeoffs()}
+        trade_lean = {t["key"]: t["lean"] for t in wz.tradeoffs()}
+        group_titles = {gk: t for gk, t, _ in app.cat.groups()}
+
+        def row(key, label, value, step, style="text", help=""):
+            lean = trade_lean.get(key)
+            mark = f"{g.trade} " if key in trade_keys else "  "
+            if lean == "speed":
+                style = "warn"
+                mark = f"{g.fast} "
+            elif lean == "quality":
+                style = "accent"
+            elif lean == "memory":
+                style = "warn"
+            return {"key": ("goto", step), "label": mark + label, "value": value, "style": style,
+                    "kind": "action", "help": help or f"Enter goes to {M.STEP_TITLE[step]} to change it."}
+
+        if wz.e is not None:
+            gtitle = group_titles.get(wz.e.get("group", ""), "")
+            rows.append(row("model", "Model", model_name(wz.e, gtitle), "model"))
+        if wz.t is not None:
+            rows.append(row("quant", "Quant", wz.t["label"], "quant"))
+        elif wz.m is not None:
+            rows.append(row("quant", "Quant", wz.quant_label(), "quant"))
+        rows.append(row("cards", "Cards", wz.summary("cards"), "cards"))
+        rows.append(row("ctx", "Context", X.fmt_ctx(f["ctx"]), "params"))
+        rows.append(row("par", "Chats at once", str(f["par"]), "params"))
+        if len(wz.kv_choices()) > 1:
+            rows.append(row("kv", "KV cache", f["kv"] or "as configured", "params"))
+        if wz.ple_choices():
+            rows.append(row("ple", "N-gram table", getattr(X, "PLE_WORDS", {}).get(f["ple"] or "disk", f["ple"] or "disk"), "params"))
+        opts = wz.options()
+        if opts:
+            changed = sum(1 for o in opts if f["options"].get(o["key"], o["current"]) != o["current"])
+            rows.append(row("options", "Engine options", f"{changed} changed" if changed else "as they are", "options"))
+        if not wz.skipped("vision"):
+            rows.append(row("vision", "Vision", f["vision"], "vision"))
+        if not wz.skipped("images"):
+            rows.append(row("images", "Image gen", f["images"] or "off", "images"))
+        rows.append(row("access", "Access", wz.summary("access"), "access"))
+        rows.append(cont)
     elif step == "finish":
         rows += [
             {"key": "save", "label": "Save as a preset", "value": f"{g.ok} yes" if f["save"] else f"{g.dash} no",
@@ -1114,8 +1176,18 @@ def wizard_body(app, cv, top, bottom, x0, cw) -> None:
         wz.idx = sel[0]
     n_steps = len([s for s in M.STEPS if not wz.skipped(s)])
     pos = len([s for s in M.STEPS[:wz.step + 1] if not wz.skipped(s)])
+    # The breadcrumb: clean model name (family prefix stripped) and quant label.
+    crumb_bits = []
+    if wz.e is not None:
+        gtitle = next((t for gk, t, _ in app.cat.groups() if gk == wz.e.get("group")), "")
+        crumb_bits.append(model_name(wz.e, gtitle))
+    if wz.t is not None:
+        crumb_bits.append(wz.t["label"])
+    elif wz.m is not None:
+        crumb_bits.append(wz.quant_label())
+    where = " > ".join(b for b in crumb_bits if b)
     cv.segs(top, x0, [(f"Step {pos} of {n_steps}  ", "mute"), (M.STEP_TITLE[wz.name], "head"),
-                      (f"   {wz.where()}", "mute")], cw)
+                      (f"   {where}", "mute")], cw)
     intro = {
         "family": "Pick a model family: the architecture the engine runs.",
         "model": "Pick a model: the same family from different makers, quantizers and fine-tuners.",
@@ -1126,6 +1198,7 @@ def wizard_body(app, cv, top, bottom, x0, cw) -> None:
         "vision": "Whether chats may include pictures and video.",
         "images": "Add an image generator beside the chat model.",
         "access": "Who may connect, on which port, and whether they need a key.",
+        "review": "Every setting in one panel. ↔ marks a speed/quality trade-off: ⚡ leans faster, blue leans better. Enter on a row jumps to its step.",
         "finish": "Check the plan, then go."}[wz.name]
     cv.put(top + 1, x0, intro, "mute", cw)
     y = top + 3
@@ -1241,9 +1314,9 @@ HELP = [
     ("Lists", [("↑↓  j k", "move"), ("PgUp PgDn  g G", "page, top, end"), ("Enter", "the main action"),
                ("Esc", "back")]),
     ("Running", [("s", "stop the server"), ("r", "restart it"), ("e", "change its settings"), ("l", "its log"),
-                 ("o", "one address for every model (router) on / off")]),
+                 ("o", "router: one address for every model, on / off")]),
     ("Presets", [("Enter", "start"), ("e", "edit in the setup"), ("x", "delete")]),
-    ("Models", [("←→", "families › models › quants"), ("Enter", "set it up (the wizard)"),
+    ("Models", [("←→", "switch pane: families › models › quants"), ("Enter", "set it up (the wizard)"),
                 ("i", "install the quant"), ("r", "ask Hugging Face again")]),
     ("Installed", [("Enter", "start"), ("s", "stop"), ("e", "change settings"), ("p", "save as preset"),
                    ("u", "update to the Hub's newer files"), ("c", "check the Hub"), ("x", "remove")]),
@@ -1251,7 +1324,8 @@ HELP = [
                ("s", "stop the run"), ("x", "remove a result")]),
     ("Setup", [("↑↓", "move"), ("←→", "change a value"), ("Enter", "choose / type / do"), ("Esc", "a step back")]),
     ("Symbols", [("✓ fits", "all in VRAM"), ("~ RAM", "part held in RAM, slower"), ("✗", "does not fit"),
-                 ("● ○", "running / installed, stopped")]),
+                 ("● ○", "running / installed, stopped"),
+                 ("↔ ⚡", "speed/quality trade-off (Review step: ⚡ faster, blue better)")]),
 ]
 
 
@@ -1262,7 +1336,7 @@ def help_overlay(app, cv) -> None:
         lines.append([(sect.upper(), "head")])
         for k, d in keys:
             k = k.replace("✓", g.ok).replace("✗", g.no).replace("●", g.on).replace("○", g.off) \
-                .replace("↑↓", g.ud).replace("←→", g.lr)
+                .replace("↑↓", g.ud).replace("←→", g.lr).replace("↔", g.trade).replace("⚡", g.fast)
             d = d.replace("›", g.right)
             lines.append([(f"  {k:<16}", "key"), (d, "text")])
     cols = 2 if cv.w >= 100 else 1

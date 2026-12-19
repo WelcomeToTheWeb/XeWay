@@ -153,7 +153,7 @@ class App:
                 if self.mcol >= 1:
                     vs = self.cat.models(gr[self.gi][0])
                     if 0 <= self.vi < len(vs):
-                        title += f" {g.right} {V.model_name(vs[self.vi])}"
+                        title += f" {g.right} {V.model_name(vs[self.vi], gr[self.gi][1])}"
         return title
 
     def hints(self) -> list[tuple[str, str]]:
@@ -176,14 +176,14 @@ class App:
         s = self.section
         nav = [("↑↓", "move")]
         if s == "running":
-            return nav + [("s", "stop"), ("r", "restart"), ("e", "settings"), ("l", "log"), ("o", "one address"),
+            return nav + [("s", "stop"), ("r", "restart"), ("e", "settings"), ("l", "log"), ("o", "router on/off"),
                           ("Tab", "sidebar")]
         if s == "presets":
             return nav + [("Enter", "start"), ("e", "edit"), ("x", "delete"), ("n", "new")]
         if s == "models":
-            return [("↑↓", "move"), ("←→", "column"), ("Enter", "set up"), ("i", "install"), ("r", "refresh")]
+            return [("↑↓", "move"), ("←→", "switch pane"), ("Enter", "set up"), ("i", "install"), ("r", "refresh")]
         if s == "installed":
-            return nav + [("Enter", "start"), ("s", "stop"), ("e", "settings"), ("p", "preset"), ("u", "update"),
+            return nav + [("Enter", "start"), ("s", "stop"), ("e", "settings"), ("p", "save preset"), ("u", "update"),
                           ("c", "check Hub"), ("x", "remove")]
         if s == "bench":
             b = self.bench
@@ -197,7 +197,7 @@ class App:
             if b["row"] > self.BENCH_START:
                 return nav + [("s", "stop the run"), ("x", "remove result"), ("Tab", "sidebar")]
             return nav + [("←→", "change"), ("Enter", "next"), ("Tab", "sidebar")]
-        return [("←→", "log"), ("↑↓", "scroll"), ("G", "end"), ("Tab", "sidebar")]
+        return [("←→", "log source"), ("↑↓", "scroll"), ("G", "end"), ("Tab", "sidebar")]
 
     # -------------------------------------------------------------------------------------------- input
     def key(self, k) -> None:
@@ -880,6 +880,8 @@ class App:
             self.cat.quants(wz.e, refresh=True)
         elif key == "do":
             self.wiz_finish(wz)
+        elif isinstance(key, tuple) and key[0] == "goto":
+            wz.goto(key[1])
 
     def wiz_finish(self, wz) -> None:
         err = wz.check()
@@ -1086,6 +1088,7 @@ class App:
         except Exception:
             free = 0
         ft = self.fit_of(e, t)
+        gtitle = next((g[1] for g in self.cat.groups() if g[0] == e.get("group")), "")
         lines = [f"{t['download'] / 1e9:.1f} GB from huggingface.co/{e['repo']}, every file checked against the Hub, "
                  f"then packed for the engine and given a config. {free:.0f} GB free on that disk.",
                  f"{self.g.ok if ft['style'] == 'ok' else self.g.warn} {ft['words']}.",
@@ -1100,7 +1103,7 @@ class App:
                 self.jobs.note(f"{t['label']} installed as configs/{mid}.json", "ok")
             else:
                 self.jobs.say(f"! {t['label']} was not installed: see the Log (installing again resumes)")
-        self.confirm(f"Install {model_label(e)} {t['label']}?", lines, [("go", "Download and install", "ok")],
+        self.confirm(f"Install {model_label(e, gtitle)} {t['label']}?", lines, [("go", "Download and install", "ok")],
                      lambda: self.run_job(f"installing {t['label']}", job, then))
 
     def ask_remove(self, m, layouts=()) -> None:
@@ -1218,8 +1221,8 @@ class App:
                 ov["buf"] += chr(k)
 
 
-def model_label(e) -> str:
-    return V.model_name(e)
+def model_label(e, group_title: str = "") -> str:
+    return V.model_name(e, group_title)
 
 
 # ------------------------------------------------------------------------------------------------ the terminal
