@@ -50,6 +50,8 @@
   "c.lastN": "last {n}, up to {m}",
   "c.lastRequest": "last request",
   "c.layer": "Layer {n}",
+  "c.layerGridAria": "{n} layers whole in VRAM on this card.",
+  "c.layerHeat": "{n} layers · whole in VRAM",
   "c.layers": "layers {r}",
   "c.license": "License",
   "c.licenses": "Software in this release",

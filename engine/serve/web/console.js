@@ -143,7 +143,12 @@ const expertsOf = (c, i) => {
   if (!x?.known || (x.by_layer && !x.units)) return layersOf(c, i);
   if (x.usage === "counts" || x.usage === "rank")
     return tr("c.expertHeat", "{n} experts · usage heat", {n: fmt((x.units || []).filter((u) => u[2] === i).length)});
-  return x.whole ? tr("c.noExpertUsage", "expert usage not reported") : tr("c.expertTotals", "expert totals · no usage ranking");
+  if (x.whole) {
+    const cc = x.cards?.[i] || x.cards?.[0];
+    const n = cc ? (cc.last ?? x.layers - 1) - (cc.first ?? 0) + 1 : x.layers;
+    return tr("c.layerHeat", "{n} layers · whole in VRAM", {n: fmt(n)});
+  }
+  return tr("c.expertTotals", "expert totals · no usage ranking");
 };
 const expertHeat = (uses, peak, rank, ranked) => uses == null
   ? Math.max(0.12, 1 - 0.88 * rank / Math.max(1, ranked - 1))
@@ -157,9 +162,19 @@ function die(i) {
   const x = S.experts, c = x?.cards?.[i] || x?.cards?.[0], vram = x?.cards?.length || 0;
   if (!x?.known) return el("span", {class: "none"}, x ? tr("c.noExperts", "This engine reports no expert placement.") : "");
   const name = (la) => tr("c.layer", "Layer {n}", {n: la});
-  if (x.whole)
-    return el("span", {class: "none", tip: tr("c.whole", "whole in VRAM")},
-      tr("c.wholeNoUsage", "Whole layers are in VRAM; no per-expert usage is reported."));
+  if (x.whole) {
+    // Every layer is whole on a card (NemoChonk): a cell a layer, shaded by its place in the card's range.
+    const first = c.first ?? 0, last = c.last ?? x.layers - 1, n = last - first + 1;
+    const gib = c.gib ? ` · ${c.gib.toFixed(1)} GiB` : "";
+    return el("div", {class: "expert-grid layer-grid", role: "list", tabindex: "0",
+        "aria-label": tr("c.layerGridAria", "{n} layers whole in VRAM on this card.", {n: n})},
+      Array.from({length: n}, (_, k) => {
+        const la = first + k;
+        const label = `${name(la)}\n${tr("c.whole", "whole in VRAM")}${gib}`;
+        return el("i", {class: "expert layer", role: "listitem", "aria-label": label, tip: label,
+          style: {opacity: String(0.35 + 0.65 * (k + 1) / n)}});
+      }));
+  }
   if (!x.by_layer) {
     const parts = [["v", c.held], ["r", x.ram], ["d", x.disk]].filter((p) => p[1]);
     return el("div", {class: "one", tip: tr("c.noRanking", "The engine keeps no ranking for this model, so this is the sum over all layers.")}, parts.map(([k, n]) => el("i", {class: k, style: {flex: String(n)}})));
