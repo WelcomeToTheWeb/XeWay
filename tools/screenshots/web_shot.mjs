@@ -1,6 +1,5 @@
-// The README's web page screenshots, through the router: a chat with its answer, then the Monitor's Overview and XPUs
-// while three chats decode.  Headless Chrome over the DevTools protocol, a fresh profile (no saved chats); the
-// Requests view is never opened (it holds people's prompts).
+// The README's screenshots of the web console, through the router: its Requests and Hardware tabs while three requests
+// decode.  Headless Chrome over the DevTools protocol, a fresh profile; no request is opened (they hold people's prompts).
 //   node tools/screenshots/web_shot.mjs [OUTDIR]     (default docs/screenshots; CHROME=, BASE=, MODEL= to change)
 // --no-sandbox: Ubuntu's AppArmor blocks Chrome's sandbox; it opens only this machine's own page.
 import { spawn } from "node:child_process";
@@ -39,14 +38,14 @@ await cdp("Page.enable");
 await cdp("Emulation.setDeviceMetricsOverride", { width: W, height: H, deviceScaleFactor: 1, mobile: false });
 await cdp("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: process.env.SCHEME || "dark" }] });
 await cdp("Page.navigate", { url: BASE + "/" }); await sleep(4000);
-// the Monitor shots: three requests decoding at once, asked over the API
+// three requests decoding at once, asked over the API
 
 const ask = q => fetch(BASE + "/v1/chat/completions", { method: "POST", headers: { "Content-Type": "application/json" },
   body: JSON.stringify({ model: MODEL, max_tokens: 2500, messages: [{ role: "user", content: q }] }) }).catch(() => {});
 const bg = ["Write a long, detailed guide to brewing coffee at home.", "Explain in depth how GPUs run neural networks.",
             "Write a detailed history of the printing press."].map(ask);
-await js(`location.hash = "#monitor"`); await sleep(14000);
-for (const [hash, name] of [["#monitor", "web-monitor.png"], ["#monitor/xpus", "web-xpus.png"]]) {
+await sleep(20000);
+for (const [hash, name] of [["#requests", "web-requests.png"], ["#hardware", "web-hardware.png"]]) {
   await js(`location.hash = "${hash}"`); await sleep(4000); await shot(name);
 }
 await Promise.all(bg);

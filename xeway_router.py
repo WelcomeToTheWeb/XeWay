@@ -8,17 +8,15 @@ X-XeWay-Model header names (the Monitor reads every model's figures so), else to
 a server on its own takes any name (clients keep the model id they saw first).  GET /v1/models lists every running
 model; GET /api/router lists them for the web page's picker.
 
-The benchmark (xeway_bench.py) lives here too, as the router keeps running while a benchmark restarts the models:
-GET /bench is its page, GET /api/bench/options and /api/bench/state what it shows, POST /api/bench/start|stop|remove
-run it.  Starting restarts models, so a POST must come from this machine (or the network after `xeway bench lan on`)
-and carry the header X-XeWay-Bench (a page of another site cannot send it without the router's leave).
+The web pages only show.  What the pages before 1.2 wrote to a server (its config, its shared defaults, its skills, a
+model switch: PAGE_WRITES) is refused here; settings and benchmarks are in the terminal UI and the xeway command.  Their
+old addresses, /bench and /settings, lead to the console's About.
 
 It holds no key of its own: a request's Authorization goes to the server, which checks it as it does on its own port.
 Standard library only: it runs with the system's python3, as xeway does."""
 import http.client
 import http.server
 import json
-import os
 import select
 import socket
 import sys
@@ -94,8 +92,8 @@ def cookie_model(header: str | None) -> str | None:
     return None
 
 
-BENCH_PAGE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "xeway_bench.html")
-SETTINGS_PAGE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "xeway_settings.html")
+OLD_PAGES = ("/bench", "/settings")        # the pages before 1.2
+PAGE_WRITES = ("/config", "/settings", "/switcher", "/skills", "/update", "/v1/xestrata/translate")
 LOOPBACK = ("127.0.0.1", "::1", "::ffff:127.0.0.1")
 
 
@@ -141,9 +139,8 @@ def watch_client(client, server, done: threading.Event, left: threading.Event, e
             return
 
 
-def make_handler(table: Table, fetch_models, bench=None):
-    """`fetch_models(port, auth)`: a server's /v1/models body (dict) with the client's Authorization, or None.
-    `bench`: xeway_bench.Api (options, state, start, stop) with .lan() saying whether the network may start runs."""
+def make_handler(table: Table, fetch_models):
+    """`fetch_models(port, auth)`: a server's /v1/models body (dict) with the client's Authorization, or None."""
 
     class Handler(http.server.BaseHTTPRequestHandler):
         server_version = "xeway-router"
@@ -198,119 +195,21 @@ def make_handler(table: Table, fetch_models, bench=None):
                                                    for x in self._names()]})
             if self.command == "GET" and path in ("/v1/models", "/models"):
                 return self._models()
-            if bench is not None and (path in ("/bench", "/bench/") or path.startswith("/api/bench/")):
-                return self._bench(path, body)
-            if bench is not None and (path in ("/settings", "/settings/") or path.startswith("/api/settings")):
-                return self._settings(path, body)
+            clean = path.rstrip("/")
+            if self.command in ("GET", "HEAD") and clean in OLD_PAGES:
+                self.send_response(302)
+                self.send_header("Location", "./#about" if path == clean else "../#about")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            if self.command not in ("GET", "HEAD", "OPTIONS") and clean in PAGE_WRITES:
+                return self._json(405, {"error": {"type": "invalid_request_error", "message":
+                                                  "settings are changed in the terminal UI or with xeway set"}})
             b, asked = self._pick(body)
             if b is None:
                 log(f"{self.client_address[0]} {self.command} {self.path}: 503, no model server is running")
                 return self._json(503, {"error": {"type": "unavailable", "message": "no model server is running"}})
             self._forward(b["port"], body)
-
-        def _bench(self, path: str, body: bytes) -> None:
-            try:
-                if self.command == "GET" and path in ("/bench", "/bench/"):
-                    with open(BENCH_PAGE, "rb") as fh:
-                        page = fh.read()
-                    self.send_response(200)
-                    self.send_header("Content-Type", "text/html; charset=utf-8")
-                    self.send_header("Content-Length", str(len(page)))
-                    self.send_header("Cache-Control", "no-store")
-                    self.end_headers()
-                    self.wfile.write(page)
-                    return
-                if self.command == "GET" and path == "/api/bench/options":
-                    return self._json(200, {**bench.options(), "may_start": self._may_start()[0],
-                                            "why_not": self._may_start()[1]})
-                if self.command == "GET" and path == "/api/bench/state":
-                    return self._json(200, bench.state())
-                if self.command == "POST" and path in ("/api/bench/start", "/api/bench/stop", "/api/bench/remove"):
-                    ok, why = self._may_start()
-                    if not ok:
-                        return self._json(403, {"error": why})
-                    if not self.headers.get("X-XeWay-Bench") or "json" not in (self.headers.get("Content-Type") or ""):
-                        return self._json(400, {"error": "a benchmark request needs JSON and the X-XeWay-Bench header"})
-                    req = json.loads(body or b"{}")
-                    if not isinstance(req, dict):
-                        return self._json(400, {"error": "a JSON object, please"})
-                    if path.endswith("/start"):
-                        log(f"{self.client_address[0]} starts a benchmark of {req.get('model')}")
-                        return self._json(200, {"id": bench.start(req)})
-                    if path.endswith("/stop"):
-                        return self._json(200, {"stopping": bench.stop(req.get("id"))})
-                    import xeway_bench
-                    return self._json(200, {"removed": xeway_bench.remove(str(req.get("id") or ""))})
-                return self._json(404, {"error": f"no {self.command} {path}"})
-            except ValueError as e:
-                return self._json(400, {"error": str(e)})
-            except (TypeError, AttributeError, KeyError) as e:      # a body of another shape than the page sends
-                log(f"{self.client_address[0]} {self.command} {path}: {type(e).__name__}: {e}")
-                return self._json(400, {"error": f"the request is not of the form this page sends ({e})"})
-            except OSError as e:
-                log(f"{self.client_address[0]} {self.command} {path}: {e}")
-                return self._json(500, {"error": str(e)})
-
-        def _settings(self, path: str, body: bytes) -> None:
-            """The web page /settings and its API: GET /api/settings (each model's settings), POST
-            /api/settings/apply {model, settings, restart} (JSON with the X-XeWay-Settings header, from this machine
-            or with the network allowed, as a benchmark's start)."""
-            try:
-                if self.command == "GET" and path in ("/settings", "/settings/"):
-                    with open(SETTINGS_PAGE, "rb") as fh:
-                        page = fh.read()
-                    self.send_response(200)
-                    self.send_header("Content-Type", "text/html; charset=utf-8")
-                    self.send_header("Content-Length", str(len(page)))
-                    self.send_header("Cache-Control", "no-store")
-                    self.end_headers()
-                    self.wfile.write(page)
-                    return
-                ok, why = self._may_start()
-                if self.command == "GET" and path == "/api/settings":
-                    return self._json(200, {**bench.settings(), "may_change": ok,
-                                            "why_not": why.replace("a benchmark restarts models, so it is started",
-                                                                   "settings restart models, so they are changed")})
-                if self.command == "POST" and path == "/api/settings/apply":
-                    if not ok:
-                        return self._json(403, {"error": why})
-                    if not self.headers.get("X-XeWay-Settings") or "json" not in (self.headers.get("Content-Type") or ""):
-                        return self._json(400, {"error": "a settings change needs JSON and the X-XeWay-Settings header"})
-                    req = json.loads(body or b"{}")
-                    if not isinstance(req, dict):
-                        return self._json(400, {"error": "a JSON object, please"})
-                    log(f"{self.client_address[0]} changes the settings of {req.get('model')}: {req.get('settings')}")
-                    return self._json(200, bench.apply(req, say=lambda m: log(f"settings: {m}")))
-                if self.command == "POST" and path in ("/api/settings/update", "/api/settings/check-updates"):
-                    if not ok:
-                        return self._json(403, {"error": why})
-                    ctype = self.headers.get("Content-Type") or ""
-                    if not self.headers.get("X-XeWay-Settings") or "json" not in ctype:
-                        return self._json(400, {"error": "an update needs JSON and the X-XeWay-Settings header"})
-                    req = json.loads(body or b"{}")
-                    if not isinstance(req, dict):
-                        return self._json(400, {"error": "a JSON object, please"})
-                    say = lambda m: log(f"updates: {m}")   # noqa: E731
-                    if path.endswith("check-updates"):
-                        log(f"{self.client_address[0]} checks the Hub for newer model files")
-                        return self._json(200, bench.check_updates(say=say))
-                    log(f"{self.client_address[0]} updates {req.get('model')} to the Hub's files")
-                    return self._json(200, bench.update(req, say=say))
-                return self._json(404, {"error": f"no {self.command} {path}"})
-            except ValueError as e:
-                return self._json(400, {"error": str(e)})
-            except (TypeError, AttributeError, KeyError) as e:      # a body of another shape than the page sends
-                log(f"{self.client_address[0]} {self.command} {path}: {type(e).__name__}: {e}")
-                return self._json(400, {"error": f"the request is not of the form this page sends ({e})"})
-            except OSError as e:
-                log(f"{self.client_address[0]} {self.command} {path}: {e}")
-                return self._json(500, {"error": str(e)})
-
-        def _may_start(self) -> tuple[bool, str]:
-            if self.client_address[0] in LOOPBACK or (hasattr(bench, "lan") and bench.lan()):
-                return True, ""
-            return False, ("a benchmark restarts models, so it is started from the machine itself "
-                           "(or allow the network there: xeway bench lan on)")
 
         def _models(self) -> None:
             data, seen = [], set()

@@ -14,7 +14,7 @@ $ xeway start xeway-qwen4-35b-a3b-ud-iq3-xxs
 $ curl http://127.0.0.1:32124/v1/chat/completions -d '{"messages":[{"role":"user","content":"Hello!"}]}'
 ```
 
-Version **1.1.4** · Linux · Intel Arc (Battlemage and Alchemist) · [model list and benchmarks](MODELS.md)
+Version **1.2.0** · Linux · Intel Arc (Battlemage and Alchemist) · [model list and benchmarks](MODELS.md)
 
 ---
 
@@ -31,7 +31,7 @@ Version **1.1.4** · Linux · Intel Arc (Battlemage and Alchemist) · [model lis
   each on its own port.
 - **A terminal UI.** Pick a model, a size, a context length and a number of parallel chats. XeWay checks what fits,
   then downloads, verifies, prepares and starts it. Live GPU load, VRAM, temperatures and power are shown too.
-- **A web page.** Each server has a page of its own: images, tools, video and translation where the model and the machine allow, with a monitor and the model's card.
+- **A web console.** Each server has a read-only page of its own: speed, where the experts live, requests, hardware and log.
 
 ## Screenshots
 
@@ -58,13 +58,13 @@ KV cache, with the VRAM the KV will take and whether everything still fits, befo
 | --- | --- |
 | ![Setup step 4: card layouts, tensor parallel among them](docs/screenshots/tui-setup-cards.png) | ![Setup step 5: context, chats and the fit check](docs/screenshots/tui-setup-fit.png) |
 
-**Web page: Monitor.** Shown here with three requests decoding at once. Overview gives each slot's state and speed,
-throughput stacked by slot, prompt-cache reuse, MTP draft acceptance and power. XPUs gives one panel per card, with
-the layers it holds, its memory bandwidth, PCIe traffic and the engine's settings.
+**Web console.** What the model does right now and what it runs on: decode and prompt speed, where each layer's experts
+live (each card, RAM, disk), and tabs for requests, slots, hardware, totals and the engine's log. It only shows; settings
+and benchmarks are in the terminal UI.
 
-| Overview | XPUs |
+| Requests | Hardware |
 | --- | --- |
-| ![Monitor Overview: three streams decoding, 202 tok/s in all](docs/screenshots/web-monitor.png) | ![Monitor XPUs: per-card load, bandwidth and layers](docs/screenshots/web-xpus.png) |
+| ![The web console: decode speed, prompt speed, the experts by layer and the recent requests](docs/screenshots/web-requests.png) | ![The web console's Hardware tab: each card's load, VRAM, temperature and PCIe link](docs/screenshots/web-hardware.png) |
 
 To refresh these after a UI change, run `python3 tools/screenshots/tui_shot.py` and
 `node tools/screenshots/web_shot.mjs` with a model running behind the router. Both write to `docs/screenshots/`.
@@ -192,17 +192,17 @@ print(reply.choices[0].message.content)
 ```
 
 Any OpenAI- or Anthropic-compatible app works the same way: point its base URL at the server. Open
-`http://127.0.0.1:<port>/` in a browser for that server's page, or `/dashboard` for live monitoring.
+`http://127.0.0.1:<port>/` in a browser for that server's [console](#monitoring).
 
 **One address for every model.** `xeway router on` (or `o` on the UI's Running screen) puts a router on port 32123
 (`xeway router on PORT local|network` picks another). A request goes to the running model its `"model"` field names:
 the model's id, one of its aliases, or the name the UI shows. `GET /v1/models` lists every running model, the web
-page gets a model picker, and its Monitor lists every running model (state, speed, busy chats, cards) and names the model
-on each card. The server set to the router's port moves to a port of its own on this machine (1000 higher)
+console gets a model picker. The server set to the router's port moves to a port of its own on this machine (1000 higher)
 at its next start; servers on other ports keep answering there too. The router holds no key: an API key goes to the
 model's server, which checks it as before. A name no running model answers to goes to the default model (the one
-picked on the web page or in the UI, else the oldest running), as a lone server would take it; the router's log says so.
-`xeway router off` turns it off.
+picked in the web console or in the UI, else the oldest running), as a lone server would take it; the router's log says so.
+The router refuses the web writes of versions before 1.2 (`/config`, `/settings` and the like): settings are changed in the
+terminal UI or with `xeway set`. `xeway router off` turns it off.
 
 ## Everyday commands
 
@@ -245,9 +245,6 @@ model's file in two (`xeway halves ID`, about as much disk again). A start that 
 split. Qwen3.8-Flash-Next has it too, on releases built with its second engine (the features line lists
 `tensor-parallel`): on two B70s with UD-IQ3_XXS one chat decodes at about 97 tok/s against 72 on the split and a 67K prompt
 reads at 1,750 tok/s against 2,400; every expert has to fit on the cards, so 128K is one chat at a time.
-
-The router's **Settings** page (`http://HOST:32123/settings`) changes the layout, chats at once and context of
-each model from a browser, as the UI's setup does.
 
 A model starts from the newest release whose engine is the same as its own, byte for byte (only the server and the web
 page are newer); `"release_pin": true` in a config's `xeway` section keeps it on its own release.
@@ -298,7 +295,7 @@ Hugging Face repositories, works out what fits your VRAM and RAM, downloads and 
 configs, and starts and stops servers. It also reads GPU statistics from sysfs, `xpu-smi`, or XPU Manager's
 exporter.
 
-**The server** (`serve/server.py` in each release) runs one model. It serves the APIs and the web page, keeps a
+**The server** (`serve/server.py` in each release) runs one model. It serves the APIs and the web console, keeps a
 conversation cache so a follow-up message doesn't re-read the whole chat, and decides which chat goes next when
 several are active, so a short question doesn't wait behind a long prompt.
 
@@ -341,7 +338,7 @@ XeWay/
 ├── xeway_router.py  the router: one address for every running model (xeway router on)
 ├── tests/            headless tests: the UI, layouts, the router (python3 -m unittest discover -s tests)
 ├── install.sh        checks the machine, builds the compiler and engine, links xeway
-├── VERSION           1.1.4
+├── VERSION           1.2.0
 ├── LICENSE           MIT (XeWay's own files)
 ├── MODELS.md         every family, model and quant: sizes, what each needs, benchmarks
 ├── engine/           engine source (XeStrata + XeMaya + XeWay changes; LGPL-3.0-or-later)
@@ -360,10 +357,15 @@ Models and packs go to `~/.local/share/xestrata/` (models/, packs/, mtp/). Logs 
 
 ## Monitoring
 
-Every server has a **Monitor** tab in its web page (`http://127.0.0.1:<port>/#monitor`, or `/dashboard`):
-- **Overview:** the server's state, live streams and throughput, and the conversation cache.
-- **XPUs:** each card's load, VRAM, power and temperature, with what it holds (layers, replica, images) and a timeline.
-- **Requests:** recent requests, with each one's prompt and answer.
+Every server has a read-only console at its address (`http://127.0.0.1:<port>/`, or `http://HOST:32123/` with the router):
+- **At the top:** decode and prompt reading speed, live or of the last request, and the model's layers with their experts
+  by where they live: each card, RAM or disk. The order is the engine's own ranking by use, saved every few minutes.
+- **Requests:** the recent ones with their speeds; open one for its prompt and answer.
+- **Slots, Hardware, Totals, Log, About:** what each slot does, each card's load, VRAM, temperature and PCIe link, the
+  sums since the start, the engine's log, and the versions.
+
+With an API key set, the console asks for it. Without one, whoever reaches the port can read the recent prompts there
+(`"api_monitor": false` in a model's config turns those records off). `/dashboard` and `/api-monitor` lead to its tabs.
 
 `xeway xpu` and the terminal UI's Running section show the same per-card figures. All of this works without anything
 extra: the cards are read from sysfs and `xpu-smi`.
@@ -377,7 +379,7 @@ Prometheus and Grafana, in Docker):
 ```
 
 It clones the stack into `monitoring/` and starts it with `docker compose up -d`. Everything listens on this machine
-only. xeway and the Monitor tab pick up the exporter automatically (`http://127.0.0.1:9471/metrics`, or set
+only. xeway and the web console pick up the exporter automatically (`http://127.0.0.1:9471/metrics`, or set
 `XEWAY_XPUMD`). Grafana is at `http://localhost:3000` (`XEWAY_GRAFANA`), and the UI's `g` key opens it. Stop
 the stack with `cd monitoring && docker compose down`. It needs Docker with the Compose plugin, and your user in the
 `docker` group.

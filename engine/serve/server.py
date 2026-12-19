@@ -100,6 +100,7 @@ from serve import device_libs  # noqa: E402
 from serve import release_check  # noqa: E402
 from serve import loop_guard  # noqa: E402
 from serve import debuglog  # noqa: E402
+from serve import console_view  # noqa: E402
 from serve import script_guard  # noqa: E402
 from serve import context_compress  # noqa: E402
 from serve.structured import (StructuredOutputError, answer_grammar, checked_calls, constrained_tools,  # noqa: E402
@@ -786,10 +787,8 @@ class QueueWaitExpired(GpuBusy):
     """The inference queue or api_keys wait deadline expired."""
 
 
-# The page's only CSP directive: its preview frames (srcdoc) may not load any address. Other directives are left out
-# on purpose: a frame made from srcdoc inherits the page's policy, and the opt-in "run scripts" preview needs its own
-# inline script.
-PAGE_CSP = "frame-src 'none'"
+# The console runs its own files only (no inline script or style, no other host), and no other page may frame it.
+PAGE_CSP = "default-src 'self'; frame-ancestors 'self'; base-uri 'none'; form-action 'self'"
 
 
 def unload_wait(value, default: float) -> float:
@@ -6137,6 +6136,7 @@ class Service:
         # #321: browser pages of these origins may call /v1/* (CORS; "*" = any page - only with an api_key that
         # matters); empty = no CORS headers at all, as before
         self.cors_origins: list[str] = []
+        self.experts = console_view.Experts()           # the console's picture of where the experts live
         self.conv_log = ConvCacheLog()                  # #596: the parked conversations, from the engine's log
         # #321: origins that count as Strata's own page for /settings and MCP tools, e.g. the web app reached through a
         # reverse proxy or tunnel whose Host differs ("https://xestrata.example.com"); never a wildcard
@@ -7236,6 +7236,16 @@ class Service:
                "size": r.get("size"), "n": r.get("n"), "steps": r.get("steps"), "refs": r.get("refs"),
                "edit": r.get("edit"), "error": {"message": r["error"]} if r.get("error") else None}
         return {**{k: v for k, v in r.items() if k != "error"}, **row} if detail else row
+
+    def expert_view(self) -> dict:
+        """GET /api/experts: the running engine's expert placement (serve/console_view.py)."""
+        args = []
+        try:
+            with open(self.config_path or "", encoding="utf-8") as f:
+                args = json.load(f).get("args") or []
+        except (OSError, ValueError, AttributeError):
+            pass                                        # no run config: the counts of the engine's log alone
+        return self.experts.get(getattr(self.engine, "log_path", None), getattr(self.engine, "log_start", None), args)
 
     def request_records(self, request_id=None):
         """The API monitor's requests: the text requests and every image model's jobs in one list, newest first,
@@ -11995,25 +12005,30 @@ def make_handler(svc: Service):
                 from serve import xpu_stats
                 self._json(200, xpu_stats.xeway_info(ROOT))
                 return
-            if path == "/dashboard":
-                # the XPU dashboard: every card, every concurrent stream (serve/web/dashboard.html)
-                body = (ROOT / "serve" / "web" / "dashboard.html").read_bytes()
+            if path == "/api/experts":                       # where the model's experts live (serve/console_view.py)
+                if self._authorized():
+                    self._json(200, svc.expert_view())
+                return
+            if path == "/api/log":                           # the engine log's lines since ?after=BYTE
+                if self._authorized():
+                    after = parse_qs(urlsplit(self.path).query).get("after", [""])[0]
+                    self._json(200, console_view.log_tail(getattr(svc.engine, "log_path", None),
+                                                          getattr(svc.engine, "log_start", None),
+                                                          int(after) if after.isascii() and after.isdigit() else None))
+                return
+            # the pages before 1.2: now tabs of the console
+            if path == "/dashboard" or (path == "/api-monitor" and svc.api_monitor):
+                self.send_response(302)
+                self.send_header("Location", "./#hardware" if path == "/dashboard" else "./#requests")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            if path == "":
+                body = (ROOT / "serve" / "web" / "index.html").read_bytes()
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Cache-Control", "no-cache")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-                return
-            if path == "" or (path == "/api-monitor" and svc.api_monitor):
-                body = (ROOT / "serve" / "web" / ("monitor.html" if path else "index.html")).read_bytes()
-                self.send_response(200)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
-                if not path:
-                    # the chat's svg/html preview is a sandboxed frame; this keeps it from navigating away to a web
-                    # page (a link or <meta refresh> inside a model's html), which no sandbox flag does
-                    # (serve/web/preview.js)
-                    self.send_header("Content-Security-Policy", PAGE_CSP)
+                self.send_header("Content-Security-Policy", PAGE_CSP)
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)

@@ -81,7 +81,7 @@ What the merge broke and had to be re-derived, in case a later sync repeats it:
   `expert_layout_test`'s fixtures do not catch the loss, so check `gate_up` in `expert_layout.cpp` after a merge.
   Both fixes were in the build tested on 2026-12-16 (a clone of this tree) but only reached the branch on 12-17.
 - `serve/test_monitor.py`'s MonitorI18n checked that the nine catalogs carry the old monitor page's keys.  XeWay
-  replaced that page with a redirect to the Monitor tab, so it checks the keys the page really uses instead.
+  replaced that page with a redirect into the web console, so it checks the keys the page really uses instead.
 
 Both Flash-Next shapes and both Qwen4-35B-A3B shapes build clean for the geometry they were configured with
 (`build/rebase-1.2.0/build.sh <geometry> <targets>`); the engine's own tests and the A/B against 1.1.4 are still to

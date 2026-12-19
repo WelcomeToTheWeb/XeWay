@@ -780,7 +780,7 @@ def bench(app, cv, top, bottom, x0, cw) -> None:
     js = app.bench_jobs()
     if not js:
         cv.put(y + 1, x0 + 2, "No results yet: pick a test and Start. Results are kept in "
-               "~/.local/state/xeway/bench and show on the web page /bench too.", "mute", cw - 4)
+               "~/.local/state/xeway/bench.", "mute", cw - 4)
         return
     rows = []
     for j in js:

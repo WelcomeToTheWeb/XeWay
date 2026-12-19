@@ -268,7 +268,7 @@ Installing from the source with `./setup.sh` is in [docs/BUILD.md](BUILD.md#inst
 - **Thinking:** the model thinks before it answers. Choose **Off, Low, Medium or High** in the chat page's settings, with
   `/think low` in `xestrata chat`, or with your app's "reasoning effort" setting. Off is fastest; High suits hard questions.
 - **Showing it a picture:** in the chat page, press the attach button, or drop or paste the picture; in `xestrata chat`, type `/image <path>`; in apps, attach it.
-- **Making a picture:** in the Images tab, or ask in the chat ([Image generation](IMAGE.md)).
+- **Making a picture:** over the API, `/v1/images/generations` ([Image generation](IMAGE.md)).
 - **From a phone or another PC:** run `xestrata --host 0.0.0.0 --api-key <secret>` and open the address
   the server window prints ([details](DETAILS.md#streaming-and-connecting)).
 

@@ -23,18 +23,6 @@ path = ["data/gguf_fingerprints.json", "serve/web/locales/*.json"]
 SPDX-FileCopyrightText = ["2026 Niko1221 and the Strata contributors", "2026 MistVVK and the XeStrata contributors"]
 SPDX-License-Identifier = "LGPL-3.0-or-later AND MIT"
 
-# the icon sprite: upstream's as it is (0.2.7)
-[[annotations]]
-path = ["serve/web/sprite.svg"]
-SPDX-FileCopyrightText = ["2026 Niko1221 and the Strata contributors"]
-SPDX-License-Identifier = "MIT"
-
-# XeWay's logo (the XeWay repository's docs/images/Webway_Logo_6.png, cut and scaled), under XeWay's license
-[[annotations]]
-path = ["serve/web/xeway-logo.png"]
-SPDX-FileCopyrightText = ["2026 WelcomeToTheWeb"]
-SPDX-License-Identifier = "MIT"
-
 # XeStrata's own files without a comment of their own: the settings register (tools/settings_register.py writes it),
 # and the expert profiles of the other models
 [[annotations]]

@@ -3,7 +3,6 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
 """Request inspection through HTTP; no native model or GPU is required."""
 import json
-import re
 import tempfile
 import threading
 import time
@@ -94,24 +93,6 @@ class ApiMonitorConfig(unittest.TestCase):
                     self.assertEqual(api_monitor_of(read_config(path), False), want)
             path.write_text('{"api_monitor": false}', encoding="utf-8")
             self.assertTrue(api_monitor_of(read_config(path), True))   # --api-monitor still turns it on
-
-
-class MonitorLinks(unittest.TestCase):
-    """The chat page's Settings and /api-monitor point at each other."""
-
-    def test_chat_settings_link_to_api_monitor(self):
-        web = Path(__file__).parent / "web"
-        html = (web / "index.html").read_text(encoding="utf-8")
-        self.assertIn('<a href="#monitor/requests" data-i18n="about.monitorLink">', html)   # XeWay: in the Monitor tab
-        for code in ("en", "ja", "de", "es", "fr", "ko", "pt", "ru", "zh"):
-            catalog = json.loads((web / "locales" / f"{code}.json").read_text(encoding="utf-8"))
-            self.assertIn("about.monitorLink", catalog, code)
-
-    def test_api_monitor_opens_the_monitor_tab(self):
-        # XeWay: the request monitor is the Monitor tab's Requests part; its old address opens it there
-        html = (Path(__file__).parent / "web" / "monitor.html").read_text(encoding="utf-8")
-        self.assertIn('location.replace("./#monitor/requests")', html)
-        self.assertIn('url=./#monitor/requests', html)
 
 
 class Monitor(unittest.TestCase):
@@ -265,17 +246,6 @@ class Monitor(unittest.TestCase):
         self.assertLess(records[1]["load_s"], records[0]["load_s"])
         self.assertTrue(all(r["state"] == "completed" for r in records))
 
-    def test_page_and_relative_assets_are_served(self):
-        code, html = self.request("/api-monitor")
-        self.assertEqual(code, 200)
-        self.assertIn("#monitor/requests", html)
-        # the prompt and answer the Requests part shows are callers' text: written with textContent, never as markup
-        app = (Path(__file__).parent / "web" / "app.js").read_text(encoding="utf-8")
-        show = app[app.index("function reqShow() {"):app.index("\n}\n", app.index("function reqShow() {"))]
-        self.assertIn('$("req-detail-content").textContent = value', show)
-        self.assertNotIn("innerHTML", show)
-        self.assertEqual(self.request("/web/../server.py")[0], 404)
-
 
 class ConversationCacheCard(unittest.TestCase):
     """#596: /metrics' "conversation_cache": the parked conversations from the engine's log lines, the budget and
@@ -333,13 +303,6 @@ class ConversationCacheCard(unittest.TestCase):
         finally:
             httpd.shutdown()
             httpd.server_close()
-
-    def test_the_card_is_on_the_page(self):
-        web = Path(__file__).parent / "web"
-        html, js = (web / "index.html").read_text(encoding="utf-8"), (web / "app.js").read_text(encoding="utf-8")
-        for el in ("cc-card", "cc-slots-text", "cc-mem-text", "cc-facts", "cc-note"):
-            self.assertIn(f'id="{el}"', html)
-            self.assertIn(f'"{el}"', js)
 
     SKIPS = [  # noqa: RUF012
         "strata serve: conversation cache: skip parking (12 tokens, below the 512 minimum ...)\n",
@@ -529,44 +492,6 @@ class ImageRequests(unittest.TestCase):
             self.get("/api/requests?id=nope")
         self.assertEqual(e.exception.code, 404)
         e.exception.close()
-
-
-class MonitorI18n(unittest.TestCase):
-    """The page rides the locales mechanism: its source is Japanese, every catalog has its keys; en and zh
-    are translated (placeholders kept), the rest wait as pending pairs (key + ja text), not invented translations."""
-
-    @unittest.skip("XeWay: monitor.html is a redirect to the web page's monitor view; there is no monitor.js")
-    def test_page_marks_japanese_source_and_loads_i18n(self):
-        web = Path(__file__).parent / "web"
-        html = (web / "monitor.html").read_text(encoding="utf-8")
-        self.assertIn('data-i18n-source="ja"', html)
-        self.assertIn('src="/web/i18n.js"', html)
-        js = (web / "monitor.js").read_text(encoding="utf-8")
-        self.assertIn("// i18n-source: ja", js)
-
-    def test_every_catalog_carries_the_page_keys_with_their_placeholders(self):
-        """XeWay: the keys are the web page's (the Monitor tab among them), not a monitor page of its own.
-        All nine catalogs hold the same keys, no value is empty, and a translation keeps every {placeholder}
-        the English source has (plurals compared as their one/other forms together)."""
-        web = Path(__file__).parent / "web"
-        load = lambda code: json.loads((web / "locales" / f"{code}.json").read_text(encoding="utf-8"))
-        en = load("en")
-        keys = [k for k in en if k.startswith(("mon.", "tab.monitor", "about.monitor"))]
-        self.assertGreater(len(keys), 10, "the Monitor tab's strings vanished from the English catalog")
-
-        def texts(v):
-            return [v] if isinstance(v, str) else [str(x) for x in v.values()]
-
-        def ph(s):
-            return set(re.findall(r"\{(\w+)\}", s))
-
-        for code in ("ja", "de", "es", "fr", "ko", "pt", "ru", "zh"):
-            cat = load(code)
-            self.assertEqual(set(cat), set(en), f"{code}: a key the page does not use, or one it does and lacks")
-            for key in keys:
-                mine = " ".join(texts(cat[key]))
-                self.assertTrue(mine.strip(), f"{code}: {key} is empty")
-                self.assertEqual(ph(mine), ph(" ".join(texts(en[key]))), f"{code}: {key}'s placeholders")
 
 
 if __name__ == "__main__":

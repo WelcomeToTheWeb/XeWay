@@ -57,11 +57,9 @@
     xeway halves ID       the tensor layout's halves of model ID (its file cut in two and packed; once, about as much
                            disk again as the model)
     xeway bench [run ID [--test decode|prompt|reasoning] [--at 1,2,4] [--repeat N] [--vs KEY=VALUE[,KEY=VALUE]]...]
-                           a benchmark of model ID on this machine's cards (TUI section 6, web page /bench through the
-                           router): the model as it is, then once for each --vs (settings: layout, shared on|off, gpus,
+                           a benchmark of model ID on this machine's cards (TUI section 6): the model as it is, then once for each --vs (settings: layout, shared on|off, gpus,
                            concurrency, context, kv, ple disk|ram, extra_args); the config is put back and what ran runs again at the
-                           end. Without run: the runs so far.  bench show RUN | stop | rm RUN | options ID | lan on|off
-                           (lan on: the web page may start runs from the network; off: from this machine only)
+                           end. Without run: the runs so far.  bench show RUN | stop | rm RUN | options ID
     xeway presets         the presets (presets/NAME.json: a model and how it runs)
     xeway preset save NAME ID   a preset of model ID's settings as they are
     xeway preset start|apply|show|rm NAME   start one (its settings into the model's config first), only write
@@ -236,9 +234,9 @@ ROUTER_SHIFT = 1000          # a server configured on the router's port listens 
 
 
 def router_settings() -> dict:
-    """{"on": bool, "port": int, "network": bool, "bench_lan": bool}: off unless turned on (xeway router on, or the
-    UI).  bench_lan: the web page's benchmark may be started from the network (else from this machine only)."""
-    out = {"on": False, "port": DEFAULT_PORT, "network": True, "bench_lan": False}
+    """{"on": bool, "port": int, "network": bool}: off unless turned on (xeway router on, or the
+    UI)."""
+    out = {"on": False, "port": DEFAULT_PORT, "network": True}
     try:
         got = json.loads(ROUTER_FILE.read_text())
         if isinstance(got, dict):
@@ -1437,10 +1435,7 @@ def router_run() -> int:
     import xeway_router
     r = router_settings()
     table = xeway_router.Table(router_backends, router_names)
-    import xeway_bench
-    bench = xeway_bench.Api(sys.modules[__name__])
-    bench.lan = lambda: bool(router_settings().get("bench_lan"))
-    xeway_router.serve("0.0.0.0" if r["network"] else "127.0.0.1", r["port"], table, router_fetch_models, bench)
+    xeway_router.serve("0.0.0.0" if r["network"] else "127.0.0.1", r["port"], table, router_fetch_models)
     return 0
 
 
@@ -5618,11 +5613,6 @@ def bench_cli(rest: list[str]) -> int:
         ok = B.remove(rest[1])
         print(f"removed {rest[1]}" if ok else f"cannot remove {rest[1]!r} (running, or no such run)")
         return 0 if ok else 1
-    if sub == "lan" and len(rest) > 1 and rest[1] in ("on", "off"):
-        save_router(bench_lan=rest[1] == "on")
-        print("the web page may start benchmarks from the network" if rest[1] == "on" else
-              "the web page starts benchmarks from this machine only")
-        return 0
     if sub == "options" and len(rest) > 1:
         m = next((x for x in models() if x["id"] == rest[1] and not x.get("error")), None)
         if m is None:

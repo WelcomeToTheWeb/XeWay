@@ -1,5 +1,5 @@
 """The benchmark (xeway_bench.py): its prompts and settings, a whole run against a fake xeway and a fake streaming
-model server (figures, the config put back byte for byte, what is restarted), stopping, the router's /api/bench and
+model server (figures, the config put back byte for byte, what is restarted), stopping, the router without its old pages and
 the TUI's Bench section.  Nothing here touches a real server or ~/.local/state."""
 import http.client
 import http.server
@@ -257,78 +257,32 @@ class WholeRun(unittest.TestCase):
         self.assertFalse(B.stop("job3"))
 
 
-class RouterApi(unittest.TestCase):
+class RouterOnlyShows(unittest.TestCase):
     def setUp(self):
-        self.started = []
-
-        class FakeBench:
-            def options(s):
-                return {"tests": [], "at_once": [[1]], "models": []}
-
-            def state(s):
-                return {"active": None, "jobs": []}
-
-            def start(s, spec):
-                if spec.get("model") == "bad":
-                    raise ValueError("no installed model 'bad'")
-                self.started.append(spec)
-                return "job9"
-
-            def stop(s, jid):
-                return False
-
-            def lan(s):
-                return False
         table = R.Table(lambda: [], lambda p, k: None)
-        self.srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), R.make_handler(table, lambda p, a: None,
-                                                                                   FakeBench()))
+        self.srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), R.make_handler(table, lambda p, a: None))
         self.srv.daemon_threads = True
         threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        self.addCleanup(self.srv.server_close)
+        self.addCleanup(self.srv.shutdown)
 
-    def tearDown(self):
-        self.srv.shutdown()
-
-    def req(self, method, path, body=None, headers=None):
+    def req(self, method, path, body=None):
         c = http.client.HTTPConnection("127.0.0.1", self.srv.server_address[1], timeout=5)
-        c.request(method, path, body=json.dumps(body).encode() if body is not None else None, headers=headers or {})
+        self.addCleanup(c.close)
+        c.request(method, path, body=body, headers={"Content-Type": "application/json"} if body else {})
         r = c.getresponse()
-        data = r.read()
-        return r.status, data
+        return r.status, r.headers, r.read()
 
-    def test_page_and_reads(self):
-        st, page = self.req("GET", "/bench")
-        self.assertEqual(st, 200)
-        self.assertIn(b"XeWay", page)
-        st, data = self.req("GET", "/api/bench/options")
-        self.assertEqual(st, 200)
-        self.assertTrue(json.loads(data)["may_start"])            # from this machine
-        self.assertEqual(self.req("GET", "/api/bench/state")[0], 200)
+    def test_the_old_pages_lead_to_the_console(self):
+        for path, to in (("/bench", "./#about"), ("/settings", "./#about"), ("/settings/", "../#about")):
+            st, headers, _ = self.req("GET", path)
+            self.assertEqual((st, headers["Location"]), (302, to), path)
 
-    def test_start_needs_json_and_the_header(self):
-        st, _ = self.req("POST", "/api/bench/start", {"model": "m"}, {"Content-Type": "text/plain"})
-        self.assertEqual(st, 400)
-        self.assertEqual(self.started, [])
-        hdr = {"Content-Type": "application/json", "X-XeWay-Bench": "1"}
-        st, data = self.req("POST", "/api/bench/start", {"model": "m"}, hdr)
-        self.assertEqual((st, json.loads(data)), (200, {"id": "job9"}))
-        st, data = self.req("POST", "/api/bench/start", {"model": "bad"}, hdr)
-        self.assertEqual(st, 400)
-        self.assertIn("bad", json.loads(data)["error"])
-
-    def test_a_body_of_another_shape_is_refused_not_dropped(self):
-        hdr = {"Content-Type": "application/json", "X-XeWay-Bench": "1"}
-        for body in ([1], "text", 5):
-            self.assertEqual(self.req("POST", "/api/bench/start", body, hdr)[0], 400, body)
-
-    def test_without_bench_the_paths_go_to_the_servers(self):
-        table = R.Table(lambda: [], lambda p, k: None)
-        h = R.make_handler(table, lambda p, a: None)
-        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), h)
-        threading.Thread(target=srv.serve_forever, daemon=True).start()
-        c = http.client.HTTPConnection("127.0.0.1", srv.server_address[1], timeout=5)
-        c.request("GET", "/bench")
-        self.assertEqual(c.getresponse().status, 503)               # no model server: the usual answer
-        srv.shutdown()
+    def test_nothing_is_changed_through_the_router(self):
+        for path in R.PAGE_WRITES + ("/config/",):
+            self.assertEqual(self.req("POST", path, b"{}")[0], 405, path)
+        for path in ("/api/bench/start", "/api/settings/apply", "/v1/chat/completions"):     # passed on: no server runs
+            self.assertEqual(self.req("POST", path, b"{}")[0], 503, path)
 
 
 class TuiSection(unittest.TestCase):

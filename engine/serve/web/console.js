@@ -1,0 +1,398 @@
+// SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
+// SPDX-License-Identifier: LGPL-3.0-or-later
+// serve/web/console.js - the web console: what the model is doing, what it did and what it runs on.  It only reads:
+// GET /health, /metrics, /api/requests, /api/xpu, /api/experts, /api/log, /api/xeway and the router's /api/router.
+// Nothing on the page changes the server; settings and benchmarks are in the terminal UI (xeway) and the xeway command.
+// Text from the server goes in as text nodes (el()), never as HTML.
+"use strict";
+/* global tr, StrataI18n */
+
+const $ = (id) => document.getElementById(id);
+const TABS = ["requests", "chats", "hardware", "totals", "log", "about"];
+const OLD = {monitor: "requests", "monitor/requests": "requests", "monitor/xpus": "hardware", "monitor/overview": "requests", dashboard: "hardware"};
+const POINTS = 120;                // the speed charts: two minutes, a point a second
+const LOG_KEEP = 2000;
+const READ_MIN = 256;              // a prompt speed from fewer newly read tokens says little
+const S = {tab: "requests", metrics: null, requests: null, xpu: null, experts: null, about: null, health: null, names: [],
+           dec: [], pre: [], logAt: null, logLines: 0, logBad: 0, shown: null};
+
+// ---------------------------------------------------------------- small helpers
+// (the pages before 1.2 kept the key and the language as JSON strings under the same names, the theme plain)
+const store = {
+  kept: {},
+  get(k) {
+    let v = null;
+    try { v = localStorage.getItem("xestrata." + k); } catch (e) { /* blocked: this visit's */ }
+    if (v == null) return this.kept[k] || null;
+    if (k === "theme") return v;
+    try { return JSON.parse(v); } catch (e) { return v; }
+  },
+  set(k, v) { this.kept[k] = v; try { localStorage.setItem("xestrata." + k, k === "theme" ? v : JSON.stringify(v)); } catch (e) { /* this visit only */ } },
+};
+function el(tag, props, ...kids) {
+  const n = document.createElement(tag);
+  for (const [k, v] of Object.entries(props || {})) {
+    if (v == null || v === false) continue;
+    if (k === "class") n.className = v;
+    else if (k === "style") Object.assign(n.style, v);
+    else if (k === "tip") n.dataset.tip = v;
+    else if (k.startsWith("on")) n.addEventListener(k.slice(2), v);
+    else n.setAttribute(k, v === true ? "" : v);
+  }
+  for (const c of kids.flat()) if (c != null && c !== false) n.append(c);
+  return n;
+}
+const svg = (tag, attrs) => { const n = document.createElementNS("http://www.w3.org/2000/svg", tag); for (const k in attrs) n.setAttribute(k, attrs[k]); return n; };
+const num = (v) => typeof v === "number" && isFinite(v);
+const fmt = (v, d = 0) => (num(v) ? v.toLocaleString(StrataI18n.lang, {minimumFractionDigits: d, maximumFractionDigits: d}) : "–");
+const short = (v) => (!num(v) ? "–" : v >= 1e6 ? fmt(v / 1e6, 1) + "M" : v >= 1e4 ? fmt(v / 1e3, 1) + "k" : fmt(v));
+const speed = (v) => fmt(v, v < 1000 ? 1 : 0);
+const pct = (v, d = 0) => (num(v) ? fmt(100 * v, d) + "%" : "–");
+const gib = (b) => fmt(b / 1073741824, 1);
+const secs = (s) => (!num(s) ? "–" : s < 60 ? fmt(s, 1) + " s" : s < 3600 ? `${Math.floor(s / 60)} min ${Math.round(s % 60)} s` : `${Math.floor(s / 3600)} h ${Math.round((s % 3600) / 60)} min`);
+const clock = (t) => (num(t) ? new Date(t * 1000).toLocaleTimeString(StrataI18n.lang, {hour12: false}) : "–");
+const text = (id, v) => { const n = $(id); if (n.textContent !== String(v)) n.textContent = v; };
+const mean = (tokens, ms) => (tokens > 0 && ms > 0 ? tokens / (ms / 1000) : null);
+const cardName = (i) => "xe" + i;
+
+// ---------------------------------------------------------------- asking the server
+async function get(path) {
+  const key = store.get("apikey"), headers = {};
+  if (key) headers.Authorization = "Bearer " + key;
+  const r = await fetch(path, {headers, cache: "no-store"});
+  if (r.status === 401) { $("lock").hidden = false; throw new Error("locked"); }
+  if (!r.ok) throw new Error(String(r.status));
+  return r.json();
+}
+// run `fn` now and then every `ms` while the page is in view; one at a time
+const jobs = [];
+function every(ms, fn) {
+  const j = {at: 0, busy: false, async run(force) {
+    if (j.busy || (!force && (document.hidden || Date.now() - j.at < ms - 50))) return;
+    j.busy = true; j.at = Date.now();
+    try { await fn(); } catch (e) { /* the status line tells */ } finally { j.busy = false; }
+  }};
+  jobs.push(j);
+  return j;
+}
+
+// ---------------------------------------------------------------- the figures
+function lastRequest(good) { return (S.metrics?.requests || []).find(good); }
+const readTokens = (r) => (r.prompt_tokens || 0) - (r.reused || 0);
+
+function drawChart(id, points) {
+  const box = $(id), w = 600, h = 100, top = Math.max(...points, 0);
+  const x = (i) => (w * (i + POINTS - points.length)) / (POINTS - 1), y = (v) => h - (top ? (v / (top * 1.05)) * h : 0);
+  const line = points.map((v, i) => `${i ? "L" : "M"}${x(i).toFixed(1)} ${y(v).toFixed(1)}`).join("");
+  const s = svg("svg", {viewBox: `0 0 ${w} ${h}`, preserveAspectRatio: "none", "aria-hidden": "true"});
+  s.append(svg("line", {class: "base", x1: 0, x2: w, y1: h, y2: h}));
+  if (top > 0) {
+    s.append(svg("path", {class: "area", d: `${line}L${w} ${h}L${x(0).toFixed(1)} ${h}Z`}), svg("path", {class: "line", d: line}));
+  }
+  box.replaceChildren(s, el("span", {class: "top-label"}, top > 0 ? tr("c.peak", "peak {n}", {n: speed(top)}) : ""));
+  box.onmousemove = (e) => {
+    const r = box.getBoundingClientRect(), i = Math.round(((e.clientX - r.left) / r.width) * (POINTS - 1)) - (POINTS - points.length);
+    if (i >= 0 && i < points.length && top > 0) tip(e, `${speed(points[i])} tok/s\n${tr("c.ago", "{n} s ago", {n: points.length - 1 - i})}`); else tip(null);
+  };
+  box.onmouseleave = () => tip(null);
+}
+
+function renderHero() {
+  const m = S.metrics, live = m.live, busy = live.state === "generating" || live.state === "reading" || live.running > 0;
+  const decoding = num(live.tok_s) && live.tok_s > 0, reading = live.state === "reading";
+  const last = lastRequest((r) => r.decode_tok_s), read = lastRequest((r) => r.prompt_ms && readTokens(r) >= READ_MIN) || lastRequest((r) => r.prompt_ms && readTokens(r) > 0);
+  const now = tr("c.now", "now"), was = tr("c.lastRequest", "last request");
+  text("dec", speed(decoding ? live.tok_s : last?.decode_tok_s));
+  text("dec-when", decoding ? now : last ? was : "");
+  $("dec").parentNode.classList.toggle("live", decoding);
+  const par = live.parallel || 1;
+  text("dec-sub", [tr("c.running", "{n} of {of} slots busy", {n: live.running || (busy ? 1 : 0), of: par}),
+                   live.queued || live.waiting ? tr("c.waiting", "{n} waiting", {n: (live.queued || 0) + (live.waiting || 0)}) : null].filter(Boolean).join(" · "));
+  const liveRead = reading && live.prefill_tok_s_mean > 0;
+  text("pre", speed(liveRead ? live.prefill_tok_s_mean : read ? mean(readTokens(read), read.prompt_ms) : null));
+  text("pre-when", liveRead ? now : read ? was : "");
+  $("pre").parentNode.classList.toggle("live", liveRead);
+  text("pre-sub", reading && live.prompt_total ? tr("c.readSoFar", "{n} of {of} tokens read", {n: fmt(live.prompt_read), of: fmt(live.prompt_total)})
+    : read ? tr("c.readLast", "{n} tokens in {s}, {p} from the cache", {n: fmt(readTokens(read)), s: secs(read.prompt_ms / 1000), p: pct((read.reused || 0) / read.prompt_tokens)}) : tr("c.noRequest", "No request yet"));
+  const push = (a, v) => { a.push(v || 0); if (a.length > POINTS) a.shift(); };
+  if (!S.dec.length) { S.dec = (m.history?.tok_s || []).map((v) => v || 0); S.pre = (m.history?.prefill_tok_s_mean || []).map((v) => v || 0); }
+  push(S.dec, decoding ? live.tok_s : 0); push(S.pre, liveRead ? live.prefill_tok_s_mean : 0);
+  drawChart("dec-chart", S.dec); drawChart("pre-chart", S.pre);
+  const hit = lastRequest((r) => num(r.hit_rate));
+  text("exp-when", hit ? tr("c.hits", "{p} found in VRAM, last request", {p: pct(hit.hit_rate, 1)}) : "");
+
+  const st = {reading: tr("c.reading", "Reading a prompt"), generating: tr("c.writing", "Writing"), idle: tr("c.ready", "Ready"), unloaded: tr("c.unloaded", "Not loaded")};
+  text("state", live.loading ? tr("c.loading", "Loading") : busy && live.state === "idle" ? st.generating : st[live.state] || live.state);
+  $("dot").dataset.state = m.engine_failure ? "bad" : busy || live.loading ? "busy" : live.state === "idle" ? "idle" : "off";
+  problem(m.engine_failure ? tr("c.failed", "The engine stopped: {why}", {why: m.engine_failure.message}) : "");
+  const t = m.totals || {};
+  text("sum", tr("c.sum", "{r} requests · {p} prompt · {o} written", {r: fmt(t.requests), p: short(t.prompt_tokens), o: short(t.output_tokens)}));
+}
+
+function renderExperts() {
+  const x = S.experts, box = $("exp-map");
+  if (!x || !x.known) {
+    $("exp-legend").replaceChildren(); box.replaceChildren();
+    text("exp-note", x ? tr("c.noExperts", "This engine reports no expert placement.") : "");
+    return;
+  }
+  const n = x.cards.length, names = x.cards.map((c, i) => (x.tensor ? tr("c.bothCards", "xe0 + xe1, half each") : cardName(i)));
+  const parts = [...x.cards.map((c, i) => ({name: names[i], held: c.held, color: `var(--c${i % 4})`})),
+                 {name: tr("c.ram", "RAM"), held: x.ram, color: "var(--ram)"}, {name: tr("c.disk", "Disk"), held: x.disk, color: "var(--disk)"}];
+  $("exp-legend").replaceChildren(...parts.filter((p, i) => i < n || p.held).map((p) =>
+    el("div", {tip: tr("c.expertsOf", "{n} of {of} experts", {n: fmt(p.held), of: fmt(x.total)})}, el("i", {style: {background: p.color}}), el("span", null, p.name), el("b", null, x.total ? pct(p.held / x.total, 1) : fmt(p.held)))));
+  if (!x.by_layer) {
+    box.replaceChildren(el("div", {class: "one"}, parts.filter((p) => p.held).map((p) => el("i", {style: {flex: String(p.held), background: p.color, borderRadius: "3px"}}))));
+    text("exp-note", tr("c.noRanking", "The engine keeps no ranking for this model, so this is the sum over all layers."));
+    return;
+  }
+  const cols = [];
+  x.by_layer.forEach((row, la) => {
+    if (x.cards.some((c, i) => i && c.first === la)) cols.push(el("div", {class: "cut"}));
+    cols.push(el("div", {class: "col", tip: [tr("c.layer", "Layer {n}", {n: la}), ...row.map((v, i) => (v ? `${parts[i].name}: ${fmt(v)}` : null)).filter(Boolean)].join("\n")},
+      row.map((v, i) => (v ? el("i", {style: {flex: String(v), background: parts[i].color}}) : null))));
+  });
+  box.replaceChildren(...cols);
+  text("exp-note", tr("c.mapNote", "A column is a layer, {l} layers of {e} experts. Ranked by use at {t}.", {l: x.layers, e: x.experts, t: clock(x.ranked_at)}));
+}
+
+// ---------------------------------------------------------------- the panes
+const cell = (v, cls) => el("td", {class: cls}, v);
+function table(heads, rows) {
+  return el("table", null, el("thead", null, el("tr", null, heads.map(([h, l]) => el("th", {class: l && "l", scope: "col"}, h)))), el("tbody", null, rows));
+}
+const facts = (list) => el("dl", {class: "facts"}, list.filter((f) => f && f[1] != null && f[1] !== "").map(([k, v]) => el("div", null, el("dt", null, k), el("dd", null, v))));
+
+// one row per request: the server's request records where it keeps them, with the engine's figures of /metrics beside
+function requestRows() {
+  const done = S.metrics?.requests || [];
+  if (!S.requests) return done.map((r) => ({time: r.time, state: r.finish, took: r.duration_s, prompt: r.prompt_tokens, reused: r.reused, promptMs: r.prompt_ms, out: r.output_tokens, rate: r.decode_tok_s, offered: r.drafts_offered, accepted: r.drafts_accepted}));
+  return S.requests.map((q) => {
+    const u = q.usage || {}, t = q.timings || {};
+    const e = done.find((r) => q.finished_at && Math.abs(r.time + (r.time < q.finished_at - 1 ? r.duration_s || 0 : 0) - q.finished_at) < 1.5) || {};
+    return {id: q.id, time: q.started_at, path: q.path, state: q.state, error: q.error, took: q.wallclock_s, first: q.first_token_s,
+            prompt: u.prompt_tokens ?? u.input_tokens ?? e.prompt_tokens, reused: t.cache_n ?? e.reused, promptMs: t.prompt_ms ?? e.prompt_ms,
+            out: u.completion_tokens ?? u.output_tokens ?? e.output_tokens, rate: t.predicted_per_second ?? e.decode_tok_s,
+            offered: t.draft_n ?? e.drafts_offered, accepted: t.draft_n_accepted ?? e.drafts_accepted};
+  });
+}
+const endpoint = (p) => (p ? p.replace(/^\/v1\//, "") : "–");
+const isBad = (r) => Boolean(r.error) || r.state === "failed" || r.state === "error";
+
+function renderRequests() {
+  const rows = requestRows(), live = S.metrics?.live || {};
+  text("n-requests", S.metrics?.totals ? fmt(S.metrics.totals.requests) : "");
+  if (S.tab !== "requests") return;
+  if (!rows.length) return $("p-requests").replaceChildren(el("p", {class: "soft"}, tr("c.noRequests", "No request since the server started. Programs reach it at {url}.", {url: location.origin + "/v1"})));
+  const focused = document.activeElement?.closest?.("tr")?.dataset.id;
+  $("p-requests").replaceChildren(
+    live.queued ? el("p", {class: "soft"}, tr("c.waiting", "{n} waiting", {n: live.queued})) : "",
+    table([[tr("c.time", "Time"), 1], [tr("c.endpoint", "Endpoint"), 1], [tr("c.status", "Status"), 1], [tr("c.took", "Took")], [tr("c.promptTokens", "Prompt")], [tr("c.cached", "Cached")],
+           [tr("c.promptSpeed", "Read tok/s")], [tr("c.firstToken", "First token")], [tr("c.written", "Written")], [tr("c.decodeSpeed", "Decode tok/s")], [tr("c.drafts", "Drafts kept")]],
+      rows.slice(0, 40).map((r) => el("tr", {"data-id": r.id, onclick: r.id && (() => openRequest(r.id))},
+        cell(r.id ? el("button", {type: "button", title: tr("c.open", "Show this request")}, clock(r.time)) : clock(r.time), "l"), cell(endpoint(r.path), "l"),
+        cell(r.error ? String(r.error).slice(0, 60) : r.state || "–", isBad(r) ? "l bad-text" : "l"), cell(secs(r.took)), cell(short(r.prompt)),
+        cell(r.prompt ? pct((r.reused || 0) / r.prompt) : "–"), cell(speed(r.prompt - (r.reused || 0) >= READ_MIN ? mean(r.prompt - (r.reused || 0), r.promptMs) : null)),
+        cell(secs(r.first)), cell(short(r.out)), cell(speed(r.rate)), cell(r.offered ? pct(r.accepted / r.offered) : "–")))));
+  if (focused) document.querySelector(`tr[data-id="${CSS.escape(focused)}"] button`)?.focus();
+}
+
+async function openRequest(id) {
+  let r;
+  try { r = await get("api/requests?id=" + encodeURIComponent(id)); } catch (e) { return; }
+  text("rq-title", `${endpoint(r.path)} · ${clock(r.started_at)}`);
+  const block = (name, v, cut) => (v ? el("section", null, el("h3", null, name + (cut ? " " + tr("c.cut", "(shortened)") : "")), el("pre", {tabindex: "0"}, v)) : null);
+  const u = r.usage || {};
+  $("rq-body").replaceChildren(...[facts([[tr("c.model", "Model"), r.model], [tr("c.status", "Status"), r.error ? String(r.error) : r.state], [tr("c.took", "Took"), secs(r.wallclock_s)],
+      [tr("c.firstToken", "First token"), num(r.first_token_s) ? secs(r.first_token_s) : null], [tr("c.promptTokens", "Prompt"), num(u.prompt_tokens) ? fmt(u.prompt_tokens) : null],
+      [tr("c.written", "Written"), num(u.completion_tokens) ? fmt(u.completion_tokens) : null]]),
+    block(tr("c.thinking", "Thinking"), r.reasoning, r.reasoning_truncated), block(tr("c.answer", "Answer"), r.output, r.output_truncated),
+    block(tr("c.asked", "Request"), r.input, r.input_truncated), r.output ? null : block(tr("c.response", "Response"), r.response, r.response_truncated)].filter(Boolean));
+  $("request").showModal();
+}
+
+function renderChats() {
+  const live = S.metrics?.live || {}, slots = live.slots || [];
+  text("n-chats", live.parallel ? tr("c.ofN", "{n} of {of}", {n: live.running || 0, of: live.parallel}) : "");
+  if (S.tab !== "chats") return;
+  const names = {idle: tr("c.idle", "Idle"), reading: tr("c.reading", "Reading a prompt"), decoding: tr("c.writing", "Writing"), generating: tr("c.writing", "Writing")};
+  const c = S.metrics?.conversation_cache || {};
+  $("p-chats").replaceChildren(el("div", {class: "cards", style: {gridTemplateColumns: "minmax(0,2fr) minmax(240px,1fr)"}},
+    slots.length ? table([[tr("c.slot", "Slot"), 1], [tr("c.status", "Status"), 1], [tr("c.promptTokens", "Prompt")], [tr("c.written", "Written")], [tr("c.took", "Took")], [tr("c.decodeSpeed", "Decode tok/s")], [tr("c.held", "Kept for the next turn")]],
+      slots.map((s) => el("tr", null, cell(String(s.slot + 1), "l"), cell(names[s.state] || s.state, "l"), cell(fmt(s.prompt_tokens)), cell(fmt(s.generated)), cell(secs(s.elapsed_s)), cell(speed(s.tok_s)), cell(s.held_tokens ? fmt(s.held_tokens) : "–"))))
+      : el("p", {class: "soft"}, tr("c.oneSlot", "This server answers one request at a time.")),
+    el("div", null, el("h3", null, tr("c.convCache", "Conversation cache")), c.enabled ? facts([[tr("c.parked", "Conversations kept"), tr("c.ofN", "{n} of {of}", {n: fmt(c.parked), of: fmt(c.slots)})],
+      [tr("c.size", "Size"), `${gib(c.bytes || 0)} / ${fmt((c.budget_mib || 0) / 1024, 1)} GiB`], [tr("c.restores", "Picked up again"), fmt(c.restores)], [tr("c.evictions", "Dropped for room"), fmt(c.evictions)]])
+      : el("p", {class: "soft"}, tr("c.off", "Off")))));
+}
+
+function renderHardware() {
+  const cards = S.xpu?.cards || [], h = S.metrics?.hardware || {}, st = S.metrics?.hardware_static || {};
+  if (cards.length) text("n-hardware", tr("c.nCards", {one: "{n} card", other: "{n} cards"}, {n: cards.length}));
+  if (S.tab !== "hardware") return;
+  const bar = (v, k) => el("div", {class: "bar " + k}, el("i", {style: {width: Math.max(0, Math.min(100, v * 100)) + "%"}}));
+  const deg = (v) => (num(v) ? fmt(v) + " °C" : null);
+  $("p-hardware").replaceChildren(el("div", {class: "cards"}, cards.map((c, i) => el("section", null,
+    el("h3", null, cardName(c.index ?? i), el("small", null, [c.name, S.experts?.tensor ? tr("c.halfLayers", "half of each layer") : c.layers && (c.layers === "all" ? tr("c.allLayers", "all layers") : tr("c.layers", "layers {r}", {r: c.layers.replace("end", S.experts?.cards?.[i]?.last ?? "").replace("-", "–")}))].filter(Boolean).join(" · "))),
+    el("div", {class: "row"}, el("span", {class: "soft"}, tr("c.load", "Load")), el("span", null, num(c.busy) ? fmt(c.busy) + "%" : "–")), bar((c.busy || 0) / 100, "k" + (i % 4)),
+    el("div", {class: "row"}, el("span", {class: "soft"}, "VRAM"), el("span", null, `${gib(c.mem_used)} / ${gib(c.mem_total)} GiB`)), bar(c.mem_used / c.mem_total, "k" + (i % 4)),
+    facts([[tr("c.temp", "Temperature"), deg(c.temp)], [tr("c.memTemp", "Memory temperature"), deg(c.mem_temp)], [tr("c.power", "Power"), num(c.power) ? fmt(c.power) + " W" : null],
+      [tr("c.clock", "Clock"), num(c.freq) ? `${fmt(c.freq)} / ${fmt(c.freq_max)} MHz` : null], [tr("c.link", "PCIe link"), c.link_gen ? `Gen${c.link_gen} x${c.link_width}` : null],
+      [tr("c.traffic", "PCIe in / out"), num(c.pcie_rx) ? `${fmt(c.pcie_rx / 1e6)} / ${fmt(c.pcie_tx / 1e6)} MB/s` : null]]))),
+    el("section", null, el("h3", null, tr("c.computer", "Computer"), el("small", null, st.cpu_name || "")),
+      el("div", {class: "row"}, el("span", {class: "soft"}, tr("c.cpu", "Processor")), el("span", null, num(h.cpu) ? fmt(h.cpu) + "%" : "–")), bar((h.cpu || 0) / 100, "n"),
+      el("div", {class: "row"}, el("span", {class: "soft"}, tr("c.ram", "RAM")), el("span", null, `${gib(h.ram_used)} / ${gib(h.ram_total)} GiB`)), bar(h.ram_used / h.ram_total, "n"),
+      facts([[tr("c.threads", "Cores / threads"), st.cores ? `${st.cores} / ${st.threads}` : null], [tr("c.diskRead", "Disk read"), num(h.disk_read_mb) ? fmt(h.disk_read_mb, 1) + " MB/s" : null]]))));
+}
+
+function renderTotals() {
+  if (S.tab !== "totals" || !S.metrics) return;
+  const t = S.metrics.totals || {}, rows = (S.metrics.requests || []).slice().reverse(), top = Math.max(1, ...rows.map((r) => readTokens(r) + (r.output_tokens || 0)));
+  $("p-totals").replaceChildren(el("div", {class: "cards"},
+    el("section", null, el("h3", null, tr("c.perRequest", "Tokens per request"), el("small", null, tr("c.lastN", "last {n}, up to {m}", {n: rows.length, m: short(top)}))),
+      el("div", {class: "bars"}, rows.map((r) => el("div", {tip: `${clock(r.time)}\n${tr("c.read", "Read")}: ${fmt(readTokens(r))}\n${tr("c.written", "Written")}: ${fmt(r.output_tokens)}`},
+        el("i", {class: "out", style: {height: (100 * (r.output_tokens || 0)) / top + "%"}}), el("i", {style: {height: (100 * readTokens(r)) / top + "%"}})))),
+      el("div", {class: "key"}, el("span", null, el("i", {style: {background: "var(--ram)"}}), tr("c.read", "Read")), el("span", null, el("i", {style: {background: "var(--c0)"}}), tr("c.written", "Written")))),
+    el("section", null, el("h3", null, tr("c.sinceStart", "Since {t}", {t: num(t.since) ? new Date(t.since * 1000).toLocaleString(StrataI18n.lang, {dateStyle: "medium", timeStyle: "short"}) : "–"})),
+      facts([[tr("c.requests", "Requests"), fmt(t.requests)], [tr("c.promptTotal", "Prompt tokens"), fmt(t.prompt_tokens)], [tr("c.fromCache", "Of those from the cache"), t.prompt_tokens ? `${fmt(t.reused)} (${pct(t.reused / t.prompt_tokens)})` : "–"],
+        [tr("c.writtenTotal", "Written tokens"), fmt(t.output_tokens)], [tr("c.timeReading", "Time reading"), secs(t.prompt_ms / 1000)], [tr("c.timeWriting", "Time writing"), secs(t.decode_ms / 1000)]])),
+    el("section", null, el("h3", null, tr("c.averages", "Averages")),
+      facts([[tr("c.decode", "Decode"), speed(mean(t.output_tokens, t.decode_ms)) + " tok/s"], [tr("c.prompt", "Prompt reading"), speed(mean(t.prompt_tokens - t.reused, t.prompt_ms)) + " tok/s"],
+        [tr("c.drafts", "Drafts kept"), t.drafts_offered ? pct(t.drafts_accepted / t.drafts_offered) : "–"]]))));
+}
+
+function renderAbout() {
+  if (S.tab !== "about") return;
+  const a = S.about || {}, e = S.metrics?.engine || {}, n = S.notices;
+  $("p-about").replaceChildren(el("div", {class: "cards"},
+    el("section", null, el("h3", null, "XeWay"), facts([[tr("c.version", "Version"), a.version], [tr("c.release", "Release"), a.release], [tr("c.engine", "Engine"), a.engine ? "XeStrata " + a.engine : e.version],
+      [tr("c.built", "Built"), a.built ? new Date(a.built).toLocaleString(StrataI18n.lang, {dateStyle: "medium", timeStyle: "short"}) : null]])),
+    el("section", null, el("h3", null, tr("c.model", "Model")), facts([[tr("c.name", "Name"), S.health?.model_label || e.model], [tr("c.api", "Name in the API"), e.model], [tr("c.context", "Context"), fmt(e.max_context)], [tr("c.kv", "K/V cache"), e.kv],
+      [tr("c.slots", "Slots"), fmt(S.metrics?.live?.parallel || 1)], [tr("c.pictures", "Reads pictures"), e.images ? tr("c.yes", "Yes") : tr("c.no", "No")], [tr("c.address", "API address"), location.origin + "/v1"]])),
+    el("section", null, el("h3", null, tr("c.change", "Change something")), el("p", {class: "soft"}, tr("c.changeText", "This page only shows. Models, settings and benchmarks are in the terminal UI: run xeway on this computer.")))),
+    n && n.length ? el("section", {style: {marginTop: "28px"}}, el("h3", null, tr("c.licenses", "Software in this release")),
+      el("div", {style: {marginTop: "10px"}}, table([[tr("c.name", "Name"), 1], [tr("c.license", "License"), 1]], n.map((x) => el("tr", null, cell(x.name, "l"), cell(x.license || "–", "l")))))) : "");
+}
+
+// ---------------------------------------------------------------- the log
+async function pollLog() {
+  const r = await get("api/log" + (S.logAt == null ? "" : "?after=" + S.logAt)), box = $("log");
+  const fresh = S.logAt != null && r.next < S.logAt;       // a new start: the engine's log begins again
+  if (S.logAt == null || fresh || r.skipped) { box.replaceChildren(); S.logBad = 0; }
+  S.logAt = r.next;
+  if (!r.lines.length) return;
+  const end = box.scrollHeight - box.scrollTop - box.clientHeight < 40;
+  box.append(...r.lines.map((x) => el("div", {class: x.level === "info" ? null : x.level}, x.text)));
+  while (box.childElementCount > LOG_KEEP) box.firstChild.remove();
+  if (end) box.scrollTop = box.scrollHeight;
+  S.logBad += r.lines.filter((x) => x.level === "error").length;
+  text("n-log", S.logBad ? tr("c.nErrors", {one: "{n} error", other: "{n} errors"}, {n: S.logBad}) : "");
+  $("n-log").className = S.logBad ? "bad" : "";
+  text("tail", r.lines[r.lines.length - 1].text);
+}
+
+// ---------------------------------------------------------------- the page
+function problem(msg) { $("problem").hidden = !msg; text("problem", msg); }
+function tip(e, msg) {
+  const t = $("tip");
+  t.hidden = !e;
+  if (!e) return;
+  t.textContent = msg;
+  const r = t.getBoundingClientRect();
+  t.style.left = Math.max(8, Math.min(innerWidth - r.width - 8, e.clientX + 14)) + "px";
+  t.style.top = (e.clientY + r.height + 24 > innerHeight ? e.clientY - r.height - 12 : e.clientY + 16) + "px";
+}
+document.addEventListener("mouseover", (e) => {
+  const n = e.target.closest?.("[data-tip]");
+  if (n) tip(e, n.dataset.tip); else if (!e.target.closest?.(".chart")) tip(null);
+});
+
+function renderAll() {
+  if (S.metrics) { renderHero(); renderPanes(); }
+  renderExperts();
+}
+function renderPanes() { renderRequests(); renderChats(); renderHardware(); renderTotals(); renderAbout(); }
+function show(tab, keep) {
+  S.tab = TABS.includes(tab) ? tab : "requests";
+  for (const t of TABS) {
+    const on = t === S.tab, b = $("t-" + t);
+    b.setAttribute("aria-selected", String(on)); b.tabIndex = on ? 0 : -1; $("p-" + t).hidden = !on;
+  }
+  if (!keep) history.replaceState(null, "", "#" + S.tab);
+  if (S.tab === "log") $("log").scrollTop = $("log").scrollHeight;
+  if (S.tab === "about" && !S.notices) get("v1/licenses/software").then((n) => { S.notices = notices(n); renderAbout(); }).catch(() => {});
+  renderPanes();
+  for (const j of [requestsJob, xpuJob]) j.run();
+}
+// the software list, whatever the server groups it in: every entry with a name
+function notices(n) {
+  const out = [];
+  (function walk(v) { if (Array.isArray(v)) v.forEach(walk); else if (v && typeof v === "object") { if (typeof v.name === "string") out.push({name: v.name, license: v.license || v.spdx || ""}); else Object.values(v).forEach(walk); } })(n);
+  return out;
+}
+const fromHash = () => { const h = location.hash.slice(1); return OLD[h] || h; };
+
+const metricsJob = every(1000, async () => {
+  try {
+    S.metrics = await get("metrics");
+    $("lock").hidden = true;
+  } catch (e) {
+    if (e.message !== "locked") { problem(tr("c.gone", "The server does not answer. This page tries again every second.")); $("dot").dataset.state = "bad"; text("state", ""); }
+    throw e;
+  }
+  S.metrics && renderHero(); renderPanes();
+});
+const requestsJob = every(2000, async () => {
+  if (S.tab !== "requests") return;
+  try { S.requests = (await get("api/requests")).requests.filter((r) => r.kind !== "image"); } catch (e) { S.requests = null; }
+  renderRequests();
+});
+const xpuJob = every(2000, async () => { if (S.tab === "hardware" || !S.xpu) { S.xpu = await get("api/xpu"); renderHardware(); } });
+every(2000, pollLog);
+every(30000, async () => { S.experts = await get("api/experts"); renderExperts(); });
+every(30000, async () => {
+  S.health = await get("health"); S.about = await get("api/xeway");
+  text("model", S.health.model_label || S.health.model);
+  document.title = `${S.health.model_label || S.health.model} · XeWay`;
+});
+// behind the router: the running models, and which one this page looks at (a cookie; the API goes by a request's model)
+every(10000, async () => {
+  let models = [];
+  try { const r = await fetch("api/router", {cache: "no-store"}); if (r.ok) models = (await r.json()).models || []; } catch (e) { /* no router */ }
+  const pick = $("models");
+  pick.hidden = models.length < 2; $("model").hidden = !pick.hidden;
+  const key = JSON.stringify(models);
+  if (key === pick.dataset.key) return;
+  pick.dataset.key = key;
+  pick.replaceChildren(...models.map((m) => { const o = el("option", {value: m.id}, m.label || m.id); o.selected = m.current; return o; }));
+});
+$("models").addEventListener("change", (e) => {
+  document.cookie = `xeway_model=${encodeURIComponent(e.target.value)}; path=/; max-age=31536000; samesite=lax`;
+  location.reload();
+});
+
+$("theme").addEventListener("click", () => {
+  const t = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
+  document.documentElement.dataset.theme = t; store.set("theme", t);
+});
+document.documentElement.dataset.theme = store.get("theme") || (matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark");
+$("lock").addEventListener("submit", (e) => { e.preventDefault(); store.set("apikey", $("key").value.trim()); jobs.forEach((j) => j.run(true)); });
+$("rq-close").addEventListener("click", () => $("request").close());
+document.querySelector(".tabs").addEventListener("click", (e) => { const b = e.target.closest("[role=tab]"); if (b) show(b.id.slice(2)); });
+document.querySelector(".tabs").addEventListener("keydown", (e) => {
+  const step = {ArrowRight: 1, ArrowLeft: -1}[e.key];
+  if (!step) return;
+  show(TABS[(TABS.indexOf(S.tab) + step + TABS.length) % TABS.length]); $("t-" + S.tab).focus();
+});
+addEventListener("hashchange", () => show(fromHash(), true));
+document.addEventListener("visibilitychange", () => { if (!document.hidden) jobs.forEach((j) => j.run(true)); });
+
+const lang = $("lang");
+lang.append(...StrataI18n.LANGUAGES.map(([code, name]) => el("option", {value: code}, name)));
+lang.addEventListener("change", async () => { store.set("lang", lang.value); await StrataI18n.setLanguage(lang.value); renderAll(); });
+(async () => {
+  const want = StrataI18n.choose(new URLSearchParams(location.search).get("lang"), store.get("lang"), navigator.languages);
+  lang.value = await StrataI18n.setLanguage(want);
+  show(fromHash(), !location.hash);
+  setInterval(() => jobs.forEach((j) => j.run()), 250);
+})();

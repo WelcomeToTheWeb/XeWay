@@ -3682,25 +3682,15 @@ class WebApp(unittest.TestCase):
         code, ctype, body = self.get("/")
         self.assertEqual(code, 200)
         self.assertIn("text/html", ctype)
-        self.assertIn(b"\"web/app.js\"", body)   # relative since #82 (works behind a path-prefixed proxy)
-        for path, want in (("/web/app.js", "javascript"), ("/web/app.css", "text/css"), ("/web/tokens.css", "text/css"),
-                           ("/web/components.css", "text/css"), ("/web/sprite.svg", "image/svg+xml"),
-                           ("/web/xeway-logo.png", "image/png")):
+        self.assertIn(b"\"web/console.js\"", body)   # relative since #82 (works behind a path-prefixed proxy)
+        for path, want in (("/web/console.js", "javascript"), ("/web/console.css", "text/css"),
+                           ("/web/i18n.js", "javascript"), ("/web/xeway-icon.svg", "image/svg+xml")):
             with self.subTest(path=path):
                 code, ctype, _ = self.get(path)
                 self.assertEqual(code, 200)
                 self.assertIn(want, ctype)
 
-    def test_dashboard_and_xpu(self):
-        # XeWay: the dashboard is the Monitor tab's (Overview and XPUs); /dashboard opens it there
-        code, ctype, body = self.get("/dashboard")
-        self.assertEqual(code, 200)
-        self.assertIn("text/html", ctype)
-        self.assertIn(b"./#monitor/xpus", body)        # relative, as the chat page (behind a path-prefixed proxy)
-        self.assertIn(b"\"web/dashboard.js\"", self.get("/")[2])
-        self.assertIn(b"\"web/dashboard.css\"", self.get("/")[2])
-        self.assertEqual(self.get("/web/dashboard.js")[0], 200)
-        self.assertEqual(self.get("/web/dashboard.css")[0], 200)
+    def test_xpu(self):
         reading = {"source": "sysfs", "cards": [{"pci": "0000:03:00.0", "index": 0}], "history": {}}
         with mock.patch("serve.xpu_stats.snapshot", return_value=reading) as snap:
             code, ctype, body = self.get("/api/xpu")

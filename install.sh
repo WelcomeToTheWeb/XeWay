@@ -100,7 +100,7 @@ setup_monitoring() {
     echo
     echo "Grafana: http://localhost:3000 (this machine only; for another computer use an SSH tunnel:"
     echo "    ssh -L 3000:localhost:3000 $(hostname)"
-    echo "xeway and the servers' Monitor tab use the exporter automatically."
+    echo "xeway and the servers' web console use the exporter automatically."
     if [ -z "$running" ]; then
         echo "Stop it with:  cd $MON_DIR && docker compose down"
     fi
