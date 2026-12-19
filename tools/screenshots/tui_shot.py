@@ -130,12 +130,21 @@ def main(out: Path):
         app.key("DOWN"); app.tick()
     app.key("ENTER"); settle(app, 4); snap(app, out, "setup-cards", 24)
     app.key("ENTER"); settle(app, 4); snap(app, out, "setup-fit", 24)
+
+    def goto_next():
+        """Select the Continue row and press Enter, advancing one step."""
+        rows = V.wiz_rows(app, app.wizard)
+        sel = V.selectable(rows)
+        nxt = next((i for i in sel if rows[i]["key"] == "next"), None)
+        if nxt is not None:
+            app.wizard.idx = nxt
+        app.key("ENTER"); settle(app, 2)
+
     # Walk forward to the Review step (step 10 of 11), past the steps between Parameters and it.
-    # Steps that do not apply are skipped, so press Enter until the Review step shows.
     for _ in range(8):
         if app.wizard is not None and app.wizard.name == "review":
             break
-        app.key("ENTER"); settle(app, 2)
+        goto_next()
     if app.wizard is not None and app.wizard.name == "review":
         snap(app, out, "setup-review", 28)
     for _ in range(6):

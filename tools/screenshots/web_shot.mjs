@@ -16,7 +16,7 @@ const CHROME = process.env.CHROME || (existsSync(PW) && readdirSync(PW).filter(d
   .map(d => `${PW}/${d}/chrome-headless-shell-linux64/chrome-headless-shell`).find(existsSync)) || "chromium";
 const W = 1440, H = 1000, PORT = 9339;
 const prof = mkdtempSync(join(process.env.SCRATCH || tmpdir(), "chrome-"));
-const ch = spawn(CHROME, [`--remote-debugging-port=${PORT}`, `--user-data-dir=${prof}`, `--window-size=${W},${H}`,
+const ch = spawn(CHROME, [`--headless=new`, `--remote-debugging-port=${PORT}`, `--user-data-dir=${prof}`, `--window-size=${W},${H}`,
   "--hide-scrollbars", "--no-first-run", "--no-sandbox", "about:blank"], { stdio: "ignore" });
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 let tgt;
