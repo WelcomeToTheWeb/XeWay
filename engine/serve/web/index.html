@@ -53,14 +53,23 @@
 
   <section class="detail">
     <div class="tabs" role="tablist" aria-orientation="vertical" aria-label="Details" data-i18n-label="c.details">
-      <button type="button" role="tab" id="t-requests" aria-controls="p-requests" aria-keyshortcuts="1"><kbd>1</kbd><span data-i18n="c.requests">Requests</span><em id="n-requests"></em></button>
-      <button type="button" role="tab" id="t-chats" aria-controls="p-chats" aria-keyshortcuts="2"><kbd>2</kbd><span data-i18n="c.slots">Slots</span><em id="n-chats"></em></button>
-      <button type="button" role="tab" id="t-hardware" aria-controls="p-hardware" aria-keyshortcuts="3"><kbd>3</kbd><span data-i18n="c.hardware">Hardware</span><em id="n-hardware"></em></button>
-      <button type="button" role="tab" id="t-totals" aria-controls="p-totals" aria-keyshortcuts="4"><kbd>4</kbd><span data-i18n="c.totals">Totals</span></button>
-      <button type="button" role="tab" id="t-log" aria-controls="p-log" aria-keyshortcuts="5"><kbd>5</kbd><span data-i18n="c.log">Log</span><em id="n-log"></em></button>
-      <button type="button" role="tab" id="t-about" aria-controls="p-about" aria-keyshortcuts="6"><kbd>6</kbd><span data-i18n="c.about">About</span></button>
+      <button type="button" role="tab" id="t-overview" aria-controls="p-overview" aria-keyshortcuts="1"><kbd>1</kbd><span data-i18n="c.overview">Overview</span></button>
+      <button type="button" role="tab" id="t-requests" aria-controls="p-requests" aria-keyshortcuts="2"><kbd>2</kbd><span data-i18n="c.requests">Requests</span><em id="n-requests"></em></button>
+      <button type="button" role="tab" id="t-chats" aria-controls="p-chats" aria-keyshortcuts="3"><kbd>3</kbd><span data-i18n="c.slots">Slots</span><em id="n-chats"></em></button>
+      <button type="button" role="tab" id="t-hardware" aria-controls="p-hardware" aria-keyshortcuts="4"><kbd>4</kbd><span data-i18n="c.hardware">Hardware</span><em id="n-hardware"></em></button>
+      <button type="button" role="tab" id="t-totals" aria-controls="p-totals" aria-keyshortcuts="5"><kbd>5</kbd><span data-i18n="c.totals">Totals</span></button>
+      <button type="button" role="tab" id="t-log" aria-controls="p-log" aria-keyshortcuts="6"><kbd>6</kbd><span data-i18n="c.log">Log</span><em id="n-log"></em></button>
+      <button type="button" role="tab" id="t-about" aria-controls="p-about" aria-keyshortcuts="7"><kbd>7</kbd><span data-i18n="c.about">About</span></button>
     </div>
     <div class="panes">
+    <div class="pane tiles" id="p-overview" role="tabpanel" aria-labelledby="t-overview" hidden>
+      <section class="tile" id="o-requests"><h3><button type="button" data-tab="requests" data-i18n="c.requests">Requests</button></h3><div id="ob-requests"></div></section>
+      <section class="tile" id="o-chats"><h3><button type="button" data-tab="chats" data-i18n="c.slots">Slots</button></h3><div id="ob-chats"></div></section>
+      <section class="tile" id="o-totals"><h3><button type="button" data-tab="totals" data-i18n="c.totals">Totals</button></h3><div id="ob-totals"></div></section>
+      <section class="tile" id="o-hardware"><h3><button type="button" data-tab="hardware" data-i18n="c.hardware">Hardware</button></h3><div id="ob-hardware"></div></section>
+      <section class="tile" id="o-log"><h3><button type="button" data-tab="log" data-i18n="c.log">Log</button></h3><div id="ob-log"></div></section>
+      <section class="tile" id="o-about"><h3><button type="button" data-tab="about" data-i18n="c.about">About</button></h3><div id="ob-about"></div></section>
+    </div>
     <div class="pane" id="p-requests" role="tabpanel" aria-labelledby="t-requests" hidden></div>
     <div class="pane" id="p-chats" role="tabpanel" aria-labelledby="t-chats" hidden></div>
     <div class="pane" id="p-hardware" role="tabpanel" aria-labelledby="t-hardware" hidden></div>

@@ -60,13 +60,14 @@ KV cache, with the VRAM the KV will take and whether everything still fits, befo
 
 **Web console.** The way a request takes through the machine: the prompt comes in on the left, goes through each card and
 leaves as the answer on the right, and the traces run while it does. A chip's columns are its layers, filled by where their
-experts live (VRAM, RAM, disk); the lines below it are its PCIe link, one for every four lanes. Under the board are the
-requests, slots, hardware, totals and the engine's log (keys 1 to 6). It only shows; settings and benchmarks are in the
+experts live (VRAM, RAM, disk); the lines below it are its PCIe link, one for every four lanes. Under the board is an
+overview with a tile for each section: requests, slots, totals, hardware, the engine's log and the versions. A tile opens
+its section, as the keys 1 to 7 do. It only shows; settings and benchmarks are in the
 terminal UI.
 
-| Requests | Hardware |
+| Overview | Hardware |
 | --- | --- |
-| ![The web console: a request on its way through two cards, with prompt and decode speed, and the recent requests](docs/screenshots/web-requests.png) | ![The web console's Hardware tab: each card's load, VRAM, temperature and PCIe link](docs/screenshots/web-hardware.png) |
+| ![The web console: a request on its way through two cards, with prompt and decode speed, and the overview](docs/screenshots/web-overview.png) | ![The web console's Hardware tab: each card's load, VRAM, temperature and PCIe link](docs/screenshots/web-hardware.png) |
 
 To refresh these after a UI change, run `python3 tools/screenshots/tui_shot.py` and
 `node tools/screenshots/web_shot.mjs` with a model running behind the router. Both write to `docs/screenshots/`.
@@ -363,6 +364,7 @@ Every server has a read-only console at its address (`http://127.0.0.1:<port>/`,
 - **The board:** prompt reading and decode speed, live or of the last request, and between them the cards the model runs
   on, in the order a request takes them (beside each other in the tensor layout). Each chip shows its layers with their
   experts by where they live: VRAM, RAM or disk. The order is the engine's own ranking by use, saved every few minutes.
+- **Overview:** a tile for each section below, with the essentials; a click opens the section.
 - **Requests:** the recent ones with their speeds and how their time split; open one for its prompt and answer.
 - **Slots, Hardware, Totals, Log, About:** what each slot does, each card's load, VRAM, temperature and PCIe link, the
   sums since the start, the engine's log, and the versions.

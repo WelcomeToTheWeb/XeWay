@@ -8,13 +8,13 @@
 /* global tr, StrataI18n */
 
 const $ = (id) => document.getElementById(id);
-const TABS = ["requests", "chats", "hardware", "totals", "log", "about"];
-const OLD = {monitor: "requests", "monitor/requests": "requests", "monitor/xpus": "hardware", "monitor/overview": "requests", dashboard: "hardware"};
+const TABS = ["overview", "requests", "chats", "hardware", "totals", "log", "about"];
+const OLD = {monitor: "overview", "monitor/requests": "requests", "monitor/xpus": "hardware", "monitor/overview": "overview", dashboard: "hardware"};
 const POINTS = 120;                // the speed charts: two minutes, a point a second
 const LOG_KEEP = 2000;
 const READ_MIN = 256;              // a prompt speed from fewer newly read tokens says little
-const S = {tab: "requests", metrics: null, requests: null, xpu: null, experts: null, about: null, health: null, names: [],
-           dec: [], pre: [], logAt: null, logLines: 0, logBad: 0, shown: null};
+const S = {tab: "overview", metrics: null, requests: null, xpu: null, experts: null, about: null, health: null, names: [],
+           dec: [], pre: [], logAt: null, logLines: 0, logBad: 0, logTail: [], shown: null};
 
 // ---------------------------------------------------------------- small helpers
 // (the pages before 1.2 kept the key and the language as JSON strings under the same names, the theme plain)
@@ -235,14 +235,57 @@ const why = (e) => (e && typeof e === "object" ? e.message || e.code || e.type |
 const cutTo = (t, n) => (t.length > n ? t.slice(0, n - 1).trimEnd() + "…" : t);
 const isBad = (r) => Boolean(r.error) || r.state === "failed" || r.state === "error";
 
+// a request's time as a bar: reading, writing and the rest, to the scale of the longest of `rows`
+function splitOf(rows) {
+  const longest = Math.max(0.001, ...rows.map((r) => r.took || 0));
+  const write = (r) => (r.out && r.rate ? r.out / r.rate : 0), read = (r) => (r.promptMs || 0) / 1000, part = (k, v) => (v > longest / 200 ? el("i", {class: k, style: {width: (100 * v) / longest + "%"}}) : null);
+  return (r) => el("div", {class: "split", tip: `${tr("c.read", "Read")}: ${secs(read(r))}\n${tr("c.written", "Written")}: ${secs(write(r))}`}, part("read", Math.min(read(r), r.took)), part("write", Math.min(write(r), r.took - read(r))), part("wait", r.took - read(r) - write(r)));
+}
+const tokenBars = (rows, top) => el("div", {class: "bars"}, rows.map((r) => el("div", {tip: `${clock(r.time)}\n${tr("c.read", "Read")}: ${fmt(readTokens(r))}\n${tr("c.written", "Written")}: ${fmt(r.output_tokens)}`},
+  el("i", {class: "out", style: {height: (100 * (r.output_tokens || 0)) / top + "%"}}), el("i", {style: {height: (100 * readTokens(r)) / top + "%"}}))));
+const mostTokens = (rows) => Math.max(1, ...rows.map((r) => readTokens(r) + (r.output_tokens || 0)));
+
+// ---------------------------------------------------------------- the overview: each section in a tile, less of it
+function renderOverview() {
+  if (S.tab !== "overview" || !S.metrics) return;
+  const m = S.metrics, live = m.live || {}, t = m.totals || {}, c = m.conversation_cache || {}, a = S.about || {}, e = m.engine || {};
+  const put = (id, ...kids) => $("ob-" + id).replaceChildren(...kids.filter(Boolean));
+  const figure = (v, words) => el("div", {class: "num"}, v, el("small", null, words));
+
+  const rows = requestRows().slice(0, 4), split = splitOf(rows);
+  put("requests", rows.length ? el("table", null, el("tbody", null, rows.map((r) => el("tr", null, cell(clock(r.time), "l"), el("td", {class: isBad(r) ? "l bad-text" : "l"}, r.error ? cutTo(why(r.error), 26) : r.state || "–"),
+    el("td", {class: "took"}, el("div", null, secs(r.took), split(r))), cell(num(r.rate) ? speed(r.rate) + " tok/s" : "–"))))) : el("p", {class: "soft"}, tr("c.noRequest", "No request yet")));
+
+  const of = live.parallel || 1, kinds = (live.slots || []).map((s) => (s.state === "reading" ? "reading" : s.state === "idle" ? "" : "busy"));
+  const pips = kinds.length ? kinds : [S.flow === "reading" ? "reading" : S.flow ? "busy" : ""];
+  put("chats", figure(fmt(live.running || (S.flow ? 1 : 0)), tr("c.slotsBusy", "of {of} slots busy", {of: fmt(of)})), el("div", {class: "pips"}, pips.slice(0, 32).map((k) => el("i", {class: k || null}))),
+    facts([[tr("c.convCache", "Conversation cache"), c.enabled ? tr("c.ofN", "{n} of {of}", {n: fmt(c.parked), of: fmt(c.slots)}) : tr("c.off", "Off")], [tr("c.restores", "Picked up again"), c.enabled ? fmt(c.restores) : null]]));
+
+  const kept = (m.requests || []).slice(0, 24).reverse();
+  put("totals", figure(short(t.output_tokens), tr("c.tokensWritten", "tokens written")),
+    facts([[tr("c.promptTotal", "Prompt tokens"), short(t.prompt_tokens)], [tr("c.cached", "Cached"), t.prompt_tokens ? pct(t.reused / t.prompt_tokens) : "–"]]), tokenBars(kept, mostTokens(kept)));
+
+  // the board has each card's figures of now, so the tile has their last two minutes
+  const cards = wayCards(), hist = S.xpu?.history || {}, power = cards.map((k) => (hist[k.pci]?.power || []).map((v) => v || 0)), top = Math.max(150, ...power.flat());
+  put("hardware", el("p", {class: "soft"}, tr("c.powerLast", "Power, the last two minutes")), ...cards.map((k, i) => el("div", {class: "spark"}, el("span", null, cardName(k.index ?? i)), spark(power[i], top), el("span", null, num(k.power) ? fmt(k.power) + " W" : "–"))));
+
+  put("log", ...(S.logTail.length ? S.logTail.map((x) => el("code", {class: x.level === "info" ? null : x.level}, x.text)) : [el("p", {class: "soft"}, "–")]),
+    S.logBad ? el("p", {class: "bad-text"}, tr("c.nErrors", {one: "{n} error", other: "{n} errors"}, {n: S.logBad})) : null);
+
+  put("about", facts([["XeWay", a.version], [tr("c.engine", "Engine"), a.engine || e.version], [tr("c.context", "Context"), fmt(e.max_context)], [tr("c.kv", "K/V cache"), e.kv], [tr("c.pictures", "Reads pictures"), e.images ? tr("c.yes", "Yes") : tr("c.no", "No")]]));
+}
+function spark(points, top) {
+  const n = Math.max(2, points.length), s = svg("svg", {viewBox: "0 0 200 34", preserveAspectRatio: "none", "aria-hidden": "true"});
+  s.append(svg("line", {x1: 0, x2: 200, y1: 34, y2: 34}), svg("path", {d: points.map((v, i) => `${i ? "L" : "M"}${((200 * i) / (n - 1)).toFixed(1)} ${(34 - (31 * v) / top).toFixed(1)}`).join("")}));
+  return s;
+}
+
 function renderRequests() {
   const rows = requestRows(), live = S.metrics?.live || {};
   text("n-requests", S.metrics?.totals ? fmt(S.metrics.totals.requests) : "");
   if (S.tab !== "requests") return;
   if (!rows.length) return $("p-requests").replaceChildren(el("p", {class: "soft"}, tr("c.noRequests", "No request since the server started. Programs reach it at {url}.", {url: location.origin + "/v1"})));
-  const focused = document.activeElement?.closest?.("tr")?.dataset.id, seen = rows.slice(0, 40), longest = Math.max(0.001, ...seen.map((r) => r.took || 0));
-  const write = (r) => (r.out && r.rate ? r.out / r.rate : 0), read = (r) => (r.promptMs || 0) / 1000, part = (k, v) => (v > longest / 200 ? el("i", {class: k, style: {width: (100 * v) / longest + "%"}}) : null);
-  const split = (r) => el("div", {class: "split", tip: `${tr("c.read", "Read")}: ${secs(read(r))}\n${tr("c.written", "Written")}: ${secs(write(r))}`}, part("read", Math.min(read(r), r.took)), part("write", Math.min(write(r), r.took - read(r))), part("wait", r.took - read(r) - write(r)));
+  const focused = document.activeElement?.closest?.("tr")?.dataset.id, seen = rows.slice(0, 40), split = splitOf(seen);
   $("p-requests").replaceChildren(
     live.queued ? el("p", {class: "soft"}, tr("c.waiting", "{n} waiting", {n: live.queued})) : "",
     el("div", {class: "key"}, el("span", null, el("i", {class: "read"}), tr("c.timeReading", "Time reading")), el("span", null, el("i", {class: "write"}), tr("c.timeWriting", "Time writing")), el("span", null, el("i", {class: "wait"}), tr("c.timeOther", "Waiting and the rest"))),
@@ -305,11 +348,10 @@ function renderHardware() {
 
 function renderTotals() {
   if (S.tab !== "totals" || !S.metrics) return;
-  const t = S.metrics.totals || {}, rows = (S.metrics.requests || []).slice().reverse(), top = Math.max(1, ...rows.map((r) => readTokens(r) + (r.output_tokens || 0)));
+  const t = S.metrics.totals || {}, rows = (S.metrics.requests || []).slice().reverse(), top = mostTokens(rows);
   $("p-totals").replaceChildren(el("div", {class: "cards"},
     el("section", null, el("h3", null, tr("c.perRequest", "Tokens per request"), el("small", null, tr("c.lastN", "last {n}, up to {m}", {n: rows.length, m: short(top)}))),
-      el("div", {class: "bars"}, rows.map((r) => el("div", {tip: `${clock(r.time)}\n${tr("c.read", "Read")}: ${fmt(readTokens(r))}\n${tr("c.written", "Written")}: ${fmt(r.output_tokens)}`},
-        el("i", {class: "out", style: {height: (100 * (r.output_tokens || 0)) / top + "%"}}), el("i", {style: {height: (100 * readTokens(r)) / top + "%"}})))),
+      tokenBars(rows, top),
       el("div", {class: "key"}, el("span", null, el("i", {class: "read"}), tr("c.read", "Read")), el("span", null, el("i", {class: "write"}), tr("c.written", "Written")))),
     el("section", null, el("h3", null, tr("c.sinceStart", "Since {t}", {t: num(t.since) ? new Date(t.since * 1000).toLocaleString(StrataI18n.lang, {dateStyle: "medium", timeStyle: "short"}) : "–"})),
       facts([[tr("c.requests", "Requests"), fmt(t.requests)], [tr("c.promptTotal", "Prompt tokens"), fmt(t.prompt_tokens)], [tr("c.fromCache", "Of those from the cache"), t.prompt_tokens ? `${fmt(t.reused)} (${pct(t.reused / t.prompt_tokens)})` : "–"],
@@ -336,7 +378,7 @@ function renderAbout() {
 async function pollLog() {
   const r = await get("api/log" + (S.logAt == null ? "" : "?after=" + S.logAt)), box = $("log");
   const fresh = S.logAt != null && r.next < S.logAt;       // a new start: the engine's log begins again
-  if (S.logAt == null || fresh || r.skipped) { box.replaceChildren(); S.logBad = 0; }
+  if (S.logAt == null || fresh || r.skipped) { box.replaceChildren(); S.logBad = 0; S.logTail = []; }
   S.logAt = r.next;
   if (!r.lines.length) return;
   const end = box.scrollHeight - box.scrollTop - box.clientHeight < 40;
@@ -346,6 +388,7 @@ async function pollLog() {
   S.logBad += r.lines.filter((x) => x.level === "error").length;
   text("n-log", S.logBad ? tr("c.nErrors", {one: "{n} error", other: "{n} errors"}, {n: S.logBad}) : "");
   $("n-log").className = S.logBad ? "bad" : "";
+  S.logTail = [...S.logTail, ...r.lines].slice(-6);
   text("tail", r.lines[r.lines.length - 1].text);
 }
 
@@ -369,9 +412,9 @@ function renderAll() {
   if (S.metrics) { renderHero(); renderPanes(); }
   renderBoard();
 }
-function renderPanes() { renderRequests(); renderChats(); renderHardware(); renderTotals(); renderAbout(); }
+function renderPanes() { renderOverview(); renderRequests(); renderChats(); renderHardware(); renderTotals(); renderAbout(); }
 function show(tab, keep) {
-  S.tab = TABS.includes(tab) ? tab : "requests";
+  S.tab = TABS.includes(tab) ? tab : "overview";
   for (const t of TABS) {
     const on = t === S.tab, b = $("t-" + t);
     b.setAttribute("aria-selected", String(on)); b.tabIndex = on ? 0 : -1; $("p-" + t).hidden = !on;
@@ -401,9 +444,9 @@ const metricsJob = every(1000, async () => {
   renderHero(); renderFlow(); renderPanes();
 });
 const requestsJob = every(2000, async () => {
-  if (S.tab !== "requests") return;
+  if (S.tab !== "requests" && S.tab !== "overview") return;
   try { S.requests = (await get("api/requests")).requests.filter((r) => r.kind !== "image"); } catch (e) { S.requests = null; }
-  renderRequests();
+  renderOverview(); renderRequests();
 });
 const xpuJob = every(2000, async () => { S.xpu = await get("api/xpu"); renderBoard(); renderHardware(); });
 every(2000, pollLog);
@@ -443,7 +486,9 @@ document.querySelector(".tabs").addEventListener("keydown", (e) => {
   e.preventDefault();
   show(TABS[(TABS.indexOf(S.tab) + step + TABS.length) % TABS.length]); $("t-" + S.tab).focus();
 });
-// 1 to 6, as in the terminal UI
+// a tile opens its section
+$("p-overview").addEventListener("click", (e) => { const b = e.target.closest("[data-tab]"); if (b) { show(b.dataset.tab); $("t-" + S.tab).focus({preventScroll: true}); } });
+// 1 to 7: a number opens a section, as in the terminal UI
 document.addEventListener("keydown", (e) => {
   const t = TABS[Number(e.key) - 1];
   if (t && !e.ctrlKey && !e.metaKey && !e.altKey && !$("request").open && !e.target.closest?.("input, select, textarea")) show(t);

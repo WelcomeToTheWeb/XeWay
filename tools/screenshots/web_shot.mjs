@@ -1,4 +1,4 @@
-// The README's screenshots of the web console, through the router: its Requests and Hardware tabs while three requests
+// The README's screenshots of the web console, through the router: its Overview and Hardware sections while three requests
 // decode.  Headless Chrome over the DevTools protocol, a fresh profile; no request is opened (they hold people's prompts).
 //   node tools/screenshots/web_shot.mjs [OUTDIR]     (default docs/screenshots; CHROME=, BASE=, MODEL= to change)
 // --no-sandbox: Ubuntu's AppArmor blocks Chrome's sandbox; it opens only this machine's own page.
@@ -45,7 +45,7 @@ const ask = q => fetch(BASE + "/v1/chat/completions", { method: "POST", headers:
 const bg = ["Write a long, detailed guide to brewing coffee at home.", "Explain in depth how GPUs run neural networks.",
             "Write a detailed history of the printing press."].map(ask);
 await sleep(20000);
-for (const [hash, name] of [["#requests", "web-requests.png"], ["#hardware", "web-hardware.png"]]) {
+for (const [hash, name] of [["#overview", "web-overview.png"], ["#hardware", "web-hardware.png"]]) {
   await js(`location.hash = "${hash}"`); await sleep(4000); await shot(name);
 }
 await Promise.all(bg);
