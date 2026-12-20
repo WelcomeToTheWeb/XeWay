@@ -300,7 +300,10 @@ class Page(unittest.TestCase):
             self.assertLessEqual({f"t-{t}", f"p-{t}"}, ids)
 
     def test_expert_usage_polls_every_second(self):
-        self.assertIn('every(1000, async () => { S.experts = await get("api/experts"); renderBoard(); });', self.JS)
+        poll = re.search(r"^every\(1000, async \(\) => \{(.*?)\n\}\);", self.JS, re.S | re.M).group(1)
+        self.assertIn('S.experts = await get("api/experts");', poll)
+        self.assertIn("S.expertFlashes = expertUsageChanges(before, S.experts);", poll)
+        self.assertIn('document.querySelectorAll(".expert-group.in-use")', poll)
 
     def test_the_catalogs_are_complete(self):
         r = subprocess.run([sys.executable, str(WEB.parents[1] / "tools" / "web_i18n.py")],
@@ -326,6 +329,25 @@ class Page(unittest.TestCase):
         self.assertGreater(quarter, zero)
         self.assertLess(quarter, peak)
 
+    @unittest.skipUnless(shutil.which("node"), "node is not installed")
+    def test_only_new_expert_use_flashes_its_group(self):
+        key = re.search(r"const expertKey = .*?;", self.JS).group(0)
+        changes = re.search(r"const expertUsageChanges = .*?\n\};", self.JS, re.S).group(0)
+        group = next(x for x in self.JS.splitlines() if x.startswith("const groupInUse = "))
+        script = "\n".join((key, changes, group, """
+const sample = (a, b, c) => ({usage:"counts", units:[[0,0,null,0,a],[0,1,null,1,b],[0,2,null,2,c]]});
+const before = sample(10,20,30), after = sample(10,25,30);
+const reset = sample(0,0,0), restarted = sample(0,4,0), changed = expertUsageChanges(before, after);
+console.log(JSON.stringify([
+  [...expertUsageChanges(null, after)], [...expertUsageChanges(before, before)], [...changed],
+  [...expertUsageChanges(after, reset)], [...expertUsageChanges(reset, restarted)],
+  [...expertUsageChanges({usage:"rank", units:before.units}, after)],
+  groupInUse(after.units.slice(0, 2), changed), groupInUse(after.units.slice(2), changed),
+]));
+"""))
+        out = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout
+        self.assertEqual(json.loads(out), [[], [], ["0:1"], [], ["0:1"], [], True, False])
+
     def test_expert_grids_do_not_scroll_and_groups_use_columns(self):
         grid = re.search(r"\.die \.expert-grid\{([^}]*)\}", self.CSS).group(1)
         self.assertIn("overflow:visible", grid)
@@ -336,6 +358,16 @@ class Page(unittest.TestCase):
         groups = re.search(r"\.die \.expert-groups\{([^}]*)\}", self.CSS).group(1)
         self.assertIn("grid-auto-flow:column", groups)
         self.assertIn("minmax(0,1fr)", groups)
+
+    def test_new_use_flashes_and_reduced_motion_uses_a_static_highlight(self):
+        self.assertIn("min-width:0;opacity:var(--heat,1)", self.CSS)
+        self.assertIn(
+            ".die .expert-group.in-use{position:relative;z-index:1;animation:expert-use .9s ease-out}",
+            self.CSS)
+        self.assertIn("@keyframes expert-use{0%{opacity:1;", self.CSS)
+        self.assertIn("100%{opacity:var(--heat);", self.CSS)
+        reduced = self.CSS.split("@media (prefers-reduced-motion:reduce){", 1)[1]
+        self.assertIn(".die .expert-group.in-use{animation:none;opacity:1;", reduced)
 
     @unittest.skipUnless(shutil.which("node"), "node is not installed")
     def test_expert_groups_fit_five_rows(self):

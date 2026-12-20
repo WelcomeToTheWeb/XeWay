@@ -13,7 +13,7 @@ const OLD = {monitor: "overview", "monitor/requests": "requests", "monitor/xpus"
 const POINTS = 120;                // the speed charts: two minutes, a point a second
 const LOG_KEEP = 2000;
 const READ_MIN = 256;              // a prompt speed from fewer newly read tokens says little
-const S = {tab: "overview", metrics: null, requests: null, xpu: null, experts: null, about: null, health: null, names: [],
+const S = {tab: "overview", metrics: null, requests: null, xpu: null, experts: null, expertFlashes: new Set(), about: null, health: null, names: [],
            dec: [], pre: [], logAt: null, logLines: 0, logBad: 0, logTail: [], shown: null};
 
 // ---------------------------------------------------------------- small helpers
@@ -34,7 +34,9 @@ function el(tag, props, ...kids) {
   for (const [k, v] of Object.entries(props || {})) {
     if (v == null || v === false) continue;
     if (k === "class") n.className = v;
-    else if (k === "style") Object.assign(n.style, v);
+    else if (k === "style") for (const [p, value] of Object.entries(v)) {
+      if (p.startsWith("--")) n.style.setProperty(p, value); else n.style[p] = value;
+    }
     else if (k === "tip") n.dataset.tip = v;
     else if (k.startsWith("on")) n.addEventListener(k.slice(2), v);
     else n.setAttribute(k, v === true ? "" : v);
@@ -161,6 +163,19 @@ const expertHeat = (uses, peak, rank, ranked) => uses == null
 // 160 cells make at most 32 columns at five rows; a cell holds a band of the existing expert ranking.
 const groupUnits = (units, target = 160) => { const size = Math.max(1, Math.ceil(units.length / target)); return Array.from({length: Math.ceil(units.length / size)}, (_, k) => units.slice(k * size, (k + 1) * size)); };
 const groupRows = (groups) => Math.min(5, groups.length);
+const expertKey = (u) => `${u[0]}:${u[1]}`;
+// Only new use flashes: the first sample, an idle group and a counter reset leave the cumulative heat alone.
+const expertUsageChanges = (before, after) => {
+  const changed = new Set(), previous = new Map();
+  if (!before || before.usage !== "counts" || after?.usage !== "counts") return changed;
+  for (const u of before.units || []) if (Number.isFinite(u[4])) previous.set(expertKey(u), u[4]);
+  for (const u of after.units || []) {
+    const key = expertKey(u), was = previous.get(key);
+    if (Number.isFinite(u[4]) && was != null && u[4] > was) changed.add(key);
+  }
+  return changed;
+};
+const groupInUse = (group, changed) => group.some((u) => changed.has(expertKey(u)));
 const linkOf = (c) => (c.link_gen ? `Gen${c.link_gen} x${c.link_width}` : null);
 const bar = (v) => el("div", {class: "bar"}, el("i", {style: {width: Math.max(0, Math.min(100, (v || 0) * 100)) + "%"}}));
 const gauge = (name, v, words) => el("div", {class: "gauge"}, el("span", null, name), bar(v), el("span", null, words));
@@ -213,8 +228,9 @@ function die(i) {
         : `${tr("c.expertsOf", "{n} of {of} experts", {n: fmt(group.length), of: fmt(x.total)})}\n${use}\nVRAM`;
       const opacity = counts ? expertHeat(uses / group.length, peak, k, groups.length)
         : group.length === 1 ? expertHeat(null, 1, first[3], x.units.length) : expertHeat(null, 1, k, groups.length);
-      return el("i", {class: "expert expert-group", role: "listitem", "aria-label": label, tip: label,
-        style: {opacity}});
+      const active = counts && groupInUse(group, S.expertFlashes);
+      return el("i", {class: "expert expert-group" + (active ? " in-use" : ""), role: "listitem", "aria-label": label, tip: label,
+        style: {"--heat": String(opacity)}});
     }));
 }
 
@@ -506,7 +522,13 @@ const requestsJob = every(2000, async () => {
 });
 const xpuJob = every(2000, async () => { S.xpu = await get("api/xpu"); renderBoard(); renderHardware(); });
 every(2000, pollLog);
-every(1000, async () => { S.experts = await get("api/experts"); renderBoard(); });
+every(1000, async () => {
+  const before = S.experts;
+  document.querySelectorAll(".expert-group.in-use").forEach((n) => n.classList.remove("in-use"));
+  S.experts = await get("api/experts");
+  S.expertFlashes = expertUsageChanges(before, S.experts);
+  try { renderBoard(); } finally { S.expertFlashes = new Set(); }
+});
 every(30000, async () => {
   S.health = await get("health"); S.about = await get("api/xeway");
   text("model", S.health.model_label || S.health.model);
