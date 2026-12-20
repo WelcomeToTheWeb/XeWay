@@ -76,6 +76,38 @@ int main() {
     check(!strata::core::write_expert_profile(path, L, E, {{3, 0}}, err), "a pair out of range is refused");
     check(strata::core::read_expert_profile(path, L, E, back, slots, err) && back == r0,
           "a refused save keeps the file");
+
+    const std::string live = path + ".live";
+    std::vector<double> live_heat(12);
+    for (size_t i = 0; i < live_heat.size(); ++i) live_heat[i] = (double) i;
+    live_heat[0] = -1.0;                       // clamped to zero
+    live_heat[2] = 1.9;                        // truncated to one, as the profile's FREQ trailer does
+    auto live_bytes = [&]() {
+        std::vector<uint8_t> out(4);
+        std::memcpy(out.data(), "FREQ", 4);
+        for (double v : live_heat) {
+            const uint32_t n = v <= 0 ? 0 : (uint32_t) v;
+            for (int b = 0; b < 4; ++b) out.push_back((uint8_t) (n >> (8 * b)));
+        }
+        return out;
+    };
+    auto read_live = [&]() {
+        std::vector<uint8_t> out(live_bytes().size());
+        if (std::FILE* f = std::fopen(live.c_str(), "rb")) {
+            out.resize(std::fread(out.data(), 1, out.size(), f));
+            std::fclose(f);
+        }
+        return out;
+    };
+    check(strata::core::write_expert_usage(live, L, E, live_heat, err), "live histogram written");
+    check(read_live() == live_bytes(), "live histogram is FREQ plus little-endian uint32 counts");
+    check(!std::filesystem::exists(live + ".tmp"), "no live temporary file left");
+    live_heat[3] = 42.0;
+    check(strata::core::write_expert_usage(live, L, E, live_heat, err), "live histogram replaced");
+    check(read_live() == live_bytes(), "the replacement is complete");
+    const std::vector<uint8_t> before = read_live();
+    check(!strata::core::write_expert_usage(live, L, E, {1.0}, err), "a wrong-sized live histogram is refused");
+    check(read_live() == before, "a refused live save keeps the file");
     std::filesystem::remove_all(dir);
     if (fails == 0) std::puts("expert_profile_save_test: OK");
     return fails == 0 ? 0 : 1;

@@ -124,7 +124,7 @@
   "c.expertRank": "使用ランク {n}",
   "c.expertTotals": "エキスパート合計 · 使用ランキングなし",
   "c.expertUses": "使用回数 {n}",
-  "c.noExpertUsage": "エキスパートの使用状況は報告されていません",
   "c.noResidentExperts": "このカードに常駐するエキスパートは報告されていません",
-  "c.wholeNoUsage": "全レイヤーは VRAM にあります。エキスパートごとの使用状況は報告されていません。"
+  "c.layerGridAria": "このカードの VRAM に {n} レイヤーがそのまま常駐しています。",
+  "c.layerHeat": "{n} レイヤー · すべて VRAM 内"
 }

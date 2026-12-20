@@ -105,6 +105,22 @@ def read_ranking(path: str | None, with_usage: bool = False):
     return (layers, experts, ranked, heat) if with_usage else (layers, experts, ranked)
 
 
+def read_live_usage(path: str | None, layers: int, experts: int):
+    """The layer-major uint32 histogram of a live FREQ sidecar, or None when it is absent or incomplete."""
+    if not path or not 0 < layers <= 1024 or not 0 < experts <= 65536:
+        return None
+    try:
+        with open(path, "rb") as f:
+            if f.read(4) != b"FREQ":
+                return None
+            counts = f.read(layers * experts * 4)
+            if len(counts) != layers * experts * 4 or f.read(1):
+                return None
+    except OSError:
+        return None
+    return [v[0] for v in struct.iter_unpack("<I", counts)]
+
+
 def start_counts(text: str) -> dict | None:
     """The counts of a start's lines, or None before the engine has sized its cache (or when it has none)."""
     m = CACHE.search(text)
@@ -113,7 +129,8 @@ def start_counts(text: str) -> dict | None:
     later = [{"first": int(a), "last": int(b), "slots": int(n)} for a, b, n in SPLIT.findall(text)]
     ram, half, pairs = IN_RAM.search(text), OTHER_HALF.search(text), PAIRS.search(text)
     return {"slots": int(m.group(1)), "later": later, "ram": int(ram.group(1)) if ram else 0,
-            "tensor": half is not None, "pairs": int(pairs.group(1)) if pairs else None, "done": ram is not None}
+            "tensor": half is not None, "other_half": int(half.group(1)) if half else None,
+            "pairs": int(pairs.group(1)) if pairs else None, "done": ram is not None}
 
 
 def whole_layers(text: str) -> dict | None:
@@ -133,8 +150,9 @@ def whole_layers(text: str) -> dict | None:
 def place(counts: dict, ranking) -> dict:
     """Where each expert lives.  by_layer: a row a layer, [on each card..., in RAM, on disk].
 
-    units holds [layer, expert, location, rank, uses] for every ranked pair.  location is a card index, len(cards)
-    for RAM or len(cards) + 1 for disk; uses is None when the profile has no FREQ histogram.
+    units holds [layer, expert, location, rank, uses] for every ranked pair.  location is a card index, None when
+    the pair is mirrored on every tensor card, len(cards) for RAM or len(cards) + 1 for disk; uses is None when the
+    profile has no FREQ histogram.  Tensor rows count a mirrored pair on each card, but its RAM or disk copy once.
     """
     later = sorted(counts["later"], key=lambda c: c["first"])
     layers, experts, ranked = ranking[:3] if ranking else (None, None, [])
@@ -144,14 +162,41 @@ def place(counts: dict, ranking) -> dict:
     cards = [{"first": 0, "last": later[0]["first"] - 1 if later else (layers - 1 if layers else None),
               "slots": counts["slots"]}] + later
     total = layers * experts if ranking else counts["pairs"]
-    out = {"layers": layers, "experts": experts, "total": total, "tensor": counts["tensor"], "by_layer": None,
+    tensor = counts["tensor"]
+    if tensor:                                  # the other half holds the same expert IDs, with half their weights
+        cards.append({**cards[0], "slots": counts["other_half"]})
+    out = {"layers": layers, "experts": experts, "total": total, "tensor": tensor, "by_layer": None,
            "usage": "none", "units": []}
     if not ranking:
         held = [c["slots"] for c in cards]
-        vram = sum(held)
+        vram = max(held) if tensor else sum(held)
         ram = counts["ram"] if total is None else max(0, min(counts["ram"], total - vram))
         return {**out, "cards": [{**c, "held": n} for c, n in zip(cards, held)], "ram": ram,
                 "disk": None if total is None else max(0, total - vram - ram)}
+    if tensor:
+        rows = [[0] * (len(cards) + 2) for _ in range(layers)]
+        room, ram = min(c["slots"] for c in cards), counts["ram"]
+        units = []
+        for rank, (la, expert) in enumerate(ranked):
+            uses = heat[la * experts + expert] if heat is not None else None
+            if room > 0:
+                room -= 1
+                loc = None
+                for k in range(len(cards)):
+                    rows[la][k] += 1
+            elif ram > 0:
+                ram -= 1
+                loc = len(cards)
+                rows[la][-2] += 1
+            else:
+                loc = len(cards) + 1
+                rows[la][-1] += 1
+            units.append([la, expert, loc, rank, uses])
+        for r in rows:                           # unranked pairs are on disk; r[0] counts each mirrored pair once
+            r[-1] += experts - r[0] - r[-2] - r[-1]
+        sums = [sum(r[i] for r in rows) for i in range(len(cards) + 2)]
+        return {**out, "by_layer": rows, "cards": [{**c, "held": sums[0]} for c in cards],
+                "ram": sums[-2], "disk": sums[-1], "usage": "counts" if heat is not None else "rank", "units": units}
     rows = [[0] * (len(cards) + 2) for _ in range(layers)]
     room, ram = [c["slots"] for c in cards], counts["ram"]
     units = []
@@ -187,8 +232,17 @@ def profile_path(args) -> str | None:
     return None
 
 
+def profile_save_path(args) -> str | None:
+    """The live histogram's path, even before the engine's first save creates the profile."""
+    args = [str(a) for a in args or []]
+    flag = "--expert-profile-save"
+    if flag in args and args.index(flag) + 1 < len(args):
+        return args[args.index(flag) + 1]
+    return None
+
+
 class Experts:
-    """place() of the running engine, worked out again only when its log's start or the ranking's file changed."""
+    """place() of the running engine, recomputed when its log, profile, or newer live sidecar changes."""
 
     def __init__(self):
         self.lock = threading.Lock()
@@ -221,7 +275,22 @@ class Experts:
                 at = os.path.getmtime(path) if path else None
             except OSError:
                 path = at = None
-            full = (key, path, at, tuple(sorted((k, str(v)) for k, v in self.counts.items())))
+            live_path = profile_save_path(args) or path
+            live = live_path + ".live" if live_path else None
+            try:
+                live_at = os.path.getmtime(live) if live else None
+            except OSError:
+                live = live_at = None
+            full = (key, path, at, live, live_at,
+                    tuple(sorted((k, str(v)) for k, v in self.counts.items())))
             if full != self.key:
-                self.key, self.view = full, {"known": True, "ranked_at": at, **place(self.counts, read_ranking(path, True))}
+                ranking = read_ranking(path, True)
+                live_heat = None
+                if ranking and live and live_at is not None and (at is None or live_at >= at):
+                    live_heat = read_live_usage(live, ranking[0], ranking[1])
+                    if live_heat is not None:
+                        ranking = (ranking[0], ranking[1], ranking[2], live_heat)
+                view = {"known": True, "ranked_at": at, "live_at": live_at if live_heat is not None else None,
+                        **place(self.counts, ranking)}
+                self.key, self.view = full, view
             return self.view

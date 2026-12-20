@@ -71,6 +71,51 @@ class Placement(unittest.TestCase):
         self.assertEqual(v["units"][3], [1, 0, 2, 3, 4])       # len(cards) = RAM
         self.assertEqual(v["units"][-1], [1, 2, 3, 7, 6])      # len(cards) + 1 = disk
 
+    def test_a_newer_live_sidecar_supersedes_the_profile_until_a_newer_save(self):
+        with tempfile.TemporaryDirectory() as d:
+            log, prof, live = Path(d) / "e.log", Path(d) / "p.bin", Path(d) / "p.bin.live"
+            log.write_text("expert cache 99 slots, of an earlier start\n" + START, encoding="utf-8")
+            prof.write_bytes(profile(2, 4, self.RANKED, list(range(8))))
+            args = ["--expert-profile-save", str(prof)]
+            start = log.read_text().index("\n") + 1
+            experts = C.Experts()
+            base = experts.get(str(log), start, args)
+            self.assertEqual((base["units"][0][4], base["live_at"]), (0, None))
+            base_at = prof.stat().st_mtime
+            live.write_bytes(b"FREQ" + struct.pack("<8I", *range(100, 108)))
+            os.utime(live, (base_at + 10, base_at + 10))
+            current = experts.get(str(log), start, args)
+            self.assertEqual([current["units"][0][4], current["units"][1][4]], [100, 107])
+            self.assertEqual(current["live_at"], live.stat().st_mtime)
+            live.write_bytes(b"FREQ" + struct.pack("<8I", *range(200, 208)))
+            os.utime(live, (base_at + 20, base_at + 20))
+            current = experts.get(str(log), start, args)
+            self.assertEqual(current["units"][0][4], 200)
+            prof.write_bytes(profile(2, 4, self.RANKED, [10] * 8))
+            os.utime(prof, (base_at + 30, base_at + 30))
+            current = experts.get(str(log), start, args)
+            self.assertEqual((current["units"][0][4], current["live_at"]), (10, None))
+            live.write_bytes(b"FREQ\\0")
+            os.utime(live, (base_at + 40, base_at + 40))
+            current = experts.get(str(log), start, args)
+            self.assertEqual((current["units"][0][4], current["live_at"]), (10, None))
+
+    def test_the_live_sidecar_uses_the_save_path_before_the_first_save(self):
+        with tempfile.TemporaryDirectory() as d:
+            log, initial, save = Path(d) / "e.log", Path(d) / "initial.bin", Path(d) / "save.bin"
+            log.write_text("expert cache 99 slots, of an earlier start\n" + START, encoding="utf-8")
+            initial.write_bytes(profile(2, 4, self.RANKED, list(range(8))))
+            live = Path(str(save) + ".live")
+            live.write_bytes(b"FREQ" + struct.pack("<8I", *range(100, 108)))
+            base_at = initial.stat().st_mtime
+            os.utime(live, (base_at + 10, base_at + 10))
+            args = ["--expert-profile", str(initial), "--expert-profile-save", str(save)]
+            start = log.read_text().index("\n") + 1
+            current = C.Experts().get(str(log), start, args)
+            self.assertFalse(save.exists())
+            self.assertEqual(current["units"][0][4], 100)
+            self.assertEqual(current["live_at"], live.stat().st_mtime)
+
     def test_rank_is_the_fallback_without_a_frequency_trailer(self):
         v = self.view()
         self.assertEqual(v["usage"], "rank")
@@ -88,11 +133,34 @@ class Placement(unittest.TestCase):
         self.assertIsNone(v["by_layer"])
         self.assertEqual(([c["held"] for c in v["cards"]], v["ram"], v["disk"]), ([2, 1], 3, 2))
 
-    def test_everything_in_vram_leaves_nothing_for_ram(self):
+    def test_tensor_cards_mirror_every_expert_without_double_counting(self):
         start = ("expert cache 8 slots\ntensor parallel: CUDA1 holds all 8 experts of its half (1 GiB)\n"
                  "resident CPU experts: 1.17 GiB, 5 experts\n")
-        v = self.view(start)
-        self.assertEqual((v["cards"][0]["held"], v["ram"], v["disk"], v["tensor"]), (8, 0, 0, True))
+        v = self.view(start, heat=list(range(8)))
+        self.assertEqual([c["held"] for c in v["cards"]], [8, 8])
+        self.assertEqual((v["ram"], v["disk"], v["total"], v["tensor"]), (0, 0, 8, True))
+        self.assertEqual(v["by_layer"], [[4, 4, 0, 0], [4, 4, 0, 0]])
+        self.assertEqual(len(v["units"]), 8)
+        self.assertTrue(all(u[2] is None for u in v["units"]))
+        self.assertEqual(v["units"][0], [0, 0, None, 0, 0])
+
+    def test_tensor_ram_and_disk_are_counted_once(self):
+        start = ("expert cache 3 slots\ntensor parallel: CUDA1 holds all 3 experts of its half (1 GiB)\n"
+                 "resident CPU experts: 0.50 GiB, 2 experts\n")
+        v = self.view(start, ranked=self.RANKED[:5])
+        self.assertEqual([c["held"] for c in v["cards"]], [3, 3])
+        self.assertEqual((v["ram"], v["disk"], v["total"]), (2, 3, 8))
+        self.assertEqual(v["by_layer"], [[2, 2, 1, 1], [1, 1, 1, 2]])
+        self.assertEqual([u[2] for u in v["units"]], [None, None, None, 2, 2])
+
+    def test_tensor_without_a_ranking_counts_vram_once(self):
+        start = ("profile /p/x.bin: 8 ranked pairs, built for 8 slots\n"
+                 "expert cache 8 slots\ntensor parallel: CUDA1 holds all 8 experts of its half (1 GiB)\n"
+                 "resident CPU experts: 1.17 GiB, 5 experts\n")
+        v = self.view(start, args=False)
+        self.assertEqual([c["held"] for c in v["cards"]], [8, 8])
+        self.assertEqual((v["ram"], v["disk"], v["total"]), (0, 0, 8))
+        self.assertIsNone(v["by_layer"])
 
     def test_an_engine_without_an_expert_cache(self):
         self.assertEqual(self.view("ready\n"), {"known": False})
@@ -214,6 +282,7 @@ class Addresses(unittest.TestCase):
 class Page(unittest.TestCase):
     JS = (WEB / "console.js").read_text(encoding="utf-8")
     HTML = (WEB / "index.html").read_text(encoding="utf-8")
+    CSS = (WEB / "console.css").read_text(encoding="utf-8")
 
     def test_it_only_reads(self):
         for word in ("method:", "POST", "PUT", "DELETE", "XMLHttpRequest", "sendBeacon"):
@@ -229,6 +298,9 @@ class Page(unittest.TestCase):
         tabs = re.search(r"const TABS = \[([^\]]*)\]", self.JS).group(1)
         for t in re.findall(r'"(\w+)"', tabs):
             self.assertLessEqual({f"t-{t}", f"p-{t}"}, ids)
+
+    def test_expert_usage_polls_every_second(self):
+        self.assertIn('every(1000, async () => { S.experts = await get("api/experts"); renderBoard(); });', self.JS)
 
     def test_the_catalogs_are_complete(self):
         r = subprocess.run([sys.executable, str(WEB.parents[1] / "tools" / "web_i18n.py")],
@@ -253,6 +325,49 @@ class Page(unittest.TestCase):
         self.assertEqual((best_rank, last_rank, zero, peak), (1, 0.12, 0.12, 1))
         self.assertGreater(quarter, zero)
         self.assertLess(quarter, peak)
+
+    def test_expert_grids_do_not_scroll_and_groups_use_columns(self):
+        grid = re.search(r"\.die \.expert-grid\{([^}]*)\}", self.CSS).group(1)
+        self.assertIn("overflow:visible", grid)
+        self.assertNotIn("max-height", grid)
+        die = re.search(r"\.die:has\(\.expert-grid\)\{([^}]*)\}", self.CSS).group(1)
+        self.assertIn("height:auto", die)
+        self.assertIn("min-height:", die)
+        groups = re.search(r"\.die \.expert-groups\{([^}]*)\}", self.CSS).group(1)
+        self.assertIn("grid-auto-flow:column", groups)
+        self.assertIn("minmax(0,1fr)", groups)
+
+    @unittest.skipUnless(shutil.which("node"), "node is not installed")
+    def test_expert_groups_fit_five_rows(self):
+        lines = [next(x for x in self.JS.splitlines() if x.startswith(f"const {name} = "))
+                 for name in ("groupUnits", "groupRows")]
+        calls = ("[0,1,5,161,10240,20000].map((n) => {"
+                 "const groups = groupUnits(Array.from({length:n},(_,k)=>k));"
+                 "const rows = groupRows(groups);"
+                 "return [groups.length,rows,rows?Math.ceil(groups.length/rows):0,"
+                 "Math.max(0,...groups.map((g)=>g.length))];})")
+        script = "\n".join(lines) + f"\nconsole.log(JSON.stringify({calls}))"
+        out = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout
+        self.assertEqual(json.loads(out), [
+            [0, 0, 0, 0], [1, 1, 1, 1], [5, 5, 1, 1],
+            [81, 5, 17, 2], [160, 5, 32, 64], [160, 5, 32, 125],
+        ])
+
+    @unittest.skipUnless(shutil.which("node"), "node is not installed")
+    def test_tensor_cards_share_units_without_double_counting(self):
+        lines = [next(x for x in self.JS.splitlines() if x.startswith(f"const {name} = "))
+                 for name in ("unitsOnCard", "heldExperts")]
+        calls = ("[unitsOnCard({tensor:true,cards:[{},{}],units:[[0,0,null],[0,1,2]]},0).length,"
+                 "unitsOnCard({tensor:true,cards:[{},{}],units:[[0,0,null],[0,1,2]]},1).length,"
+                 "unitsOnCard({tensor:true,cards:[{},{}],units:[[0,0,null],[0,1,2]]},2).length,"
+                 "unitsOnCard({tensor:false,units:[[0,0,0],[0,1,1]]},0).length,"
+                 "unitsOnCard({tensor:false,units:[[0,0,0],[0,1,1]]},1).length,"
+                 "heldExperts({known:true,whole:null,tensor:true,cards:[{held:8},{held:8}]}),"
+                 "heldExperts({known:true,whole:null,tensor:false,cards:[{held:2},{held:1}]}),"
+                 "heldExperts({known:true,whole:true,tensor:true,cards:[{held:8},{held:8}]})]")
+        script = "\n".join(lines) + f"\nconsole.log(JSON.stringify({calls}))"
+        out = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout
+        self.assertEqual(json.loads(out), [1, 1, 0, 1, 1, 8, 3, 0])
 
 
 if __name__ == "__main__":

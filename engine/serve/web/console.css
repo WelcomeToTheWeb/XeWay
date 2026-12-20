@@ -91,8 +91,10 @@ main{flex:1;min-width:0;display:flex;flex-direction:column}
 .die .col:hover{outline:2px solid var(--ink)}
 .die .none{margin:auto;color:var(--soft);font-size:13px}
 .die .one{flex:1;display:flex;gap:2px;border-radius:3px;overflow:hidden}
-.die .expert-grid{width:100%;max-height:100%;overflow:auto;display:grid;grid-template-columns:repeat(auto-fill,minmax(9px,1fr));gap:3px;align-content:start;padding:1px}
+.die .expert-grid{width:100%;overflow:visible;display:grid;gap:3px;align-content:start;padding:1px}
+.die .expert-groups{grid-auto-flow:column;grid-auto-columns:minmax(0,1fr)}
 .die .expert{display:block;aspect-ratio:1;min-width:5px;border:1px solid var(--line);border-radius:2px;background:var(--vram)}
+.die .expert-group{aspect-ratio:auto;width:100%;height:14px;min-width:0}
 .die .expert:hover{outline:2px solid var(--ink);outline-offset:1px}
 .die .layer-grid{grid-template-columns:repeat(auto-fill,minmax(14px,1fr))}
 .die .layer{aspect-ratio:1.4;min-width:8px}
@@ -115,6 +117,8 @@ main{flex:1;min-width:0;display:flex;flex-direction:column}
 .host .note{margin-left:auto;font-size:13px;color:var(--soft)}
 .beside .host{margin-top:18px}
 .beside .die{height:72px}
+.die:has(.expert-grid){height:auto;min-height:104px}
+.beside .die:has(.expert-grid){min-height:72px}
 
 /* ---- the details: a numbered rail, as the terminal UI has it (there too a number key opens a section) */
 .detail{display:grid;grid-template-columns:196px minmax(0,1fr);gap:0 36px;padding:20px 32px 24px;align-items:start}
@@ -224,7 +228,7 @@ footer{position:sticky;bottom:0;display:flex;gap:24px;justify-content:space-betw
   .board{gap:16px 20px;align-items:start}.board .host{margin-top:0}.big b{font-size:38px}.chart{height:58px}
   .lane{flex-direction:column}.trace{flex:0 0 22px;flex-direction:row;gap:15px}.trace i{width:5px;height:auto}
   .trace.on i{background:linear-gradient(180deg,var(--pin-b) 45%,var(--trace) 45%) 0 0/100% 24px;animation-name:run-down}
-  .link{display:none}.die{height:72px}.tabs kbd{display:none}
+  .link{display:none}.die{height:72px}.die:has(.expert-grid){min-height:72px}.tabs kbd{display:none}
   #p-chats .cards{grid-template-columns:minmax(0,1fr)!important}#p-chats .cards>*{min-width:0;overflow-x:auto}
   .host{gap:8px 20px}.host .note{margin-left:0}#sum{display:none}
 }

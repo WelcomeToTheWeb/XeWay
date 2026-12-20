@@ -138,21 +138,29 @@ function wayCards() {
 const sideBySide = (cards) => cards.length > 1 && (S.experts?.tensor || cards.every((c) => !/^\d/.test(c.layers || "")));
 const layersOf = (c, i) => (S.experts?.tensor || c.layers === "half" ? tr("c.halfLayers", "half of each layer") : !c.layers ? "" : c.layers === "all" ? tr("c.allLayers", "all layers")
   : tr("c.layers", "layers {r}", {r: c.layers.replace("end", S.experts?.cards?.[i]?.last ?? "").replace("-", "–")}));
+const unitsOnCard = (x, i) => (x.units || []).filter((u) => x.tensor ? (i < x.cards.length && (u[2] === null || u[2] === i)) : u[2] === i);
+const heldExperts = (x) => !x?.known || x.whole ? 0 : x.tensor ? Math.max(0, ...x.cards.map((c) => c.held)) : x.cards.reduce((a, c) => a + c.held, 0);
 const expertsOf = (c, i) => {
   const x = S.experts;
   if (!x?.known || (x.by_layer && !x.units)) return layersOf(c, i);
-  if (x.usage === "counts" || x.usage === "rank")
-    return tr("c.expertHeat", "{n} experts · usage heat", {n: fmt((x.units || []).filter((u) => u[2] === i).length)});
+  if (x.usage === "counts" || x.usage === "rank") {
+    const heat = tr("c.expertHeat", "{n} experts · usage heat", {n: fmt(unitsOnCard(x, i).length)});
+    return x.tensor ? `${layersOf(c, i)} · ${heat}` : heat;
+  }
   if (x.whole) {
     const cc = x.cards?.[i] || x.cards?.[0];
     const n = cc ? (cc.last ?? x.layers - 1) - (cc.first ?? 0) + 1 : x.layers;
     return tr("c.layerHeat", "{n} layers · whole in VRAM", {n: fmt(n)});
   }
-  return tr("c.expertTotals", "expert totals · no usage ranking");
+  const totals = tr("c.expertTotals", "expert totals · no usage ranking");
+  return x.tensor ? `${layersOf(c, i)} · ${totals}` : totals;
 };
 const expertHeat = (uses, peak, rank, ranked) => uses == null
   ? Math.max(0.12, 1 - 0.88 * rank / Math.max(1, ranked - 1))
   : uses > 0 && peak > 0 ? 0.2 + 0.8 * Math.sqrt(uses / peak) : 0.12;
+// 160 cells make at most 32 columns at five rows; a cell holds a band of the existing expert ranking.
+const groupUnits = (units, target = 160) => { const size = Math.max(1, Math.ceil(units.length / target)); return Array.from({length: Math.ceil(units.length / size)}, (_, k) => units.slice(k * size, (k + 1) * size)); };
+const groupRows = (groups) => Math.min(5, groups.length);
 const linkOf = (c) => (c.link_gen ? `Gen${c.link_gen} x${c.link_width}` : null);
 const bar = (v) => el("div", {class: "bar"}, el("i", {style: {width: Math.max(0, Math.min(100, (v || 0) * 100)) + "%"}}));
 const gauge = (name, v, words) => el("div", {class: "gauge"}, el("span", null, name), bar(v), el("span", null, words));
@@ -187,17 +195,26 @@ function die(i) {
         parts.map((p) => el("i", {class: p[0], style: {flex: String(p[2])}})));
     });
   }
-  const units = x.units.filter((u) => u[2] === i);
+  const units = unitsOnCard(x, i);
   if (!units.length) return el("span", {class: "none"}, tr("c.noResidentExperts", "No resident experts are reported for this card."));
-  const counts = x.usage === "counts", peak = Math.max(1, ...units.map((u) => u[4] || 0));
-  return el("div", {class: "expert-grid", role: "list", tabindex: "0",
+  const counts = x.usage === "counts", groups = groupUnits(units), rows = groupRows(groups);
+  const totals = groups.map((group) => group.reduce((sum, u) => sum + (u[4] || 0), 0));
+  const peak = Math.max(1, ...totals.map((uses, k) => uses / groups[k].length));
+  return el("div", {class: "expert-grid expert-groups", role: "list", tabindex: "0",
+      style: {gridTemplateRows: `repeat(${rows}, 14px)`},
       "aria-label": tr("c.expertHeatAria", "{n} experts in VRAM. Brighter cells are used more.", {n: fmt(units.length)})},
-    units.map((u) => {
-      const [la, expert, , rank, uses] = u;
-      const use = counts ? tr("c.expertUses", "{n} uses", {n: fmt(uses)}) : tr("c.expertRank", "usage rank {n}", {n: fmt(rank + 1)});
-      const label = `${name(la)} · ${tr("c.expertN", "Expert {n}", {n: expert})}\n${use}\nVRAM`;
-      return el("i", {class: "expert", role: "listitem", "aria-label": label, tip: label,
-        style: {opacity: expertHeat(counts ? uses : null, peak, rank, x.units.length)}});
+    groups.map((group, k) => {
+      const first = group[0], last = group[group.length - 1], uses = totals[k];
+      const use = counts ? tr("c.expertUses", "{n} uses", {n: fmt(uses)})
+        : group.length === 1 ? tr("c.expertRank", "usage rank {n}", {n: fmt(first[3] + 1)})
+        : `${tr("c.expertRank", "usage rank {n}", {n: fmt(first[3] + 1)})}–${fmt(last[3] + 1)}`;
+      const label = group.length === 1
+        ? `${name(first[0])} · ${tr("c.expertN", "Expert {n}", {n: first[1]})}\n${use}\nVRAM`
+        : `${tr("c.expertsOf", "{n} of {of} experts", {n: fmt(group.length), of: fmt(x.total)})}\n${use}\nVRAM`;
+      const opacity = counts ? expertHeat(uses / group.length, peak, k, groups.length)
+        : group.length === 1 ? expertHeat(null, 1, first[3], x.units.length) : expertHeat(null, 1, k, groups.length);
+      return el("i", {class: "expert expert-group", role: "listitem", "aria-label": label, tip: label,
+        style: {opacity}});
     }));
 }
 
@@ -237,7 +254,7 @@ function renderFlow() {
 function renderHost() {
   const x = S.experts, h = S.metrics?.hardware || {}, hit = lastRequest((r) => num(r.hit_rate));
   const part = (cls, name, n) => (n ? el("span", {tip: x.total ? tr("c.expertsOf", "{n} of {of} experts", {n: fmt(n), of: fmt(x.total)}) : null}, el("i", {class: cls}), el("span", {class: "soft"}, name), el("b", null, x.total ? pct(n / x.total, 1) : fmt(n))) : null);
-  const held = x?.known && !x.whole ? x.cards.reduce((a, c) => a + c.held, 0) : 0;
+  const held = heldExperts(x);
   $("host").replaceChildren(...[el("strong", null, tr("c.computer", "Computer")),
     num(h.ram_used) ? el("span", null, el("span", {class: "soft"}, tr("c.ram", "RAM")), `${gib(h.ram_used)} / ${gib(h.ram_total)} GiB`) : null,
     num(h.cpu) ? el("span", null, el("span", {class: "soft"}, tr("c.cpu", "Processor")), fmt(h.cpu) + "%") : null,
@@ -489,7 +506,7 @@ const requestsJob = every(2000, async () => {
 });
 const xpuJob = every(2000, async () => { S.xpu = await get("api/xpu"); renderBoard(); renderHardware(); });
 every(2000, pollLog);
-every(30000, async () => { S.experts = await get("api/experts"); renderBoard(); });
+every(1000, async () => { S.experts = await get("api/experts"); renderBoard(); });
 every(30000, async () => {
   S.health = await get("health"); S.about = await get("api/xeway");
   text("model", S.health.model_label || S.health.model);

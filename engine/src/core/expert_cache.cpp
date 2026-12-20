@@ -170,6 +170,35 @@ bool write_expert_profile(const std::string& path, int64_t n_layers, int64_t n_e
     return true;
 }
 
+bool write_expert_usage(const std::string& path, int64_t n_layers, int64_t n_expert,
+                        const std::vector<double>& heat, std::string& err) {
+    if (n_layers <= 0 || n_expert <= 0 || n_layers > 65535 || n_expert > 65535 ||
+        heat.size() != (size_t) (n_layers * n_expert)) {
+        err = "write_expert_usage: the histogram does not match the model's layout";
+        return false;
+    }
+    std::vector<uint32_t> counts(heat.size());
+    for (size_t i = 0; i < counts.size(); ++i)
+        counts[i] = (uint32_t) std::clamp(heat[i], 0.0, (double) UINT32_MAX);
+    const std::string tmp = path + ".tmp";
+    std::FILE* f = std::fopen(tmp.c_str(), "wb");
+    if (f == nullptr) {
+        err = "write_expert_usage: cannot create " + tmp;
+        return false;
+    }
+    bool ok = std::fwrite("FREQ", 1, 4, f) == 4 &&
+              std::fwrite(counts.data(), sizeof(uint32_t), counts.size(), f) == counts.size();
+    ok = (std::fclose(f) == 0) && ok;
+    std::error_code ec;
+    if (ok) std::filesystem::rename(tmp, path, ec);
+    if (!ok || ec) {
+        std::filesystem::remove(tmp, ec);
+        err = "write_expert_usage: cannot write " + path;
+        return false;
+    }
+    return true;
+}
+
 bool lend_prompt_refill_enabled() {
     static const bool enabled = [] {
         const char* v = strata::env_get("LEND_PROMPT_REFILL");

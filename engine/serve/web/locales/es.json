@@ -124,7 +124,7 @@
   "c.expertRank": {"pending": "使用ランク {n}"},
   "c.expertTotals": {"pending": "エキスパート合計 · 使用ランキングなし"},
   "c.expertUses": {"pending": "使用回数 {n}"},
-  "c.noExpertUsage": {"pending": "エキスパートの使用状況は報告されていません"},
   "c.noResidentExperts": {"pending": "このカードに常駐するエキスパートは報告されていません"},
-  "c.wholeNoUsage": {"pending": "全レイヤーは VRAM にあります。エキスパートごとの使用状況は報告されていません。"}
+  "c.layerGridAria": {"pending": "このカードの VRAM に {n} レイヤーがそのまま常駐しています。"},
+  "c.layerHeat": {"pending": "{n} レイヤー · すべて VRAM 内"}
 }

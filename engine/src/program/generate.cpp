@@ -9872,6 +9872,46 @@ int main(int argc, char** argv) {
             }
         }
     } mirror_guard;
+    const std::string live_usage_path = o.expert_profile_save.empty() ? "" : o.expert_profile_save + ".live";
+    if (o.serve && !live_usage_path.empty()) {
+        std::error_code ec;
+        std::filesystem::remove(live_usage_path, ec);   // a sidecar belongs to one engine start, never the next one
+    }
+    const bool live_usage_all_resident = !host_res.empty() &&
+        std::all_of(host_res.begin(), host_res.end(), [](int32_t r) { return r >= 0; });
+    const bool count_live_experts = !live_usage_path.empty() && o.serve && !is_mix && o.batch > 0 &&
+        o.adapt_every > 0 && o.adapt_swaps > 0 && thits.d_res != nullptr && live_usage_all_resident &&
+        (!multi_gpu || (tp_st != nullptr && stages.empty()));   // one table counts every route only here
+    if (o.serve && !live_usage_path.empty() && o.batch > 0 && live_usage_all_resident && !count_live_experts)
+        std::fprintf(stderr, "xestrata serve: live expert usage is off: it needs the non-MIX adaptive batched path, "
+                             "a device residency table, and one card or tensor parallel without a layer split\n");
+    int32_t* live_usage_device = nullptr;
+    int live_usage_owner = -1;
+    std::vector<uint32_t> live_usage_host, live_usage_previous;
+    bool live_usage_active = false;
+    if (count_live_experts) {
+        live_usage_owner = strata::core::current_device();
+        const size_t bytes = (size_t) (g.n_layers * g.n_expert) * sizeof(int32_t);
+        if (strata::gpu::alloc_device(&live_usage_device, bytes) &&
+            strata::gpu::memset(live_usage_device, 0, bytes)) {
+            live_usage_host.resize((size_t) (g.n_layers * g.n_expert));
+            live_usage_previous.resize((size_t) (g.n_layers * g.n_expert));
+            live_usage_active = true;
+        } else {
+            std::fprintf(stderr, "xestrata serve: live expert usage is unavailable: %s\n", strata::gpu::last_error());
+            if (live_usage_device != nullptr) strata::gpu::free(live_usage_device);
+            live_usage_device = nullptr;
+        }
+    }
+    struct LiveUsageGuard {
+        int32_t* p;
+        ~LiveUsageGuard() {
+            if (p != nullptr) {
+                strata::kernels::resident_plan_set_mirror(nullptr, nullptr);
+                strata::gpu::free(p);
+            }
+        }
+    } live_usage_guard{live_usage_device};
     if (srcp == &gguf_src && !host_res.empty()) {
         std::vector<uint8_t> queued((size_t) (g.n_layers * g.n_expert), 0);
         std::vector<std::pair<int64_t, int64_t>> miss;
@@ -9953,6 +9993,12 @@ int main(int argc, char** argv) {
                 }
             }
         }
+    }
+    if (live_usage_active) {
+        strata::kernels::resident_plan_set_mirror(
+            thits.d_res, mirror_guard.d, live_usage_device,
+            static_cast<long long>(g.n_layers) * static_cast<long long>(g.n_expert));
+        std::fprintf(stderr, "xestrata serve: live expert usage histogram: %s\n", live_usage_path.c_str());
     }
     if ((o.resident_cpu_experts || o.resident_gib != 0) && srcp == &src) {
         const uint64_t budget = o.resident_gib < 0 ? strata::core::FileExpertSource::kResidentWhatFits
@@ -11947,6 +11993,41 @@ int main(int argc, char** argv) {
             else
                 heat.assign(drive.d.usage.size(), 0.0);
         }
+        Clock::time_point live_usage_written_at = Clock::now() - std::chrono::seconds(1);
+        auto collect_live_usage = [&](bool force) {
+            if (!live_usage_active) return;
+            if (heat.size() != live_usage_host.size()) {   // the adaptive tier did not initialize: base profile only
+                live_usage_active = false;
+                std::error_code ec;
+                std::filesystem::remove(live_usage_path, ec);
+                return;
+            }
+            if (!force && Clock::now() - live_usage_written_at < std::chrono::seconds(1)) return;
+            // The counter is cumulative: a copy concurrent with a captured graph cannot erase a route with a reset.
+            // The next snapshot picks up any increment that landed after this one.
+            const size_t bytes = live_usage_host.size() * sizeof(uint32_t);
+            const strata::core::OnDevice on(live_usage_owner);
+            if (!strata::gpu::copy(live_usage_host.data(), live_usage_device, bytes)) {
+                live_usage_active = false;
+                std::error_code ec;
+                std::filesystem::remove(live_usage_path, ec);
+                std::fprintf(stderr, "xestrata serve: live expert usage stopped: %s\n", strata::gpu::last_error());
+                return;
+            }
+            for (size_t i = 0; i < heat.size(); ++i) {
+                heat[i] += (double) (live_usage_host[i] - live_usage_previous[i]);
+                live_usage_previous[i] = live_usage_host[i];
+            }
+            std::string e;
+            if (!strata::core::write_expert_usage(live_usage_path, g.n_layers, g.n_expert, heat, e)) {
+                live_usage_active = false;
+                std::error_code ec;
+                std::filesystem::remove(live_usage_path, ec);
+                std::fprintf(stderr, "xestrata serve: live expert usage stopped: %s\n", e.c_str());
+            } else {
+                live_usage_written_at = Clock::now();   // the console polls once a second; do not write faster
+            }
+        };
         Clock::time_point profile_saved_at = Clock::now();
         strata::gpu::Stream adapt_stream = strata::gpu::stream_create();
         if (!adapt_stream) {
@@ -12077,6 +12158,7 @@ int main(int argc, char** argv) {
             // is empty
             for (size_t i = 0; i < heat.size(); ++i) heat[i] += (double) drive.d.usage[i];
             for (float& v : drive.d.usage) v *= o.adapt_decay;
+            collect_live_usage(false);
             return true;
         };
         // ---- --adapt-async 1: the asynchronous adaptive tier (opt-in; the resident RAM mode, see the checks where
@@ -12374,6 +12456,7 @@ int main(int argc, char** argv) {
                     // #477: the routing counted, as adapt() counts it (--expert-profile-save; else `heat` is empty)
                     for (size_t i = 0; i < heat.size(); ++i) heat[i] += (double) drive.d.usage[i];
                     for (float& v : drive.d.usage) v *= o.adapt_decay;
+                    collect_live_usage(false);
                     if (a_inline && !pl) {   // the arena: choose here (no copy back to wait for), then on to step 2
                         const Clock::time_point tp0 = Clock::now();
                         a_pick();
@@ -12526,6 +12609,7 @@ int main(int argc, char** argv) {
         // #477: write the learned profile (between requests and at QUIT: a prompt's lent slots are back by then).
         // A swap still in flight counts as done - its expert is resident once the copy lands.  `why`: for the log.
         auto save_profile = [&](const char* why) {
+            collect_live_usage(true);   // a profile save also flushes the newest device counts
             if (heat.empty()) return;
             std::vector<uint8_t> resident(host_res.size(), 0);
             for (size_t i = 0; i < host_res.size(); ++i) resident[i] = host_res[i] >= 0;

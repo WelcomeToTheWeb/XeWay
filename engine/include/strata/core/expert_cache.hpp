@@ -84,6 +84,11 @@ bool write_expert_profile(const std::string& path, int64_t n_layers, int64_t n_e
                           const std::vector<std::pair<int32_t, int32_t>>& ranked, std::string& err,
                           const std::vector<double>* heat = nullptr);
 
+/// Writes only the `FREQ` trailer and its layer-major uint32 histogram, atomically through `<path>.tmp`.  This is the
+/// live sidecar the read-only console reads between profile saves; `heat` must have n_layers x n_expert entries.
+bool write_expert_usage(const std::string& path, int64_t n_layers, int64_t n_expert,
+                        const std::vector<double>& heat, std::string& err);
+
 bool lend_prompt_refill_enabled();
 
 /// Whether `(layer, expert)` has a non-transient RAM copy in `source` so a temporarily borrowed VRAM slot can be
