@@ -489,6 +489,78 @@ void index_scores_tiled(sycl::queue& q, const float* iq, const float* iw, const 
         });
     });
 }
+
+// Small-T decode/verify indexer scores (T <= 8, IH == 4, ID % 32 == 0): reads each FP16 key cell ONCE from global
+// memory across all 4 heads and all T tokens (4x less DRAM traffic than index_scores_tiled<false>), with zero
+// padded-token waste and exact 0..ID-1 FMA order (bit-identical to index_scores_tiled).
+template <int kT>
+void index_scores_small_t(sycl::queue& q, const float* iq, const float* iw, const uint16_t* ik, float* scores,
+                          int64_t T, int64_t pos0, int64_t ld, int ID, sycl::event& ev) {
+    constexpr int kIH = 4;
+    constexpr int kWG = 128;
+    constexpr int kSlice = 32;
+    constexpr int kStride = kWG + 2;   // 130 uint16 = 260 B (odd 4-byte bank stride: zero SLM bank conflicts)
+    const int64_t cells = pos0 + T;
+    const size_t gc = (size_t) ((cells + kWG - 1) / kWG);
+    ev = q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<uint16_t, 1> ks(sycl::range<1>(kSlice * kStride), h);
+        sycl::local_accessor<float, 1> qs(sycl::range<1>(kT * kIH * kSlice), h);
+        h.parallel_for(sycl::nd_range<1>(sycl::range<1>(gc * kWG), sycl::range<1>(kWG)),
+                       [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+            const int64_t c0 = (int64_t) it.get_group(0) * kWG;
+            const int lid = (int) it.get_local_id(0);
+            const int64_t c = c0 + lid;
+            float acc[kT][kIH] = {};
+            for (int d0 = 0; d0 < ID; d0 += kSlice) {
+                const int cell_in_round = lid >> 2;   // 0..31
+                const int chunk = lid & 3;            // 0..3 (8 fp16 = 16 B each -> 64 B/cell)
+                const int dd0 = chunk * 8;
+                #pragma unroll
+                for (int r = 0; r < kWG / 32; ++r) {
+                    const int cc = r * 32 + cell_in_round;
+                    const int64_t gc_cell = c0 + cc;
+                    if (gc_cell < cells) {
+                        const auto v = *reinterpret_cast<const sycl::vec<uint16_t, 8>*>(ik + gc_cell * ID + d0 + dd0);
+                        #pragma unroll
+                        for (int e = 0; e < 8; ++e) ks[(dd0 + e) * kStride + cc] = v[e];
+                    } else {
+                        #pragma unroll
+                        for (int e = 0; e < 8; ++e) ks[(dd0 + e) * kStride + cc] = 0;
+                    }
+                }
+                for (int idx = lid; idx < kT * kIH * kSlice; idx += kWG) {
+                    const int dd = idx & (kSlice - 1);
+                    const int th = idx >> 5;
+                    const int t = th / kIH;
+                    const int hh = th % kIH;
+                    qs[idx] = t < T ? iq[(t * kIH + hh) * ID + d0 + dd] : 0.0f;
+                }
+                sycl::group_barrier(it.get_group());
+                #pragma unroll 4
+                for (int dd = 0; dd < kSlice; ++dd) {
+                    const float kv = h2f(ks[dd * kStride + lid]);
+                    #pragma unroll
+                    for (int t = 0; t < kT; ++t) {
+                        #pragma unroll
+                        for (int hh = 0; hh < kIH; ++hh)
+                            acc[t][hh] = sycl::fma(qs[(t * kIH + hh) * kSlice + dd], kv, acc[t][hh]);
+                    }
+                }
+                sycl::group_barrier(it.get_group());
+            }
+            #pragma unroll
+            for (int t = 0; t < kT; ++t) {
+                if (t < T && c <= pos0 + t) {
+                    float sc = 0.0f;
+                    #pragma unroll
+                    for (int hh = 0; hh < kIH; ++hh)
+                        sc += sycl::fmax(acc[t][hh], 0.0f) * iw[t * kIH + hh];
+                    scores[t * ld + c] = sc;
+                }
+            }
+        });
+    });
+}
 }  // namespace
 
 void nc_index_scores(const float* iq, const float* iw, const uint16_t* ik, float* scores, int64_t T, int64_t pos0,
@@ -500,6 +572,20 @@ void nc_index_scores(const float* iq, const float* iw, const uint16_t* ik, float
     if (!old) {
         sycl::event ev;
         sycl::queue& q = queue_for(stream);
+        static const bool small_on = [] {
+            const char* v = std::getenv("NC_IDX_SMALL");
+            return v == nullptr || v[0] != '0';
+        }();
+        if (small_on && IH == 4 && ID % 32 == 0 && T <= 8 &&
+            (reinterpret_cast<uintptr_t>(ik) & 15u) == 0u) {
+            if (T == 1) index_scores_small_t<1>(q, iq, iw, ik, scores, T, pos0, ld, ID, ev);
+            else if (T == 2) index_scores_small_t<2>(q, iq, iw, ik, scores, T, pos0, ld, ID, ev);
+            else if (T == 3) index_scores_small_t<3>(q, iq, iw, ik, scores, T, pos0, ld, ID, ev);
+            else if (T == 4) index_scores_small_t<4>(q, iq, iw, ik, scores, T, pos0, ld, ID, ev);
+            else index_scores_small_t<8>(q, iq, iw, ik, scores, T, pos0, ld, ID, ev);
+            done(stream, ev, "nc_index_scores_small");
+            return;
+        }
         static const bool key_tile = [] {
             const char* v = std::getenv("NC_IDX_SLM");
             return v != nullptr && v[0] == '1';
