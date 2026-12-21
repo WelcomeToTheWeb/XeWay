@@ -92,6 +92,17 @@ SWA pattern: 39 SWA layers (RoPE), 13 full-attention layers (NoPE) at indices 3,
 The full 52-item pattern matches `i % 4 < 3` exactly. The GGUF also embeds the full ATEM chat template, matching
 the pinned fixture.
 
+### Main model tensor directory verified (2026-12-21)
+
+Read via HTTP range requests. All 731 tensors captured (`/tmp/opencode/glimmer-main-tensors.json`).
+52 layers × 14 tensors + 3 non-layer. Per-layer: `attn_norm`, `attn_q`/`attn_k`/`attn_v`, `attn_q_norm`/`attn_k_norm`
+([128] F32, per-head_dim QK-norm — real GGUF tensors, not load-time synthesized), `attn_output`, `attn_gate`
+([6656, 4096]), `post_attention_norm`, `ffn_norm`, `ffn_gate`/`ffn_up`/`ffn_down`, `post_ffw_norm`.
+All matrices Q6_K; all norms F32; zero bias tensors; untied `token_embd`/`output`.
+
+**Post-norm naming hazard RESOLVED**: the pinned artifact uses canonical naming — `post_attention_norm` is truly
+post-attention, `post_ffw_norm` is truly post-FFN, `ffn_norm` is pre-FFN. No legacy/canonical ambiguity.
+
 Not yet done: the engine's GPU and staged-loan Glimmer graphs remain unimplemented and refuse explicitly (blocked
 on an agreed GPU production window per AGENTS.md); full-weight text prefill/decode parity is UNKNOWN (blocked on
 model download + GPU compute window).
