@@ -242,6 +242,7 @@ int main(int argc, char** argv) {
         setenv("NC_MAX_T", "4", 1);
         setenv("NC_WARMUP", "1", 1);
         setenv("NC_MTP_LAZY", "1", 1);
+        setenv("NC_MTP_LAZY_STREAK", "2", 1);
         if (std::getenv("NC_COW_TEST") != nullptr) setenv("NC_COW", "1", 1);
         PlainOptions opt;
         opt.gguf = argv[1];

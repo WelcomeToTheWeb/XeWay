@@ -19,11 +19,17 @@ int main() {
     {
         NemoChonkDraftGate gate;
         check(gate.observe(true, 4, 3), "a fully accepted copy window confirms");
-        check(!gate.should_skip(true, true), "an isolated copy keeps the MTP fallback");
-        check(gate.observe(true, 4, 3), "a second consecutive copy confirms");
-        check(gate.should_skip(true, true), "a sustained copy streak skips the redundant chain");
+        check(gate.should_skip(true, true), "default min_streak=1 skips on first full copy");
         check(gate.copy_draft_skips == 1, "the skip is counted once");
-        check(!gate.should_skip(false, true), "the default-off gate never changes behavior");
+        check(!gate.should_skip(false, true), "an explicit off gate never changes behavior");
+    }
+    {
+        NemoChonkDraftGate gate;
+        check(gate.observe(true, 4, 3), "min_streak=2: first full copy confirms");
+        check(!gate.should_skip(true, true, 2), "min_streak=2: an isolated copy keeps the MTP fallback");
+        check(gate.observe(true, 4, 3), "min_streak=2: a second consecutive copy confirms");
+        check(gate.should_skip(true, true, 2), "min_streak=2: a sustained copy streak skips the redundant chain");
+        check(gate.copy_draft_skips == 1, "min_streak=2: the skip is counted once");
     }
     {
         NemoChonkDraftGate gate;
@@ -32,7 +38,7 @@ int main() {
         check(!gate.should_skip(true, false), "a partial copy keeps drafting");
         check(gate.copy_streak == 0, "a partial copy resets the streak");
         gate.observe(true, 4, 3);
-        check(!gate.should_skip(true, true), "a new streak starts at one");
+        check(!gate.should_skip(true, true, 2), "min_streak=2: a new streak starts at one");
         check(!gate.observe(false, 1, 0), "a non-copy window does not confirm");
         check(gate.copy_streak == 0, "a non-copy window resets the streak");
     }

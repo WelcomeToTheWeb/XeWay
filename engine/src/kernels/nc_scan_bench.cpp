@@ -1,12 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 //
 // nc_scan_bench: NemoChonk's gated delta product on synthetic rows, with hashes of the state, output and optional
-// per-token snapshots.  Run once with the default kernel and once with NC_SCAN_SHARE=1; the hashes and optional
-// NC_SCAN_OUT files must match at every width.  Widths through 16 must stay on the original scan even when
-// the experiment is enabled.
+// per-token snapshots.  Run once with NC_SCAN_SHARE=0 and once with the default pair kernel; the hashes and optional
+// NC_SCAN_OUT files must match at every width.  Widths through 16 stay on the single-column scan.
 //
-//   ONEAPI_DEVICE_SELECTOR=level_zero:0 nc_scan_bench [iters=10]
-//   NC_SCAN_SHARE=1 NC_SCAN_OUT=/tmp/scan-pair ONEAPI_DEVICE_SELECTOR=level_zero:0 nc_scan_bench [iters=10]
+//   NC_SCAN_SHARE=0 ONEAPI_DEVICE_SELECTOR=level_zero:0 nc_scan_bench [iters=10]
+//   NC_SCAN_OUT=/tmp/scan-pair ONEAPI_DEVICE_SELECTOR=level_zero:0 nc_scan_bench [iters=10]
 #include "strata/kernels/nemochonk.hpp"
 #include "strata/core/gpu.hpp"
 

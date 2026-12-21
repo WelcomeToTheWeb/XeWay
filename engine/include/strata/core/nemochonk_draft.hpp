@@ -15,8 +15,9 @@ struct NemoChonkDraftGate {
 
     void reset_streak() { copy_streak = 0; }
 
-    // A copy window confirms the streak only when every proposed row was accepted.  Isolated or partially accepted
-    // copies keep the ordinary MTP fallback, avoiding a solo window in exchange for a one-off draft saving.
+    // A copy window confirms the streak only when every proposed row was accepted.  Partially accepted copies keep
+    // the ordinary MTP fallback; min_streak (default 1, NC_MTP_LAZY_STREAK) sets how many consecutive full copy
+    // windows are needed before skipping the redundant MTP chain.
     bool observe(bool copy_filled, int rows, int accepted) {
         if (copy_filled) ++copy_windows;
         const bool confirmed = copy_filled && rows > 1 && accepted == rows - 1;
@@ -24,8 +25,8 @@ struct NemoChonkDraftGate {
         return confirmed;
     }
 
-    bool should_skip(bool lazy, bool confirmed) {
-        const bool skip = lazy && confirmed && copy_streak >= 2;
+    bool should_skip(bool lazy, bool confirmed, int min_streak = 1) {
+        const bool skip = lazy && confirmed && copy_streak >= (min_streak < 1 ? 1 : min_streak);
         if (skip) ++copy_draft_skips;
         return skip;
     }

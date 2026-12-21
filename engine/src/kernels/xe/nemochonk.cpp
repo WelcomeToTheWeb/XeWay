@@ -292,7 +292,7 @@ void nc_gdp_scan(float* state, const float* mixed, const float* beta, const floa
     static const bool old = std::getenv("NC_SCAN_OLD") != nullptr;   // the first form (a work-group a state row)
     static const bool share = [] {
         const char* v = std::getenv("NC_SCAN_SHARE");
-        return v != nullptr && v[0] == '1';
+        return v == nullptr || v[0] != '0';
     }();
     if (!old && share && T > 16 && D == 128 && V % 2 == 0 && (H * (V / 2)) % 4 == 0) {
         sycl::event ev;

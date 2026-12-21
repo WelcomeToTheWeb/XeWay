@@ -1884,8 +1884,8 @@ struct NcStage {
         gpu::copy_async(mg, pend, (size_t) N * 4, cs, "nemochonk mtp pend");
         const char* reuse_env = std::getenv("NC_MTP_SEL_REUSE");
         // pos > top proves step 0's row has a real selection, not the -1 attend-all sentinel.  Later rows reuse it
-        // only inside this draft chain; trunk and verify calls never pass the flag.
-        const bool reuse = reuse_env != nullptr && reuse_env[0] != '0' && n > 1 && pos > top;
+        // only inside this draft chain; trunk and verify calls never pass the flag.  NC_MTP_SEL_REUSE=0 disables it.
+        const bool reuse = (reuse_env == nullptr || reuse_env[0] != '0') && n > 1 && pos > top;
         int32_t d = tok;
         for (int i = 0; i < n && pos - 1 + i < opt.cells; ++i) {
             if (i > 0) gpu::copy_async(mg, mout, (size_t) N * 4, cs, "nemochonk mtp chain");

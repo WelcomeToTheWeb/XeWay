@@ -43,7 +43,8 @@ struct PlainModel::NcState {
     std::vector<SlotState> slot_save;
     int cur_slot = 0;
     int wide_exact = strata::kernels::kVerifyNarrowT;   // calibrated verify-row cap; narrow until calibration passes
-    bool lazy_mtp = false;   // NC_MTP_LAZY=1: skip the chain only after a sustained, fully accepted copy streak
+    bool lazy_mtp = true;   // NC_MTP_LAZY=0 disables skipping the chain after a fully accepted copy window
+    int lazy_streak = 1;    // NC_MTP_LAZY_STREAK=1..8: consecutive full copy windows before skipping MTP (default 1)
 
     nc_snapshot::HostState host_snapshot(const strata::kernels::SamplerParams& sp) const {
         nc_snapshot::HostState h;
@@ -162,7 +163,9 @@ bool PlainModel::load_nemochonk(std::string& err) {
         nc_->wide_exact = std::min(opt_.max_t, strata::kernels::kVerifyNarrowT);
         if (max_t_env != nullptr && opt_.max_t > strata::kernels::kVerifyNarrowT)
             policy_ = strata::spec::DraftPolicy(opt_.max_t);
-        if (const char* lazy = std::getenv("NC_MTP_LAZY")) nc_->lazy_mtp = lazy[0] == '1';
+        if (const char* lazy = std::getenv("NC_MTP_LAZY")) nc_->lazy_mtp = lazy[0] != '0';
+        if (const char* st = std::getenv("NC_MTP_LAZY_STREAK"))
+            nc_->lazy_streak = std::clamp<int>(std::atoi(st), 1, 8);
         const int ndev = Runtime::count();
         if (ndev > 1) {
             std::vector<int64_t> cut = opt_.split_at;
@@ -390,6 +393,7 @@ struct NcSpecConfig {
     int n_draft;
     int64_t max_cells;
     bool lazy_mtp;
+    int lazy_streak;
 };
 
 struct NcSpecPlan {
@@ -465,7 +469,8 @@ int nc_spec_finish(const NcSpecHostRef& host, const NcSpecConfig& config, const 
     host.drafts.clear();
     const int n_draft = std::min(config.n_draft, plan.room);
     const int64_t gate_skips_before = host.draft_gate.copy_draft_skips;
-    const bool skip_draft = n_draft > 0 && !ext_only && host.draft_gate.should_skip(config.lazy_mtp, copy_confirmed);
+    const bool skip_draft = n_draft > 0 && !ext_only &&
+                            host.draft_gate.should_skip(config.lazy_mtp, copy_confirmed, config.lazy_streak);
     copy_draft_skips += host.draft_gate.copy_draft_skips - gate_skips_before;
     return !ext_only && !skip_draft ? n_draft : 0;
 }
@@ -479,7 +484,7 @@ bool PlainModel::nc_spec_step(const std::vector<int32_t>& stop, int64_t limit, i
     n_emit = 0;
     if (S.pending_tok < 0 || limit <= 0) return true;
     const NcSpecHostRef host{S.pending_tok, S.pending_pos, S.drafts, S.draft_gate};
-    const NcSpecConfig config{opt_.max_t, S.wide_exact, S.n_draft, opt_.max_cells, S.lazy_mtp};
+    const NcSpecConfig config{opt_.max_t, S.wide_exact, S.n_draft, opt_.max_cells, S.lazy_mtp, S.lazy_streak};
     NcSpecPlan plan = nc_spec_plan(host, config, ext, n_ext, ext_only, [&](std::vector<int32_t>& win) {
         const int T = (int) win.size();
         const auto pcut = strata::program::cut_window_at_phase(phase_sampling_, cur_phase_, win.data(), T);
