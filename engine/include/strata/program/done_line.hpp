@@ -17,7 +17,8 @@ namespace strata::program {
 //      [offloaded]   (#588: the decode's routed experts the GPU read over PCIe or another GPU computed;
 //                    not in [lookups])
 //      [lookup-chain accepted] [lookup-chain offered] [suffix accepted] [suffix offered] [windows]
-//      (only with --lookup-chain: `tail`)
+//      (only with --lookup-chain: `tail`). NemoChonk instead appends the named field `nc_drafts_evaluated=N` to `tail`;
+//      both are optional and leave every earlier field position unchanged.
 struct DoneLine {
     int64_t generated = 0, prompt = 0;
     double prompt_ms = 0, decode_ms = 0;

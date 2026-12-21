@@ -25,7 +25,8 @@ struct PlainModel::NcState {
     int64_t pending_pos = 0;
     std::vector<int32_t> drafts;
     int n_draft = 0;
-    int64_t windows = 0, drafted = 0, accepted = 0;
+    int64_t windows = 0, drafted = 0, accepted = 0, evaluated = 0;
+    std::vector<int64_t> evaluated_by_position, accepted_by_position;   // zero-based draft rows
     double ms_check = 0, ms_draft = 0;
     NemoChonkDraftGate draft_gate;
     int wide_exact = strata::kernels::kVerifyNarrowT;   // calibrated verify-row cap; narrow until calibration passes
@@ -34,10 +35,22 @@ struct PlainModel::NcState {
 
 void PlainModel::nc_free(NcState* s) {
     if (s != nullptr && std::getenv("NC_SERVE_STATS") != nullptr) {
+        const auto csv = [](const std::vector<int64_t>& values) {
+            std::string out;
+            for (size_t i = 0; i < values.size(); ++i) {
+                if (i != 0) out += ',';
+                out += std::to_string(values[i]);
+            }
+            return out;
+        };
+        const std::string evaluated_positions = csv(s->evaluated_by_position);
+        const std::string accepted_positions = csv(s->accepted_by_position);
         std::fprintf(stderr,
-                     "NCSTATS_SUMMARY windows=%lld drafted=%lld accepted=%lld copy_windows=%lld copy_draft_skips=%lld "
+                     "NCSTATS_SUMMARY windows=%lld drafted=%lld accepted=%lld evaluated=%lld "
+                     "evaluated_by_position=%s accepted_by_position=%s copy_windows=%lld copy_draft_skips=%lld "
                      "ms_check=%.3f ms_draft=%.3f\n",
-                     (long long) s->windows, (long long) s->drafted, (long long) s->accepted,
+                     (long long) s->windows, (long long) s->drafted, (long long) s->accepted, (long long) s->evaluated,
+                     evaluated_positions.c_str(), accepted_positions.c_str(),
                      (long long) s->draft_gate.copy_windows, (long long) s->draft_gate.copy_draft_skips,
                      s->ms_check, s->ms_draft);
     }
@@ -232,19 +245,27 @@ bool PlainModel::nc_spec_step(const std::vector<int32_t>& stop, int64_t limit, i
     const auto t0 = Clock::now();
     if (!S.nc.forward(win.data(), T, true, picked.data(), logits, T > 1, err)) return false;
     S.ms_check += ms_since(t0);
-    int accepted = 0;
+    int accepted = 0, evaluated = 0;
     for (int i = 0; i < T; ++i) {
         const int32_t tok = follow ? follow[i] : picked[(size_t) i];
         emitted[n_emit++] = tok;
         const bool is_stop = std::find(stop.begin(), stop.end(), tok) != stop.end();
         if (is_stop || n_emit >= limit) break;
-        if (i + 1 < T && tok == win[(size_t) i + 1]) ++accepted;
+        if (i + 1 >= T) break;
+        ++evaluated;   // unlike offered, this counts only a comparison that actually ran
+        if (tok == win[(size_t) i + 1]) ++accepted;
         else break;
     }
     if (T > 1) {
         ++S.windows;
         S.drafted += T - 1;
         S.accepted += accepted;
+        S.evaluated += evaluated;
+        const size_t positions = (size_t) (T - 1);
+        if (S.accepted_by_position.size() < positions) S.accepted_by_position.resize(positions, 0);
+        if (S.evaluated_by_position.size() < positions) S.evaluated_by_position.resize(positions, 0);
+        for (int i = 0; i < evaluated; ++i) ++S.evaluated_by_position[(size_t) i];
+        for (int i = 0; i < accepted; ++i) ++S.accepted_by_position[(size_t) i];
         if (!S.nc.rollback(pos0, accepted + 1, err)) return false;
     }
     const bool copy_confirmed = S.draft_gate.observe(copy_filled, T, accepted);
@@ -349,6 +370,7 @@ int64_t PlainModel::nc_pending_pos() const { return nc_->pending_pos; }
 int64_t PlainModel::nc_spec_windows() const { return nc_->windows; }
 int64_t PlainModel::nc_spec_drafted() const { return nc_->drafted; }
 int64_t PlainModel::nc_spec_accepted() const { return nc_->accepted; }
+int64_t PlainModel::nc_spec_evaluated() const { return nc_->evaluated; }
 double PlainModel::nc_spec_ms_check() const { return nc_->ms_check; }
 double PlainModel::nc_spec_ms_draft() const { return nc_->ms_draft; }
 

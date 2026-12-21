@@ -807,6 +807,8 @@ public:
         if (nc_) return nc_spec_accepted();
         return loop_ ? loop_spec_accepted() : tail().spec_accepted_;
     }
+    /// NemoChonk draft comparisons that actually executed; zero for models without this counter.
+    int64_t spec_evaluated() const { return nc_ ? nc_spec_evaluated() : 0; }
     /// The time spent in the windows that checked drafts, and in making the drafts (ms, since the load).
     double spec_ms_check() const {
         if (ernie_) return ernie_spec_ms_check();
@@ -1006,6 +1008,7 @@ private:
     int64_t nc_spec_windows() const;
     int64_t nc_spec_drafted() const;
     int64_t nc_spec_accepted() const;
+    int64_t nc_spec_evaluated() const;
     double nc_spec_ms_check() const;
     double nc_spec_ms_draft() const;
     bool load_ernie(std::string& err);

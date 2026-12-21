@@ -3087,6 +3087,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
         std::vector<int64_t> lhit0(layer_miss_on ? kLS : 0, 0), lmiss0(layer_miss_on ? kLS : 0, 0);
         if (layer_miss_on) model.layer_stats(lhit0.data(), lmiss0.data());
         const int64_t acc0 = model.spec_accepted(), off0 = model.spec_drafted();
+        const int64_t evaluated0 = model.spec_evaluated();
         const int64_t ram0 = model.ram_reads(), files0 = model.file_reads(), offload0 = model.offloaded();
         const uint64_t file_bytes0 = model.file_read_bytes();
         bool ok = true;
@@ -4170,13 +4171,17 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
         }
         const double prompt_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
         const double decode_ms = std::chrono::duration<double, std::milli>(t2 - t1).count();
+        char evaluated_txt[64] = "";
+        if (model.is_nemochonk())
+            std::snprintf(evaluated_txt, sizeof(evaluated_txt), " nc_drafts_evaluated=%lld",
+                          (long long) (model.spec_evaluated() - evaluated0));
         strata::program::print_done({(int64_t) produced, (int64_t) n, prompt_ms, decode_ms, finish,
                                      (int64_t) (model.spec_accepted() - acc0), (int64_t) (model.spec_drafted() - off0),
                                      (int64_t) resume, (int64_t) (model.hits() - hits0),
                                      (int64_t) (model.hits() + model.misses() - look0),
                                      (int64_t) (model.ram_reads() - ram0), (int64_t) (model.file_reads() - files0),
                                      (double) (model.file_read_bytes() - file_bytes0) / 1e6, (int64_t) (n_end - resume),
-                                     (int64_t) (model.offloaded() - offload0), ""});
+                                     (int64_t) (model.offloaded() - offload0), evaluated_txt});
         std::fflush(stdout);
         if (layer_miss_on) {   // "layer:miss%" for every layer looked up in this request (prompt and decode)
             std::vector<int64_t> lh(kLS, 0), lm(kLS, 0);
@@ -5841,6 +5846,12 @@ int plain_main(int argc, char** argv) {
                      (double) (model.spec_accepted() + model.spec_windows()) / (double) model.spec_windows(),
                      model.spec_ms_check() / (double) model.spec_windows(),
                      model.spec_ms_draft() / (double) model.spec_windows());
+    if (model.is_nemochonk() && model.spec_windows() > 0)
+        std::fprintf(stderr, "xestrata (%s): NemoChonk evaluated %lld draft comparisons, accepted %lld (%.1f%%); "
+                             "the offered-denominator rate above is retained for compatibility\n",
+                     arch.c_str(), (long long) model.spec_evaluated(), (long long) model.spec_accepted(),
+                     model.spec_evaluated() > 0 ? 100.0 * (double) model.spec_accepted() / (double) model.spec_evaluated()
+                                                : 0.0);
     if (model.pl_gate().started() > 0)
         std::fprintf(stderr, "xestrata (%s): --pipeline-windows 2: %lld guessed windows, %lld held; a guess starts at an "
                              "estimate of %.2f\n", arch.c_str(), (long long) model.pl_gate().started(),

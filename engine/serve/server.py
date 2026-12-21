@@ -2062,6 +2062,9 @@ class StrataEngine:
             self.last.update(prompt_read=int(f[14]))
         if len(f) >= 16:                                  # #588 (engine 0.1.39+): routed experts read over PCIe
             self.last.update(offloaded=int(f[15]))
+        for field in f[16:]:                              # optional NemoChonk diagnostic; positions stay compatible
+            if field.startswith("nc_drafts_evaluated="):
+                self.last["drafts_evaluated"] = int(field.split("=", 1)[1])
 
     @staticmethod
     def leg_keys(sampling: dict, written: int) -> str:
@@ -9483,7 +9486,8 @@ class Service:
                                 "file_blobs": last.get("file_blobs"), "file_mb": last.get("file_mb"),
                                 # #457: the speculative drafts from the DONE line (None: the engine did not say)
                                 "drafts_offered": last.get("drafts_offered"),
-                                "drafts_accepted": last.get("drafts_accepted")})
+                                "drafts_accepted": last.get("drafts_accepted"),
+                                "drafts_evaluated": last.get("drafts_evaluated")})
                             # upstream b3c633868: a refused admission did no work, so it is in no total or latency
                             if not admission_rejected:
                                 tot = self.totals
@@ -9732,7 +9736,7 @@ def request_stats(segments: list[dict]) -> dict:
         result["wrap_up_ms"] = sum(segment.get("prompt_ms") or 0.0 for segment in segments[1:])
     else:
         result.pop("wrap_up_ms", None)
-    for key in ("decode_ms", "generated", "drafts_offered", "drafts_accepted",
+    for key in ("decode_ms", "generated", "drafts_offered", "drafts_accepted", "drafts_evaluated",
                 "hits", "lookups", "offloaded", "ram_blobs", "file_blobs", "file_mb"):
         if key in ("decode_ms", "generated") and any(segment.get(key) is None for segment in segments):
             result[key] = None        # a leg whose figure the engine never reported: the total is not known either

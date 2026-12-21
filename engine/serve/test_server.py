@@ -3032,6 +3032,19 @@ class StartNarrator(unittest.TestCase):
         self.assertIn("experts loaded: 31.64 GiB at 3.17 GiB/s", said)
 
 
+class EvaluatedDrafts(unittest.TestCase):
+    def test_optional_done_field_and_continuation_total(self):
+        from serve.server import request_stats
+
+        e = SimpleNamespace()
+        StrataEngine._parse_done(
+            e, "DONE 4 20 40.0 30.0 stop 3 5 0 0 0 0 0 0.0 20 0 nc_drafts_evaluated=4")
+        self.assertEqual((e.last["drafts_accepted"], e.last["drafts_offered"], e.last["drafts_evaluated"]), (3, 5, 4))
+        self.assertEqual(request_stats([{"drafts_evaluated": 1}, {"drafts_evaluated": 3}])["drafts_evaluated"], 4)
+        StrataEngine._parse_done(e, "DONE 4 20 40.0 30.0 stop 3 5 0 0 0 0 0 0.0 20 0")
+        self.assertNotIn("drafts_evaluated", e.last)
+
+
 class CancelledRead(unittest.TestCase):
     """#471: a request cancelled while its prompt was read is recorded with the tokens the engine read (the DONE
     line's 15th field), not the whole prompt; an older engine's line (no such field) keeps the whole prompt."""
