@@ -56,10 +56,45 @@ projector 6144->4096->4096->6656.
   `frame_index / source_fps`).
 - `xeway` writes the Glimmer vision section with `gpu: false`, `max_tokens: 4096`, `min_tokens: 0`,
   `glimmer: true`, and the 1.5 video defaults (`fps: 2.0`, `max_frames: 600`, `frame_tokens: 256`).
+- Server video wiring (2026-12-21): `expand_videos` leaves video items unexpanded for Glimmer configs;
+  `prompt_ids` extracts pairs via `glimmer_pairs()`, encodes each through `Vision.encode_pair()` (ENCV), and
+  passes timestamped groups to `glimmer_dialect.expand_media_ids(videos=...)`. Known limitation: image and video
+  SVE files are concatenated images-first in the GENI file; interleaved image/video prompts may misorder.
 
-Not yet done: the sidecar has not been run end-to-end against the real mmproj through the server; the server's
-video path (`expand_videos`, GENI blocks, prompt expansion) does not yet wire ENCV for Glimmer; the engine's GPU
-and staged-loan Glimmer graphs remain unimplemented and refuse explicitly; full-weight text parity is UNKNOWN.
+### Main model GGUF header verified (2026-12-21)
+
+Read via HTTP range requests (13 MB fetched, no full download) from the pinned artifact. Saved to
+`/tmp/opencode/glimmer-main-header.json`. All 35 metadata keys captured. Key verified values:
+
+| Key | Value | Previously |
+|---|---|---|
+| `general.architecture` | `muse-glimmer` | assumed |
+| `block_count` | 52 | fixture only |
+| `embedding_length` | 6656 | fixture only |
+| `feed_forward_length` | 19968 | fixture only |
+| `attention.head_count` | 32 | fixture only |
+| `attention.head_count_kv` | 2 | fixture only |
+| `attention.key_length` / `value_length` | 128 / 128 | fixture only |
+| `attention.layer_norm_rms_epsilon` | 1e-5 | assumed |
+| `rope.freq_base` | 500000.0 | assumed |
+| `rope.freq_base_swa` | **absent** | confirmed: defaults to freq_base |
+| `attention.sliding_window` | 2048 | fixture only |
+| `attention.sliding_window_pattern` | `[T,T,T,F]` × 13 (52 items) | verified `i%4<3` exactly |
+| `context_length` | 1048576 | metadata only |
+| `logit_scale` | 0.1961161345243454 | fixture only |
+| `final_logit_softcapping` | 20.0 | fixture only |
+| `post_norm_eps` | **absent** | confirmed: hardcoded 1e-8, not in GGUF |
+| `qk_scale_factor` | **absent** | confirmed: synthesized by converter, not in GGUF |
+| tokenizer BOS/EOS/EOT/pad | 200000/200001/200008/200018 | new information |
+| sampling defaults | temp=1.0, top_k=64, top_p=0.95 | new information |
+
+SWA pattern: 39 SWA layers (RoPE), 13 full-attention layers (NoPE) at indices 3,7,11,15,19,23,27,31,35,39,43,47,51.
+The full 52-item pattern matches `i % 4 < 3` exactly. The GGUF also embeds the full ATEM chat template, matching
+the pinned fixture.
+
+Not yet done: the engine's GPU and staged-loan Glimmer graphs remain unimplemented and refuse explicitly (blocked
+on an agreed GPU production window per AGENTS.md); full-weight text prefill/decode parity is UNKNOWN (blocked on
+model download + GPU compute window).
 
 ## Artifact pins
 
@@ -90,8 +125,8 @@ Real download, reinstall, update, corrupt-artifact, and frozen-release integrity
 | Context-x-concurrency corners | Every advertised corner | UNKNOWN | No advertised corner yet | Qualification owner |
 | MTP/DFlash, including per-slot sampled use | Gated derived DF2P pack | PARTIAL | Converter/fetch/catalog host tests | Lossy conversion; runtime acceptance, quality, fallback, per-slot behavior; draft owner |
 | Each offered multi-GPU layout | No layout qualified or advertised | UNKNOWN | No layout matrix | Engine/qualification owner |
-| Image input | Pinned mmproj through normal `xeway` config/start/API | PARTIAL | Complete host FP32 encoder (`vision_glimmer.cpp`); `vision_glimmer_test` 161 checks with real mmproj; HF parity allclose (encoder 2e-4, raw fc3 1e-3); sidecar ENC/ENCB Glimmer branch compiles; `xeway` writes CPU vision config | Sidecar not yet run end-to-end through the server; GENI splice and public API not yet qualified; engine GPU/staged graphs unimplemented; vision owner |
-| Video input | Native paired-frame W0/W1 path through normal API | PARTIAL | Sidecar `ENCV` command implemented and compiles; `video_frames.py` `glimmer_pairs()` implements pinned sampling; host `encode_pair_host` supports video pool; dialect has video expansion helpers | Server wiring (expand_videos -> ENCV -> GENI -> prompt expansion) not yet implemented; no end-to-end video evidence; video owner |
+| Image input | Pinned mmproj through normal `xeway` config/start/API | PARTIAL | Complete host FP32 encoder; `vision_glimmer_test` 161 checks with real mmproj; HF parity allclose; sidecar ran end-to-end (READY 6656, ENC OK 4 2 2, valid SVE1, min_tokens refused); `xeway` writes CPU vision config; server image path unchanged | No end-to-end image request through the public API with the Glimmer config; engine GPU/staged graphs unimplemented; vision owner |
+| Video input | Native paired-frame W0/W1 path through normal API | PARTIAL | Sidecar `ENCV` ran end-to-end (OK 1 1 1, valid SVE1); `video_frames.glimmer_pairs()` implements pinned sampling; server wiring in `prompt_ids` encodes pairs and passes groups to `expand_media_ids`; main model header verified via range requests | No end-to-end video request through the public API; GENI ordering limitation for interleaved image+video prompts; engine GPU/staged graphs unimplemented; video owner |
 | Other model modalities | Only capabilities proven by model/artifacts | UNKNOWN | No evidence reviewed | Model/artifact owner |
 | Image generation (separate from vision input) | Not inferred from mmproj | UNKNOWN | No model/artifact evidence | Model/product owner |
 | Catalog, template, CLI/TUI, router, and console | Experimental gated entry | PARTIAL | Catalog/TUI/server host tests | Normal frozen-release path and console/API qualification; product owner |
