@@ -135,6 +135,8 @@ NEMO_HUB = {
         [rec(NEMO.format("UD-Q4_K_XL", 1), 49524185280), rec(NEMO.format("UD-Q4_K_XL", 2), 3858659584),
          rec(NEMO.format("UD-Q8_K_XL", 1), 49963182176), rec(NEMO.format("UD-Q8_K_XL", 2), 8061577568),
          rec("mmproj-F16.gguf", 3), rec("mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf", 4)],
+    "AtomicChat/NemoChonk-Nano-95B-A7B-GGUF": [
+        rec("NemoChonk-Nano-95B-A7B-Preview-IQ2_M/NemoChonk-Nano-95B-A7B-Preview-IQ2_M.gguf", 34709497440)],
     "ox-ox/NemoChonk-Nano-95B-A7B-Preview-GGUF": [rec("mtp-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf", 5)],
 }
 
@@ -154,6 +156,7 @@ class NemoChonk(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
         self.e = X.variant("nemochonk-unsloth")
+        self.atomic = X.variant("nemochonk-atomicchat")
         self.host = {"cards": 2, "vram_use": 2 * (31.9 - 1.5) * X.GiB, "ram_use": 84 * X.GiB}
 
     def release(self, name: str, features: str) -> Path:
@@ -197,6 +200,27 @@ class NemoChonk(unittest.TestCase):
         self.assertEqual(X.arg_of(cfg, "--max-context"), "131072")
         self.assertEqual(cfg["xeway"]["family"], "nemochonk-unsloth")
         self.assertEqual((X.gpus_of(cfg), X.arg_of(cfg, "--split-device")), (2, "0000:07:00.0"))
+
+    def test_both_families_recommend_only_the_validated_context(self):
+        for e, size in ((self.e, 53382844864), (self.atomic, 34709497440)):
+            self.assertEqual(e["max_ctx"], 131072)
+            self.assertEqual(X.recommend(self.need(e, size), self.host), (131072, 1))
+
+    def test_atomicchat_config_uses_the_validated_context(self):
+        old = self.release("xeway-1.1.4", "shared-pass")
+        new = self.release("xeway-1.2.0", "shared-pass nemochonk")
+        t = X.hf_sizes(self.atomic)[0]
+        self.assertEqual(t["tier"], "IQ2_M")
+        t["dir"].mkdir()
+        t["drafter"].touch()
+        cards = [("0000:03:00.0", "B70"), ("0000:07:00.0", "B70")]
+        with mock.patch.object(X, "default_release", lambda: old), mock.patch.object(X, "_intel_cards", lambda: cards):
+            self.assertEqual(X.write_config(self.atomic, t, say=lambda s: None), t["id"])
+        import json
+        cfg = json.loads((self.root / "configs" / f"{t['id']}.json").read_text())
+        self.assertEqual(cfg["exe"], str(new / "engine/strata"))
+        self.assertEqual(X.arg_of(cfg, "--max-context"), "131072")
+        self.assertEqual(cfg["xeway"]["family"], "nemochonk-atomicchat")
 
     def test_the_fit_is_what_the_engine_took(self):
         # 2026-12-18, two B70s, 131,072 tokens, without the optional FP16 copies: 57.4 and 40.0 GiB

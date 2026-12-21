@@ -1809,11 +1809,11 @@ CATALOG = [
                 r"(?:-(?P<i>\d{5})-of-(?P<n>\d{5}))?\.gguf$",
      "dir": "atomicchat-NemoChonk-Nano-95B-A7B-{tier}", "pack": None, "pack_args": [],
      "id": "xeway-nemochonk-{tl}", "ple": 0, "kv_token": 15.6e3, "seq_gib": 0.05, "fixed_gib": 5.8,
-     "all_vram": True, "needs": "nemochonk", "max_ctx": 1048576, "max_par": 1,
+     "all_vram": True, "needs": "nemochonk", "max_ctx": 131072, "max_par": 1,
      "vision": False, "match": "NemoChonk-Nano", "drafter": "mtp-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf",
      "drafter_repo": "ox-ox/NemoChonk-Nano-95B-A7B-Preview-GGUF",
      "drafter_path": "mtp-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf",
-     "quants": {"IQ2_M": "IQ2_S experts, 32 GB: two 32 GB cards"}},
+     "quants": {"IQ2_M": "IQ2_S / IQ3_S experts, 34.7 GB: two 32 GB cards, 128K context"}},
     # ---- Inkling-2-Mini (Thinking Machines, Apache-2.0): the engine's .strata path (setup.py 1530-1558, 1606-1621):
     #      the pack is one .strata file, its tokenizer.json and chat_template.jinja go beside it, and the QSA variant
     #      adds tamanekokoro's indexer.  "card_gb" is the engine's measured card that holds every expert at 32K.
