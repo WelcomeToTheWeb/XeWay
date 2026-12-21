@@ -14,7 +14,7 @@ $ xeway start xeway-qwen4-35b-a3b-ud-iq3-xxs
 $ curl http://127.0.0.1:32124/v1/chat/completions -d '{"messages":[{"role":"user","content":"Hello!"}]}'
 ```
 
-Version **1.2.0** · Linux · Intel Arc (Battlemage and Alchemist) · [model list and benchmarks](MODELS.md)
+Version **1.3.0** · Linux · Intel Arc (Battlemage and Alchemist) · [model list and benchmarks](MODELS.md) · [changelog](CHANGELOG.md)
 
 ---
 
@@ -351,7 +351,8 @@ XeWay/
 ├── xeway_router.py  the router: one address for every running model (xeway router on)
 ├── tests/            headless tests: the UI, layouts, the router (python3 -m unittest discover -s tests)
 ├── install.sh        checks the machine, builds the compiler and engine, links xeway
-├── VERSION           1.2.0
+├── VERSION           1.3.0
+├── CHANGELOG.md      release history and changes by version
 ├── LICENSE           MIT (XeWay's own files)
 ├── MODELS.md         every family, model and quant: sizes, what each needs, benchmarks
 ├── engine/           engine source (XeStrata + XeMaya + XeWay changes; LGPL-3.0-or-later)

@@ -40,8 +40,8 @@ machine). From the command line: `xeway families`, `xeway sizes FAMILY` and `xew
 | [Qwen3.6-35B-A3B](#qwen36-35b-a3b) | `engine/` | 1 | 32 GB+ | 116–118 sampled, 178–189 greedy | 2,680–2,885 tok/s | images | 256K |
 | [Qwen3.8 Flash-Next](#qwen38-flash-next) | `engine/` | 1–2 | 48–64 GB | 71–94 tok/s (MTP) | 1,567–1,700 tok/s | images + video* | 256K |
 | [Hy4-Flash (Maya)](#hy4-flash-maya) | `engine/` | 2 | 64 GB+ | 41–44 tok/s | 644–669 tok/s | — | 1M |
-| [NemoChonk Nano](#nemochonk-nano) | `engine/` (1.2.0) | 2 | 16 GB+ | 79–93 tok/s (MTP) | 2,146–2,929 tok/s | — | 128K |
-| [Muse Glimmer 1.5](#muse-glimmer-15-experimental) (experimental) | `engine/` (BUILDINFO `glimmer`) | 1–2 | 32 GB+ | 31–35 tok/s base, 36–48 tok/s (DFlash2) | 1,370–1,510 tok/s (19K–125K) | images + video (GPU/dynamic) | 128K verified (1M metadata) |
+| [NemoChonk Nano](#nemochonk-nano) | `engine/` (1.2.0+) | 2 | 16 GB+ | 79–93 tok/s (MTP; +5–13% in 1.3.0) | 2,146–2,929 tok/s | — | 128K |
+| [Muse Glimmer 1.5](#muse-glimmer-15-experimental) (experimental) | `engine/` (1.3.0, BUILDINFO `glimmer`) | 1–2 | 32 GB+ | 31–35 tok/s base, 36–48 tok/s (DFlash2) | 1,370–1,510 tok/s (19K–125K) | images + video (GPU/dynamic) | 128K verified (1M metadata) |
 | [Inkling-2-Mini](#inkling-2-mini) | `engine/` | 1 | 16 GB+ | 26–29 tok/s | 150–171 tok/s | — | 32K |
 | [SenseNova-Loop-9B](#sensenova-loop-9b) | `engine/` | 1 | 16 GB+ | not measured | not measured | images | 512K |
 | [GLM-5.3-Flash](#glm-53-flash-experimental) (experimental) | `engine/` | 2 | 96 GB | 13 tok/s | 152 tok/s | — | — |
@@ -434,24 +434,28 @@ Text only (no vision tower); its MTP drafter is the sub-variant's file; Strata o
 ## NemoChonk Nano
 
 Mistral AI's 95B mixture-of-experts model (Mistral 5 Nano, 7B active): 32 gated delta-product layers, 8
-sparse-attention layers and 512 experts, with thinking and tool calls. XeWay's own runner keeps every weight on the
-cards, so a size that does not fit in VRAM does not run. One chat at a time, text only. Needs a release whose
-BUILDINFO features list `nemochonk` (1.2.0 on).
+sparse-attention layers and 512 experts, with thinking and tool calls. By default XeWay's runner keeps every weight on
+the cards (two-card layer-21 split); opt-in `NC_SPILL=1` places routed experts in pinned host RAM for lower VRAM use
+(~7.1–7.2 GiB per card at 131K vs ~30–31.5 GiB default, at a ~29.6× prefill cost). Text only; up to 2 time-sliced
+concurrent chats (`NC_SLOTS=2`, wired automatically by `xeway` / TUI when concurrency is set to 2; `--conversation-save`
+and `--prefix-cache` are refused in 2-slot mode). Context is bounded by each machine's own fit check rather than a
+hard-coded catalog cap. Needs a release whose BUILDINFO features list `nemochonk` (1.2.0 on).
 
 `nemochonk-unsloth` · GGUFs by Unsloth · [huggingface.co/unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF](https://huggingface.co/unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF)
 
 `nemochonk-atomicchat` · GGUFs by AtomicChat · [huggingface.co/AtomicChat/NemoChonk-Nano-95B-A7B-GGUF](https://huggingface.co/AtomicChat/NemoChonk-Nano-95B-A7B-GGUF)
 
-– Vision · – Video · – Image gen · ✓ MTP drafts (a 5.1 GB file by ox-ox, fetched with the model) · – Batching
+– Vision · – Video · – Image gen · ✓ MTP drafts (a 5.1 GB file by ox-ox, fetched with the model) · ✓ Batching (up to 2 time-sliced slots via `NC_SLOTS`)
 
 | Quant | Download | VRAM at 128K | 2 cards | Notes |
 | --- | ---: | ---: | --- | --- |
 | Unsloth UD-Q4_K_XL | 53.4 GB | 57.4 GiB | ✓ 128K × 1 | experts in their own 4-bit MXFP4 |
 | AtomicChat IQ2_M | 34.7 GB | 40.0 GiB | ✓ 128K × 1 | IQ2_S / IQ3_S experts |
 
-**Needs:** two 32 GB cards. Spare VRAM, where there is some, holds FP16 copies that speed up prompts.
+**Needs:** two 32 GB cards (validated on layer split 21; one-card hosts are refused). Optional FP16 prompt copies are
+opt-in since 1.3.0 so free-VRAM sizing cannot alter prefill numerics.
 
-**Measured** (2026-12-18, two B70s, layer split 21, greedy, `--spec 3`; 128K context, the chats 8K):
+**Measured** (1.2.0 baseline, 2026-12-18, two B70s, layer split 21, greedy, `--spec 3`; 128K context, the chats 8K):
 
 | | UD-Q4_K_XL | IQ2_M |
 | --- | ---: | ---: |
@@ -461,13 +465,25 @@ BUILDINFO features list `nemochonk` (1.2.0 on).
 
 Through the server UD-Q4_K_XL found a code hidden in a 116,907-token prompt and decoded at 43 tok/s at that length.
 
+**1.3.0 speedups** (2026-12-19 to 2026-12-21, two B70s, `UD-Q4_K_XL`, `--layer-split 21`, BF16 MTP, `--spec 3`, exact
+token/finish parity):
+
+- Contiguous-chunk indexer top-k selection: **+5.4%** decode at ~88K context (112.12 → 118.17 tok/s), **+2.1%** at ~32K.
+- Lazy MTP (`streak=1`), draft-only indexer selection reuse, and prompt GDP pair scan (all default on in 1.3.0): 15-request
+  w9 suite decode **86.21 → 90.67 tok/s** (+5.17%), prompt **4,839 → 4,900 tok/s** (+1.26%).
+- Small-T lightning indexer kernel (`T <= 8`, 4× less DRAM traffic, default on): decode **+12.94%** at 100K context
+  (48.24 → 54.48 tok/s), **+8.11%** on 20K control (118.52 → 128.12 tok/s), **+7.36%** on 28.5K doc (102.40 → 109.94 tok/s),
+  and **90.73 → 92.22 tok/s** overall on the w9 suite.
+- Load-time `iq_mmq` form warmup (persisted in `TuneCache`): 31,901-token prompt **11.025 s → 10.100 s** (chunk 2048) and
+  **12.300 s → 10.700 s** (chunk 1024).
+
 ## Muse Glimmer 1.5 (experimental)
 
 `glimmer-unsloth` · by meta-models; GGUFs by Unsloth · [huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF)
 
 Fetch and config generation require a release whose `BUILDINFO` features list `glimmer` (and `glimmer-dflash` for the
-DFlash2 drafter). On the reference machine (Intel Arc Pro B70 32 GB, 2026-12-21 branch build) the full multimodal stack
-was qualified end to end through `/v1/chat/completions`:
+DFlash2 drafter; emitted automatically from 1.3.0 on). On the reference machine (Intel Arc Pro B70 32 GB, 1.3.0 /
+2026-12-21 build) the full multimodal stack was qualified end to end through `/v1/chat/completions`:
 
 - **Text & layouts:** `UD-Q4_K_XL` (15.7 GB file, ~15.3 GiB in VRAM) fits on one 32 GB card with `--kv int8` up to
   131,072 tokens (+0.71 GiB KV growth from 16K to 131K with 6,144-cell SWA ring on 39/52 layers; exact needle recall

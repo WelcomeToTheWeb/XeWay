@@ -14,6 +14,7 @@ check all four against what runs now.
 | `LOCAL.md` (this folder, not in git) | this machine: its cards, links, production config and the commands to start and stop it. Read it first. |
 | `build/README.md` (not in git) | the current state of this machine's studies, and the ideas already measured and settled |
 | `MODELS.md`, `README.md` | what XeWay runs and how fast it ran on the reference machine; each row names its setup |
+| `docs/MODEL_IMPLEMENTATION.md` | the reusable new-model capability contract, implementation phases, and release gate; complete capabilities before optimization |
 | `engine/docs/*.md` | the engine's behaviour and options. Its version sections (XE.md, CHANGELOG) are history: they say what a release changed, not what is true now |
 | `engine/xemaya/*.md` | upstream XeMaya's own notes about another machine (B65 / B60, its lease tools): background only |
 | `engine/bench/`, `engine/xemaya/benchmarks/` | dated records of other machines and builds |
