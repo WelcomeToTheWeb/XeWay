@@ -213,14 +213,17 @@ class NemoChonkCards(unittest.TestCase):
         self.M = M
         self.cards, self.layers = X._intel_cards, X.model_layers
         self.host_memory, self.model_need = X.host_memory, X.model_need
+        self.release_for = X.release_for
         X._intel_cards = lambda: [(A, "B70"), (B, "B70"), (C, "B70")]
         X.model_layers = lambda cfg: 42
         X.host_memory = lambda: self.host(3)
         X.model_need = self.model_need
+        X.release_for = lambda e: Path("/r")
 
     def tearDown(self):
         X._intel_cards, X.model_layers = self.cards, self.layers
         X.host_memory, X.model_need = self.host_memory, self.model_need
+        X.release_for = self.release_for
 
     def host(self, cards=2):
         return {"cards": cards, "card_vram": 31.9 * GiB, "vram": cards * 31.9 * GiB,
