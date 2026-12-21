@@ -459,6 +459,21 @@ public:
                                                        const std::vector<uint8_t>&)>& visit, std::string& err) const;
         std::vector<AsyncSnapshotHandle> frozen;   // one handle per GPU stage, retaining the legacy part order
     };
+    /// NemoChonk's opt-in NC_COW runtime checkpoint: device allocations plus the v2 host pending/draft/gate record.
+    /// This is deliberately separate from Snapshot so a runtime handle cannot accidentally enter session files.
+    struct NcCowSnapshot {
+        int64_t tokens = 0;
+        int slot = -1;
+        std::vector<std::pair<int, size_t>> device_bytes;   // full retained allocations per runtime device
+        size_t host_bytes = 0;
+        NemoChonk::CheckpointHandle handle;
+        std::vector<uint8_t> host_part;
+        size_t device_total() const {
+            size_t total = 0;
+            for (const auto& entry : device_bytes) total += entry.second;
+            return total;
+        }
+    };
     bool freeze_state(int64_t tokens, bool recurrent_only, Snapshot& snap, std::string& err, int slot = -1);
     void cancel_frozen_states();
     bool barrier_before_kv_mutate(std::string& err);
@@ -480,6 +495,11 @@ public:
     int nc_slot_count() const;
     int nc_slot() const;
     bool nc_select_slot(int slot, std::string& err);
+    /// NC_COW=1 must be set before load.  Save/restore include the same host pending/draft/gate validation as v2.
+    bool nc_save_cow(int64_t tokens, NcCowSnapshot& snap, std::string& err);
+    bool nc_restore_cow(const NcCowSnapshot& snap, std::string& err);
+    void nc_invalidate_cow();
+    NemoChonk::CowStats nc_cow_stats() const;
     bool copy_session(int from, int to, int64_t tokens, bool recurrent_only, std::string& err);
     bool save_slot(int b, int64_t tokens, Snapshot& snap, std::string& err);
     /// A batch window: row t is token tokens[t] of slot slot[t] at its position pos[t], out[t] the token after it,

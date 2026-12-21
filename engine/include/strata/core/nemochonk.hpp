@@ -14,6 +14,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace strata::core {
@@ -76,6 +77,28 @@ public:
     /// trailing_parts is the opaque host-part count used by PlainModel; direct device restores leave it zero.
     bool restore(int64_t tokens, const std::vector<std::vector<uint8_t>>& parts, std::string& err,
                  size_t trailing_parts = 0);
+    /// Opt-in device copy-on-write checkpoints (NC_COW=1 before load).  Capture shares each stage's whole slot
+    /// allocation set and copies metadata by value; the first later mutation clones shared sets.
+    /// Restore is same-slot and model-scoped.  The handle owns no host-serialized parts and changes no default path.
+    struct CheckpointHandle {
+        struct Impl;
+        bool valid() const;
+    private:
+        std::shared_ptr<Impl> p_;
+        friend class NemoChonk;
+    };
+    struct CowStats {
+        uint64_t captures = 0, clone_sets = 0, clone_bytes = 0, restores = 0, invalidations = 0;
+    };
+    bool capture_checkpoint(CheckpointHandle& out, std::string& err);
+    bool restore_checkpoint(const CheckpointHandle& handle, std::string& err);
+    void invalidate_checkpoints();
+    CowStats cow_stats() const;
+    int checkpoint_slot(const CheckpointHandle& handle) const;
+    int64_t checkpoint_tokens(const CheckpointHandle& handle) const;
+    size_t checkpoint_device_bytes(const CheckpointHandle& handle) const;
+    std::vector<std::pair<int, size_t>> checkpoint_device_bytes_by_device(const CheckpointHandle& handle) const;
+    bool checkpoint_sampler(const CheckpointHandle& handle, strata::kernels::SamplerParams& out) const;
     StateBytes state_bytes_by_category(int64_t tokens) const;
     size_t state_bytes(int64_t tokens) const;
     /// A token's embedding row (n_embd floats, host)

@@ -9860,6 +9860,7 @@ bool PlainModel::nonfinite_logits() const {
 
 bool PlainModel::repair_nonfinite(std::string& err) {
     if (!spec_end(err)) return false;
+    if (nc_) nc_invalidate_cow();
     cancel_frozen_states();
     for (PlainModel* st : chain()) {
         const OnDevice on(st->dev_);

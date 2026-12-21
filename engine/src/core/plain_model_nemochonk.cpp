@@ -659,6 +659,114 @@ bool PlainModel::nc_restore_state(const Snapshot& snap, std::string& err) {
     return true;
 }
 
+bool PlainModel::nc_save_cow(int64_t tokens, NcCowSnapshot& snap, std::string& err) {
+    if (nc_ == nullptr) {
+        err = "plain model: NemoChonk is not loaded";
+        return false;
+    }
+    if (phase_sampling_.active() || base_sampler_.edt) {
+        err = "plain model: NemoChonk COW checkpoints do not include phase sampling or EDT state";
+        return false;
+    }
+    NcState& S = *nc_;
+    const auto valid_token = [this](int32_t token) { return token >= 0 && (int64_t) token < n_vocab_; };
+    if (S.pending_tok < -1 || S.pending_pos < 0 || (S.pending_tok >= 0 && S.pending_pos != tokens) ||
+        (S.pending_tok >= 0 && !valid_token(S.pending_tok)) || (S.pending_tok < 0 && !S.drafts.empty())) {
+        err = "plain model: cannot save NemoChonk host state in the middle of a verify window";
+        return false;
+    }
+    for (int32_t token : S.drafts)
+        if (!valid_token(token)) {
+            err = "plain model: cannot save an invalid NemoChonk draft token";
+            return false;
+        }
+    if (S.drafts.size() > nc_snapshot::kMaxHostDrafts) {
+        err = "plain model: too many NemoChonk drafts to save";
+        return false;
+    }
+    if (tokens != S.nc.pos()) {
+        err = "plain model: a COW checkpoint is of the sequence's whole length only";
+        return false;
+    }
+    NcCowSnapshot out;
+    out.tokens = tokens;
+    out.slot = S.cur_slot;
+    if (!S.nc.capture_checkpoint(out.handle, err)) return false;
+    strata::kernels::SamplerParams core_sampler;
+    if (!S.nc.checkpoint_sampler(out.handle, core_sampler) ||
+        nc_snapshot::sampler_part(core_sampler) != nc_snapshot::sampler_part(sampler_)) {
+        err = "plain model: NemoChonk host and device sampler state differ";
+        return false;
+    }
+    out.host_part = nc_snapshot::host_part(S.host_snapshot(sampler_));
+    if (out.host_part.empty()) {
+        err = "plain model: too many NemoChonk drafts to save";
+        return false;
+    }
+    out.host_bytes = out.host_part.size();
+    out.device_bytes = S.nc.checkpoint_device_bytes_by_device(out.handle);
+    snap = std::move(out);
+    return true;
+}
+
+bool PlainModel::nc_restore_cow(const NcCowSnapshot& snap, std::string& err) {
+    if (nc_ == nullptr || !snap.handle.valid() || snap.host_part.empty() || snap.host_bytes != snap.host_part.size()) {
+        err = "plain model: empty or inconsistent NemoChonk COW snapshot";
+        return false;
+    }
+    if (phase_sampling_.active() || base_sampler_.edt) {
+        err = "plain model: NemoChonk COW checkpoints do not include phase sampling or EDT state";
+        return false;
+    }
+    NcState& S = *nc_;
+    if (snap.tokens != S.nc.checkpoint_tokens(snap.handle)) {
+        err = "plain model: NemoChonk COW token metadata differs";
+        return false;
+    }
+    nc_snapshot::HostState host;
+    if (!nc_snapshot::read_host_part(snap.host_part, host)) {
+        err = "plain model: invalid NemoChonk host snapshot part";
+        return false;
+    }
+    if (host.slot != S.cur_slot || snap.slot != S.cur_slot) {
+        err = "plain model: NemoChonk snapshot slot does not match the selected slot";
+        return false;
+    }
+    if (host.n_draft != S.n_draft || host.wide_exact != S.wide_exact || host.lazy_mtp != S.lazy_mtp) {
+        err = "plain model: NemoChonk snapshot draft configuration does not match";
+        return false;
+    }
+    const auto valid_token = [this](int32_t token) { return token >= 0 && (int64_t) token < n_vocab_; };
+    if (host.pending_tok < -1 || host.pending_pos < 0 || (host.pending_tok >= 0 && host.pending_pos != snap.tokens) ||
+        (host.pending_tok >= 0 && !valid_token(host.pending_tok)) || (host.pending_tok < 0 && !host.drafts.empty())) {
+        err = "plain model: invalid pending token in NemoChonk host snapshot";
+        return false;
+    }
+    for (int32_t token : host.drafts)
+        if (!valid_token(token)) {
+            err = "plain model: invalid draft token in NemoChonk host snapshot";
+            return false;
+        }
+    strata::kernels::SamplerParams core_sampler;
+    if (!S.nc.checkpoint_sampler(snap.handle, core_sampler) ||
+        nc_snapshot::sampler_part(core_sampler) != nc_snapshot::sampler_part(host.sampler)) {
+        err = "plain model: NemoChonk host and device sampler state differ in the snapshot";
+        return false;
+    }
+    if (!S.nc.restore_checkpoint(snap.handle, err)) return false;
+    sampler_ = host.sampler;
+    S.nc.set_sampler(sampler_);
+    S.commit_host_snapshot(host, sampler_);
+    return true;
+}
+
+void PlainModel::nc_invalidate_cow() {
+    if (nc_ != nullptr) nc_->nc.invalidate_checkpoints();
+}
+NemoChonk::CowStats PlainModel::nc_cow_stats() const {
+    return nc_ != nullptr ? nc_->nc.cow_stats() : NemoChonk::CowStats{};
+}
+
 PlainModel::NcStateBytes PlainModel::nc_state_bytes_by_category(int64_t tokens) const {
     if (nc_ == nullptr) return {};
     NcStateBytes bytes = nc_->nc.state_bytes_by_category(tokens);

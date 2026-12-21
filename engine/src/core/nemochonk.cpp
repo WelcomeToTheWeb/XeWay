@@ -24,6 +24,7 @@
 #include "ggml.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
@@ -137,7 +138,34 @@ struct NcStage {
     // restored by select_slot.  Slot 0's entry fills on the first switch away from slot 0; slots 1.. are allocated at load.
     int n_slots = 1;
     int cur_slot = 0;
+    bool cow = false;   // NC_COW=1 at load: sequence allocations have shared owners; the default path is unchanged
+    struct SlotBuffers {
+        struct Allocation {
+            void* ptr = nullptr;
+            size_t bytes = 0;
+        };
+        int dev = 0;
+        size_t bytes = 0;
+        std::vector<int64_t> geometry;
+        std::vector<float*> gdp_state, gdp_hist, gdp_snap, hist_snap;
+        std::vector<uint16_t*> kc, vc, ikc;
+        float* d_bias = nullptr;
+        uint32_t* d_allowed = nullptr;
+        void* bias_allocation = nullptr;   // retained even while the active bias pointer is cleared
+        void* allowed_allocation = nullptr;
+        float* pend = nullptr;
+        float* pend_snap = nullptr;
+        std::vector<Allocation> allocations;
+        SlotBuffers() = default;
+        SlotBuffers(const SlotBuffers&) = delete;
+        SlotBuffers& operator=(const SlotBuffers&) = delete;
+        ~SlotBuffers() {
+            set_current_device(dev);
+            for (const Allocation& a : allocations) gpu::free(a.ptr);
+        }
+    };
     struct SlotSave {
+        std::shared_ptr<SlotBuffers> buffers;   // owning; the pointer members below are non-owning aliases
         std::vector<float*> gdp_state, gdp_hist;
         std::vector<float*> gdp_snap, hist_snap;
         std::vector<uint16_t*> kc, vc, ikc;
@@ -158,6 +186,7 @@ struct NcStage {
     static_assert(std::is_nothrow_move_assignable_v<SlotSave>);
     static_assert(std::is_nothrow_copy_assignable_v<k::SamplerParams>);
     std::vector<SlotSave> slot_save;
+    std::vector<std::weak_ptr<SlotBuffers>> buffer_registry;   // live owners, including checkpoint-only owners
     // a chunk's buffers
     float *x = nullptr, *st = nullptr, *tmp = nullptr, *cur = nullptr, *rt = nullptr, *upd = nullptr, *aux = nullptr;
     void* xq = nullptr;
@@ -284,6 +313,285 @@ struct NcStage {
         owned.erase(it);
         gpu::free(p);
         bytes -= std::min(bytes, n);
+    }
+
+    std::vector<int64_t> cow_geometry() const {
+        return {N, H, D, V, R, KC, QW, KW, VW, C, NH, HD, IH, ID, top, E, K, L, n_vocab,
+                opt.cells, opt.max_t, decode_rows, n_slots, mtp ? 1 : 0};
+    }
+
+    uint64_t total_bytes() const {
+        if (!cow) return bytes;
+        uint64_t total = bytes;
+        std::vector<const SlotBuffers*> seen;
+        for (const auto& weak : buffer_registry) {
+            const auto owner = weak.lock();
+            if (!owner || std::find(seen.begin(), seen.end(), owner.get()) != seen.end()) continue;
+            seen.push_back(owner.get());
+            total += owner->bytes;
+        }
+        return total;
+    }
+
+    void register_owner(const std::shared_ptr<SlotBuffers>& owner) {
+        buffer_registry.erase(std::remove_if(buffer_registry.begin(), buffer_registry.end(),
+                                             [](const auto& weak) { return weak.expired(); }),
+                              buffer_registry.end());
+        for (const auto& weak : buffer_registry)
+            if (weak.lock() == owner) return;
+        buffer_registry.push_back(owner);
+    }
+
+    bool adopt_allocation(const std::shared_ptr<SlotBuffers>& owner, void* p, size_t n, std::string& err) {
+        const auto it = std::find(owned.begin(), owned.end(), p);
+        if (it == owned.end()) {
+            err = "nemochonk: COW allocation is missing from the stage's ownership record";
+            return false;
+        }
+        owner->allocations.push_back({p, n});
+        owned.erase(it);
+        bytes -= std::min(bytes, n);
+        owner->bytes += n;
+        return true;
+    }
+
+    static void prepare_aliases(const SlotBuffers& b, SlotSave& dst) {
+        dst.gdp_state = b.gdp_state;
+        dst.gdp_hist = b.gdp_hist;
+        dst.gdp_snap = b.gdp_snap;
+        dst.hist_snap = b.hist_snap;
+        dst.kc = b.kc;
+        dst.vc = b.vc;
+        dst.ikc = b.ikc;
+        dst.d_bias = b.d_bias;
+        dst.d_allowed = b.d_allowed;
+        dst.pend = b.pend;
+        dst.pend_snap = b.pend_snap;
+    }
+
+    static void copy_metadata(const SlotSave& src, SlotSave& dst) {
+        dst.allowed_rows = src.allowed_rows;
+        dst.pos = src.pos;
+        dst.history = src.history;
+        dst.sampler = src.sampler;
+        dst.pend_ok = src.pend_ok;
+        dst.mtp_done = src.mtp_done;
+        dst.snapping = src.snapping;
+        dst.snap_valid = src.snap_valid;
+    }
+
+    void copy_active_metadata(SlotSave& dst) const {
+        dst.allowed_rows = allowed_rows;
+        dst.pos = pos;
+        dst.history = history;
+        dst.sampler = sampler;
+        dst.pend_ok = pend_ok;
+        dst.mtp_done = mtp_done;
+        dst.snapping = snapping;
+        dst.snap_valid = snap_valid;
+    }
+
+    void commit_active(SlotSave& src) noexcept {
+        gdp_state = std::move(src.gdp_state);
+        gdp_hist = std::move(src.gdp_hist);
+        gdp_snap = std::move(src.gdp_snap);
+        hist_snap = std::move(src.hist_snap);
+        kc = std::move(src.kc);
+        vc = std::move(src.vc);
+        ikc = std::move(src.ikc);
+        d_bias = src.d_bias;
+        d_allowed = src.d_allowed;
+        allowed_rows = src.allowed_rows;
+        pos = src.pos;
+        history = std::move(src.history);
+        sampler = src.sampler;
+        pend = src.pend;
+        pend_ok = src.pend_ok;
+        mtp_done = src.mtp_done;
+        snapping = src.snapping;
+        snap_valid = src.snap_valid;
+    }
+
+    void sync_aliases(SlotSave& ss, bool active) {
+        prepare_aliases(*ss.buffers, ss);
+        if (!active) return;
+        gdp_state = ss.gdp_state;
+        gdp_hist = ss.gdp_hist;
+        gdp_snap = ss.gdp_snap;
+        hist_snap = ss.hist_snap;
+        kc = ss.kc;
+        vc = ss.vc;
+        ikc = ss.ikc;
+        d_bias = ss.d_bias;
+        d_allowed = ss.d_allowed;
+        pend = ss.pend;
+    }
+
+    bool adopt_cow_slot(SlotSave& ss, bool active, std::string& err) {
+        auto owner = std::make_shared<SlotBuffers>();
+        owner->dev = dev;
+        owner->geometry = cow_geometry();
+        if (active) {
+            owner->gdp_state = gdp_state;
+            owner->gdp_hist = gdp_hist;
+            owner->gdp_snap = gdp_snap;
+            owner->hist_snap = hist_snap;
+            owner->kc = kc;
+            owner->vc = vc;
+            owner->ikc = ikc;
+            owner->d_bias = d_bias;
+            owner->d_allowed = d_allowed;
+            owner->pend = pend;
+        } else {
+            owner->gdp_state = ss.gdp_state;
+            owner->gdp_hist = ss.gdp_hist;
+            owner->gdp_snap = ss.gdp_snap;
+            owner->hist_snap = ss.hist_snap;
+            owner->kc = ss.kc;
+            owner->vc = ss.vc;
+            owner->ikc = ss.ikc;
+            owner->d_bias = ss.d_bias;
+            owner->d_allowed = ss.d_allowed;
+            owner->pend = ss.pend;
+        }
+        owner->pend_snap = ss.pend_snap;
+        owner->bias_allocation = owner->d_bias;
+        owner->allowed_allocation = owner->d_allowed;
+        auto adopt_vec = [&](const auto& vec, size_t n) {
+            for (auto* p : vec)
+                if (!adopt_allocation(owner, p, n, err)) return false;
+            return true;
+        };
+        const size_t sv = (size_t) (H * V * D) * sizeof(float);
+        const size_t sh = (size_t) ((KC - 1) * C) * sizeof(float);
+        const size_t kv = (size_t) (opt.cells * HD) * sizeof(uint16_t);
+        const size_t iw = (size_t) (opt.cells * ID) * sizeof(uint16_t);
+        if (!adopt_vec(owner->gdp_state, sv) || !adopt_vec(owner->gdp_hist, sh) ||
+            !adopt_vec(owner->gdp_snap, (size_t) opt.max_t * sv) ||
+            !adopt_vec(owner->hist_snap, (size_t) opt.max_t * sh) ||
+            !adopt_vec(owner->kc, kv) || !adopt_vec(owner->vc, kv) || !adopt_vec(owner->ikc, iw))
+            return false;
+        if (owner->pend != nullptr && !adopt_allocation(owner, owner->pend, (size_t) N * sizeof(float), err))
+            return false;
+        if (owner->pend_snap != nullptr &&
+            !adopt_allocation(owner, owner->pend_snap,
+                              (size_t) std::max<int64_t>(opt.max_t, decode_rows) * N * sizeof(float), err))
+            return false;
+        if (owner->d_bias != nullptr &&
+            !adopt_allocation(owner, owner->d_bias, (size_t) n_vocab * sizeof(float), err))
+            return false;
+        const size_t words = (size_t) ((n_vocab + 31) / 32);
+        if (owner->d_allowed != nullptr &&
+            !adopt_allocation(owner, owner->d_allowed, (size_t) opt.max_t * words * sizeof(uint32_t), err))
+            return false;
+        ss.buffers = std::move(owner);
+        register_owner(ss.buffers);
+        sync_aliases(ss, active);
+        return true;
+    }
+
+    bool adopt_cow_slots(std::string& err) {
+        if (!cow) return true;
+        if (slot_save.size() != (size_t) n_slots) slot_save.resize((size_t) n_slots);
+        for (int slot = 0; slot < n_slots; ++slot)
+            if (!adopt_cow_slot(slot_save[(size_t) slot], slot == cur_slot, err)) return false;
+        return true;
+    }
+
+    std::shared_ptr<SlotBuffers> prepare_cow_clone(int slot, std::string& err) {
+        if (slot < 0 || slot >= n_slots || slot_save[(size_t) slot].buffers == nullptr) {
+            err = "nemochonk: COW clone has no slot allocation set";
+            return nullptr;
+        }
+        const std::shared_ptr<SlotBuffers> source = slot_save[(size_t) slot].buffers;
+        set_current_device(dev);
+        if (!gpu::stream_sync(cs) || (ps != nullptr && !gpu::stream_sync(ps))) {
+            err = std::string("nemochonk: COW clone sync: ") + gpu::last_error();
+            return nullptr;
+        }
+        auto owner = std::make_shared<SlotBuffers>();
+        owner->dev = dev;
+        owner->geometry = source->geometry;
+        owner->allocations.reserve(source->allocations.size());
+        std::string failure;
+        for (const SlotBuffers::Allocation& a : source->allocations) {
+            void* p = gpu::alloc_device(a.bytes);
+            if (p == nullptr) {
+                failure = "nemochonk: COW clone allocation of " + std::to_string(a.bytes) +
+                          " bytes failed: " + gpu::last_error();
+                break;
+            }
+            owner->allocations.push_back({p, a.bytes});
+            owner->bytes += a.bytes;
+            if (!gpu::copy_async(p, a.ptr, a.bytes, cs, "nemochonk COW clone")) {
+                failure = std::string("nemochonk: COW clone copy: ") + gpu::last_error();
+                break;
+            }
+        }
+        if (failure.empty() && !gpu::stream_sync(cs))
+            failure = std::string("nemochonk: COW clone completion: ") + gpu::last_error();
+        if (!failure.empty()) {
+            (void) gpu::stream_sync(cs);   // earlier async copies must finish before owner frees their destinations
+            err = failure;
+            return nullptr;
+        }
+        bool remap_ok = true;
+        auto remap = [&](const void* p) -> void* {
+            if (p == nullptr) return nullptr;
+            for (size_t i = 0; i < source->allocations.size(); ++i)
+                if (source->allocations[i].ptr == p) return owner->allocations[i].ptr;
+            remap_ok = false;
+            return nullptr;
+        };
+        auto remap_vec = [&](const auto& src, auto& dst) {
+            using V = std::decay_t<decltype(dst)>;
+            using P = typename V::value_type;
+            for (auto* p : src) {
+                if (p == nullptr) {
+                    dst.push_back(nullptr);
+                    continue;
+                }
+                void* q = remap(p);
+                if (q == nullptr) return;
+                dst.push_back(static_cast<P>(q));
+            }
+        };
+        remap_vec(source->gdp_state, owner->gdp_state);
+        remap_vec(source->gdp_hist, owner->gdp_hist);
+        remap_vec(source->gdp_snap, owner->gdp_snap);
+        remap_vec(source->hist_snap, owner->hist_snap);
+        remap_vec(source->kc, owner->kc);
+        remap_vec(source->vc, owner->vc);
+        remap_vec(source->ikc, owner->ikc);
+        owner->d_bias = static_cast<float*>(remap(source->d_bias));
+        owner->d_allowed = static_cast<uint32_t*>(remap(source->d_allowed));
+        owner->bias_allocation = remap(source->bias_allocation);
+        owner->allowed_allocation = remap(source->allowed_allocation);
+        owner->pend = static_cast<float*>(remap(source->pend));
+        owner->pend_snap = static_cast<float*>(remap(source->pend_snap));
+        if (!remap_ok) {
+            err = "nemochonk: COW clone found a pointer outside its allocation record";
+            return nullptr;
+        }
+        return owner;
+    }
+
+    bool validate_cow_owner(const std::shared_ptr<SlotBuffers>& owner, std::string& err) const {
+        if (owner == nullptr || owner->dev != dev || owner->geometry != cow_geometry()) {
+            err = "nemochonk: the COW checkpoint's slot or model shape differs";
+            return false;
+        }
+        return true;
+    }
+
+    bool adopt_current_allocation(void* p, size_t n, std::string& err) {
+        if (!cow) return true;
+        SlotSave& ss = slot_save[(size_t) cur_slot];
+        if (ss.buffers == nullptr) {
+            err = "nemochonk: COW is enabled but the selected slot has no allocation owner";
+            return false;
+        }
+        return adopt_allocation(ss.buffers, p, n, err);
     }
 
     // a routed layer's MXFP4 experts as kNativeMxfp4, straight into native_expert_grouped's blobs (to_native's
@@ -801,6 +1109,7 @@ struct NcStage {
         lb = lb_;
         le = le_;
         dev = dev_;
+        cow = std::getenv("NC_COW") != nullptr && std::getenv("NC_COW")[0] == '1';
         set_current_device(dev);
         n_layer = s.n_layer;
         N = s.n_embd;
@@ -914,7 +1223,8 @@ struct NcStage {
                              dalloc<float>(std::max<int64_t>(opt.max_t, decode_rows) * N, err)))
                 return false;
         }
-        return reset(err) && fp16_copies(err);
+        if (!reset(err) || !fp16_copies(err)) return false;
+        return adopt_cow_slots(err);
     }
 
     bool reset(std::string& err) {
@@ -1611,6 +1921,24 @@ struct NcStage {
     }
 };
 
+struct NemoChonk::CheckpointHandle::Impl {
+    struct Stage {
+        std::shared_ptr<NcStage::SlotBuffers> buffers;
+        int64_t pos = 0;
+        std::vector<int32_t> history;
+        k::SamplerParams sampler;
+        int allowed_rows = 0;
+        bool pend_ok = false;
+        int64_t mtp_done = 0;
+    };
+    uint64_t model_id = 0, epoch = 0;
+    int slot = 0, slots = 0, max_t = 0;
+    int64_t tokens = 0, cells = 0, vocab = 0;
+    bool mtp = false, valid = true;
+    size_t device_bytes = 0;
+    std::vector<Stage> stages;
+};
+
 struct NemoChonk::Impl {
     Options opt;
     std::unique_ptr<GgufModel> mtp_model;
@@ -1619,8 +1947,87 @@ struct NemoChonk::Impl {
     // a prompt of several chunks over several stages: each stage on its own thread, two buffers between two stages
     // (stage i writes chunk c into pipe[i][c % 2] once stage i + 1 has taken chunk c - 2 from it)
     std::vector<float*> pipe;   // pinned (the stages' copies take them directly)
+    uint64_t id = 0, cow_epoch = 1;
+    NemoChonk::CowStats cow_stats;
+    std::vector<std::weak_ptr<NemoChonk::CheckpointHandle::Impl>> cow_handles;
+    struct PreparedCow {
+        std::shared_ptr<NcStage::SlotBuffers> owner;
+        NcStage::SlotSave save;
+        NcStage::SlotSave active;
+    };
+    Impl() {
+        static std::atomic<uint64_t> next_id{1};
+        id = next_id.fetch_add(1, std::memory_order_relaxed);
+    }
     ~Impl() {
+        invalidate_cow();
         for (float* p : pipe) gpu::free(p);
+    }
+    void invalidate_cow() {
+        ++cow_epoch;
+        ++cow_stats.invalidations;
+        for (auto& weak : cow_handles) {
+            const auto handle = weak.lock();
+            if (!handle) continue;
+            handle->valid = false;
+            handle->stages.clear();
+            handle->device_bytes = 0;
+        }
+        cow_handles.clear();
+    }
+    bool cow_before_mutation(int slot, std::string& err) {
+        if (stages.empty() || std::none_of(stages.begin(), stages.end(), [](const auto& st) { return st->cow; }))
+            return true;
+        if (slot < 0) {
+            slot = stages.front()->cur_slot;
+            for (const auto& st : stages)
+                if (st->cur_slot != slot) {
+                    err = "nemochonk: the stages have different selected slots";
+                    return false;
+                }
+        }
+        std::vector<PreparedCow> prepared(stages.size());
+        std::vector<std::shared_ptr<NcStage::SlotBuffers>> replaced;   // release only after every stage has committed
+        replaced.reserve(stages.size());
+        for (size_t i = 0; i < stages.size(); ++i) {
+            NcStage& st = *stages[i];
+            if (!st.cow) continue;
+            if (slot >= st.n_slots || st.slot_save.size() != (size_t) st.n_slots ||
+                st.slot_save[(size_t) slot].buffers == nullptr) {
+                err = "nemochonk: COW is enabled but a stage has no slot allocation owner";
+                return false;
+            }
+            if (st.slot_save[(size_t) slot].buffers.use_count() <= 1) continue;
+            prepared[i].owner = st.prepare_cow_clone(slot, err);
+            if (prepared[i].owner == nullptr) return false;
+        }
+        // Copy every host alias and metadata record before changing any live pointer.  The commit below is moves only.
+        for (size_t i = 0; i < stages.size(); ++i) {
+            PreparedCow& p = prepared[i];
+            if (p.owner == nullptr) continue;
+            NcStage& st = *stages[i];
+            NcStage::SlotSave& ss = st.slot_save[(size_t) slot];
+            p.save.buffers = p.owner;
+            NcStage::copy_metadata(ss, p.save);
+            NcStage::prepare_aliases(*p.owner, p.save);
+            if (slot == st.cur_slot) {
+                st.copy_active_metadata(p.active);
+                NcStage::prepare_aliases(*p.owner, p.active);
+            }
+            st.register_owner(p.owner);
+        }
+        for (size_t i = 0; i < stages.size(); ++i) {
+            PreparedCow& p = prepared[i];
+            if (p.owner == nullptr) continue;
+            NcStage& st = *stages[i];
+            NcStage::SlotSave& ss = st.slot_save[(size_t) slot];
+            replaced.push_back(std::move(ss.buffers));
+            ss = std::move(p.save);
+            if (slot == st.cur_slot) st.commit_active(p.active);
+            ++cow_stats.clone_sets;
+            cow_stats.clone_bytes += p.owner->bytes;
+        }
+        return true;
     }
     bool pipelined = std::getenv("NC_PIPELINE") == nullptr || std::getenv("NC_PIPELINE")[0] != '0';
     NcStage& last() { return *stages.back(); }
@@ -1766,6 +2173,7 @@ bool NemoChonk::forward(const int32_t* tokens, int64_t T, bool all_rows, int32_t
             err = "nemochonk: a window of " + std::to_string(T) + " rows is wider than max_t";
             return false;
         }
+        if (!p_->cow_before_mutation(-1, err)) return false;
         const bool want = picks != nullptr || logits != nullptr;
         for (auto& st : p_->stages) {
             st->snapping = snap;
@@ -1797,6 +2205,7 @@ bool NemoChonk::rollback(int64_t pos0, int64_t keep, std::string& err) {
         if (!st->snap_valid) { err = "nemochonk: rollback has no valid snapping window"; return false; }
         if (keep < 1 || pos0 + keep > st->pos) { err = "nemochonk: rollback out of the window"; return false; }
     }
+    if (!p_->cow_before_mutation(-1, err)) return false;
     for (auto& st : p_->stages)
         if (!st->rollback(pos0, keep, err)) return false;
     return true;
@@ -1806,30 +2215,74 @@ void NemoChonk::set_sampler(const strata::kernels::SamplerParams& sp) { p_->last
 
 bool NemoChonk::set_logit_bias(const std::vector<float>& bias, std::string& err) {
     NcStage& L = p_->last();
+    if (!bias.empty() && (int64_t) bias.size() != L.n_vocab) {
+        err = "nemochonk: logit bias length mismatch";
+        return false;
+    }
+    if (!p_->cow_before_mutation(-1, err)) return false;
     set_current_device(L.dev);
+    NcStage::SlotSave* ss = L.cow ? &L.slot_save[(size_t) L.cur_slot] : nullptr;
     if (bias.empty()) {
         L.d_bias = nullptr;
+        if (ss != nullptr) {
+            ss->buffers->d_bias = nullptr;   // bias_allocation and its allocation record stay retained
+            ss->d_bias = nullptr;
+        }
         return true;
     }
-    if ((int64_t) bias.size() != L.n_vocab) { err = "nemochonk: logit bias length mismatch"; return false; }
-    if (L.d_bias == nullptr && !(L.d_bias = L.dalloc<float>(L.n_vocab, err))) return false;
-    return L.put(L.d_bias, bias.data(), bias.size() * 4, err);
+    if (L.d_bias == nullptr) {
+        if (ss != nullptr && ss->buffers->bias_allocation != nullptr) {
+            L.d_bias = static_cast<float*>(ss->buffers->bias_allocation);
+        } else {
+            if (!(L.d_bias = L.dalloc<float>(L.n_vocab, err))) return false;
+            if (!L.adopt_current_allocation(L.d_bias, (size_t) L.n_vocab * sizeof(float), err)) return false;
+            if (ss != nullptr) ss->buffers->bias_allocation = L.d_bias;
+        }
+    }
+    if (ss != nullptr) {
+        ss->buffers->d_bias = L.d_bias;
+        ss->buffers->bias_allocation = L.d_bias;
+        ss->d_bias = L.d_bias;
+    }
+    return L.put(L.d_bias, bias.data(), bias.size() * sizeof(float), err);
 }
 
 bool NemoChonk::set_allowed(const uint32_t* rows, int T, std::string& err) {
     NcStage& L = p_->last();
+    if (!p_->cow_before_mutation(-1, err)) return false;
     set_current_device(L.dev);
+    NcStage::SlotSave* ss = L.cow ? &L.slot_save[(size_t) L.cur_slot] : nullptr;
     if (rows == nullptr || T <= 0) {
         L.d_allowed = nullptr;
         L.allowed_rows = 0;
+        if (ss != nullptr) {
+            ss->buffers->d_allowed = nullptr;   // allowed_allocation and its allocation record stay retained
+            ss->d_allowed = nullptr;
+            ss->allowed_rows = 0;
+        }
         return true;
     }
     const size_t words = (size_t) ((L.n_vocab + 31) / 32);
     const int cap = std::min<int>(T, (int) L.opt.max_t);
     static_assert(sizeof(uint32_t) == 4);
-    if (L.d_allowed == nullptr && !(L.d_allowed = L.dalloc<uint32_t>(L.opt.max_t * (int64_t) words, err))) return false;
-    if (!L.put(L.d_allowed, rows, (size_t) cap * words * 4, err)) return false;
+    const size_t bytes = (size_t) L.opt.max_t * words * sizeof(uint32_t);
+    if (L.d_allowed == nullptr) {
+        if (ss != nullptr && ss->buffers->allowed_allocation != nullptr) {
+            L.d_allowed = static_cast<uint32_t*>(ss->buffers->allowed_allocation);
+        } else {
+            if (!(L.d_allowed = L.dalloc<uint32_t>(L.opt.max_t * (int64_t) words, err))) return false;
+            if (!L.adopt_current_allocation(L.d_allowed, bytes, err)) return false;
+            if (ss != nullptr) ss->buffers->allowed_allocation = L.d_allowed;
+        }
+    }
+    if (ss != nullptr) {
+        ss->buffers->d_allowed = L.d_allowed;
+        ss->buffers->allowed_allocation = L.d_allowed;
+        ss->d_allowed = L.d_allowed;
+    }
+    if (!L.put(L.d_allowed, rows, (size_t) cap * words * sizeof(uint32_t), err)) return false;
     L.allowed_rows = cap;
+    if (ss != nullptr) ss->allowed_rows = cap;
     return true;
 }
 
@@ -1843,6 +2296,7 @@ bool NemoChonk::has_mtp() const { return !p_->stages.empty() && p_->stages.back(
 
 bool NemoChonk::draft(int32_t tok, int n, std::vector<int32_t>& out, std::string& err) {
     try {
+        if (!p_->cow_before_mutation(-1, err)) return false;
         return p_->last().draft(tok, n, out, err);
     } catch (const std::exception& e) {
         err = std::string("nemochonk: draft: ") + e.what();
@@ -2011,6 +2465,7 @@ bool NemoChonk::restore(int64_t tokens, const std::vector<std::vector<uint8_t>>&
             }
     }
 
+    if (!p_->cow_before_mutation(-1, err)) return false;
     size_t at = 1;
     for (auto& st : p_->stages) {
         set_current_device(st->dev);
@@ -2035,6 +2490,183 @@ bool NemoChonk::restore(int64_t tokens, const std::vector<std::vector<uint8_t>>&
             !set_allowed(allowed.empty() ? nullptr : allowed.data(), (int) meta.allowed_rows, err))
             return false;
     }
+    return true;
+}
+
+bool NemoChonk::capture_checkpoint(CheckpointHandle& out, std::string& err) {
+    try {
+        if (p_->stages.empty()) {
+            err = "nemochonk: not loaded";
+            return false;
+        }
+        if (!p_->stages.front()->cow) {
+            err = "nemochonk: COW checkpoints require NC_COW=1 before load";
+            return false;
+        }
+        const NcStage& L = p_->last();
+        if (L.sampler.edt) {
+            err = "nemochonk: COW checkpoints do not include EDT state";
+            return false;
+        }
+        for (const auto& st : p_->stages) {
+            if (!st->cow || st->cur_slot != L.cur_slot || st->pos != L.pos ||
+                st->slot_save.size() != (size_t) st->n_slots ||
+                st->slot_save[(size_t) st->cur_slot].buffers == nullptr) {
+                err = "nemochonk: COW capture needs one consistent, COW-enabled selected slot";
+                return false;
+            }
+            set_current_device(st->dev);
+            if (!gpu::stream_sync(st->cs) || (st->ps != nullptr && !gpu::stream_sync(st->ps))) {
+                err = std::string("nemochonk: COW capture sync: ") + gpu::last_error();
+                return false;
+            }
+        }
+        auto handle = std::make_shared<CheckpointHandle::Impl>();
+        handle->model_id = p_->id;
+        handle->epoch = p_->cow_epoch;
+        handle->slot = L.cur_slot;
+        handle->slots = L.n_slots;
+        handle->max_t = (int) L.opt.max_t;
+        handle->tokens = L.pos;
+        handle->cells = L.opt.cells;
+        handle->vocab = L.n_vocab;
+        handle->mtp = L.mtp;
+        for (const auto& st : p_->stages) {
+            CheckpointHandle::Impl::Stage state;
+            state.buffers = st->slot_save[(size_t) st->cur_slot].buffers;
+            if (!st->validate_cow_owner(state.buffers, err)) return false;
+            state.pos = st->pos;
+            state.history = st->history;
+            state.sampler = st->sampler;
+            state.sampler.logit_bias = nullptr;
+            state.sampler.allowed = nullptr;
+            state.allowed_rows = st->allowed_rows;
+            state.pend_ok = st->pend_ok;
+            state.mtp_done = st->mtp_done;
+            handle->device_bytes += state.buffers->bytes;
+            handle->stages.push_back(std::move(state));
+        }
+        p_->cow_handles.erase(std::remove_if(p_->cow_handles.begin(), p_->cow_handles.end(),
+                                             [](const auto& weak) { return weak.expired(); }),
+                              p_->cow_handles.end());
+        p_->cow_handles.push_back(handle);
+        out.p_ = std::move(handle);
+        ++p_->cow_stats.captures;
+        return true;
+    } catch (const std::exception& e) {
+        err = std::string("nemochonk: COW capture: ") + e.what();
+        return false;
+    }
+}
+
+bool NemoChonk::restore_checkpoint(const CheckpointHandle& handle, std::string& err) {
+    try {
+        if (p_->stages.empty() || !p_->stages.front()->cow) {
+            err = "nemochonk: COW checkpoints require NC_COW=1 before load";
+            return false;
+        }
+        const auto saved = handle.p_;
+        if (saved == nullptr || !saved->valid || saved->model_id != p_->id || saved->epoch != p_->cow_epoch) {
+            err = "nemochonk: the COW checkpoint is invalid for this model generation";
+            return false;
+        }
+        if (p_->stages.empty() || saved->stages.size() != p_->stages.size()) {
+            err = "nemochonk: the COW checkpoint's stage count differs";
+            return false;
+        }
+        const NcStage& L = p_->last();
+        if (saved->slot != L.cur_slot || saved->slots != L.n_slots || saved->cells != L.opt.cells ||
+            saved->vocab != L.n_vocab || saved->max_t != (int) L.opt.max_t || saved->mtp != L.mtp ||
+            saved->tokens < 0 || saved->tokens > L.opt.cells) {
+            err = "nemochonk: the COW checkpoint's slot or model shape differs";
+            return false;
+        }
+        std::vector<Impl::PreparedCow> prepared(p_->stages.size());
+        std::vector<std::shared_ptr<NcStage::SlotBuffers>> replaced;   // no owner destruction during the stage commit
+        replaced.reserve(p_->stages.size());
+        for (size_t i = 0; i < p_->stages.size(); ++i) {
+            NcStage& st = *p_->stages[i];
+            const auto& state = saved->stages[i];
+            if (st.cur_slot != saved->slot) {
+                err = "nemochonk: the COW checkpoint's selected slot differs";
+                return false;
+            }
+            if (state.pos != saved->tokens) {
+                err = "nemochonk: the COW checkpoint's position metadata differs";
+                return false;
+            }
+            if (!st.validate_cow_owner(state.buffers, err)) return false;
+            set_current_device(st.dev);
+            if (!gpu::stream_sync(st.cs) || (st.ps != nullptr && !gpu::stream_sync(st.ps))) {
+                err = std::string("nemochonk: COW restore sync: ") + gpu::last_error();
+                return false;
+            }
+            Impl::PreparedCow& p = prepared[i];
+            p.owner = state.buffers;
+            p.save.buffers = p.owner;
+            p.save.pos = state.pos;
+            p.save.history = state.history;
+            p.save.sampler = state.sampler;
+            p.save.sampler.logit_bias = nullptr;
+            p.save.sampler.allowed = nullptr;
+            p.save.allowed_rows = state.allowed_rows;
+            p.save.pend_ok = state.pend_ok;
+            p.save.mtp_done = state.mtp_done;
+            p.save.snap_valid = false;
+            NcStage::prepare_aliases(*p.owner, p.save);
+            NcStage::copy_metadata(p.save, p.active);
+            NcStage::prepare_aliases(*p.owner, p.active);
+            st.register_owner(p.owner);
+        }
+        // All host copies and registrations are done; this commit cannot throw or free an owner mid-swap.
+        for (size_t i = 0; i < p_->stages.size(); ++i) {
+            NcStage& st = *p_->stages[i];
+            Impl::PreparedCow& p = prepared[i];
+            NcStage::SlotSave& ss = st.slot_save[(size_t) st.cur_slot];
+            replaced.push_back(std::move(ss.buffers));
+            ss = std::move(p.save);
+            st.commit_active(p.active);
+            st.snapping = false;
+        }
+        ++p_->cow_stats.restores;
+        return true;
+    } catch (const std::exception& e) {
+        err = std::string("nemochonk: COW restore: ") + e.what();
+        return false;
+    }
+}
+
+bool NemoChonk::CheckpointHandle::valid() const { return p_ != nullptr && p_->valid; }
+void NemoChonk::invalidate_checkpoints() { p_->invalidate_cow(); }
+NemoChonk::CowStats NemoChonk::cow_stats() const { return p_->cow_stats; }
+int NemoChonk::checkpoint_slot(const CheckpointHandle& handle) const {
+    return handle.p_ != nullptr && handle.p_->valid ? handle.p_->slot : -1;
+}
+int64_t NemoChonk::checkpoint_tokens(const CheckpointHandle& handle) const {
+    return handle.p_ != nullptr && handle.p_->valid ? handle.p_->tokens : -1;
+}
+size_t NemoChonk::checkpoint_device_bytes(const CheckpointHandle& handle) const {
+    return handle.p_ != nullptr && handle.p_->valid ? handle.p_->device_bytes : 0;
+}
+std::vector<std::pair<int, size_t>> NemoChonk::checkpoint_device_bytes_by_device(
+    const CheckpointHandle& handle) const {
+    std::vector<std::pair<int, size_t>> out;
+    if (handle.p_ == nullptr || !handle.p_->valid) return out;
+    for (const auto& state : handle.p_->stages) {
+        const int dev = state.buffers->dev;
+        const auto it = std::find_if(out.begin(), out.end(), [dev](const auto& entry) { return entry.first == dev; });
+        if (it == out.end())
+            out.emplace_back(dev, state.buffers->bytes);
+        else
+            it->second += state.buffers->bytes;
+    }
+    return out;
+}
+bool NemoChonk::checkpoint_sampler(const CheckpointHandle& handle, strata::kernels::SamplerParams& out) const {
+    if (handle.p_ == nullptr || !handle.p_->valid || handle.p_->stages.empty()) return false;
+    out = handle.p_->stages.back().sampler;
+    out.logit_bias = nullptr;
+    out.allowed = nullptr;
     return true;
 }
 
@@ -2072,6 +2704,7 @@ bool NemoChonk::embed(int32_t tok, float* dst) const {
 }
 
 bool NemoChonk::reset(std::string& err) {
+    if (!p_->cow_before_mutation(-1, err)) return false;
     for (auto& st : p_->stages)
         if (!st->reset(err)) return false;
     return true;
@@ -2088,7 +2721,7 @@ int64_t NemoChonk::pos() const { return p_->stages.empty() ? 0 : p_->stages[0]->
 int64_t NemoChonk::vocab() const { return p_->stages.empty() ? 0 : p_->stages[0]->n_vocab; }
 uint64_t NemoChonk::device_bytes() const {
     uint64_t b = 0;
-    for (const auto& st : p_->stages) b += st->bytes;
+    for (const auto& st : p_->stages) b += st->total_bytes();
     return b;
 }
 void NemoChonk::set_dump(Dump d) {
