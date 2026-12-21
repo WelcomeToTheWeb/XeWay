@@ -351,6 +351,72 @@ int main(int argc, char** argv) {
         compare(long_ref_a, long_got_a, "long MTP indexer cache isolation A");
         compare(long_ref_b, long_got_b, "long MTP indexer cache isolation B");
 
+        // Opt-in draft-only indexer selection reuse.  At pos == top, step 0 attend-alls; stale higher-position
+        // selections deliberately remain in scratch across restore, so deleting the host guard cannot pass unnoticed.
+        check(nc.mtp_sel_reused() == 0, "indexer selection reuse is off by default");
+        std::vector<std::vector<uint8_t>> reuse_parts;
+        std::vector<uint8_t> reuse_types;
+        std::vector<int32_t> straddle((size_t) spec.idx_top_k);
+        for (size_t i = 0; i < straddle.size(); ++i) straddle[i] = 1 + (int32_t) ((i * 37) % 10000);
+        require(reset_slot(nc, 0, err) && run_prefix(nc, 0, straddle, err), "straddle reuse prefix", err);
+        const int64_t straddle_pos = nc.pos();
+        require(straddle_pos == spec.idx_top_k, "straddle prefix is exactly at top-k", "");
+        require(nc.save(straddle_pos, reuse_parts, reuse_types, err), "save straddle reuse prefix", err);
+        const std::vector<int32_t> verify_window{901, 902, 903, 904};
+        std::vector<int32_t> stale_picks(verify_window.size());
+        auto restore_with_stale_sel = [&] {
+            require(nc.restore(straddle_pos, reuse_parts, err), "restore straddle before stale verify", err);
+            require(nc.forward(verify_window.data(), (int64_t) verify_window.size(), true, stale_picks.data(),
+                               nullptr, false, err),
+                    "push selections above the straddle position", err);
+            require(nc.restore(straddle_pos, reuse_parts, err), "rewind with stale selections", err);
+        };
+        std::vector<int32_t> straddle_off, straddle_on;
+        unsetenv("NC_MTP_SEL_REUSE");
+        restore_with_stale_sel();
+        require(nc.draft(901, 3, straddle_off, err), "straddle reference draft", err);
+        const uint64_t straddle_before = nc.mtp_sel_reused();
+        restore_with_stale_sel();
+        setenv("NC_MTP_SEL_REUSE", "1", 1);
+        require(nc.draft(901, 3, straddle_on, err), "straddle fallback draft", err);
+        check(straddle_on == straddle_off, "attend-all boundary falls back bit-for-bit with stale scratch");
+        check(nc.mtp_sel_reused() == straddle_before, "attend-all boundary never reuses stale selections");
+        unsetenv("NC_MTP_SEL_REUSE");
+
+        std::vector<int32_t> reuse_off, reuse_on, reuse_again;
+        require(reset_slot(nc, 0, err) && run_prefix(nc, 0, long_a, err), "long reuse prefix", err);
+        const int64_t reuse_pos = nc.pos();
+        require(reuse_pos > spec.idx_top_k, "long reuse prefix crosses the indexer top-k threshold", "");
+        require(nc.save(reuse_pos, reuse_parts, reuse_types, err), "save long reuse prefix", err);
+        const uint64_t reuse_before = nc.mtp_sel_reused();
+        std::vector<int32_t> off_picks(verify_window.size()), on_picks(verify_window.size());
+        std::vector<float> off_logits(verify_window.size() * (size_t) vocab);
+        std::vector<float> on_logits(verify_window.size() * (size_t) vocab);
+        require(nc.draft(901, 3, reuse_off, err), "long reuse reference draft", err);
+        require(nc.forward(verify_window.data(), (int64_t) verify_window.size(), true, off_picks.data(),
+                           off_logits.data(), false, err),
+                "long reuse reference verify", err);
+        require(nc.restore(reuse_pos, reuse_parts, err), "restore long reuse prefix", err);
+        setenv("NC_MTP_SEL_REUSE", "1", 1);
+        require(nc.draft(901, 3, reuse_on, err), "long reuse draft", err);
+        check(nc.mtp_sel_reused() == reuse_before + 2, "two later draft rows reuse step zero's selection");
+        check(reuse_on.size() == 3 &&
+                  std::all_of(reuse_on.begin(), reuse_on.end(), [vocab](int32_t t) { return t >= 0 && t < vocab; }),
+              "reused drafts are complete and inside the vocabulary");
+        require(nc.forward(verify_window.data(), (int64_t) verify_window.size(), true, on_picks.data(),
+                           on_logits.data(), false, err),
+                "long reuse verify", err);
+        check(off_picks == on_picks, "selection reuse leaves verify picks bit-identical");
+        check(off_logits == on_logits, "selection reuse leaves verify logits bit-identical");
+        require(nc.restore(reuse_pos, reuse_parts, err), "restore long reuse replay prefix", err);
+        unsetenv("NC_MTP_SEL_REUSE");
+        require(nc.draft(901, 3, reuse_again, err), "long reuse restored reference draft", err);
+        check(reuse_again == reuse_off, "selection reuse restore replays the reference draft");
+        std::printf("nc_mtp_slot_test: selection reuse drafts %s, reused rows %llu\n",
+                    reuse_off == reuse_on ? "unchanged" : "changed",
+                    (unsigned long long) (nc.mtp_sel_reused() - reuse_before));
+        unsetenv("NC_MTP_SEL_REUSE");
+
         // Draft A, disturb B, then continue A.  Both draft chains and the following trunk row must match.
         const int32_t first_a = 901, next_a = 902, first_b = 903, next_b = 904;
         Probe draft_ref, draft_got;

@@ -60,6 +60,9 @@ public:
     /// and chains n greedy drafts for the positions after it into `out`.
     bool has_mtp() const;
     bool draft(int32_t tok, int n, std::vector<int32_t>& out, std::string& err);
+    /// Draft rows that reused step 0's indexer selection under NC_MTP_SEL_REUSE=1 (zero by default).  Reuse is
+    /// draft-only and requires pos > idx_top_k, so step 0 never held the attend-all sentinel.
+    uint64_t mtp_sel_reused() const;
     struct StateBytes {
         size_t meta = 0, recurrent = 0, conv_history = 0, kv = 0, indexer = 0;
         size_t mtp_kv = 0, mtp_indexer = 0, mtp_pending = 0;

@@ -241,6 +241,7 @@ struct NcStage {
     bool pend_ok = false;
     int64_t mtp_done = 0;
     int64_t chk_n = 0, chk_hit = 0;
+    uint64_t sel_reused = 0;   // draft rows that reused step 0's indexer selection (NC_MTP_SEL_REUSE)
     // NC_PROFILE=1: the stream synced after each part of a chunk, its time added up (ms), printed every 64 chunks.
     // MTP has its own timer and inner bins: its mqa()/moe() calls must not inflate the trunk's bins or shorten bin 6.
     bool prof = std::getenv("NC_PROFILE") != nullptr;
@@ -1422,7 +1423,7 @@ struct NcStage {
         tick(17);
     }
 
-    void mqa(const Layer& b, int64_t l, int64_t T, int64_t p0) {
+    void mqa(const Layer& b, int64_t l, int64_t T, int64_t p0, bool reuse_sel = false) {
         const size_t a = (size_t) b.idx;
         proj(b.q, cur, q, T);
         proj(b.k, cur, kk, T);
@@ -1436,7 +1437,8 @@ struct NcStage {
         k::nc_store_f16(ik, ikc[a], T, ID, p0, cs);
         tick(19);
         const bool select = p0 + T > top;
-        if (select) {
+        const bool reuse = reuse_sel && select && sel != nullptr;
+        if (select && !reuse) {
             k::nc_layer_norm(cur, b.iqn_w, b.iqn_b, xn, T, (int) N, ln_eps, cs);
             proj(b.iqb, xn, iq, T);
             proj(b.iproj, cur, iw, T);
@@ -1452,6 +1454,7 @@ struct NcStage {
                 tick(22);
             }
         }
+        if (reuse) ++sel_reused;
         static const bool old = std::getenv("NC_MQA_OLD") != nullptr;
         if (old)
             k::nc_mqa(q, kc[a], vc[a], select ? sel : nullptr, (int) top, att, T, p0, (int) NH, (int) HD,
@@ -1624,7 +1627,8 @@ struct NcStage {
 
     // the MTP head over R rows: h rows mg (device), the next tokens toks (host), cells [c0, c0 + R); the head's
     // normed rows in mout; with pick, the last row's greedy token
-    bool mtp_rows(const int32_t* toks, int64_t R, int64_t c0, int32_t* pick, std::string& err) {
+    bool mtp_rows(const int32_t* toks, int64_t R, int64_t c0, int32_t* pick, std::string& err,
+                  bool reuse_sel = false) {
         MtpProfileScope profile_scope(*this);
         if (c0 + R > opt.cells) { err = "nemochonk: the MTP head's cells are full"; return false; }
         if (!embed_rows(toks, R, x, err)) return false;
@@ -1634,7 +1638,7 @@ struct NcStage {
         gpu::copy2d_async(st + N, (size_t) (2 * N) * 4, tmp, (size_t) N * 4, (size_t) N * 4, (size_t) R, cs);
         proj(ehp, st, x, R);
         k::native_qsa_rms_norm_weighted(x, mL.attn_norm, cur, (int) N, (int) R, eps, cs);
-        mqa(mL, n_layer, R, c0);
+        mqa(mL, n_layer, R, c0, reuse_sel);
         k::add_inplace(upd, x, R * N, cs);
         gpu::copy_async(xn, upd, (size_t) (R * N) * 4, cs, "nemochonk mtp residual");
         k::native_qsa_rms_norm_weighted(xn, mL.ffn_norm, cur, (int) N, (int) R, eps, cs);
@@ -1878,10 +1882,14 @@ struct NcStage {
         outd.clear();
         if (!mtp || !pend_ok || mtp_done != pos - 1 || n < 1) return true;   // (no row before tok: no drafts)
         gpu::copy_async(mg, pend, (size_t) N * 4, cs, "nemochonk mtp pend");
+        const char* reuse_env = std::getenv("NC_MTP_SEL_REUSE");
+        // pos > top proves step 0's row has a real selection, not the -1 attend-all sentinel.  Later rows reuse it
+        // only inside this draft chain; trunk and verify calls never pass the flag.
+        const bool reuse = reuse_env != nullptr && reuse_env[0] != '0' && n > 1 && pos > top;
         int32_t d = tok;
         for (int i = 0; i < n && pos - 1 + i < opt.cells; ++i) {
             if (i > 0) gpu::copy_async(mg, mout, (size_t) N * 4, cs, "nemochonk mtp chain");
-            if (!mtp_rows(&d, 1, pos - 1 + i, &d, err)) return false;
+            if (!mtp_rows(&d, 1, pos - 1 + i, &d, err, reuse && i > 0)) return false;
             if (i == 0) mtp_done = pos;
             outd.push_back(d);
         }
@@ -2303,6 +2311,8 @@ bool NemoChonk::draft(int32_t tok, int n, std::vector<int32_t>& out, std::string
         return false;
     }
 }
+
+uint64_t NemoChonk::mtp_sel_reused() const { return p_->stages.empty() ? 0 : p_->last().sel_reused; }
 
 bool NemoChonk::save(int64_t tokens, std::vector<std::vector<uint8_t>>& parts, std::vector<uint8_t>& typesize,
                      std::string& err) {
