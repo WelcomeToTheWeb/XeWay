@@ -1622,16 +1622,17 @@ CATALOG = [
     {"family": "unsloth", "group": "qwen38", "title": "Qwen3.8-Flash-Next (Unsloth UD)", "arch": "qwen",
      "kind": "gguf", "by": "Unsloth's 1- to 8-bit quantizations", "engine": "unsloth",
      "about": "1 to 4 bits (UD-IQ1_M to UD-Q4_K_XL) and 5 to 8 bits; with too little RAM part of the experts is read "
-              "from the SSD",
+              "from the SSD; pictures and video through the repository's own vision encoder",
      "repo": "unsloth/Qwen3.8-Flash-Next-GGUF",
      "pattern": r"^(?P<tier>[A-Za-z0-9_-]+)/Qwen3\.8-Flash-Next-(?P=tier)-(?P<i>\d{5})-of-(?P<n>\d{5})\.gguf$",
      "dir": "unsloth-{tier}", "pack": "unsloth-{tl}", "pack_args": ["--compat-bf16"],
      "id": "xeway-unsloth-{tl}", "ple": 26.8, "kv_token": 13.7e3, "seq_gib": 0.15, "max_ctx": 262144,
-     "vision": False, "match": "Qwen3.8-Flash-Next-",
+     "vision": True, "match": "Qwen3.8-Flash-Next-",
      "quants": {"UD-IQ1_M": "~1-bit: 68.0 GB", "UD-Q2_0": "2-bit: 70.5 GB", "UD-IQ2_XS": "2-bit i-quant: 75.8 GB",
                 "UD-Q2_K_XL": "2-3-bit: 79.6 GB", "UD-IQ3_XXS": "3-bit i-quant: 83.6 GB",
                 "UD-Q3_K_XL": "3-bit: 89.5 GB", "UD-IQ4_XS": "~4-bit i-quant: 93.7 GB",
-                "UD-Q4_K_XL": "4-bit, EXPERIMENTAL: 77 GB of experts", "Q8_0": "8-bit"}},
+                "UD-Q4_K_XL": "4-bit, EXPERIMENTAL: 77 GB of experts", "Q8_0": "8-bit"},
+     "mmproj": {"repo": "unsloth/Qwen3.8-Flash-Next-GGUF", "path": "mmproj-BF16.gguf", "size": 907542944}},
     {"family": "huihui-unsloth", "group": "qwen38", "title": "Qwen3.8-Flash-Next (huihui-ai, abliterated)",
      "arch": "qwen", "kind": "gguf", "by": "huihui-ai's uncensored copy, Unsloth's sizes", "engine": "huihui-unsloth",
      "about": "refusals removed (abliteration): far fewer refusals and reduced safety filtering, so check what it "
@@ -3179,17 +3180,38 @@ def write_plain_config(e: dict, t: dict, say=print) -> str | None:
 def vision_on_write(e: dict, t: dict, cfg: dict, native: Path, say=print) -> bool:
     """Give a new config its picture reader: the family names a vision encoder, it is in the model's folder, and a
     reader this host can run is known from an installed config.  Returns whether vision is on."""
-    mm = t.get("mmproj")
-    if not e.get("vision") or not mm or not Path(mm).is_file():
+    sec = vision_reader(e, t.get("mmproj"), cfg, native)
+    if sec is None:
+        if e.get("vision") and t.get("mmproj") and Path(t["mmproj"]).is_file():
+            say("no picture reader on this host (no installed config names a reader that exists): the model serves text "
+                "only, xeway set <id> vision images works once a reader is installed")
         return False
+    cfg["vision"] = sec
+    return True
+
+
+def vision_reader(e: dict, mm, cfg: dict, native) -> dict | None:
+    """The picture-reader section for a model: the family names a vision encoder, its file is here, and a reader this
+    host can run is known (the release's own beside the engine, else one an installed config names).  None when any of
+    those is missing."""
+    if not e.get("vision") or not mm or not Path(mm).is_file():
+        return None
     own = Path(cfg.get("exe", "")).parent / "xestrata-vision"   # the release's own reader (make_release.sh copies it)
     exe = own if own.is_file() else vision_exe()
     if exe is None:
-        say("no picture reader on this host (no installed config names a reader that exists): the model serves text "
-            "only, xeway set <id> vision images works once a reader is installed")
-        return False
-    cfg["vision"] = {"exe": str(exe), "mmproj": str(mm), "model": str(native), "gpu": False, "max_tokens": 1024}
-    return True
+        return None
+    return {"exe": str(exe), "mmproj": str(mm), "model": str(native), "gpu": False, "max_tokens": 1024}
+
+
+def attachable_vision(cfg: dict, fam: dict | None = None) -> dict | None:
+    """The reader a config that has no vision section could take on its first turn-on: its family names a vision
+    encoder, the file sits beside the model's own, and this host knows a reader.  None when any is missing."""
+    fam = fam if fam is not None else (family_of({"cfg": cfg}) or {})
+    native = arg_of(cfg, "--native")
+    mm = (fam.get("mmproj") or {}).get("path")
+    if not native or not mm:
+        return None
+    return vision_reader(fam, Path(native).parent / Path(mm).name, cfg, Path(native))
 
 
 def template_for(e: dict) -> dict | None:
@@ -3676,6 +3698,10 @@ def vision_modes(cfg: dict) -> tuple[list[str], str]:
     v = vision_section(cfg)
     fam = family_of({"cfg": cfg}) or {}
     if v is None:
+        # no section yet: the modes are offered when a reader could be attached, and save_vision attaches it on the
+        # first turn-on
+        v = attachable_vision(cfg, fam)
+    if v is None:
         if fam.get("arch") == "hy4":
             return ["off"], "Hy4-Flash reads no pictures (it has no vision tower)"
         if fam.get("arch") == "nemochonk":
@@ -3722,6 +3748,11 @@ def save_vision(m: dict, mode: str, video: dict | None = None) -> None:
     else:
         v = cfg.get("vision") if isinstance(cfg.get("vision"), dict) else xp.pop("vision_off", None)
         v = v if isinstance(v, dict) else vision_unstash(cfg)
+        if v is None:
+            # no reader in the config yet: take the one its family supports, when the encoder and a reader are here
+            v = attachable_vision(cfg)
+        if v is None:
+            raise ValueError(f"{mode}: {vision_modes(cfg)[1] or 'no picture reader in this config'}")
         vision_unstash(cfg)
         xp.pop("vision_off", None)
         cfg["vision"] = v

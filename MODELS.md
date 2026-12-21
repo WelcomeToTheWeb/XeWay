@@ -45,7 +45,8 @@ machine). From the command line: `xeway families`, `xeway sizes FAMILY` and `xew
 | [SenseNova-Loop-9B](#sensenova-loop-9b) | `engine/` | 1 | 16 GB+ | not measured | not measured | images | 512K |
 | [GLM-5.3-Flash](#glm-53-flash-experimental) (experimental) | `engine/` | 2 | 96 GB | 13 tok/s | 152 tok/s | — | — |
 
-\* Vision on Flash-Next needs a variation that ships a vision encoder (Swift 1.5, ISTA-DASLab, DavidAU, huihui Swift).
+\* Vision on Flash-Next needs a variation that ships a vision encoder (Swift 1.5, ISTA-DASLab, DavidAU, huihui Swift,
+Unsloth UD — its repository now ships `mmproj-BF16.gguf`).
 
 "Cards" means 32 GB Intel Arc cards. Smaller Arc cards (B580 12 GB, B60 24 GB, A770 16 GB) also work: more of the
 model then sits in RAM and it runs slower. Use `xeway sizes` to see what fits.
@@ -332,8 +333,10 @@ The original model, the four GSQ-RCO sizes; reads pictures.
 `unsloth` · by Unsloth's 1- to 8-bit quantizations · [huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF)
 
 1 to 4 bits (UD-IQ1_M to UD-Q4_K_XL) and 5 to 8 bits; with too little RAM part of the experts is read from the SSD.
+Pictures and video through the repository's own vision encoder (`mmproj-BF16.gguf`, added by Unsloth after this
+family was first catalogued) — capability in place, not yet run with these quants.
 
-– Vision · – Video · ✓ Image gen · ✓ MTP drafts · ✓ Batching
+✓ Vision · ✓ Video · ✓ Image gen · ✓ MTP drafts · ✓ Batching
 
 | Quant | Download | In memory | 1 card | 2 cards | Notes |
 | --- | ---: | ---: | --- | --- | --- |
