@@ -294,6 +294,11 @@ int main() {
     bad += check("PLaMo 8B window (32/4 x 128)", 32, 4, 128, 300, 70, kPlain, 96);
     bad += check("PLaMo 2B pools window (24/4 x 128)", 24, 4, 128, 300, 70, kF16, 96);
     bad += check("PLaMo 2B window, ring (24/4 x 128)", 24, 4, 128, 300, 70, kF16, 96, 3);
+    // Muse Glimmer 1.5 (32/2 x 128, INT8 pools, T > 256 so oneDNN SDPA runs): causal + SWA band_mask + ring
+    bad += check("Glimmer causal chunk0 (32/2 x 128)", 32, 2, 128, 0, 512, kI8, 0);
+    bad += check("Glimmer causal chunk1 (32/2 x 128)", 32, 2, 128, 512, 512, kI8, 0);
+    bad += check("Glimmer SWA chunk0 (32/2 x 128)", 32, 2, 128, 0, 512, kI8, 256);
+    bad += check("Glimmer SWA chunk1 ring (32/2 x 128)", 32, 2, 128, 512, 512, kI8, 256, 16);
     std::printf("prompt_attn: %d failures\n", bad);
     return bad ? 1 : 0;
 }

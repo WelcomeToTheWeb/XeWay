@@ -550,7 +550,6 @@ class GlimmerServerTests(unittest.TestCase):
 class GlimmerInterleavedMediaOrderTests(unittest.TestCase):
     def test_prompt_ids_preserves_interleaved_image_video_geni_order(self):
         import contextlib
-        import io
         import tempfile
         import threading
         from pathlib import Path

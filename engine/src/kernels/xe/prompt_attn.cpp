@@ -300,6 +300,12 @@ bool run_maker(sycl::queue& queue, const float* q, const QsaAttnPools& pools, in
     const int64_t k0 = window > 0 ? std::max<int64_t>(0, pos0 + 1 - window) : 0;
     const int64_t hd = s.head_dim, KH = s.n_head_kv, NH = s.n_head, Tk = pos0 + T - k0;
     if (window > 0 && pos0 + T <= window) window = 0;   // no key cut off: the causal mask alone
+#if STRATA_ONEDNN
+    // oneDNN Graph SDPA's explicit FP16 band_mask path (window > 0) corrupts large GQA sliding-window chunks
+    // (e.g. Muse Glimmer 1.5 32/2 x 128 at T=4096, window=2048); let prompt_attn fall through to flash_pools (run_mma),
+    // which matches the FP32 decode kernel bit-for-bit on XMX.
+    if (maker == SdpaMaker::onednn && window > 0) return false;
+#endif
     if (pools.page_table == nullptr || pool_format(pools) < 0) return false;
     const int64_t CK = KH * hd, CQ = NH * hd;
     uint16_t* k16 = scratch(queue, 1, maker_scratch(s, T, Tk));

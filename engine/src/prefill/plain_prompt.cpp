@@ -2826,15 +2826,15 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                 };
                 // C2/C3/C4: 16-bit output path (W8A8 BF16 via i8_gemm_bf16, FP8 BF16, or FP16 native_half) when downstream
                 // consumes the output once via typed `swiglu_pair_16` / `add_16` / `gated_fwht_f16_from_16`.
-                const bool half_rows = eff_half_sums && !hooked && !plamo_ && !loop && yskn_ == nullptr &&
+                const bool half_rows = eff_half_sums && !hooked && !plamo_ && !glimmer_ && !loop && yskn_ == nullptr &&
                                        rad_ == nullptr && T >= dense_native_rows_ && gm.half_ok(cs);
                 const bool lowp_16_rows =
-                    !fp32_ref && !hooked && !plamo_ && !loop && yskn_ == nullptr && rad_ == nullptr &&
+                    !fp32_ref && !hooked && !plamo_ && !glimmer_ && !loop && yskn_ == nullptr && rad_ == nullptr &&
                     T >= dense_native_rows_ &&
                     ((T >= prefill::Gemm::kLlmFp8Rows && gm.llm_fp8(cs, dense_)) ||
                      (T >= prefill::Gemm::kLlmW8a8Rows && gm.llm_w8a8_bf16(cs, dense_)));
                 const bool rad_16_rows =
-                    !fp32_ref && !hooked && !plamo_ && !loop && rad_ != nullptr &&
+                    !fp32_ref && !hooked && !plamo_ && !glimmer_ && !loop && rad_ != nullptr &&
                     ((eff_half_sums && gm.half_ok(cs)) ||
                      (T >= prefill::Gemm::kLlmFp8Rows && gm.llm_fp8(cs, dense_)) ||
                      (T >= prefill::Gemm::kLlmW8a8Rows && gm.llm_w8a8_bf16(cs, dense_)));
@@ -2865,7 +2865,8 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                         ? &loop_ad_.visit_loras[(size_t) l]
                         : nullptr;
                 const int64_t cvec_l = phys_layer_of(l);
-                const bool blk_16 = (half_rows || lowp_16_rows) && lr == nullptr && !k::cvec().covers_block_out(cvec_l);
+                const bool blk_16 = (half_rows || lowp_16_rows) && b.attn_post == nullptr && lr == nullptr &&
+                                    !k::cvec().covers_block_out(cvec_l);
                 const bool rad_blk_16 = rad_16_rows && lr == nullptr && !k::cvec().covers_block_out(cvec_l);
                 auto can_combine = [&](const W& w) {
                     // If the fused weight would still need strips, keep the original launch shapes.
@@ -4810,13 +4811,14 @@ bool PlainModel::prompt_layer_major(const int32_t* tokens, int64_t n, int64_t po
                     const Block& b = blocks_[(size_t) l];
                     const int64_t cvec_l = phys_layer_of(l);
                     const bool eff_half_sums = !fp32_ref && dense_half_sums_;
-                    const bool half_rows = eff_half_sums && !plamo_ && yskn_ == nullptr &&
+                    const bool half_rows = eff_half_sums && !plamo_ && !glimmer_ && yskn_ == nullptr &&
                                            T >= dense_native_rows_ && gm.half_ok(cs);
                     const bool lowp_16_rows =
-                        !fp32_ref && !plamo_ && yskn_ == nullptr && T >= dense_native_rows_ &&
+                        !fp32_ref && !plamo_ && !glimmer_ && yskn_ == nullptr && T >= dense_native_rows_ &&
                         ((T >= prefill::Gemm::kLlmFp8Rows && gm.llm_fp8(cs, dense_)) ||
                          (T >= prefill::Gemm::kLlmW8a8Rows && gm.llm_w8a8_bf16(cs, dense_)));
-                    const bool blk_16 = (half_rows || lowp_16_rows) && !k::cvec().covers_block_out(cvec_l);
+                    const bool blk_16 = (half_rows || lowp_16_rows) && b.attn_post == nullptr &&
+                                        !k::cvec().covers_block_out(cvec_l);
                     prefill::ActDtype mix_dt = prefill::ActDtype::FP32;
                     auto proj_hn = [&](const W& w, float* y, int64_t ldy = 0) {
                         if (!dense(w, P.hn, N, y, T, ldy)) {

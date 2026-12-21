@@ -2064,7 +2064,7 @@ class StrataEngine:
     def encode_video_pairs(self, jobs: list[tuple[Path, Path, Path]], *, register: bool = False,
                            timeout: float | None = VISION_ENCODE_S) -> list[str]:
         """`ENCV`/`ENCVM` batch over the engine's pipe for Glimmer Dynamic Vision Loan.
-        Returns one `"OK <n> <nx> <ny> <ms>[ media=<handle>]"` line per temporal pair; raises ValueError on `ENC ERR`."""
+        Returns one `"OK <n> <nx> <ny> <ms>[ media=<handle>]"` line per pair; raises ValueError on `ENC ERR`."""
         if not jobs:
             return []
         for f1, f2, out in jobs:
@@ -6477,6 +6477,7 @@ class Service:
     public_urls = False
     # the config's vision.video (serve/video_frames.py's config()): a chat's video read as timestamped frames; None: off
     video: dict | None = None
+    glimmer_video: dict | None = None
 
     def download(self, url: str) -> bytes:
         """A request's image URL (the chat's pictures, a tool's, an edit's references): Vision.download_public on a
@@ -8212,7 +8213,8 @@ class Service:
                         self._vision_release_locked("right after encoding")
             self.prep_timings.vision_ms = round((time.monotonic() - t_vis) * 1000.0, 2)
             if getattr(self, "glimmer", False):
-                enc_special = lambda text: self.tok.encode(text, parse_special=True)
+                def enc_special(text):
+                    return self.tok.encode(text, parse_special=True)
                 img_tok_ids = enc_special(glimmer_markers.image)
                 image_id = img_tok_ids[0] if len(img_tok_ids) == 1 else None
                 video_id = None
@@ -17226,7 +17228,8 @@ def _run_main(state: dict[str, Any], stop_requested: threading.Event) -> int:
         svc.tokenizer_dir = str(tpath.resolve())
     svc.public_urls = True                             # #28: a request's image URL only from a public address
     svc.video = video_frames.config(cfg)               # the vision section's "video": a chat's video as frames
-    svc.glimmer_video = video_frames.glimmer_config(cfg, force=svc.glimmer)  # Glimmer 1.5: temporal pairs via ENCV, not flat frames
+    # Glimmer 1.5: temporal pairs via ENCV, not flat frames
+    svc.glimmer_video = video_frames.glimmer_config(cfg, force=svc.glimmer)
     if svc.glimmer_video:
         svc.video = svc.glimmer_video
         frontend_api.VIDEO_ON = True

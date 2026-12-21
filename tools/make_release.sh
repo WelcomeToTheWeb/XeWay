@@ -55,6 +55,17 @@ features_of() {   # what xeway may offer for an engine folder (xeway release_has
     grep -qa "XeStrata's xs1-xs3" "$d/xestrata-engine" && grep -q '"xs3[:"]' "$E/tools/iq_pack.py" && f="$f mixed-experts"
     # NemoChonk's runner with MXFP4 experts (the catalog's "needs")
     grep -rqa "nemochonk: the MXFP4 experts' layout" "$d/xestrata-engine" && f="$f nemochonk"
+    # Muse Glimmer 1.5 multimodal runner (text + GPU/staged/CPU vision + paired-frame video + ATEM server dialect)
+    if grep -qa "muse-glimmer" "$d/xestrata-engine" && \
+       [ -x "$d/xestrata-vision" ] && grep -qa "ENCV requires a muse-glimmer-1.5" "$d/xestrata-vision" && \
+       [ -f "$E/serve/glimmer_dialect.py" ]; then
+        f="$f glimmer"
+        # DFlash2 GGUF->DF2P pack path + H=6656 / V=202048 drafter kernel
+        if grep -qa "df2_conv_rms_quant" "$d/xestrata-engine" && \
+           [ -f "$E/tools/dflash2_pack.py" ] && grep -q -- "--from-gguf" "$E/tools/dflash2_pack.py"; then
+            f="$f glimmer-dflash"
+        fi
+    fi
     if [ -x "$d/xestrata-engine-tp2" ]; then
         f="$f tensor-parallel"
         # the conversation cache on tensor parallel (xeway's tensor layout keeps it where this is listed), and its files
