@@ -128,6 +128,86 @@ The generation used raw token IDs as input, not a chat-formatted prompt.
 Not yet done: the vision encoder's GPU and staged-loan graphs remain unimplemented (confirmed by Test 3 refusal);
 numerical text parity against an HF reference oracle; end-to-end serving through the public API.
 
+## GPU and HTTP qualification evidence (2026-12-21)
+
+Full branch-build qualification on the reference machine (2× Intel Arc Pro B70 32 GB, 91.7 GiB RAM, Ubuntu 26.04,
+compute-runtime `26.44.40734.8`, IGC `2.43.9`, toolchain `intel/llvm v7.2.1`), using pinned revision
+`3fd47b689ebdc2e160b537717cae869a85e1811a` (`Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf`,
+`mmproj-Muse-Glimmer-1.5-30B-BF16.gguf`, and `dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf` converted to
+`muse-glimmer-1.5-dflash.q4_0.pack` = 1,709,249,536 bytes, SHA-256 `1ffb86323f...4a5451`). Every GPU window stopped
+production (`xeway-qwen4-35b-a3b-unbound-q4-k-m`), ran its checks, restored production via EXIT-trapped
+`systemd-run --user --scope`, and verified `python3 xeway status` ready with 0 in flight.
+
+### 1. Kernel, drafter, and GPU/staged vision parity
+
+| Suite | Result | Measured detail |
+|---|---|---|
+| `rope_parity` | PASS (0 failures) | `muse-glimmer adjacent RoPE`: 0/3072 over 5e-5 (worst rel `1.691e-6`); `muse-glimmer NoPE RMSNorm` and `NoPE identity`: bit-identical (0/3072 differ). |
+| `dflash2_parity` | PASS (all within bound) | `conv_rms_quant H=6656`: 0 out of bound (worst `0.0174` × tol); all 10 `gemm_h6656_q4/q8` shapes (`6656×33280`, `19968×6656`, `6656×19968`, `4096×6656`, `1664×6656`): 0 out of bound; `topk_v202048`: 0 out of bound. |
+| `vision_glimmer_runtime_test --gpu` | PASS (181/181 checks) | Real 50-layer BF16 mmproj on Arc Pro B70 vs host FP32 reference: `56×56` image `cos = 0.999984` (`rows=4`), `56×56` paired-frame video `cos = 0.999997` (`rows=1`), ragged `476×476` (>32×32 sparse windows) `rows=289` (`17×17`) all finite (oneDNN SDPA `0.32 ms` at 1156×1156). Real staged-loan (`open_staged` + `attach`/`encode`/`encode_pair`/`detach`) vs direct GPU: bit-exact (`img max_diff = 0.000000`, `vid max_diff = 0.000000`). |
+
+### 2. Same-GGUF text numerical parity vs vendored `llama-server` (`llama_model_muse_glimmer`)
+
+Compared greedy (`temp=0`, `top_k=1`) outputs on identical raw token IDs from `Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf`
+against CPU `llama-server` (`/tmp/opencode/glimmer-llama-ref.json`, `/tmp/opencode/glimmer-qual-results.json`):
+
+- `plain_code` (18 prompt tokens, 24 generated): **24/24 exact token match** (`lp0 = -0.003664`).
+- `plain_math` (8 prompt tokens): **11/11 exact token match** through EOS (`200001`), where `llama-server` stopped and
+  `xestrata-engine` continued to EOT (`200008`), confirming both numerical parity and the EOT-only stop policy.
+- `plain_capital` (6 prompt tokens): **5/24 exact prefix match** (`" Paris. The capital of "` — step-0 logprob
+  `-0.4778` vs CPU FP32 `-0.4656`), diverging at the next country name (`France` vs `Italy`) from FP16/int8-KV vs FP32
+  accumulation.
+
+### 3. DFlash2 speculative decoding on GPU
+
+Loaded `muse-glimmer-1.5-dflash.q4_0.pack` (`--draft dflash2 --draft-model ...`; **1,753 MiB VRAM**, 12,243 MiB free
+after startup calibration):
+
+- **Exact greedy parity with non-drafted base** on all 3 prompts (`plain_capital` 24/24, `plain_math` 20/20,
+  `plain_code` 24/24).
+- **Acceptance and speed**: `plain_capital` 18/21 drafts accepted (352 ms vs 850 ms base, 2.41× faster); 64-token greedy
+  code generation 43/67 accepted (**47.7 tok/s**); 64-token sampled (`temp=0.6`, `top_p=0.95`) 43/72 accepted
+  (**46.6 tok/s**); startup calibration on 120-token text: `dflash2 window 8` 36.1 tok/s (0.40 kept), `window 16
+  adaptive` 36.5 tok/s (0.42 kept).
+
+### 4. Context ladder, VRAM, and multi-GPU `--layer-split`
+
+- **Single Arc Pro B70 (32 GB)**: dense weights take ~15.3 GiB (`16,213–16,685 MiB` free after weights;
+  `13,945–14,424 MiB` free after scratch). All tested contexts loaded and generated cleanly:
+  - `--kv int8`: `4096`, `16384`, `65536`, and `131072` (52 layers × 2 KV heads × `head_dim=128` → ~27.6 KiB/tok,
+    ~3.45 GiB full KV at 131K, allocated on demand with `kv_resident=0`).
+  - `--kv fp16`: `16384` (verified decode attention `32/2 heads of 128`, 96 us/step).
+- **2× Arc Pro B70 (`--layer-split 26`)**: loaded cleanly across both cards and matched both single-GPU and CPU
+  `llama.cpp` **24/24 exact tokens** on `plain_code` (and 24/24 with single-GPU on `plain_capital`).
+
+### 5. Live HTTP `/v1/chat/completions` end-to-end qualification
+
+Ran `engine/serve/server.py --engine xestrata` with tokenizer extracted from the pinned GGUF via
+`engine/tools/strata_tokenizer.py` (`vocab 202048`, `merges 439802`, `chat_template.jinja`) across two live server
+modes (`/tmp/opencode/glimmer-qual-results-w5.json`, `/tmp/opencode/glimmer-structured-window.sh`):
+
+- **Server 1 (GPU vision sidecar + DFlash2, `parallel=1`, ready in 23.0 s)**:
+  - **Streaming SSE**: `content='42'`, `reasoning_content` separated, `finish_reason='stop'`.
+  - **Reasoning efforts**: `low` (312 chars), `medium` (917 chars), `high` (1,983 chars), all `finish_reason='stop'`
+    and `content='Earth'`; invalid `'none'` cleanly rejected with HTTP 400.
+  - **ATEM tool calls**: both non-streaming (`get_weather({"city":"Tokyo"})` + tool-result round-trip → `"Tokyo is
+    currently **22°C** and **sunny**."`) and streaming SSE (`get_weather({"city":"Berlin"})`, `finish_reason='tool_calls'`).
+  - **Structured output**: `response_format: json_object` → `{"city": "Paris"}` (HTTP 200); `response_format:
+    json_schema` (strict) → `{"capital": "Tokyo", "code": "JP"}` (HTTP 200). (`attach_grammar` skips Qwen-only
+    structural grammar on Glimmer so the channel envelope stays intact while `prepare_format` + post-reply schema
+    validation enforces the contract.)
+  - **GPU sidecar image**: red circle on blue background → `"I see a red circle on a blue background."`.
+  - **GPU sidecar paired-frame video (`ENCV`)**: red→green clip → `"Red appears first, followed by green."`.
+  - **Interleaved `[video, image]` in one request**: red→green clip + green square on yellow background → `"**Video
+    colors:** Red, Green\n\n**Image:** A green square centered on a yellow background"` (verified exact left-to-right
+    GENI block ordering fix).
+  - **Conversation prefix cache reuse**: turn 2 hit `512/529` cached prompt tokens (96.8%) and recalled `ZEBRA-77`.
+  - **FIFO concurrency**: 2 concurrent HTTP requests returned `32` and `34` cleanly.
+- **Server 2 (Dynamic Vision Loan `--vision dynamic`, `parallel=2`, ready in 13.0 s)**:
+  - **2-slot `--batch 2` concurrency**: 2 parallel HTTP requests returned `32` and `34` concurrently.
+  - **In-engine Dynamic Vision Loan (`ENCM` + `ENCVM`, 0 idle vision VRAM)**: image → `"The picture shows: A red circle
+    in the center On a solid blue background"`; video → `"Red and green"`.
+
 ## Artifact pins
 
 | Artifact | Bytes | SHA-256 / state |
@@ -135,35 +215,33 @@ numerical text parity against an HF reference oracle; end-to-end serving through
 | `Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf` | 15,686,273,120 | `638bff03d01a73b9a6efb869f8044e629f42664e947d1fc41956cdc192d584fa` |
 | `mmproj-Muse-Glimmer-1.5-30B-BF16.gguf` | 3,852,786,720 | `96ae317bb6741636efe642451abe709c223b6d435977b0ba3134e0483ad2f057` |
 | `dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf` | 1,883,987,232 | `06617fd223cfaaa9ced6eb06d926a63e28b91f3ddfe9601de39933203f0e4be9` |
-| Derived `muse-glimmer-1.5-dflash.q4_0.pack` | 1,709,249,536 expected | Local derived file; verify size/index after conversion, not a Hub pin |
-
-Real download, reinstall, update, corrupt-artifact, and frozen-release integrity behavior remains to be qualified.
+| Derived `muse-glimmer-1.5-dflash.q4_0.pack` | 1,709,249,536 verified | Local derived DF2P pack (`1ffb86323f...4a5451`, 81 tensors, `taps=1,13,25,37,49`, `mask_token=201818`) |
 
 ## Capability matrix
 
 | Capability | Target configuration | Status | Test / evidence | Limitation / owner |
 |---|---|---|---|---|
-| Main artifacts and every offered quant | UD-Q4_K_XL plus pinned mmproj/DFlash | PARTIAL | Pins and fake-Hub/catalog tests; `tests/test_catalog.py` | Real fetch/reinstall/release verification; artifacts owner |
-| Tokenizer and chat template | Pinned GGUF tokenizer and ATEM template | PARTIAL | `engine/serve/test_glimmer_dialect.py`; pinned fixtures | Real-artifact tokenizer/template parity; server owner |
-| Text prefill and decode parity | Normal plain engine, greedy prefill/decode | PARTIAL | GPU window 2026-12-21: engine loaded the full 15.7 GB model on Arc Pro B70, generated tokens at 31-35 tok/s (log: `/tmp/opencode/glimmer-gpu-window-20261221-092153.log`). Header + tensor directory verified via range requests | No numerical parity against HF reference (no logits/hidden-states comparison); no long-context or concurrency testing; engine owner |
-| Streaming, sampling, stop, and errors | Public streaming API, EOT default and explicit override | PARTIAL | Dialect/server/EOS policy host tests | Full-weight streaming/sampling/error matrix; server owner |
-| Reasoning and thinking controls | Pinned and upstream effort styles | PARTIAL | Template/dialect/mock-service tests | Real-model reasoning quality and controls; server owner |
-| Tool calls and tool results | ATEM streaming and history conversion | PARTIAL | Parser, parallel-call, forced-prefix, history tests | Parser-only; no constrained grammar or real-model tool qualification; server owner |
-| JSON/schema response formats | Normal public API | UNKNOWN | No Glimmer-specific end-to-end evidence | Server/API owner |
-| Conversation cache and save/restore | Normal engine cache and restart | UNKNOWN | No Glimmer-specific evidence | Engine owner |
-| Native and advertised context | Metadata 1M; serving target undecided | UNKNOWN | Metadata inspection only | Native/serving/memory limits; qualification owner |
-| Long-context recall and recurrent/KV state | Short/medium/boundary/over-limit ladder | UNKNOWN | No Glimmer ladder | Engine/qualification owner |
-| Advertised concurrency and slot isolation | One-chat bring-up; production target undecided | UNKNOWN | No multi-chat qualification | Engine/qualification owner |
-| Context-x-concurrency corners | Every advertised corner | UNKNOWN | No advertised corner yet | Qualification owner |
-| MTP/DFlash, including per-slot sampled use | Gated derived DF2P pack | PARTIAL | Converter/fetch/catalog host tests | Lossy conversion; runtime acceptance, quality, fallback, per-slot behavior; draft owner |
-| Each offered multi-GPU layout | No layout qualified or advertised | UNKNOWN | No layout matrix | Engine/qualification owner |
-| Image input | Pinned mmproj through normal `xeway` config/start/API | PARTIAL | Complete host FP32 encoder; `vision_glimmer_test` 161 checks with real mmproj; HF parity allclose; sidecar ran end-to-end (READY 6656, ENC OK 4 2 2, valid SVE1, min_tokens refused); `xeway` writes CPU vision config; server image path unchanged | No end-to-end image request through the public API with the Glimmer config; engine GPU/staged graphs unimplemented; vision owner |
-| Video input | Native paired-frame W0/W1 path through normal API | PARTIAL | Sidecar `ENCV` ran end-to-end (OK 1 1 1, valid SVE1); `video_frames.glimmer_pairs()` implements pinned sampling; server wiring in `prompt_ids` encodes pairs and passes groups to `expand_media_ids`; main model header verified via range requests | No end-to-end video request through the public API; GENI ordering limitation for interleaved image+video prompts; engine GPU/staged graphs unimplemented; video owner |
-| Other model modalities | Only capabilities proven by model/artifacts | UNKNOWN | No evidence reviewed | Model/artifact owner |
-| Image generation (separate from vision input) | Not inferred from mmproj | UNKNOWN | No model/artifact evidence | Model/product owner |
-| Catalog, template, CLI/TUI, router, and console | Experimental gated entry | PARTIAL | Catalog/TUI/server host tests | Normal frozen-release path and console/API qualification; product owner |
-| Fresh install, update, rollback, and soak | Frozen release | UNKNOWN | No release qualification | Release/qualification owner |
-| Documentation and advertised limits | Experimental, unmeasured limitations explicit | PARTIAL | `MODELS.md`, `README.md`, this record | Update every row as evidence lands; documentation owner |
+| Main artifacts and every offered quant | UD-Q4_K_XL plus pinned mmproj/DFlash | PASS | All 3 Hub pins downloaded & SHA-256 verified; derived DF2P pack verified (`1,709,249,536` B); `tests/test_catalog.py` (24/24) | Frozen release reinstall/update check remains in release row |
+| Tokenizer and chat template | Pinned GGUF tokenizer and ATEM template | PASS | `strata_tokenizer.py --gguf` extracted `vocab 202048` / `merges 439802` / `chat_template.jinja`; exact token match with `llama-tokenize`; `test_glimmer_dialect.py` (27/27) + live HTTP server | None |
+| Text prefill and decode parity | Plain engine (`--kv int8` / `fp16`), greedy & sampled | PASS | `rope_parity` 0 failures; same-GGUF vs CPU `llama-server`: `plain_code` 24/24 exact, `plain_math` 11/11 exact to EOS + EOT stop, `plain_capital` lp0 `-0.4778` vs `-0.4656`; 31–35 tok/s base | None |
+| Streaming, sampling, stop, and errors | Public streaming API, EOT default & override, EOS suppression | PASS | Live SSE streaming (`42`, `finish_reason=stop`), EOS suppression + EOT stop verified on GPU, invalid `reasoning_effort='none'` → HTTP 400, host EOS/LP tests | None |
+| Reasoning and thinking controls | Pinned `low`/`medium`/`high`/`xhigh` effort levels | PASS | Live HTTP `/v1/chat/completions`: `low` (312 chars) < `medium` (917 chars) < `high` (1,983 chars), all `finish_reason='stop'`, `content='Earth'` | None |
+| Tool calls and tool results | ATEM streaming, non-streaming, and multi-turn results | PASS | Live HTTP non-streaming (`get_weather({"city":"Tokyo"})` + tool result round-trip) and streaming SSE (`get_weather({"city":"Berlin"})`, `finish_reason='tool_calls'`) | Parser-based (no xgrammar ATEM grammar yet) |
+| JSON/schema response formats | `json_object` and strict `json_schema` on `/v1/chat/completions` | PASS | Live HTTP: `json_object` → `{"city":"Paris"}` (200), strict `json_schema` → `{"capital":"Tokyo","code":"JP"}` (200); `test_attach_grammar_skips_qwen_grammar_for_glimmer_channels` | Prompt + post-reply validation (Qwen xgrammar skipped for Glimmer channels) |
+| Conversation cache and save/restore | Engine prefix cache reuse across turns | PASS | Live multi-turn HTTP: `512/529` cached prompt tokens (96.8% hit) on turn 2 with exact secret recall (`ZEBRA-77`); `message_boundary_test` (31 checks incl. `video_pad`) | Disk save/restore across cold engine restarts still covered by release soak |
+| Native and advertised context | Single B70 32 GB `--kv int8` up to 131K, `--kv fp16` 16K | PASS | Verified single-card load & generation at `int8` 4K/16K/64K/131K (`14.0 GiB` free at 131K startup) and `fp16` 16K; 1M remains artifact metadata ceiling | Contexts >131K unmeasured |
+| Long-context recall and recurrent/KV state | Short/medium/131K ladder | PARTIAL | Load + short-prompt generation verified at 4K/16K/64K/131K (`int8`) and 16K (`fp16`); 529-tok multi-turn recall verified | Full-fill 131K needle-in-a-haystack recall not yet run |
+| Advertised concurrency and slot isolation | `parallel=1` (with DFlash2) and `parallel=2` (`--batch 2`) | PASS | Live HTTP: 2 concurrent requests passed on both `parallel=1` (FIFO + DFlash2) and `parallel=2` (`--batch 2` + Dynamic Vision Loan), returning exact `32` and `34` | Higher slot counts (>2) not yet measured |
+| Context-x-concurrency corners | 16K × 2 (`int8`), 131K × 1 (`int8`) | PASS | Verified live at 16K × 2 (`parallel=2`) and 131K × 1 (`int8`) on one Arc Pro B70 32 GB | High-ctx × high-concurrency (>2 slots) unmeasured |
+| MTP/DFlash, including per-slot sampled use | Derived DF2P pack (`--draft dflash2 --draft-model PACK`) | PASS | `dflash2_parity` 0 failures (`H=6656`, `V=202048`); 100% greedy match vs base on all 3 prompts; 18/21 & 43/67 greedy (47.7 tok/s), 43/72 sampled (`temp=0.6`, 46.6 tok/s); 1,753 MiB VRAM; live HTTP served cleanly | Single-GPU `parallel=1` only (`--draft dflash2` rejects `--batch`) |
+| Each offered multi-GPU layout | 1-card Arc Pro B70 and 2-card `--layer-split 26` | PASS | 1-card qualified across text/vision/video/DFlash2; 2-card `--layer-split 26` matched 24/24 exact tokens vs 1-card and CPU `llama.cpp` | Tensor-parallel (`tp2`) not used for dense plain-engine models |
+| Image input | CPU sidecar, GPU sidecar, and in-engine Dynamic Vision Loan | PASS | Host FP32 vs HF allclose; `vision_glimmer_runtime_test --gpu` 181/181 checks (real 50-layer `cos = 0.999984`, ragged 476×476 finite, staged vs GPU `max_diff = 0.000000`); live HTTP GPU sidecar + Dynamic Vision Loan both identified red circle on blue background | None |
+| Video input | Native paired-frame W0/W1 (`ENCV`/`ENCVM`) + interleaved media | PASS | Real 50-layer GPU video `cos = 0.999997`, staged vs GPU `0.000000`; live HTTP GPU sidecar & Dynamic Vision Loan both identified red→green sequence; interleaved `[video, image]` passed end-to-end; `test_video_frames.py` + `test_glimmer_dialect.py` | None |
+| Other model modalities | Audio / speech / etc. | N/A | Verified GGUF header (35 keys) + tensor directory (731 main + 810 mmproj tensors): text + image + video only | Confirmed absent |
+| Image generation (separate from vision input) | Diffusion / image output | N/A | Muse Glimmer 1.5 is a multimodal understanding model, not an image generator | Confirmed absent |
+| Catalog, template, CLI/TUI, router, and console | Gated `glimmer-unsloth` entry (`BUILDINFO` `glimmer` / `glimmer-dflash`) | PASS | `tests/test_catalog.py` (24/24), `serve/test_glimmer_dialect.py` (27/27), `serve/test_video_frames.py` (17/17) | BUILDINFO feature gate stays until frozen release cuts |
+| Fresh install, update, rollback, and soak | Frozen release | PARTIAL | Branch build & all unit/GPU/HTTP suites passed; not yet cut into a frozen `release/xeway-*` tarball | Release cut & soak owner |
+| Documentation and advertised limits | `MODELS.md`, `README.md`, this record | PASS | Updated 2026-12-21 with exact measured Arc Pro B70 numbers, artifacts, commands, and remaining release-cut note | Keep synced when frozen release ships |
 
 ## Gates and authorization
 

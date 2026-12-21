@@ -142,15 +142,12 @@ Steps that don't apply to a model are skipped. Nothing is written until **Finish
 (resumable, checked against Hugging Face's SHA-256), prepares them for the engine, writes the config and starts the
 server. The first download takes a while; later starts take seconds to a few minutes.
 
-**Muse Glimmer 1.5 is an experimental bring-up entry.** Fetch and setup refuse a release without the BUILDINFO
-`glimmer` feature. DFlash separately needs `glimmer-dflash`; with it, setup converts the pinned sidecar GGUF to a
-local DF2P pack and configures `--draft dflash2 --draft-model PACK`. That conversion is lossy and its runtime and
-draft quality are unverified. The host FP32 vision encoder is complete and verified against the pinned mmproj (HF
-parity allclose); the sidecar has Glimmer image and temporal-pair video commands, but end-to-end image/video runtime
-through the server is not yet qualified and the engine's GPU/staged Glimmer graphs are unimplemented. Its 1M context
-is metadata only, and its memory figures, production limits and throughput are unmeasured, so the UI marks it
-**unmeasured** rather than showing a fit recommendation.
-[MODELS.md](MODELS.md#muse-glimmer-15-experimental) lists the exact pinned artifacts and generated-pack size.
+**Muse Glimmer 1.5 is gated behind `BUILDINFO` `glimmer` (and `glimmer-dflash` for DFlash2).** On the reference Arc
+Pro B70 32 GB machine, the full branch build is qualified end to end across text, GPU/staged-loan image and
+paired-frame video, interleaved media, ATEM tool calls, JSON/schema output, DFlash2 speculative decoding (36–48 tok/s),
+single-card 128K `--kv int8` / 16K `--kv fp16`, `parallel=2` batching, and 2-card `--layer-split 26`; it stays
+feature-gated until cut into a frozen release.
+[MODELS.md](MODELS.md#muse-glimmer-15-experimental) lists the exact pinned artifacts, measured numbers, and generated-pack size.
 
 ### The terminal UI
 

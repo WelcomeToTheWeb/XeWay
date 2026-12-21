@@ -41,7 +41,7 @@ machine). From the command line: `xeway families`, `xeway sizes FAMILY` and `xew
 | [Qwen3.8 Flash-Next](#qwen38-flash-next) | `engine/` | 1–2 | 48–64 GB | 71–94 tok/s (MTP) | 1,567–1,700 tok/s | images + video* | 256K |
 | [Hy4-Flash (Maya)](#hy4-flash-maya) | `engine/` | 2 | 64 GB+ | 41–44 tok/s | 644–669 tok/s | — | 1M |
 | [NemoChonk Nano](#nemochonk-nano) | `engine/` (1.2.0) | 2 | 16 GB+ | 79–93 tok/s (MTP) | 2,146–2,929 tok/s | — | 128K |
-| [Muse Glimmer 1.5](#muse-glimmer-15-experimental) (experimental) | `engine/` (BUILDINFO `glimmer`) | unmeasured | unmeasured | not measured | not measured | unverified | 1M metadata only |
+| [Muse Glimmer 1.5](#muse-glimmer-15-experimental) (experimental) | `engine/` (BUILDINFO `glimmer`) | 1–2 | 32 GB+ | 31–35 tok/s base, 36–48 tok/s (DFlash2) | measured (short) | images + video (GPU/dynamic) | 128K tested (1M metadata) |
 | [Inkling-2-Mini](#inkling-2-mini) | `engine/` | 1 | 16 GB+ | 26–29 tok/s | 150–171 tok/s | — | 32K |
 | [SenseNova-Loop-9B](#sensenova-loop-9b) | `engine/` | 1 | 16 GB+ | not measured | not measured | images | 512K |
 | [GLM-5.3-Flash](#glm-53-flash-experimental) (experimental) | `engine/` | 2 | 96 GB | 13 tok/s | 152 tok/s | — | — |
@@ -465,24 +465,24 @@ Through the server UD-Q4_K_XL found a code hidden in a 116,907-token prompt and 
 
 `glimmer-unsloth` · by meta-models; GGUFs by Unsloth · [huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF)
 
-This is bring-up catalog support, not a claim that a normal release runs the model. Fetch and config generation refuse
-a release whose BUILDINFO features do not list `glimmer`. The branch has a complete host FP32 reference encoder
-(`vision_glimmer.cpp`, 50 layers, verified against the pinned mmproj with HF parity allclose at 2e-4 encoder / 1e-3
-projector) wired through `core::Vision`'s CPU mode, and the `xestrata-vision` sidecar has Glimmer image (`ENC`/`ENCB`)
-and temporal-pair video (`ENCV`) commands. Image and video runtime support through the normal server path remain
-**unverified**: the sidecar has not been run end-to-end and the server's video wiring (ENCV -> GENI -> prompt
-expansion) is not yet implemented. The engine's GPU and staged-loan Glimmer graphs are not implemented and refuse
-explicitly.
+Fetch and config generation require a release whose `BUILDINFO` features list `glimmer` (and `glimmer-dflash` for the
+DFlash2 drafter). On the reference machine (Intel Arc Pro B70 32 GB, 2026-12-21 branch build) the full multimodal stack
+was qualified end to end through `/v1/chat/completions`:
 
-The DFlash sidecar has a separate `glimmer-dflash` gate. Without that feature it is neither fetched nor configured.
-With it, setup fetches the pinned GGUF, converts it locally to `muse-glimmer-1.5-dflash.q4_0.pack`, validates the
-package's size and index metadata, and writes `--draft dflash2 --draft-model PACK` into the config. The conversion
-requantizes Q4_K/BF16 weights to Q4_0 and is lossy; runtime compatibility, draft quality and acceptance remain
-**unverified**, so the feature stays experimental and labeled as such.
-
-No KV-per-token, per-request state, fixed-overhead, production context/concurrency or throughput figures have been
-measured. The 1M context below is model metadata, not a validated production limit; the UI says **unmeasured** instead
-of inventing a fit badge or recommendation.
+- **Text & layouts:** `UD-Q4_K_XL` (15.7 GB file, ~15.3 GiB in VRAM) fits on one 32 GB card with `--kv int8` up to
+  131,072 tokens (~14.0 GiB free at startup, ~27.6 KiB/tok on-demand KV) and `--kv fp16` at 16K; 2-card
+  `--layer-split 26` and 2-slot `--batch 2` concurrency also passed. Same-GGUF greedy parity matched vendored
+  `llama-server` (`plain_code` 24/24 exact, `plain_math` 11/11 exact through EOS).
+- **Vision & video:** complete 50-layer encoder on CPU (`open_cpu`, FP32 HF parity allclose), GPU sidecar
+  (`xestrata-vision --gpu`, real mmproj `cos = 0.999984` image / `0.999997` video), and in-engine Dynamic Vision Loan
+  (`--vision dynamic`, bit-exact with direct GPU, 0 idle vision VRAM). Supports images, paired-frame video (`ENCV` /
+  `ENCVM`), and interleaved image + video prompts.
+- **DFlash2 speculative decoding (`glimmer-dflash` gate):** converts `dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf` to
+  `muse-glimmer-1.5-dflash.q4_0.pack` (1,709,249,536 bytes, 1,753 MiB VRAM) and configures `--draft dflash2
+  --draft-model PACK`. Verified 100% greedy match vs base, 36–48 tok/s greedy/sampled (up to 2.4× speedup over
+  31–35 tok/s base), single-GPU `parallel=1` only.
+- **API capabilities:** SSE streaming, `reasoning_effort` (`low`/`medium`/`high`/`xhigh`), ATEM tool calls (streaming
+  and multi-turn), `json_object` and strict `json_schema` response formats, and multi-turn prefix cache reuse.
 
 | Artifact | Exact bytes | SHA-256 |
 | --- | ---: | --- |
@@ -490,9 +490,9 @@ of inventing a fit badge or recommendation.
 | `mmproj-Muse-Glimmer-1.5-30B-BF16.gguf` | 3,852,786,720 | `96ae317bb6741636efe642451abe709c223b6d435977b0ba3134e0483ad2f057` |
 | `dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf` | 1,883,987,232 | `06617fd223cfaaa9ced6eb06d926a63e28b91f3ddfe9601de39933203f0e4be9` |
 
-The generated Q4_0/BF16-selector pack is 1,709,249,536 bytes, computed from the pinned header and checked after
-conversion; it is a local derived file, not another Hub artifact with its own hash. The three rows above are download
-sizes and content hashes, not VRAM or RAM estimates. Decode, prefill and draft acceptance are not measured.
+The generated Q4_0/BF16-selector pack is 1,709,249,536 bytes (verified after conversion). Remains gated behind
+`BUILDINFO` `glimmer` / `glimmer-dflash` until cut into a frozen release; full evidence is in
+`docs/MUSE_GLIMMER_1_5_IMPLEMENTATION.md`.
 
 ## Inkling-2-Mini
 
