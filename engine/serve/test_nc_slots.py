@@ -5,13 +5,14 @@
 takes BGEN directly (plain_generate.cpp's nc_batch).  The server keeps every request in its slot - never the solo
 GEN path, no solo promotion, no BYIELD, no hand-back through _may_go_solo - and records no conversation checkpoints
 for them (the nc BGEN path takes ckpt=0 requests only and re-reads the full prompt into the selected slot).
-Default off: without nc_slots in the INFO (or with N<=1) nothing changes.
+Default off: without nc_slots in the INFO (or with N<=1) nothing changes. In nc mode the server adds ckpt=0 itself:
+the slots re-read the full prompt and keep no engine checkpoints, so HTTP clients need no special field.
 
 A fake engine (a Python script speaking the engine's INFO / GEN / BGEN / BT / BDONE / BADM / BSTOP lines and
 enforcing the nc contract of plain_generate.cpp's nc_admit - GEN refused, ckpt=0 present and zero required, basic
 sampling keys only) runs behind the real StrataEngine and Service, so the server's side is tested without a GPU.
-It logs every line the server sends, so the tests assert what went over the wire (no GEN, no BYIELD, ckpt=0 only
-when the request explicitly asked for it)."""
+It logs every line the server sends, so the tests assert what went over the wire (no GEN, no BYIELD, ckpt=0 on every
+nc BGEN, and no implicit ckpt=0 in the default mode)."""
 import json
 import sys
 import tempfile
@@ -406,26 +407,20 @@ class NcSlotsService(unittest.TestCase):
             self.assertEqual(self.engine.conv_checkpoints.slot_checkpoints(b), [])
         self.wait_slots_free()
 
-    def test_request_without_ckpt0_is_refused_by_the_engine(self):
-        """The nc BGEN path requires ckpt=0 to be PRESENT: a request that does not explicitly carry it is refused
-        (ERR BGEN: NemoChonk slots require ckpt=0) - the server never adds it silently - and after its usual
-        slot-refusal retries the answer is a retryable 503, the slots come free, and the engine stays healthy."""
+    def test_request_without_ckpt0_is_admitted_with_checkpoints_disabled(self):
+        """Nc BGEN requires ckpt=0, but the HTTP client need not know that contract: the server adds it in this mode,
+        the fake engine admits the request, and the default mode still leaves the key absent."""
         self.start(info=["batch_slots=2", "nc_slots=2"])
         self.engine.SLOT_PARK_S = 0.05
-        self.engine.BGEN_REFUSALS_MAX = 2
-        with self.assertRaises(urllib.error.HTTPError) as cm:
-            self.chat("no checkpoint key here", ckpt=False)
-        with cm.exception:
-            self.assertEqual(cm.exception.code, 503)
-            err = json.loads(cm.exception.read().decode())
-        self.assertEqual(err["error"]["type"], "server_error", err)
+        r = self.chat("no checkpoint key here", ckpt=False)
+        self.assertEqual(r["choices"][0]["message"]["content"], "ok, done.")
         sent = self.sent()
         bgen = [x for x in sent if x.startswith("BGEN ")]
         self.assertTrue(bgen, sent)
-        self.assertFalse(any("ckpt=0" in x for x in bgen), bgen)   # not added silently
+        self.assertTrue(all("ckpt=0" in x for x in bgen), bgen)
         self.assertFalse(any(x.startswith(("GEN ", "GENI ", "BYIELD ")) for x in sent), sent)
         self.wait_slots_free()
-        r = self.chat("with ckpt=0 explicitly")                       # the engine is still healthy
+        r = self.chat("with ckpt=0 explicitly")
         self.assertEqual(r["choices"][0]["message"]["content"], "ok, done.")
 
     def test_unsupported_sampling_key_is_refused(self):
@@ -457,7 +452,9 @@ class NcSlotsService(unittest.TestCase):
         r = self.chat("hello there", ckpt=False)
         self.assertEqual(r["choices"][0]["message"]["content"], "ok, done.")
         sent = self.sent()
-        self.assertTrue(any(x.startswith("GEN ") for x in sent), sent)
+        gen = [x for x in sent if x.startswith("GEN ")]
+        self.assertTrue(gen, sent)
+        self.assertFalse(any("ckpt=0" in x for x in gen), gen)
         self.assertFalse(any(x.startswith("BGEN ") for x in sent), sent)
 
     def test_default_info_unchanged_solo_and_byield(self):

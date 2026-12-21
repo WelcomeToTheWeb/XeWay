@@ -244,6 +244,18 @@ class ParallelArgs(unittest.TestCase):
         # the arguments unresolved is one at a time
         self.assertEqual(parallel_args({"parallel": "auto"}, []), [])
 
+    def test_nc_slots_env_takes_the_slots_not_batch(self):
+        # NemoChonk's time-sliced slots come from the config env's NC_SLOTS; "parallel" must not add --batch on top
+        self.assertEqual(parallel_args({"parallel": 2, "env": {"NC_SLOTS": "2"}}, []), [])
+        self.assertEqual(parallel_args({"parallel": 2, "batch_groups": "auto",
+                                        "env": {"NC_SLOTS": "2"}}, []), [])
+        got = engine_args({"args": ["--pack", "p"], "parallel": 2, "env": {"NC_SLOTS": "2"}})
+        self.assertNotIn("--batch", got)
+        self.assertNotIn("--batch-groups", got)
+        # without NC_SLOTS (or at 1) the config key works as before
+        self.assertEqual(parallel_args({"parallel": 2, "env": {"NC_SLOTS": "1"}}, []), ["--batch", "2"])
+        self.assertEqual(parallel_args({"parallel": 2, "env": {}}, []), ["--batch", "2"])
+
     def test_batch_groups_and_the_conversation_cache(self):
         self.assertEqual(engine_args({"args": ["--pack", "p"], "parallel": 4, "batch_groups": "auto"})[-4:],
                          ["--batch", "4", "--batch-groups", "auto"])

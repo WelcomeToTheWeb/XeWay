@@ -192,6 +192,68 @@ class Config(unittest.TestCase):
             self.assertEqual(cfg["lora_dir"], "/models/loras", model)
 
 
+class ImageEngineExe(unittest.TestCase):
+    """image_engine_exe: the image engine's program for an engine folder - its own xestrata-image, else the release's
+    engine/ folder's (since 1.1.3 a release carries one engine shape in engine/, the others beside it without it)."""
+
+    def setUp(self):
+        import setup
+        self.setup = setup
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+
+    def test_its_own_when_there(self):
+        eng = self.root / "engine"
+        eng.mkdir()
+        own = eng / self.setup.IMAGE_EXE
+        own.touch()
+        self.assertEqual(self.setup.image_engine_exe(eng), own)
+
+    def test_the_release_engine_when_the_shape_folder_lacks_it(self):
+        # tools/make_release.sh's layout: engine/ (the first geometry's) has it, engine-<shape>/ does not
+        eng = self.root / "engine-qwen4_35b_a3b"
+        eng.mkdir(parents=True)
+        shared = self.root / "engine" / self.setup.IMAGE_EXE
+        shared.parent.mkdir()
+        shared.touch()
+        self.assertEqual(self.setup.image_engine_exe(eng), shared)
+
+    def test_the_callers_own_path_when_neither_has_it(self):
+        eng = self.root / "engine-some-shape"
+        eng.mkdir(parents=True)
+        self.assertEqual(self.setup.image_engine_exe(eng), eng / self.setup.IMAGE_EXE)
+
+
+class SetupImagesShapeFolders(unittest.TestCase):
+    """setup_images with a config whose engine folder lacks the image engine: the run config's "exe" is the release's
+    engine/ folder's (the two-shape release layout, tests/test_follow_release.py's)."""
+
+    def test_the_section_takes_the_shared_engine(self):
+        import setup
+        import argparse
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            eng = root / "engine-qwen4_35b_a3b"
+            eng.mkdir()
+            shared = root / "engine" / setup.IMAGE_EXE
+            shared.parent.mkdir()
+            shared.touch()
+            a = argparse.Namespace(images="qwen-image-turbo", image_lora_training=False, yes=True,
+                                   image_quant=None, image_gpu_policy="auto")
+
+            def fetch(url, path, what):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.touch()
+
+            with mock.patch.object(setup, "remove_old_image_engine"), mock.patch.object(setup, "download", fetch), \
+                    mock.patch.object(setup, "verify_sha256"), mock.patch.object(setup, "ask_sam3_license"), \
+                    mock.patch.object(setup, "fetch_image_tools"), \
+                    mock.patch.object(setup, "free_gb", return_value=1000):
+                default, _ = setup.setup_images(a, {}, root / "models", eng)
+            self.assertEqual(default["exe"], str(shared))
+
+
 class TrainingBases(unittest.TestCase):
     def test_opt_in_downloads_bases_without_extra_edit_models(self):
         import setup

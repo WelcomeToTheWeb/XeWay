@@ -214,18 +214,23 @@ def features(X, e: dict) -> list[tuple[str, bool]]:
         label = {"dflash": "DFlash"}.get(kind, kind)
         out.append((f"{label} drafts (gated, unverified)" if e.get("drafter_needs") else f"{label} drafts", enabled))
     else:
-        out.append(("MTP drafts", e.get("arch") in ("qwen", "qwen35moe", "hy4")))
-    out.append(("Batching", False if e.get("memory_unknown") else (e.get("max_par") or 16) > 1))
+        out.append(("MTP drafts", e.get("arch") in ("qwen", "qwen35moe", "hy4", "nemochonk")))
+    batching = False if e.get("memory_unknown") else (
+        X.par_cap(e) if hasattr(X, "par_cap") else (e.get("max_par") or 16)) > 1
+    out.append(("Batching", batching))
     return out
 
 
 def card_counts(X, e: dict, n_cards: int) -> list[int]:
     """The card counts a family can run on, before a config exists: Flash-Next, Qwen4-35B-A3B and the plain engine's
-    GGUF (Qwen3.6-35B-A3B) one card or a layer split over any two or more; Hy4 two or more (its split); others one."""
+    GGUF (Qwen3.6-35B-A3B) one card or a layer split over any two or more; Hy4 two or more (its split); NemoChonk only
+    its validated two-card split; others one."""
     if e.get("memory_unknown"):
         return [1] if n_cards >= 1 else []       # one bring-up card, not a measured fit or a multi-card claim
     if n_cards <= 1:
-        return [1] if e.get("arch") != "hy4" else []
+        return [] if e.get("arch") in ("hy4", "nemochonk") else [1]
+    if e.get("arch") == "nemochonk":
+        return [2]
     if e.get("arch") == "hy4":
         return list(range(2, n_cards + 1))
     if e.get("arch") == "qwen" or (e.get("plain") and e.get("kind") == "gguf"):
@@ -515,7 +520,7 @@ class Wizard:
             self.m = None
             fit = quant_fit(X, self.e, t, self.host)
             counts = card_counts(X, self.e, len(self.cards))
-            self.f["gpus"] = fit["gpus"] if fit["gpus"] in counts else (counts[0] if counts else 1)
+            self.f["gpus"] = fit["gpus"] if fit["gpus"] in counts else (counts[0] if counts else 0)
             self.f["ctx"], self.f["par"] = (fit["ctx"], fit["par"]) if fit["ctx"] else (
                 (0, 0) if self.e.get("memory_unknown") else (32768, 1))
             self.f["card"] = self.best_card()
@@ -641,11 +646,15 @@ class Wizard:
     def layouts(self) -> list[str]:
         """The layouts on offer for this model here (xeway's layout_choices; before it is installed, the family's)."""
         X = self.X
+        e = self.e or {}
+        if e.get("arch") == "nemochonk":
+            if self.m is not None and hasattr(X, "layout_choices"):
+                return X.layout_choices(self.m)[0]
+            return ["split"] if len(self.cards) >= 2 else []
         if len(self.cards) < 2 or not hasattr(X, "layout_choices"):
             return ["one"]
         if self.m is not None:
             return X.layout_choices(self.m)[0]
-        e = self.e or {}
         if e.get("one_card") and e.get("arch") == "qwen":
             return list(X.LAYOUTS)
         return ["one", "split"] if 2 in card_counts(X, e, len(self.cards)) or len(self.cards) in \
@@ -677,8 +686,9 @@ class Wizard:
                             "style": "warn" if other else "ok"})
         lays = self.layouts()
         n = len(self.cards)
-        multi = sorted({k for k in counts if k > 1} |
-                       (set(range(2, n + 1)) if "split" in lays or "replicas" in lays else set()))
+        inferred = set(range(2, n + 1)) if ("split" in lays or "replicas" in lays) and \
+            (self.e or {}).get("arch") != "nemochonk" else set()
+        multi = sorted({k for k in counts if k > 1} | inferred)
 
         def busy(cards):
             other = sorted({i for c in cards for i in by.get(c, []) if self.m is None or i != self.m["id"]})
@@ -746,11 +756,17 @@ class Wizard:
         return [c for c in self.X.CONTEXTS if c <= mx]
 
     def concurrencies(self) -> list[int]:
-        mx = (self.e or {}).get("max_par") or 16
+        e = self.e or {}
+        if e.get("arch") == "nemochonk" and hasattr(self.X, "par_cap"):
+            mx = self.X.par_cap(e)      # the engine's NC_SLOTS slots (1 or 2), not a memory question
+        else:
+            mx = e.get("max_par") or 16
         return [p for p in self.X.CONCURRENCY if p <= mx] or [1]
 
     def shared_ok(self) -> bool:
         """Whether the model's release has the shared pass (a layer split's setting)."""
+        if (self.e or {}).get("arch") == "nemochonk":
+            return False
         return self.m is not None and hasattr(self.X, "release_has") and self.X.release_has(self.m["cfg"], "shared-pass")
 
     def ple_choices(self) -> list:
@@ -829,7 +845,16 @@ class Wizard:
         if f["save"] and not X.preset_name_ok(f["name"]):
             return "the preset needs a name: letters, digits, . _ - (48 at most)"
         if f["ctx"] > self.e.get("max_ctx", 1 << 30):
-            return f"{self.e['title']} holds at most {X.fmt_ctx(self.e['max_ctx'])} of context"
+            return f"{self.e['title']} holds at most {X.fmt_ctx(self.e.get('max_ctx', 1 << 30))} of context"
+        if self.e.get("arch") == "nemochonk":
+            qualified = int(self.e.get("split_at", 21))
+            points = X.split_list(f.get("split_at")) if f.get("split_at") not in (None, "") else [qualified]
+            if f["layout"] != "split" or f["gpus"] != 2:
+                return "NemoChonk needs its validated two-card layer split"
+            if points != [qualified]:
+                return f"NemoChonk's validated split is layer {qualified}"
+            if f["par"] > (self.X.par_cap(self.e) if hasattr(self.X, "par_cap") else 2):
+                return "the engine runs at most 2 NemoChonk slots at once (NC_SLOTS is 1 or 2)"
         n = self.layers()
         if f["layout"] == "split" and f["split_at"] and f["gpus"] > 1 and hasattr(X, "split_error"):
             try:

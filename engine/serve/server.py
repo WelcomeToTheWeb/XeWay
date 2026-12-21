@@ -2821,6 +2821,11 @@ class StrataEngine:
         self.progress, self.progress_ms, self.reused = None, 0, 0
         born = self.gen                                 # the engine process this request is sent to
         keys = self.sampling_keys(sampling or {})
+        if self.nc_time_sliced and " ckpt=0" not in keys:
+            # NemoChonk's BGEN slots re-read the full prompt and keep no engine checkpoints; their admission contract
+            # requires ckpt=0 even when the HTTP client did not know to ask for it. Other engines keep the explicit
+            # sampling_keys contract above, and this mode never takes the solo GEN path below.
+            keys += " ckpt=0"
         cache_key = (sampling or {}).get("prompt_cache_key") or (sampling or {}).get("session_id")
         cache_key = cache_key if isinstance(cache_key, str) and cache_key else None
         first_user = (sampling or {}).get("xestrata_first_user")
@@ -5701,8 +5706,13 @@ def parallel_args(cfg: dict, args: list[str]) -> list[str]:
     machine before the engine starts (serve/autotune.py: "auto" is the default), so an "auto" still here was not
     resolved by its caller and runs one at a time.  "batch_groups": a number, or "auto" for the engine's own choice of
     groups over a layer split's stages (the engine knows the slots that fit).  A value the engine cannot use is said
-    and passed on: the engine warns and adjusts (recommend, never force)."""
+    and passed on: the engine warns and adjusts (recommend, never force).  A config whose env carries NC_SLOTS > 1
+    (NemoChonk's time-sliced slots) gets neither flag: its slots come from NC_SLOTS, and --batch on top of them is
+    not the configuration the slots were validated in."""
     out: list[str] = []
+    nc_slots = str((cfg.get("env") or {}).get("NC_SLOTS") or "")
+    if nc_slots.isdigit() and int(nc_slots) > 1:
+        return out
     if "--batch" not in args and "--slots" not in args:
         n = cfg.get("parallel")
         if isinstance(n, bool) or n == autotune.AUTO:

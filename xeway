@@ -1566,8 +1566,10 @@ KV_SHARE_MAX = 0.30       # past this the KV eats the expert cache noticeably
 # ({tier: GiB, "*": the rest}) where the table is quantized with the size (ple_bytes).  "table": the repository's path
 # of a last shard it keeps once for every size, saved beside each size's own shards under the last shard's name.
 # "max_par": the
-# concurrency recommended at most (Hy4: Strata offers no batch slots for it - settable, untested).  "kv_token": KV bytes a token (Qwen: 12 full-attention layers of
-# 2 int8 heads, setup.py's ~2.8 GB at 200K; Hy4: 12 of 42 layers full MLA, 576 + a 128 indexer key, fp16 - the other
+# concurrency recommended at most (Hy4: Strata offers no batch slots for it - settable, untested).  NemoChonk lists
+# neither "max_ctx" nor "max_par": its context is bounded by each machine's own fit check and its concurrency by the
+# engine's NC_SLOTS slots (1 or 2) - see par_cap, so one machine's validation never caps another's settings.
+# "kv_token": KV bytes a token (Qwen: 12 full-attention layers of 2 int8 heads, setup.py's ~2.8 GB at 200K; Hy4: 12 of 42 layers full MLA, 576 + a 128 indexer key, fp16 - the other
 # 30 keep 512 tokens); "seq_gib": the state each running request keeps besides (Qwen's linear-attention layers).
 # "fixed_gib": VRAM beside the weights and the KV whatever the context (draft layer, token tables, buffers);
 # "all_vram": the family's runner holds every weight on the cards, so a size that does not fit there does not run;
@@ -1804,32 +1806,32 @@ CATALOG = [
     {"family": "nemochonk-unsloth", "group": "nemochonk", "title": "NemoChonk Nano 95B-A7B Preview (Unsloth UD)",
      "arch": "nemochonk", "kind": "gguf", "by": "Mistral AI; GGUFs by Unsloth; MTP head by ox-ox",
      "engine": "(XeWay: nemochonk runner)",
-     "about": "7B active of 512 experts kept in their own 4-bit MXFP4; fills two 32 GB cards; text only; one chat at a "
-              "time; MTP drafts (2 a window)",
+     "about": "7B active of 512 experts kept in their own 4-bit MXFP4; fills two 32 GB cards; text only; one or two "
+              "chats at a time (the engine's slots); MTP drafts (2 a window)",
      "repo": "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF",
      "pattern": r"^(?P<tier>UD-Q4_K_XL)/NemoChonk-Nano-95B-A7B-Preview-(?P=tier)-(?P<i>\d{5})-of-(?P<n>\d{5})\.gguf$",
      "dir": "unsloth-NemoChonk-Nano-95B-A7B-{tier}", "pack": None, "pack_args": [],
      "id": "xeway-nemochonk-unsloth-{tl}", "ple": 0, "kv_token": 15.6e3, "seq_gib": 0.05, "fixed_gib": 5.8,
-     "all_vram": True, "needs": "nemochonk", "max_ctx": 131072, "max_par": 1,
+     "all_vram": True, "needs": "nemochonk", "split_at": 21,
      "vision": False, "match": "unsloth-NemoChonk-Nano", "drafter": "mtp-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf",
      "drafter_repo": "ox-ox/NemoChonk-Nano-95B-A7B-Preview-GGUF",
      "drafter_path": "mtp-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf",
-     "quants": {"UD-Q4_K_XL": "MXFP4 experts, 53 GB: two 32 GB cards, 128K context"}},
+     "quants": {"UD-Q4_K_XL": "MXFP4 experts, 53 GB: two 32 GB cards"}},
     {"family": "nemochonk-atomicchat", "group": "nemochonk", "title": "NemoChonk Nano 95B-A7B Preview (AtomicChat)",
      "arch": "nemochonk", "kind": "gguf", "by": "Mistral AI; GGUFs by AtomicChat; MTP head by ox-ox",
      "engine": "(XeWay: nemochonk runner)",
      "about": "7B active of 512 experts; gated delta-product layers with 8 sparse-attention layers; text only; "
-              "one chat at a time; MTP drafts (2 a window)",
+              "one or two chats at a time (the engine's slots); MTP drafts (2 a window)",
      "repo": "AtomicChat/NemoChonk-Nano-95B-A7B-GGUF",
      "pattern": r"^NemoChonk-Nano-95B-A7B-Preview-(?P<tier>[A-Za-z0-9_]+)/NemoChonk-Nano-95B-A7B-Preview-(?P=tier)"
                 r"(?:-(?P<i>\d{5})-of-(?P<n>\d{5}))?\.gguf$",
      "dir": "atomicchat-NemoChonk-Nano-95B-A7B-{tier}", "pack": None, "pack_args": [],
      "id": "xeway-nemochonk-{tl}", "ple": 0, "kv_token": 15.6e3, "seq_gib": 0.05, "fixed_gib": 5.8,
-     "all_vram": True, "needs": "nemochonk", "max_ctx": 131072, "max_par": 1,
+     "all_vram": True, "needs": "nemochonk", "split_at": 21,
      "vision": False, "match": "NemoChonk-Nano", "drafter": "mtp-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf",
      "drafter_repo": "ox-ox/NemoChonk-Nano-95B-A7B-Preview-GGUF",
      "drafter_path": "mtp-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf",
-     "quants": {"IQ2_M": "IQ2_S / IQ3_S experts, 34.7 GB: two 32 GB cards, 128K context"}},
+     "quants": {"IQ2_M": "IQ2_S / IQ3_S experts, 34.7 GB: two 32 GB cards"}},
     # ---- Muse Glimmer 1.5: the plain GGUF path, gated until a release actually lists its runner.  The 1M context is
     #      the model metadata's ceiling, not a measured production limit.  No KV, per-request or fixed-overhead figures
     #      have been measured, so this family deliberately has none of kv_token/seq_gib/fixed_gib/max_par.  The DFlash
@@ -1962,7 +1964,7 @@ CATALOG = [
 # 1911-1928: Inkling's step, SenseNova's, then the Qwen3.8 line; Hy4 is XeWay's).
 GROUPS = [("qwen38", "Qwen 3.8 Flash-Next", "the 512-expert MoE: 66-94 GB, one or two cards plus RAM, MTP drafts"),
           ("hy4", "Hy4-Flash (Project Maya)", "a large MoE on two cards, one chat at a time"),
-          ("nemochonk", "NemoChonk Nano (Mistral 5)", "95B, 7B active, on two 32 GB cards; MTP drafts; one chat at a time"),
+          ("nemochonk", "NemoChonk Nano (Mistral 5)", "95B, 7B active, on two 32 GB cards; MTP drafts; up to 2 chats"),
           ("glimmer", "Muse Glimmer 1.5",
            "30B multimodal, experimental: BUILDINFO glimmer required; limits unmeasured"),
           ("inkling", "Inkling-2-Mini", "1.8B of 128 experts, 32K, fits on one card"),
@@ -2420,10 +2422,60 @@ def split_cards_cfg(cfg: dict, cards: list[str], points=None) -> dict:
     return cfg
 
 
+def nemochonk_settings_error(m: dict, cfg: dict, need: dict | None, host: dict, *, layout: str | None = None,
+                             cards: list[str] | None = None, split_at=None, ctx: int | None = None,
+                             par: int | None = None, gpus: int | None = None) -> str:
+    """Why a NemoChonk run-settings or layout write is outside its qualified two-card configuration, or "".
+    The same check guards the TUI and the direct CLI/write paths, before either changes the config."""
+    e = family_of({**m, "cfg": cfg})
+    if not e or e.get("arch") != "nemochonk":
+        return ""
+    if host.get("cards", 0) < 2:
+        return "NemoChonk needs its validated two-card layer split"
+    full = all_cards_cfg(cfg)
+    layout = layout or ("split" if cards or (gpus is not None and gpus > 1) else layout_of(cfg)["layout"])
+    if layout != "split" or (gpus is not None and gpus != 2):
+        return "NemoChonk uses only its validated two-card layer split"
+    if cards is None and layout_of(full)["layout"] == "split":
+        cards = cards_of(full)
+    if cards is not None:
+        try:
+            cards = card_list(cards)
+        except ValueError as ex:
+            return str(ex)
+        if len(cards) != 2:
+            return "NemoChonk's validated layout uses exactly two distinct cards"
+    qualified = int(e.get("split_at", 21))
+    points = split_list(split_at) if split_at not in (None, "") else split_list(arg_of(full, "--layer-split"))
+    if not points:
+        points = [qualified]
+    if points != [qualified]:
+        return f"NemoChonk's validated split is layer {qualified}"
+    ctx = ctx_of(cfg) if ctx is None else int(ctx)
+    par = par_of(cfg) if par is None else int(par)
+    if not 4096 <= ctx <= 1048576:
+        return "the context must be 4096..1048576"
+    if not 1 <= par <= 16:
+        return "the concurrency must be 1..16"
+    if par > par_cap(e):
+        return f"the engine runs at most {par_cap(e)} NemoChonk slots at once (NC_SLOTS is 1 or 2; more slots need an engine change)"
+    if par > 1 and (arg_of(full, "--conversation-save") or arg_of(full, "--prefix-cache")):
+        return "NemoChonk's two-chat slots need --conversation-save and --prefix-cache off (the engine refuses them)"
+    if need is None:
+        return "NemoChonk's memory use is unknown"
+    ft = fit(need, split_host(host, 2), ctx, par)
+    if not ft["ok"] or ft["tier"] >= 2:
+        return f"{fmt_ctx(ctx)} x {par} does not fit NemoChonk's two cards ({ft['words']})"
+    return ""
+
+
 def gpu_choices(cfg: dict, need: dict | None, host: dict) -> tuple[list[int], str]:
     """The card counts this model can be set to, and why one is missing.  One card is offered when the model fits it
     at some context; gpus_error checks the context and concurrency chosen."""
     full = gpus_of(all_cards_cfg(cfg))
+    fam = need["family"] if need is not None else family_of({"cfg": cfg})
+    if (fam or {}).get("arch") == "nemochonk":
+        return ([2] if host.get("cards", 0) >= 2 else []), "NemoChonk needs its validated two-card layer split"
     if full == 1:
         return [1], "its config has no layer split, so it always runs on one card"
     multi = list(range(2, max(full, host.get("cards", full)) + 1))      # a split over any two or more of its cards
@@ -2439,8 +2491,13 @@ def gpu_choices(cfg: dict, need: dict | None, host: dict) -> tuple[list[int], st
 
 def gpus_error(cfg: dict, need: dict | None, host: dict, gpus: int, ctx: int, par: int) -> str:
     """Why this model cannot be set to `gpus` cards with this context and concurrency, or ""."""
+    fam = family_of({"cfg": cfg})
+    if fam and fam.get("arch") == "nemochonk":
+        return nemochonk_settings_error({"cfg": cfg}, cfg, need, host, gpus=gpus, ctx=ctx, par=par)
     choices, why = gpu_choices(cfg, need, host)
     if gpus not in choices:
+        if not choices:
+            return why
         return why if len(choices) == 1 else f"the cards must be {', '.join(map(str, choices))}"
     if gpus > host.get("cards", gpus):
         return f"this machine has {host.get('cards')} cards"
@@ -2499,7 +2556,9 @@ def fit(need: dict, host: dict, ctx: int, par: int) -> dict:
         over = max(0, need["resident"] + kv + e.get("one_extra_gib", ONE_EXTRA / GiB) * GiB - vram)
         want = (over + ONE_PINNED if over else 0) + need.get("conv_one", need["conv_cache"]) + ONE_SPARE
         fits = want <= host["ram_use"] and share <= KV_SHARE_MAX
-        if e.get("plain") and over and e.get("kind") != "gguf":   # a .strata model's rest is read from the file
+        if e.get("all_vram") and over:
+            tier, fits, words = 3, False, f"{over / GiB:.1f} GiB too big for the card, and it cannot use RAM"
+        elif e.get("plain") and over and e.get("kind") != "gguf":   # a .strata model's rest is read from the file
             tier, fits, words = 2, False, f"{over / GiB:.1f} GiB too big for one card"
         elif want > host["ram_use"]:
             tier, words = 2, f"needs {want / GiB:.1f} GiB of RAM, {host['ram_use'] / GiB:.1f} usable"
@@ -2507,7 +2566,7 @@ def fit(need: dict, host: dict, ctx: int, par: int) -> dict:
             tier, words = 1, f"VRAM + {over / GiB:.0f} GiB of experts in RAM"
         else:
             tier, words = 0, "all in VRAM"
-        if share > KV_SHARE_MAX and want <= host["ram_use"]:
+        if share > KV_SHARE_MAX and want <= host["ram_use"] and tier < 3:
             words = f"the KV takes {share * 100:.0f}% of its VRAM, {KV_SHARE_MAX * 100:.0f}% at most"
     note = "" if share <= KV_SHARE_OK else ("less expert cache" if share <= KV_SHARE_MAX else "KV crowds the experts")
     return {"kv": kv, "share": share, "tier": tier, "words": words, "note": note, "over": over, "fits": fits,
@@ -2515,6 +2574,15 @@ def fit(need: dict, host: dict, ctx: int, par: int) -> dict:
 
 
 fit_mem = fit   # the TUI's own fit() places text in a column
+
+
+def par_cap(e: dict) -> int:
+    """The most concurrent chats a family's engine run takes.  NemoChonk's time-sliced slots are NC_SLOTS 1 or 2 -
+    the engine refuses more at load, whatever the machine's memory; the other families' catalog "max_par" (8 unlisted).
+    Context has no family cap for NemoChonk either: the machine's own fit check bounds it."""
+    if e.get("arch") == "nemochonk":
+        return 2
+    return int(e.get("max_par", 8))
 
 
 def recommend(need: dict, host: dict, par: int | None = None, ctx: int | None = None) -> tuple[int, int]:
@@ -2525,10 +2593,11 @@ def recommend(need: dict, host: dict, par: int | None = None, ctx: int | None = 
     e = need["family"]
     if e.get("memory_unknown") or need.get("memory_unknown"):
         return 0, 0
-    ctxs = [c for c in CONTEXTS if c <= e["max_ctx"]]
-    pars = [p for p in CONCURRENCY if p <= e.get("max_par", 8)] or [1]
+    ctxs = [c for c in CONTEXTS if c <= e.get("max_ctx", CONTEXTS[-1])]
+    cap = par_cap(e)
+    pars = [p for p in CONCURRENCY if p <= cap] or [1]
     if ctx:
-        ok = [p for p in CONCURRENCY if fit(need, host, ctx, p)["ok"]]
+        ok = [p for p in CONCURRENCY if p <= cap and fit(need, host, ctx, p)["ok"]]
         return ctx, (max(ok) if ok else 1)
     for floor in (131072, 32768, 0):
         for p in ([par] if par else sorted(pars, reverse=True)):
@@ -3308,9 +3377,10 @@ def write_plain_config(e: dict, t: dict, say=print) -> str | None:
             if e.get("needs") else "no release under release/ to run it: no config written")
         return None
     new, shards = t["id"], [t["dir"] / x["name"] for x in t["files"]]
+    mx_ctx = e.get("max_ctx", 131072)          # unlisted: the big-context families' mid-range start
     # An unmeasured family gets its metadata ceiling as an explicit bring-up setting, not a validated recommendation.
-    ctx = e["max_ctx"] if e.get("memory_unknown") else (32768 if e["max_ctx"] <= 32768 else 131072)
-    args = ["--native", str(shards[0]), "--max-context", str(min(ctx, e["max_ctx"]))]
+    ctx = mx_ctx if e.get("memory_unknown") else (32768 if mx_ctx <= 32768 else 131072)
+    args = ["--native", str(shards[0]), "--max-context", str(min(ctx, mx_ctx))]
     if e.get("qsa"):
         idx = next((p[4] for p in t["parts"] if "indexer" in p[1]), None)
         if idx is None or not idx.is_file():
@@ -3719,6 +3789,15 @@ def save_run_settings(m: dict, ctx: int | None = None, par: int | None = None, g
     cfg = json.loads(path.read_text())
     if card_error(card):
         raise ValueError(card_error(card))
+    e = family_of({**m, "cfg": cfg})
+    if e and e.get("arch") == "nemochonk":
+        need = model_need({**m, "cfg": cfg})
+        host = host or host_memory()
+        err = nemochonk_settings_error({**m, "cfg": cfg}, cfg, need, host,
+                                        layout="one" if card else None, cards=cards, split_at=split_at,
+                                        ctx=ctx, par=par, gpus=gpus)
+        if err:
+            raise ValueError(err)
     had_card = one_card_of(cfg)
     bak = path.with_suffix(".json.bak-pre-xeway-settings")
     if not bak.exists():
@@ -3745,7 +3824,15 @@ def save_run_settings(m: dict, ctx: int | None = None, par: int | None = None, g
             cards or split_at or (gpus is not None and gpus != gpus_of(cfg))):
         cfg = undo_layout(cfg)                 # Flash-Next off the tensor layout: its split, then the cards asked for
     on_one = bool((cfg.get("xeway") or {}).get("all_cards"))
-    if gpus is not None and gpus > 1 and gpus_of(all_cards_cfg(cfg)) > 1 and (
+    if e and e.get("arch") == "nemochonk" and (
+            cards or split_at or (gpus is not None and gpus != gpus_of(cfg))):
+        full = all_cards_cfg(cfg)
+        own = cards_of(full)
+        use_cards = cards or (own if len(own) == 2 else
+                              pick_cards(2, own[0] if own else cfg.get("gpu_pci"), busy_cards(m["id"])))
+        points = split_at if split_at not in (None, "") else arg_of(full, "--layer-split") or str(e.get("split_at", 21))
+        cfg = split_cards_cfg(full, use_cards, points)
+    elif gpus is not None and gpus > 1 and gpus_of(all_cards_cfg(cfg)) > 1 and (
             cards or split_at or gpus != gpus_of(cfg)):
         need, host = model_need({**m, "cfg": cfg}), host or host_memory()
         err = gpus_error(cfg, need, host, gpus, ctx_of(cfg), par_of(cfg))
@@ -3781,6 +3868,12 @@ def save_run_settings(m: dict, ctx: int | None = None, par: int | None = None, g
     elif card:
         raise ValueError("a card can only be chosen for a model on one card (set gpus 1 first)")
     cfg = plain_ram_cfg({**m, "cfg": cfg}, host)
+    if e and e.get("arch") == "nemochonk":
+        env = cfg.setdefault("env", {})
+        if par_of(cfg) > 1:
+            env["NC_SLOTS"] = str(par_of(cfg))      # the engine's time-sliced slots follow the concurrency
+        else:
+            env.pop("NC_SLOTS", None)
     tmp = path.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(cfg, indent=2))
     tmp.replace(path)
@@ -4237,6 +4330,19 @@ def apply_settings(m: dict, p: dict, say=None, progress=None) -> None:
     layout.  The cards are checked first, so a refusal leaves the config as it was.  The tensor layout's halves are
     made first where they are missing (minutes; `say` hears how it goes)."""
     cards = card_list(p["cards"]) if p.get("cards") else None
+    if any(k in p for k in ("context", "concurrency", "gpus", "card", "cards", "layout", "split_at")):
+        cfg = json.loads(Path(m["path"]).read_text())
+        e = family_of({**m, "cfg": cfg})
+        if e and e.get("arch") == "nemochonk":
+            need = model_need({**m, "cfg": cfg})
+            requested_gpus = p.get("gpus") or (len(cards) if cards else None)
+            err = nemochonk_settings_error(
+                {**m, "cfg": cfg}, cfg, need, host_memory(),
+                layout="one" if p.get("card") else p.get("layout"), cards=cards, split_at=p.get("split_at"),
+                ctx=int(p.get("context") or ctx_of(cfg)), par=int(p.get("concurrency") or par_of(cfg)),
+                gpus=int(requested_gpus) if requested_gpus is not None else None)
+            if err:
+                raise ValueError(err)
     miss = tp_missing(m["cfg"]) if p.get("layout") == "tensor" else []
     if any(TP_ENGINE in x for x in miss):                   # no halves help a release without the engine
         raise ValueError(next(x for x in miss if TP_ENGINE in x))
@@ -4394,10 +4500,12 @@ def tp_release(cfg: dict) -> bool:
 def layout_choices(m: dict) -> tuple[list[str], str]:
     """The layouts model `m` can be set to on this machine, and why the others are missing."""
     have = [p for p, _ in _intel_cards()]
-    if len(have) < 2:
-        return ["one"], "this machine has one card"
     cfg = m["cfg"]
     e = family_of(m)
+    if e and e.get("arch") == "nemochonk":
+        return (["split"] if len(have) >= 2 else []), "NemoChonk needs its validated two-card layer split"
+    if len(have) < 2:
+        return ["one"], "this machine has one card"
     if layout_style(cfg) == "split":
         if tp_family(e) and tp_release(cfg):
             return ["one", "split", "tensor"], "a Flash-Next config: one card, its layer split or tensor parallel"
@@ -4666,6 +4774,16 @@ def layout_cfg(cfg: dict, layout: str, split_at=None, helper_mib: int | None = N
     (Flash-Next's) takes "tensor" only; undone it is that split again, its shared pass with it.  halves False (a
     preview): the tensor layout is written out though its halves are not made yet."""
     cfg = undo_layout(cfg)
+    e = family_of({"cfg": cfg})
+    if e and e.get("arch") == "nemochonk":
+        qualified = int(e.get("split_at", 21))
+        split_at = qualified if split_at in (None, "") else split_at
+        if layout != "split" or split_list(split_at) != [qualified]:
+            raise ValueError(f"NemoChonk uses only its validated two-card split at layer {qualified}")
+        if cards is not None and len(card_list(cards)) != 2:
+            raise ValueError("NemoChonk's validated layout uses exactly two distinct cards")
+        if cards is None:
+            cards = pick_cards(2, cfg.get("gpu_pci") or one_card_of(cfg))
     if layout == "one":
         return cfg
     base = layout_style(cfg)
@@ -4840,6 +4958,9 @@ def layout_cfg(cfg: dict, layout: str, split_at=None, helper_mib: int | None = N
 def set_split_point(m: dict, at) -> None:
     """A Flash-Next split config's split points (its full layout's, kept while it runs on one card): one layer for two
     cards, "16,32" for three, one rising number per card after the first."""
+    e = family_of(m)
+    if e and e.get("arch") == "nemochonk" and split_list(at) != [int(e.get("split_at", 21))]:
+        raise ValueError(f"NemoChonk's validated split is layer {int(e.get('split_at', 21))}")
     path = Path(m["path"])
     cfg = json.loads(path.read_text())
     n = model_layers(cfg)
@@ -4866,11 +4987,19 @@ def set_layout(m: dict, layout: str, split_at=None, helper_mib: int | None = Non
                cards: list[str] | None = None) -> None:
     """Model `m`'s layout into its config (see LAYOUTS); a running server keeps its own until it is started again.  A
     refusal leaves the config as it was."""
+    path = Path(m["path"])
+    cfg = json.loads(path.read_text())
+    e = family_of({**m, "cfg": cfg})
+    if e and e.get("arch") == "nemochonk":
+        need = model_need({**m, "cfg": cfg})
+        err = nemochonk_settings_error({**m, "cfg": cfg}, cfg, need, host_memory(), layout=layout, cards=cards,
+                                        split_at=split_at, ctx=ctx_of(cfg), par=par_of(cfg),
+                                        gpus=len(cards) if cards else None)
+        if err:
+            raise ValueError(err)
     choices, why = layout_choices(m)
     if layout not in choices:
         raise ValueError(f"{LAYOUT_WORDS.get(layout, layout)} is not offered for this model: {why}")
-    path = Path(m["path"])
-    cfg = json.loads(path.read_text())
     bak = path.with_suffix(".json.bak-pre-xeway-settings")
     if not bak.exists():
         bak.write_text(path.read_text())
@@ -4940,6 +5069,9 @@ def release_lists(rel: Path, feature: str) -> bool:
 def shared_cfg(cfg: dict, on: bool) -> dict:
     """A copy of the config with the shared pass on or off (see SHARED_ENV); a refusal raises ValueError."""
     cfg = json.loads(json.dumps(cfg))
+    e = family_of({"cfg": cfg})
+    if on and e and e.get("arch") == "nemochonk":
+        raise ValueError("the shared pass is not validated for NemoChonk")
     xp = cfg.setdefault("xeway", {})
     env = cfg.setdefault("env", {})
     a = cfg.setdefault("args", [])
@@ -6068,9 +6200,10 @@ def main(argv: list[str]) -> int:
                 ms = [m["id"] for m in models() if not m.get("error") and family_of(m) is e]
                 print(f"  {e['family']:16} {e['title']:44} {len(e.get('quants', {}))} size(s) named "
                       f"{e['repo']}" + (f"  [{', '.join(ms)}]" if ms else ""))
-                limits = (f"context metadata {fmt_ctx(e['max_ctx'])}, production context/concurrency unmeasured"
+                limits = (f"context metadata {fmt_ctx(e.get('max_ctx', 1048576))}, "
+                          "production context/concurrency unmeasured"
                           if e.get("memory_unknown") else
-                          f"context at most {fmt_ctx(e['max_ctx'])}, concurrency at most {e.get('max_par', 8)}")
+                          f"context at most {fmt_ctx(e.get('max_ctx', 1048576))}, concurrency at most {par_cap(e)}")
                 print(f"  {'':16} vision {'yes' if e.get('vision') else 'no'}, {limits}"
                       + (f", {e['license']}" if e.get("license") else ""))
         print("\nxeway sizes FAMILY lists the sizes it offers here; the terminal UI's setup fetches, packs and "
@@ -6170,7 +6303,8 @@ def main(argv: list[str]) -> int:
             print(f"    recommended {fmt_ctx(rc)} x{rp}: xeway set {m['id']} context {rc}; "
                   f"xeway set {m['id']} concurrency {rp}")
             print("    " + "  ".join(f"x{p}:{fmt_ctx(recommend(need, host, par=p)[0])}" for p in CONCURRENCY
-                                     if p <= 8 and fit_mem(need, host, recommend(need, host, par=p)[0], p)["ok"]))
+                                     if p <= min(8, par_cap(need["family"])) and
+                                     fit_mem(need, host, recommend(need, host, par=p)[0], p)["ok"]))
         return 0
     if cmd == "halves":
         if len(argv) < 3:

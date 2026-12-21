@@ -202,10 +202,14 @@ class NemoChonk(unittest.TestCase):
         self.assertEqual(cfg["xeway"]["family"], "nemochonk-unsloth")
         self.assertEqual((X.gpus_of(cfg), X.arg_of(cfg, "--split-device")), (2, "0000:07:00.0"))
 
-    def test_both_families_recommend_only_the_validated_context(self):
-        for e, size in ((self.e, 53382844864), (self.atomic, 34709497440)):
-            self.assertEqual(e["max_ctx"], 131072)
-            self.assertEqual(X.recommend(self.need(e, size), self.host), (131072, 1))
+    def test_both_families_recommend_what_the_machine_fits(self):
+        # no catalog caps on context or concurrency: the recommendation is bounded by this host's fit and by the
+        # engine's NC_SLOTS slots (par_cap), so the smaller size reaches a larger context at two chats
+        for e, size, want in ((self.e, 53382844864, (131072, 2)), (self.atomic, 34709497440, (262144, 2))):
+            self.assertNotIn("max_ctx", e)
+            self.assertNotIn("max_par", e)
+            self.assertEqual(X.par_cap(e), 2)
+            self.assertEqual(X.recommend(self.need(e, size), self.host), want)
 
     def test_atomicchat_config_uses_the_validated_context(self):
         old = self.release("xeway-1.1.4", "shared-pass")
