@@ -204,6 +204,212 @@ class QuantFitPrefersLessRam(unittest.TestCase):
 C, D = "0000:0b:00.0", "0000:0f:00.0"
 
 
+class NemoChonkCards(unittest.TestCase):
+    """NemoChonk's validated two-card split, without offering one card or unvalidated larger splits."""
+
+    def setUp(self):
+        sys.path.insert(0, str(ROOT))
+        from xeway_tui import model as M
+        self.M = M
+        self.cards, self.layers = X._intel_cards, X.model_layers
+        self.host_memory, self.model_need = X.host_memory, X.model_need
+        X._intel_cards = lambda: [(A, "B70"), (B, "B70"), (C, "B70")]
+        X.model_layers = lambda cfg: 42
+        X.host_memory = lambda: self.host(3)
+        X.model_need = self.model_need
+
+    def tearDown(self):
+        X._intel_cards, X.model_layers = self.cards, self.layers
+        X.host_memory, X.model_need = self.host_memory, self.model_need
+
+    def host(self, cards=2):
+        return {"cards": cards, "card_vram": 31.9 * GiB, "vram": cards * 31.9 * GiB,
+                "vram_use": cards * (31.9 - 1.5) * GiB, "ram": 92 * GiB, "ram_use": 84 * GiB}
+
+    def model_need(self, m):
+        e = X.family_of(m)
+        size = 53382844864 if e["family"] == "nemochonk-unsloth" else 34709497440
+        return {"family": e, "resident": size, "download": size, "conv_cache": 0}
+
+    def wizard(self, e, cards):
+        wz = object.__new__(self.M.Wizard)
+        wz.X, wz.e, wz.m = X, e, None
+        wz.t = {"label": "IQ2_M", "resident": 34709497440, "download": 34709497440}
+        wz.host, wz.cards, wz.snaps = self.host(len(cards)), cards, []
+        wz.f = {"card": cards[0][0], "cards": None, "images": None, "split_at": None}
+        return wz
+
+    def config(self, e):
+        return {"exe": "/r/engine/strata",
+                "args": ["--native", "/m/unsloth-NemoChonk-Nano-95B-A7B-UD-Q4_K_XL/model.gguf",
+                         "--max-context", "131072"],
+                "env": {"ONEAPI_DEVICE_SELECTOR": "level_zero:0"}, "xeway": {"family": e["family"]}}
+
+    def test_validated_sizes_fit_on_two_cards(self):
+        # no catalog caps on context or concurrency any more: what a size offers is what this machine's fit allows
+        # (the engine's NC_SLOTS still bounds the concurrency at 2), so the two sizes recommend differently
+        for family, size, want in (("nemochonk-unsloth", 53382844864, ("ok", 2, 131072, 2)),
+                                   ("nemochonk-atomicchat", 34709497440, ("ok", 2, 262144, 2))):
+            e = X.variant(family)
+            t = {"label": family, "resident": size, "download": size}
+            self.assertEqual(self.M.card_counts(X, e, 2), [2])
+            self.assertEqual(self.M.card_counts(X, e, 4), [2])
+            self.assertEqual(self.M.card_counts(X, e, 1), [])
+            ft = self.M.quant_fit(X, e, t, self.host())
+            self.assertEqual((ft["sym"], ft["gpus"], ft["ctx"], ft["par"]), want, ft)
+            self.assertEqual(self.M.quant_fit(X, e, t, self.host(4))["gpus"], 2)
+            features = dict(self.M.features(X, e))
+            self.assertTrue(features["MTP drafts"])
+            self.assertTrue(features["Batching"])       # two engine slots, not the old one-chat cap
+            wz = self.wizard(e, [(A, "B70"), (B, "B70")])
+            self.assertEqual(wz.concurrencies(), [1, 2])
+            self.assertEqual(max(wz.contexts()), 1048576)
+            self.assertFalse(wz.shared_ok())
+
+    def test_an_oversized_size_still_cannot_spill_to_ram(self):
+        e = X.variant("nemochonk-atomicchat")
+        ft = self.M.quant_fit(X, e, {"label": "Q4_K_M", "resident": 59050000000, "download": 59050000000},
+                              self.host())
+        self.assertEqual((ft["sym"], ft["gpus"]), ("no", 2))
+        self.assertIn("cannot use RAM", ft["words"])
+
+    def test_all_vram_rejects_the_one_card_extra_that_would_spill(self):
+        e = {**X.variant("nemochonk-unsloth"), "fixed_gib": 0}
+        need = {"family": e, "resident": 18 * GiB, "download": 18 * GiB, "conv_cache": 0}
+        host = {"cards": 1, "card_vram": 20 * GiB, "vram": 20 * GiB, "vram_use": 20 * GiB,
+                "ram": 92 * GiB, "ram_use": 84 * GiB, "one_card": True}
+        ft = X.fit(need, host, 4096, 1)
+        self.assertGreater(ft["over"], 0)
+        self.assertEqual((ft["tier"], ft["fits"], ft["ok"]), (3, False, False), ft)
+        self.assertIn("cannot use RAM", ft["words"])
+
+    def test_the_card_picker_offers_exactly_the_two_card_split(self):
+        e = X.variant("nemochonk-atomicchat")
+        wz = self.wizard(e, [(A, "B70"), (B, "B70"), (C, "B70")])
+        self.assertEqual(wz.layouts(), ["split"])
+        options = wz.card_options()
+        self.assertEqual(len(options), 1, options)
+        self.assertEqual((options[0]["gpus"], options[0]["layout"], options[0]["cards"]), (2, "split", [A, B]))
+        one = self.wizard(e, [(A, "B70")])
+        self.assertEqual(one.layouts(), [])
+        self.assertEqual(one.card_options()[0]["gpus"], 0)
+        X._intel_cards = lambda: [(A, "B70")]
+        self.assertEqual(X.layout_choices({"cfg": {"xeway": {"family": e["family"]}}})[0], [])
+
+    def test_a_one_card_host_cannot_finish_a_new_setup(self):
+        e = X.variant("nemochonk-atomicchat")
+        wz = self.wizard(e, [(A, "B70")])
+        wz.f.update({"name": "", "gpus": 1, "ctx": 131072, "par": 1, "layout": "one"})
+        wz.go = lambda step: None
+        wz.disk = lambda: None
+        wz.take_quant({"label": "IQ2_M", "resident": 34709497440, "download": 34709497440})
+        self.assertEqual(wz.f["gpus"], 0)
+        self.assertEqual(wz.check(), "no card can run this model here")
+
+    def test_a_one_card_config_can_be_repaired_to_the_split(self):
+        e = X.variant("nemochonk-unsloth")
+        cfg = self.config(e)
+        need = {"family": e, "resident": 53382844864, "download": 53382844864, "conv_cache": 0}
+        m = {"id": "x", "cfg": cfg}
+        self.assertEqual(X.gpu_choices(cfg, need, self.host(3))[0], [2])
+        self.assertEqual(X.gpu_choices(cfg, need, self.host(1))[0], [])
+        self.assertEqual(X.layout_choices(m)[0], ["split"])
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d, "x.json")
+            path.write_text(json.dumps(cfg))
+            m["path"] = str(path)
+            X.apply_settings(m, {"layout": "split", "cards": [A, B], "context": 131072, "concurrency": 1})
+            now = json.loads(path.read_text())
+        self.assertEqual(X.gpus_of(now), 2)
+        self.assertEqual((X.arg_of(now, "--layer-split"), X.arg_of(now, "--split-device")), ("21", B))
+        self.assertEqual(now["env"]["ONEAPI_DEVICE_SELECTOR"], "level_zero:0,1")
+
+    def test_direct_writes_enforce_the_policy_without_touching_the_file(self):
+        e = X.variant("nemochonk-unsloth")
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d, "x.json")
+            path.write_text(json.dumps(self.config(e)))
+            m = {"id": "x", "path": str(path), "cfg": json.loads(path.read_text())}
+            original = path.read_bytes()
+            with self.assertRaises(ValueError):
+                X.save_run_settings(m, gpus=3, cards=[A, B, C])
+            self.assertEqual(path.read_bytes(), original)
+            X.save_run_settings(m, gpus=2, cards=[A, B])
+            now = json.loads(path.read_text())
+            self.assertEqual(X.gpus_of(now), 2)
+            self.assertEqual((X.arg_of(now, "--layer-split"), X.arg_of(now, "--split-device")), ("21", B))
+            qualified = path.read_bytes()
+            invalid = [
+                lambda: X.save_run_settings(m, par=3),     # the engine's NC_SLOTS is 1 or 2, whatever the memory
+                lambda: X.save_run_settings(m, gpus=2, cards=[A, B], split_at=20),
+                lambda: X.save_run_settings(m, gpus=1),
+                lambda: X.apply_settings(m, {"layout": "split", "cards": [A, B, C],
+                                             "context": 131072, "concurrency": 1}),
+                lambda: X.set_layout(m, "one"),
+                lambda: X.set_layout(m, "split", cards=[A, B, C]),
+                lambda: X.set_split_point(m, 20),
+                lambda: X.save_shared(m, True),
+            ]
+            for change in invalid:
+                with self.subTest(change=change), self.assertRaises(ValueError):
+                    change()
+                self.assertEqual(path.read_bytes(), qualified)
+            # no catalog caps: a larger context and two chats are written when this machine's fit allows them
+            X.save_run_settings(m, ctx=262144)
+            self.assertEqual(X.ctx_of(json.loads(path.read_text())), 262144)
+            X.save_run_settings(m, ctx=131072, par=2)
+            now = json.loads(path.read_text())
+            self.assertEqual(now.get("parallel"), 2)
+            self.assertEqual(now["env"].get("NC_SLOTS"), "2")
+        need = self.model_need(m)
+        self.assertEqual(X.recommend(need, self.host(2), ctx=131072), (131072, 2))
+
+    def test_concurrency_two_writes_nc_slots_and_one_removes_it(self):
+        e = X.variant("nemochonk-unsloth")
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d, "x.json")
+            path.write_text(json.dumps(self.config(e)))
+            m = {"id": "x", "path": str(path), "cfg": json.loads(path.read_text())}
+            X.save_run_settings(m, gpus=2, cards=[A, B], ctx=4096)
+            X.save_run_settings(m, par=2)
+            now = json.loads(path.read_text())
+            self.assertEqual(now.get("parallel"), 2)
+            self.assertEqual(now["env"].get("NC_SLOTS"), "2")
+            X.save_run_settings(m, par=1)
+            now = json.loads(path.read_text())
+            self.assertNotIn("parallel", now)
+            self.assertNotIn("NC_SLOTS", now["env"])
+
+    def test_concurrency_two_refuses_conversation_save_and_prefix_cache(self):
+        e = X.variant("nemochonk-unsloth")
+        for flag in ("--conversation-save", "--prefix-cache"):
+            with self.subTest(flag=flag), tempfile.TemporaryDirectory() as d:
+                cfg = self.config(e)
+                cfg["args"] += [flag, str(Path(d, "state"))]
+                path = Path(d, "x.json")
+                path.write_text(json.dumps(cfg))
+                m = {"id": "x", "path": str(path), "cfg": json.loads(path.read_text())}
+                X.save_run_settings(m, gpus=2, cards=[A, B], ctx=4096)
+                qualified = path.read_bytes()
+                with self.assertRaises(ValueError):
+                    X.save_run_settings(m, par=2)
+                self.assertEqual(path.read_bytes(), qualified)
+
+    def test_concurrency_above_the_engine_slots_is_refused_even_when_the_memory_allows_it(self):
+        # the smaller size fits three chats in memory on this mock host; the engine's NC_SLOTS (1 or 2) still refuses
+        e = X.variant("nemochonk-atomicchat")
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d, "x.json")
+            path.write_text(json.dumps(self.config(e)))
+            m = {"id": "x", "path": str(path), "cfg": json.loads(path.read_text())}
+            X.save_run_settings(m, gpus=2, cards=[A, B], ctx=4096)
+            qualified = path.read_bytes()
+            with self.assertRaises(ValueError) as cm:
+                X.save_run_settings(m, par=3)
+            self.assertIn("NC_SLOTS", str(cm.exception))
+            self.assertEqual(path.read_bytes(), qualified)
+
+
 class ManyCards(unittest.TestCase):
     """Layouts and fit on a machine with four cards: a split or a copy per card over any of them."""
     def setUp(self):
