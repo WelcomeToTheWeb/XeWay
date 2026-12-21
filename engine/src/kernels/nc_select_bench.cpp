@@ -10,9 +10,9 @@
 //   nc_select_bench self-test
 //     runs the CPU reference's edge-case checks without opening a GPU.
 //   ONEAPI_DEVICE_SELECTOR=level_zero:2 nc_select_bench [iters=200]
-//   ONEAPI_DEVICE_SELECTOR=level_zero:2 nc_select_bench scores [iters=100] [ID=128]
-//     the scores mode times nc_index_scores at the same cell ladder (IH=4, T=3) and prints FNV-1a hashes of the
-//     whole scores buffer and its top-k selections, so two runs (default against NC_IDX_SLM=1) compare bit-for-bit.
+//   ONEAPI_DEVICE_SELECTOR=level_zero:2 nc_select_bench scores [iters=100] [ID=128] [T=3]
+//     the scores mode times nc_index_scores at the same cell ladder (IH=4, T=3 by default) and prints FNV-1a hashes
+//     of the whole scores buffer and its top-k selections, so two runs (default against NC_IDX_SLM=1) compare bit-for-bit.
 //     ID need not be a multiple of the kernel's 32-wide slices.  NC_SCORES_OUT=PREFIX also writes PREFIX.CELLS.f32.
 //   ONEAPI_DEVICE_SELECTOR=level_zero:2 nc_select_bench scatter
 //     compares gather and scatter quantization byte for byte on shuffled route maps, and checks invalid routes and
@@ -89,10 +89,10 @@ static uint64_t fnv1a(const void* data, size_t bytes) {
 }
 
 // the scores mode: nc_index_scores timed at the cell ladder, with hashes of the scores and their top-k selections
-static int scores_mode(int iters, int ID) {
-    const int IH = 4, T = 3, top = 2048;
-    if (ID <= 0 || iters <= 0) {
-        std::printf("nc_select_bench scores: positive iters and ID required\n");
+static int scores_mode(int iters, int ID, int T) {
+    const int IH = 4, top = 2048;
+    if (ID <= 0 || iters <= 0 || T <= 0) {
+        std::printf("nc_select_bench scores: positive iters, ID and T required\n");
         return 2;
     }
     const int64_t ld = 131072;
@@ -261,7 +261,8 @@ int main(int argc, char** argv) {
     }
     if (argc > 1 && std::string(argv[1]) == "scatter") return scatter_mode();
     if (argc > 1 && std::string(argv[1]) == "scores")
-        return scores_mode(argc > 2 ? std::atoi(argv[2]) : 100, argc > 3 ? std::atoi(argv[3]) : 128);
+        return scores_mode(argc > 2 ? std::atoi(argv[2]) : 100, argc > 3 ? std::atoi(argv[3]) : 128,
+                           argc > 4 ? std::atoi(argv[4]) : 3);
     const int iters = argc > 1 ? std::atoi(argv[1]) : 200;
     const int top = 2048;
     const int64_t ld = 131072;   // the scores row stride, as the engine's cells

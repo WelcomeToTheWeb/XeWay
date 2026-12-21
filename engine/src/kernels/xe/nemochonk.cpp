@@ -212,6 +212,74 @@ void gdp_scan_sg(sycl::queue& q, float* state, const float* mixed, const float* 
         for (int e = 0; e < P; ++e) srow[e * 16 + lane] = st[e];
     });
 }
+
+// Prompt-only pair form: two value columns share each q/k/beta/decay load.  Every row keeps the original FMA order
+// and sub-group reduction tree; decode and verify windows stay on gdp_scan_sg above.
+template <int P>
+void gdp_scan_sg_pair(sycl::queue& q, float* state, const float* mixed, const float* beta, const float* g, float* o,
+                      int64_t T, int64_t C, int H, int V, int R, float scale, float* snap, sycl::event& ev) {
+    constexpr int D = 16 * P;
+    const int64_t QW = (int64_t) H * D, KW = QW * R, HVD = (int64_t) H * V * D;
+    ev = q.parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) H * (V / 2) * 16), sycl::range<1>(64)),
+                        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+        const sycl::sub_group sg = it.get_sub_group();
+        const int64_t pair = (int64_t) it.get_global_id(0) / 16, h = pair / (V / 2), j = (pair % (V / 2)) * 2;
+        const int lane = (int) sg.get_local_id()[0];
+        float st[2][P];
+#pragma unroll
+        for (int jj = 0; jj < 2; ++jj)
+#pragma unroll
+            for (int e = 0; e < P; ++e) st[jj][e] = state[(h * V + j + jj) * D + e * 16 + lane];
+        for (int64_t t = 0; t < T; ++t) {
+            const float* mt = mixed + t * C;
+            const float decay = sycl::exp(g[t * H + h]);
+#pragma unroll
+            for (int jj = 0; jj < 2; ++jj)
+#pragma unroll
+                for (int e = 0; e < P; ++e) st[jj][e] *= decay;
+            for (int r = 0; r < R; ++r) {
+                const float* kr = mt + QW + (int64_t) r * QW + h * D + lane;
+                float kk[P], part[2] = {};
+#pragma unroll
+                for (int e = 0; e < P; ++e) {
+                    kk[e] = kr[e * 16];
+#pragma unroll
+                    for (int jj = 0; jj < 2; ++jj) part[jj] = sycl::fma(st[jj][e], kk[e], part[jj]);
+                }
+                const float b = beta[t * H * R + (int64_t) r * H + h];
+#pragma unroll
+                for (int jj = 0; jj < 2; ++jj) {
+                    const float sk = sycl::reduce_over_group(sg, part[jj], sycl::plus<float>());
+                    const float v = mt[QW + KW + (int64_t) r * H * V + h * V + j + jj];
+                    const float delta = (v - sk) * b;
+#pragma unroll
+                    for (int e = 0; e < P; ++e) st[jj][e] = sycl::fma(kk[e], delta, st[jj][e]);
+                }
+            }
+            const float* qr = mt + h * D + lane;
+            float part[2] = {};
+#pragma unroll
+            for (int e = 0; e < P; ++e) {
+                const float qv = qr[e * 16];
+#pragma unroll
+                for (int jj = 0; jj < 2; ++jj) part[jj] = sycl::fma(st[jj][e], qv, part[jj]);
+            }
+#pragma unroll
+            for (int jj = 0; jj < 2; ++jj) {
+                const float sq = sycl::reduce_over_group(sg, part[jj], sycl::plus<float>());
+                const int64_t row = h * V + j + jj;
+                if (lane == 0) o[(t * H + h) * V + j + jj] = sq * scale;
+                if (snap != nullptr)
+#pragma unroll
+                    for (int e = 0; e < P; ++e) snap[t * HVD + row * D + e * 16 + lane] = st[jj][e];
+            }
+        }
+#pragma unroll
+        for (int jj = 0; jj < 2; ++jj)
+#pragma unroll
+            for (int e = 0; e < P; ++e) state[(h * V + j + jj) * D + e * 16 + lane] = st[jj][e];
+    });
+}
 }  // namespace
 
 void nc_gdp_scan(float* state, const float* mixed, const float* beta, const float* g, float* o, int64_t T, int64_t C,
@@ -222,6 +290,16 @@ void nc_gdp_scan(float* state, const float* mixed, const float* beta, const floa
     need(D % 32 == 0 && D <= 1024 && H > 0 && V > 0 && R > 0, "nc_gdp_scan: unsupported shape");
     const int64_t QW = (int64_t) H * D, KW = QW * R;
     static const bool old = std::getenv("NC_SCAN_OLD") != nullptr;   // the first form (a work-group a state row)
+    static const bool share = [] {
+        const char* v = std::getenv("NC_SCAN_SHARE");
+        return v != nullptr && v[0] == '1';
+    }();
+    if (!old && share && T > 16 && D == 128 && V % 2 == 0 && (H * (V / 2)) % 4 == 0) {
+        sycl::event ev;
+        gdp_scan_sg_pair<8>(queue_for(stream), state, mixed, beta, g, o, T, C, H, V, R, scale, snap, ev);
+        done(stream, ev, "nc_gdp_scan_pair");
+        return;
+    }
     if (!old && D == 128 && (H * V) % 4 == 0) {
         sycl::event ev;
         gdp_scan_sg<8>(queue_for(stream), state, mixed, beta, g, o, T, C, H, V, R, scale, snap, ev);
