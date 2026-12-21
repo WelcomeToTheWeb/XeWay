@@ -72,9 +72,6 @@ terminal UI.
 | --- | --- |
 | ![The web console: a request on its way through two cards, with prompt and decode speed, and the overview](docs/screenshots/web-overview.png) | ![The web console's Hardware tab: each card's load, VRAM, temperature and PCIe link](docs/screenshots/web-hardware.png) |
 
-To refresh these after a UI change, run `python3 tools/screenshots/tui_shot.py` and
-`node tools/screenshots/web_shot.mjs` with a model running behind the router. Both write to `docs/screenshots/`.
-
 ## Requirements
 
 | | |
