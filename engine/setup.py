@@ -8624,6 +8624,19 @@ def link_identical(dst: Path, sha: str, candidates: list, models_dir: Path) -> N
             continue
 
 
+def image_engine_exe(eng: Path) -> Path:
+    """The image engine's program for the engine folder `eng`: `eng`'s own xestrata-image when it has one, else the
+    release's engine/ folder's.  Since 1.1.3 a release carries one engine shape (the first geometry's) in engine/,
+    and every other shape beside it without the image engine (tools/make_release.sh); a config whose exe is in such a
+    folder (engine-qwen4_35b_a3b/, the tp2 shapes) takes the image engine from engine/.  The caller's own path when
+    neither has it, so a failure names where setup looked."""
+    here = eng / IMAGE_EXE
+    if here.exists():
+        return here
+    shared = eng.parent / "engine" / IMAGE_EXE
+    return shared if shared.exists() else here
+
+
 def setup_images(a, gpu: dict, models_dir: Path, eng: Path, text_gb: float | None = None,
                  chat_gguf: Path | None = None) -> tuple[dict, list[dict]] | None:
     """--images (one choice of qimage.IMAGE_MODELS, or several, comma-separated): their files for the image engine in
@@ -8635,7 +8648,7 @@ def setup_images(a, gpu: dict, models_dir: Path, eng: Path, text_gb: float | Non
         return None
     remove_old_image_engine()
     QI = _qimage()
-    exe = eng / IMAGE_EXE
+    exe = image_engine_exe(eng)
     if not exe.exists():
         fail(f"the image engine is missing ({exe})", "run setup again to compile the engine (it builds both)")
     choices = QI.parse_choices(a.images)
