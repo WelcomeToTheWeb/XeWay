@@ -259,6 +259,9 @@ bool PlainModel::load_nemochonk(std::string& err) {
                      "xestrata (nemochonk): %.2f GiB on %d GPU(s), %lld cells, window %d rows, %d draft(s) a window\n",
                      nc_->nc.device_bytes() / 1073741824.0, std::max(ndev, 1), (long long) o.cells, (int) o.max_t,
                      nc_drafts());
+        if (nc_->nc.host_bytes() != 0)
+            std::fprintf(stderr, "xestrata (nemochonk): %.2f GiB of routed expert weights in host RAM (NC_SPILL)\n",
+                         nc_->nc.host_bytes() / 1073741824.0);
         if (slots > 1)
             std::fprintf(stderr, "xestrata (nemochonk): %d time-sliced slots (NC_SLOTS)\n", slots);
         return true;

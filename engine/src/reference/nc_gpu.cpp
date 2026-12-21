@@ -85,6 +85,11 @@ int main(int argc, char** argv) {
         auto t1 = std::chrono::steady_clock::now();
         std::fprintf(stderr, "nc_gpu: loaded in %.1f s, %.2f GiB on the GPU\n",
                      std::chrono::duration<double>(t1 - t0).count(), nc.device_bytes() / 1073741824.0);
+        if (nc.host_bytes() != 0)
+            std::fprintf(stderr, "nc_gpu: %.2f GiB of routed expert weights in host RAM (NC_SPILL)\n",
+                         nc.host_bytes() / 1073741824.0);
+        std::fprintf(stderr, "nc_gpu: device_bytes=%llu host_bytes=%llu\n",
+                     (unsigned long long) nc.device_bytes(), (unsigned long long) nc.host_bytes());
         if (g_dump)
             nc.set_dump([](const char* name, int64_t l, const float* dev, int64_t width, int64_t rows) {
                 std::vector<float> h((size_t) (width * rows));

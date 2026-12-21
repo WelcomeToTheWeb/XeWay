@@ -119,6 +119,8 @@ public:
     int64_t pos() const;
     int64_t vocab() const;
     uint64_t device_bytes() const;
+    /// Routed expert weights held in pinned host USM (NC_SPILL=1); device_bytes() never includes these.
+    uint64_t host_bytes() const;
     void set_dump(Dump d);
 
 private:

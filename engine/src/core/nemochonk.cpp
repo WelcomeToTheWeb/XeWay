@@ -104,7 +104,10 @@ struct NcStage {
     int64_t lb = 0, le = 0;
     gpu::Stream cs = nullptr;
     std::vector<void*> owned;
+    std::vector<void*> owned_host;   // NC_SPILL=1: routed expert blobs in pinned, device-readable host USM
     uint64_t bytes = 0;
+    uint64_t host_weight_bytes = 0;
+    bool spill = false;
     uint8_t* staging = nullptr;   // pinned: a mapped file's pages are not a Level Zero copy's source (gpu.hpp)
     static constexpr int64_t kIdxRows = 512;   // the indexer's rows a pass (mqa)
     static constexpr size_t kStaging = 128ull << 20;   // a 2048-token chunk's streams: 72 MiB
@@ -294,6 +297,7 @@ struct NcStage {
             gpu::stream_destroy(ps);
         }
         for (void* p : owned) gpu::free(p);
+        for (void* p : owned_host) gpu::free(p);
         if (staging != nullptr) gpu::free(staging);
         if (cs != nullptr) gpu::stream_destroy(cs);
     }
@@ -310,9 +314,28 @@ struct NcStage {
         return static_cast<T*>(p);
     }
 
+    template <class T> T* walloc(int64_t n, std::string& err) {
+        if (!spill) return dalloc<T>(n, err);
+        const size_t b = (size_t) std::max<int64_t>(n, 1) * sizeof(T);
+        void* p = gpu::alloc_host(b);
+        if (p == nullptr) {
+            err = "nemochonk: host allocation of " + std::to_string(b) + " bytes for NC_SPILL failed: " +
+                  gpu::last_error();
+            return nullptr;
+        }
+        if (!gpu::kernels_read_host(p)) {
+            gpu::free(p);
+            err = "nemochonk: NC_SPILL host allocation is not readable by GPU " + std::to_string(dev);
+            return nullptr;
+        }
+        owned_host.push_back(p);
+        host_weight_bytes += b;
+        return static_cast<T*>(p);
+    }
+
     void release(const void* p, size_t n) {
         const auto it = std::find(owned.begin(), owned.end(), p);
-        if (it == owned.end()) return;
+        if (it == owned.end()) return;   // host-resident spill weights are immutable and released by ~NcStage
         owned.erase(it);
         gpu::free(p);
         bytes -= std::min(bytes, n);
@@ -609,7 +632,7 @@ struct NcStage {
         }
         const size_t ub = k::nc_mmq_row_bytes(k::kNativeMxfp4, L) * (size_t) b.Fe;
         const size_t db = k::nc_mmq_row_bytes(k::kNativeMxfp4, b.Fe) * (size_t) L, eb = ub + db;
-        auto* blob = dalloc<uint8_t>(E * (int64_t) eb, err);
+        auto* blob = walloc<uint8_t>(E * (int64_t) eb, err);
         if (blob == nullptr) return false;
         using Block = k::mxfp4::BlockX8;
         const uint8_t *pu = m->shard(su).tensor_data(*tu), *pd = m->shard(sd).tensor_data(*td);
@@ -631,6 +654,7 @@ struct NcStage {
         b.up_exps = blob;
         b.dn_exps = blob + ub;
         b.up_bytes = b.dn_bytes = eb;
+        if (spill) return true;   // the grouped MMQ reads the host blobs directly; no device-native copy
         static const bool off = [] { const char* v = std::getenv("NC_NATIVE_EXPERTS"); return v != nullptr && v[0] == '0'; }();
         if (off || !k::native_expert_supported(b.up_type, b.dn_type, L, b.Fe)) return true;
         b.nl = k::native_expert_layout(b.up_type, b.dn_type, L, b.Fe, -1, false);
@@ -647,6 +671,7 @@ struct NcStage {
     // blob's).  A type or shape the native kernels do not take keeps the two tensors.  NC_NATIVE_EXPERTS=0: never;
     // NC_NATIVE_MTP=0: not the MTP head's.
     bool to_native(Layer& b, std::string& err) {
+        if (spill) return true;   // keep the separate host-resident up/down tensors for the grouped MMQ
         static const bool off = [] { const char* v = std::getenv("NC_NATIVE_EXPERTS"); return v != nullptr && v[0] == '0'; }();
         static const bool mtp_off = [] { const char* v = std::getenv("NC_NATIVE_MTP"); return v != nullptr && v[0] == '0'; }();
         if (off || (mtp_off && &b == &mL) || !k::native_expert_supported(b.up_type, b.dn_type, L, b.Fe)) return true;
@@ -682,8 +707,12 @@ struct NcStage {
         return find(name, sh) != nullptr;
     }
 
-    // host bytes to the device through the pinned staging buffer
+    // host bytes to the device through the pinned staging buffer; an NC_SPILL destination is already host USM
     bool put(void* dst, const void* src, size_t n, std::string& err) {
+        if (spill && gpu::is_host_usm(dst)) {
+            std::memcpy(dst, src, n);
+            return true;
+        }
         const auto* s8 = static_cast<const uint8_t*>(src);
         auto* d8 = static_cast<uint8_t*>(dst);
         for (size_t at = 0; at < n; at += kStaging) {
@@ -713,14 +742,14 @@ struct NcStage {
         return d;
     }
 
-    // raw bytes of a tensor on the device
-    const void* raw(const std::string& name, const TensorInfo*& t, std::string& err) {
+    // raw bytes of a tensor on the device, or in host USM for an NC_SPILL expert tensor
+    const void* raw(const std::string& name, const TensorInfo*& t, std::string& err, bool host = false) {
         size_t sh = 0;
         t = find(name, sh);
         if (t == nullptr) { err = "nemochonk: no tensor " + name; return nullptr; }
         const uint64_t b = tensor_payload_bytes(*t);
         if (b == 0) { err = "nemochonk: " + name + " has a type or shape this reader cannot size"; return nullptr; }
-        uint8_t* d = dalloc<uint8_t>((int64_t) b, err);
+        uint8_t* d = host ? walloc<uint8_t>((int64_t) b, err) : dalloc<uint8_t>((int64_t) b, err);
         if (d == nullptr || !put(d, m->shard(sh).tensor_data(*t), b, err)) return nullptr;
         return d;
     }
@@ -872,8 +901,8 @@ struct NcStage {
         return true;
     }
 
-    // a tensor's rows (any type ggml dequantizes: the MTP head's BF16 and MXFP4) as Q8_0 on the device
-    void* q8_rows(const std::string& name, int64_t cols, int64_t nrows, std::string& err) {
+    // a tensor's rows (any type ggml dequantizes: the MTP head's BF16 and MXFP4) as Q8_0 on the device or in host USM
+    void* q8_rows(const std::string& name, int64_t cols, int64_t nrows, std::string& err, bool host = false) {
         size_t sh = 0;
         const TensorInfo* t = find(name, sh);
         if (t == nullptr) { err = "nemochonk: no tensor " + name; return nullptr; }
@@ -888,7 +917,8 @@ struct NcStage {
         }
         const uint8_t* src = m->shard(sh).tensor_data(*t);
         const size_t in_row = ggml_row_size((ggml_type) t->type, cols), out_row = ggml_row_size(GGML_TYPE_Q8_0, cols);
-        auto* d = dalloc<uint8_t>(nrows * (int64_t) out_row, err);
+        auto* d = host ? walloc<uint8_t>(nrows * (int64_t) out_row, err)
+                       : dalloc<uint8_t>(nrows * (int64_t) out_row, err);
         if (d == nullptr) return nullptr;
         const int nth = (int) std::clamp<unsigned>(std::thread::hardware_concurrency(), 1, 16);
         const int64_t batch = std::max<int64_t>(1, (int64_t) (kStaging / out_row));
@@ -973,8 +1003,8 @@ struct NcStage {
             if (!mx4_experts(b, p + "ffn_up_exps.weight", p + "ffn_down_exps.weight", err)) return false;
         } else {
             std::fprintf(stderr, "nemochonk: the MTP head's experts to Q8_0 on GPU %d ...\n", dev);
-            if (!(b.up_exps = q8_rows(p + "ffn_up_exps.weight", L, b.Fe * E, err)) ||
-                !(b.dn_exps = q8_rows(p + "ffn_down_exps.weight", b.Fe, L * E, err)))
+            if (!(b.up_exps = q8_rows(p + "ffn_up_exps.weight", L, b.Fe * E, err, spill)) ||
+                !(b.dn_exps = q8_rows(p + "ffn_down_exps.weight", b.Fe, L * E, err, spill)))
                 return false;
             b.up_type = b.dn_type = GGML_TYPE_Q8_0;
             b.up_bytes = k::nc_mmq_row_bytes(GGML_TYPE_Q8_0, L) * (size_t) b.Fe;
@@ -1075,7 +1105,8 @@ struct NcStage {
                     if (!mx4_experts(b, p + "ffn_up_exps.weight", p + "ffn_down_exps.weight", err)) return false;
                     return true;
                 }
-                if (!(b.up_exps = raw(p + "ffn_up_exps.weight", tu, err)) || !(b.dn_exps = raw(p + "ffn_down_exps.weight", td, err)))
+                if (!(b.up_exps = raw(p + "ffn_up_exps.weight", tu, err, spill)) ||
+                    !(b.dn_exps = raw(p + "ffn_down_exps.weight", td, err, spill)))
                     return false;
                 if (tu->shape.size() < 3 || (int64_t) tu->shape[0] != L || (int64_t) tu->shape[1] != b.Fe ||
                     (int64_t) tu->shape[2] != E || td->shape.size() < 3 || (int64_t) td->shape[0] != b.Fe ||
@@ -1107,6 +1138,7 @@ struct NcStage {
         m = &model;
         s = spec;
         opt = o_;
+        spill = std::getenv("NC_SPILL") != nullptr && std::getenv("NC_SPILL")[0] == '1';
         decode_rows = std::max(kNativeRows, std::min(opt.max_t, (int64_t) k::kWindowMaxT));
         native_rows = decode_rows;
         lb = lb_;
@@ -1197,15 +1229,17 @@ struct NcStage {
                 pb[(size_t) (2 * r + 1)] = (int32_t) r;
             }
             if (!(pbounds = dalloc<int32_t>(2 * (T + 1), err)) || !put(pbounds, pb.data(), pb.size() * 4, err)) return false;
-            if (const char* v = std::getenv("NC_NATIVE_PROMPT"); v != nullptr && v[0] == '1') {
-                native_prompt = true;
-                native_rows = T;
+            if (!spill) {   // spill always uses the grouped MMQ, so none of the native expert's scratch is needed
+                if (const char* v = std::getenv("NC_NATIVE_PROMPT"); v != nullptr && v[0] == '1') {
+                    native_prompt = true;
+                    native_rows = T;
+                }
+                const int64_t ne = native_rows * K;
+                if (!(gptr = dalloc<unsigned long long>(ne, err)) || !(gstart = dalloc<int32_t>(ne + 1, err)) ||
+                    !(ngrp = dalloc<int32_t>(1, err)) || !(xq81 = dalloc<uint8_t>(native_rows * L / 32 * 36, err)) ||
+                    !(nscr = dalloc<uint8_t>((int64_t) k::native_expert_scratch_bytes(ne, FeMax), err)))
+                    return false;
             }
-            const int64_t ne = native_rows * K;
-            if (!(gptr = dalloc<unsigned long long>(ne, err)) || !(gstart = dalloc<int32_t>(ne + 1, err)) ||
-                !(ngrp = dalloc<int32_t>(1, err)) || !(xq81 = dalloc<uint8_t>(native_rows * L / 32 * 36, err)) ||
-                !(nscr = dalloc<uint8_t>((int64_t) k::native_expert_scratch_bytes(ne, FeMax), err)))
-                return false;
         }
         if (le == s.n_layer) {
             if (!(head_logits = dalloc<float>(opt.max_t * n_vocab, err)) || !(hn = dalloc<float>(T * N, err)) ||
@@ -2776,6 +2810,11 @@ int64_t NemoChonk::vocab() const { return p_->stages.empty() ? 0 : p_->stages[0]
 uint64_t NemoChonk::device_bytes() const {
     uint64_t b = 0;
     for (const auto& st : p_->stages) b += st->total_bytes();
+    return b;
+}
+uint64_t NemoChonk::host_bytes() const {
+    uint64_t b = 0;
+    for (const auto& st : p_->stages) b += st->host_weight_bytes;
     return b;
 }
 void NemoChonk::set_dump(Dump d) {
