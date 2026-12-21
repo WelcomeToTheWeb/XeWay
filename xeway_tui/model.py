@@ -203,16 +203,27 @@ class Catalog:
 
 
 def features(X, e: dict) -> list[tuple[str, bool]]:
-    """What a model offers: (name, yes)."""
+    """What a model offers: (name, yes); an unverified drafter stays labeled even when its gate is present."""
     img = X.images_supported(None, e) == "" if hasattr(X, "images_supported") else False
-    return [("Vision", bool(e.get("vision"))), ("Video", bool(e.get("vision")) and e.get("arch") == "qwen"),
-            ("Image gen", img), ("MTP drafts", e.get("arch") in ("qwen", "qwen35moe", "hy4")),
-            ("Batching", (e.get("max_par") or 16) > 1)]
+    out = [("Vision", bool(e.get("vision"))), ("Video", bool(e.get("vision")) and e.get("arch") == "qwen"),
+           ("Image gen", img)]
+    kind = e.get("drafter_kind")
+    if kind:
+        enabled = bool(e.get("drafter_args")) and (
+            bool(X.drafter_enabled(e)) if hasattr(X, "drafter_enabled") else False)
+        label = {"dflash": "DFlash"}.get(kind, kind)
+        out.append((f"{label} drafts (gated, unverified)" if e.get("drafter_needs") else f"{label} drafts", enabled))
+    else:
+        out.append(("MTP drafts", e.get("arch") in ("qwen", "qwen35moe", "hy4")))
+    out.append(("Batching", False if e.get("memory_unknown") else (e.get("max_par") or 16) > 1))
+    return out
 
 
 def card_counts(X, e: dict, n_cards: int) -> list[int]:
     """The card counts a family can run on, before a config exists: Flash-Next, Qwen4-35B-A3B and the plain engine's
     GGUF (Qwen3.6-35B-A3B) one card or a layer split over any two or more; Hy4 two or more (its split); others one."""
+    if e.get("memory_unknown"):
+        return [1] if n_cards >= 1 else []       # one bring-up card, not a measured fit or a multi-card claim
     if n_cards <= 1:
         return [1] if e.get("arch") != "hy4" else []
     if e.get("arch") == "hy4":
@@ -231,6 +242,11 @@ def quant_fit(X, e: dict, t: dict, host: dict) -> dict:
     """Whether quant `t` fits this host, and how best: {"sym", "style", "short", "words", "gpus", "ctx", "par"}.
     GPU before RAM, whatever the machine: tried on 1 card, 2, ... up to every card; the fewest cards that hold it all
     in VRAM win (the others stay free), else the count that leaves the least of it in RAM (every card, as a rule)."""
+    if e.get("memory_unknown"):
+        return {"sym": "warn", "style": "warn", "short": "unmeasured",
+                "words": "GGUF bytes are pinned; KV, overhead, production context/concurrency and throughput "
+                         "are unmeasured",
+                "gpus": 1 if host.get("cards", 0) >= 1 else 0, "ctx": 0, "par": 0}
 
     need = need_of(e, t)
     counts = card_counts(X, e, host.get("cards", 0))
@@ -378,6 +394,10 @@ class Wizard:
                     (f", {len(f['cards'])} cards" if f.get("cards") and len(self.cards) > 2 else "")
             return X.card_name(f["card"]) if f["gpus"] == 1 and f["card"] else f"{f['gpus']} cards"
         if step == "params":
+            if (self.e or {}).get("memory_unknown"):
+                if not (f["ctx"] and f["par"]):
+                    return "unmeasured; choose explicitly"
+                return f"unmeasured; explicit {X.fmt_ctx(f['ctx'])} x {f['par']}"
             return f"{X.fmt_ctx(f['ctx'])} x {f['par']}"
         if step == "options":
             n = sum(1 for o in self.options() if f["options"].get(o["key"], o["current"]) != o["current"])
@@ -496,7 +516,8 @@ class Wizard:
             fit = quant_fit(X, self.e, t, self.host)
             counts = card_counts(X, self.e, len(self.cards))
             self.f["gpus"] = fit["gpus"] if fit["gpus"] in counts else (counts[0] if counts else 1)
-            self.f["ctx"], self.f["par"] = (fit["ctx"], fit["par"]) if fit["ctx"] else (32768, 1)
+            self.f["ctx"], self.f["par"] = (fit["ctx"], fit["par"]) if fit["ctx"] else (
+                (0, 0) if self.e.get("memory_unknown") else (32768, 1))
             self.f["card"] = self.best_card()
             self.f["layout"] = "split" if self.f["gpus"] > 1 else "one"
             self.f["cards"] = self.pick(self.f["gpus"]) if self.f["gpus"] > 1 else None
@@ -603,8 +624,8 @@ class Wizard:
         return need
 
     def fit_ok(self, ft: dict | None) -> bool:
-        """Whether a fit() result may be used: the KV fits, and on one card the whole of it fits."""
-        return ft is None or (ft["tier"] < 3 and (ft.get("fits", True) or self.fit_gpus() != 1))
+        """Whether a fit() result may be used; an unknown fit still needs an explicit context and concurrency."""
+        return ft is None or ft.get("unknown") or (ft["tier"] < 3 and (ft.get("fits", True) or self.fit_gpus() != 1))
 
     def fit_gpus(self) -> int:
         """The cards one copy of the model has: a copy per card and the helper layout fit the model on one, the
@@ -705,6 +726,10 @@ class Wizard:
         need = self.need()
         if need is None or not self.f["gpus"]:
             return None
+        # The params view's KV gauge needs numbers; an unmeasured family gets its warning in the review instead.
+        if ((self.e or {}).get("memory_unknown") or need.get("memory_unknown") or
+                (need.get("family") or {}).get("memory_unknown")):
+            return None
         try:
             return self.X.fit(need, self.host_now(), self.f["ctx"], self.f["par"])
         except Exception:
@@ -712,7 +737,7 @@ class Wizard:
 
     def recommend_now(self) -> tuple[int, int]:
         need = self.need()
-        if need is None:
+        if need is None or (self.e or {}).get("memory_unknown"):
             return self.f["ctx"], self.f["par"]
         return self.X.recommend(need, self.host_now())
 
@@ -786,11 +811,15 @@ class Wizard:
         f, X = self.f, self.X
         if self.e is None or (self.m is None and self.t is None):
             return "pick a family, a model and a quant first"
+        if self.e.get("needs") and hasattr(X, "release_for") and X.release_for(self.e) is None:
+            return f"no release lists BUILDINFO feature {self.e['needs']} for {self.e['title']}"
         need = self.disk()
         if need is not None and X.disk_error(need):
             return X.disk_error(need)
         if not f["gpus"]:
             return "no card can run this model here"
+        if (self.e or {}).get("memory_unknown") and not (f["ctx"] > 0 and f["par"] > 0):
+            return "memory figures are unmeasured: choose a context and concurrency explicitly"
         if not f["port"].isdigit() or not 1024 <= int(f["port"]) <= 65535:
             return "the port must be a number 1024..65535"
         for a in f["aliases"].split(","):
@@ -877,6 +906,9 @@ class Wizard:
                 err = X.disk_error(need)
                 out.append((err, "bad") if err else
                            (f"  {need['free'] / 1e9:.0f} GB free on that disk: it fits", "mute"))
+        if (self.e or {}).get("memory_unknown"):
+            out.append(("Memory figures and production limits are unmeasured; these settings are an explicit bring-up "
+                        "choice, not a validated recommendation", "warn"))
         out.append(("Write the settings into " + (f"configs/{self.m['id']}.json" if self.m else
                                                    f"configs/{(self.t or {}).get('id', '?')}.json"), "text"))
         if f["images"] and not self.had_images:

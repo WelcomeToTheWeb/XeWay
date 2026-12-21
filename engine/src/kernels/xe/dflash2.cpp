@@ -2170,7 +2170,8 @@ void df2_conv_quant(const float* x, const float* dyn, int dyn_stride, const floa
 namespace {
 
 // MAXJ blocks of 32 a sub-group, the row's values held in registers between the norm's sum and its scaling: 12 for
-// H <= 3072 (Qwen3.8-Flash-Next's drafter, 2560), 16 for H <= 4096 (GLM-5.3-Flash's)
+// H <= 3072 (Qwen3.8-Flash-Next's drafter, 2560), 16 for H <= 4096 (GLM-5.3-Flash's), 26 for H <= 6656
+// (Muse Glimmer 1.5's, 6656: 208 blocks of 32 over 8 warps)
 template <int MAXJ>
 void conv_rms_quant_launch(const float* x, const float* dyn, int dyn_stride, const float* base, float* h,
                            const float* gamma, float* xn, int rows, int H, int group, float eps, void* xq, float* xd,
@@ -2230,6 +2231,7 @@ void df2_conv_rms_quant(const float* x, const float* dyn, int dyn_stride, const 
                         void* stream) {
     if (H <= 3072) conv_rms_quant_launch<12>(x, dyn, dyn_stride, base, h, gamma, xn, rows, H, group, eps, xq, xd, stream);
     else if (H <= 4096) conv_rms_quant_launch<16>(x, dyn, dyn_stride, base, h, gamma, xn, rows, H, group, eps, xq, xd, stream);
+    else if (H <= 6656) conv_rms_quant_launch<26>(x, dyn, dyn_stride, base, h, gamma, xn, rows, H, group, eps, xq, xd, stream);
     else throw std::invalid_argument("df2_conv_rms_quant: H too large");
 }
 

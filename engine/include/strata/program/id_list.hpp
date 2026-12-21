@@ -8,6 +8,7 @@
 //            its exceptions on a bad id, an empty list allowed
 #pragma once
 
+#include <algorithm>
 #include <cerrno>
 #include <charconv>
 #include <cstdint>
@@ -76,6 +77,14 @@ bool parse_id_list(std::string_view text, std::vector<Id>& out, IdListForm form,
         p = end;
     }
     return !out.empty();
+}
+
+/// Append one GGUF metadata default stop id, deduplicated.  Muse Glimmer defaults to EOT only: EOM separates its
+/// messages and its EOS is not the turn boundary.  Explicit --eos-ids lists bypass this default-policy helper.
+inline void append_default_eos_id(std::string_view arch, std::string_view key, int32_t id,
+                                  std::vector<int32_t>& ids) {
+    if (arch == "muse-glimmer" && key != "tokenizer.ggml.eot_token_id") return;
+    if (std::find(ids.begin(), ids.end(), id) == ids.end()) ids.push_back(id);
 }
 
 }  // namespace strata::program

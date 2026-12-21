@@ -102,6 +102,7 @@ import json
 import os
 import shutil
 import signal
+import struct
 import subprocess
 import sys
 import tempfile
@@ -738,12 +739,14 @@ def mem_available() -> int:
     return 0
 
 
-def start_ram(cfg: dict, need: dict | None) -> float:
-    """About how much RAM a one-card model takes once loaded, with its conversation cache full."""
+def start_ram(cfg: dict, need: dict | None) -> float | None:
+    """About how much RAM a one-card model takes once loaded, with its conversation cache full; None when unmeasured."""
     extra = (READER_RAM if cfg.get("vision") else 0) + ple_ram(cfg, need)
     if need is None:
         return 8 * GiB + extra
     ft = fit(need, {"cards": 1, "ram": 0, "ram_use": 0, "one_card": True, **_card_room()}, ctx_of(cfg), par_of(cfg))
+    if ft.get("unknown"):
+        return None
     if not ft["over"]:
         return IN_VRAM_RAM * max(1, len(tp_pairs(cfg))) + need["conv_cache"] + extra
     return ft["over"] + ONE_PINNED + PROC_RAM + need.get("conv_one", need["conv_cache"]) + extra
@@ -836,7 +839,10 @@ def start_plan(m: dict) -> dict:
             return out
     want = start_ram(cfg, model_need(m))
     room = mem_available() + sum(server_ram(sv) for sv in out["stop"]) - sum(conv_room(sv) for sv in keep) - PAIR_SPARE
-    if want > room:
+    if want is None:
+        out["error"] = (f"{m['id']}'s memory figures are unmeasured: cannot check the RAM beside " +
+                        f"{', '.join(sv['id'] for sv in keep)}; stop the other server or measure this model first")
+    elif want > room:
         out["error"] = (f"not enough RAM beside {', '.join(sv['id'] for sv in keep)}: {m['id']} needs about "
                         f"{want / GiB:.1f} GiB and {max(0, room) / GiB:.1f} GiB is left (room for full conversation "
                         f"caches and {PAIR_SPARE // GiB} GiB kept free)")
@@ -1565,13 +1571,23 @@ KV_SHARE_MAX = 0.30       # past this the KV eats the expert cache noticeably
 # 30 keep 512 tokens); "seq_gib": the state each running request keeps besides (Qwen's linear-attention layers).
 # "fixed_gib": VRAM beside the weights and the KV whatever the context (draft layer, token tables, buffers);
 # "all_vram": the family's runner holds every weight on the cards, so a size that does not fit there does not run;
-# "needs": the BUILDINFO feature its release must list (release_for).
+# "needs": the BUILDINFO feature its release must list (release_for).  "pin" maps a repository path to the exact
+# (size, sha256) artifact XeWay means, overriding the Hub's mutable listing.  "memory_unknown" means fit() and
+# recommend() must say the figures are unmeasured, not treat missing KV/overhead values as zero.  A drafter with
+# "drafter_needs" is fetched and configured only on a release listing that separate BUILDINFO feature.
 # Qwen3.6's flags past --native/--max-context (setup.py 9575-9600).  --mmap-experts: never a page-locked copy of the
 # experts in RAM (all are in VRAM, and another server needs the RAM); the conversation cache is set, as by default it
 # takes its size from the free RAM.
 QWEN36_ARGS = ["--mmap-experts", "--draft", "auto", "--spec", "auto", "--conversation-cache-mib", "1024",
                "--ram-reserve-mib", "4096"]
 ENGINE_DATA = HERE / "engine/data"       # expert-profile-qwen36.bin, draft_vocab.bin (the engine source's data files)
+GLIMMER_REPO = "unsloth/Muse-Glimmer-1.5-30B-GGUF"
+GLIMMER_MAIN = "Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf"
+GLIMMER_MMPROJ = "mmproj-Muse-Glimmer-1.5-30B-BF16.gguf"
+GLIMMER_DFLASH = "dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf"
+GLIMMER_REVISION = "3fd47b689ebdc2e160b537717cae869a85e1811a"
+GLIMMER_DFLASH_PACK = "muse-glimmer-1.5-dflash.q4_0.pack"
+GLIMMER_DFLASH_PACK_SIZE = 1709249536       # the real header's Q4_0 matrices + BF16 selector, index included
 CATALOG = [
     # ---- Qwen3.8-Flash-Next (arch "qwen"): the variants the engine's registry lists (setup.py's FAMILIES, 1309-1457)
     #      and their quant tiers with the engine's own download/RAM numbers (setup.py's MODELS, 661-779).
@@ -1814,6 +1830,35 @@ CATALOG = [
      "drafter_repo": "ox-ox/NemoChonk-Nano-95B-A7B-Preview-GGUF",
      "drafter_path": "mtp-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf",
      "quants": {"IQ2_M": "IQ2_S / IQ3_S experts, 34.7 GB: two 32 GB cards, 128K context"}},
+    # ---- Muse Glimmer 1.5: the plain GGUF path, gated until a release actually lists its runner.  The 1M context is
+    #      the model metadata's ceiling, not a measured production limit.  No KV, per-request or fixed-overhead figures
+    #      have been measured, so this family deliberately has none of kv_token/seq_gib/fixed_gib/max_par.  The DFlash
+    #      sidecar has its own gate: fetch converts the pinned GGUF to a local DF2P pack, still experimental and
+    #      unverified, and only a release listing glimmer-dflash configures it.
+    {"family": "glimmer-unsloth", "group": "glimmer", "title": "Muse Glimmer 1.5 30B (Unsloth UD)",
+     "arch": "muse-glimmer", "kind": "gguf", "plain": True, "by": "meta-models; GGUFs by Unsloth",
+     "engine": "(XeWay: glimmer runner, BUILDINFO-gated)",
+     "about": "30B multimodal, images through the pinned mmproj; 1M context is metadata only; KV, overhead, production "
+              "context/concurrency and throughput are unmeasured; DFlash is separately gated and unverified",
+     "repo": GLIMMER_REPO,
+     "pattern": r"^Muse-Glimmer-1\.5-30B-(?P<tier>UD-Q4_K_XL)\.gguf$",
+     "dir": "unsloth-Muse-Glimmer-1.5-30B-{tier}", "pack": None, "pack_args": [],
+     "id": "xeway-glimmer-unsloth-{tl}", "ple": 0, "memory_unknown": True,
+     "needs": "glimmer", "max_ctx": 1048576, "vision": True, "match": "unsloth-Muse-Glimmer-1.5-30B-",
+     "tokenizer": "gguf", "mmproj": {"repo": GLIMMER_REPO, "path": GLIMMER_MMPROJ},
+     "vision_cfg": {"gpu": False, "max_tokens": 4096, "min_tokens": 0,
+                    "video": {"enabled": True, "fps": 2.0, "max_frames": 600, "frame_tokens": 256},
+                    "glimmer": True},
+     "drafter": GLIMMER_DFLASH, "drafter_path": GLIMMER_DFLASH, "drafter_kind": "dflash",
+     "drafter_needs": "glimmer-dflash", "drafter_pack": GLIMMER_DFLASH_PACK,
+     "drafter_pack_size": GLIMMER_DFLASH_PACK_SIZE, "drafter_revision": GLIMMER_REVISION,
+     "drafter_pack_cfg": {"hidden": "6656", "layers": "5", "vocab": "202048", "mask_token": "201818",
+                          "taps": "1,13,25,37,49", "source": GLIMMER_REPO + "_" + GLIMMER_REVISION[:8]},
+     "drafter_args": ["--draft", "dflash2", "--draft-model", "{drafter_pack}"],
+     "pin": {GLIMMER_MAIN: (15686273120, "638bff03d01a73b9a6efb869f8044e629f42664e947d1fc41956cdc192d584fa"),
+             GLIMMER_MMPROJ: (3852786720, "96ae317bb6741636efe642451abe709c223b6d435977b0ba3134e0483ad2f057"),
+             GLIMMER_DFLASH: (1883987232, "06617fd223cfaaa9ced6eb06d926a63e28b91f3ddfe9601de39933203f0e4be9")},
+     "quants": {"UD-Q4_K_XL": "Unsloth UD 4-bit, pinned artifact; runtime fit and production limits unmeasured"}},
     # ---- Inkling-2-Mini (Thinking Machines, Apache-2.0): the engine's .strata path (setup.py 1530-1558, 1606-1621):
     #      the pack is one .strata file, its tokenizer.json and chat_template.jinja go beside it, and the QSA variant
     #      adds tamanekokoro's indexer.  "card_gb" is the engine's measured card that holds every expert at 32K.
@@ -1918,6 +1963,8 @@ CATALOG = [
 GROUPS = [("qwen38", "Qwen 3.8 Flash-Next", "the 512-expert MoE: 66-94 GB, one or two cards plus RAM, MTP drafts"),
           ("hy4", "Hy4-Flash (Project Maya)", "a large MoE on two cards, one chat at a time"),
           ("nemochonk", "NemoChonk Nano (Mistral 5)", "95B, 7B active, on two 32 GB cards; MTP drafts; one chat at a time"),
+          ("glimmer", "Muse Glimmer 1.5",
+           "30B multimodal, experimental: BUILDINFO glimmer required; limits unmeasured"),
           ("inkling", "Inkling-2-Mini", "1.8B of 128 experts, 32K, fits on one card"),
           ("sensenova", "SenseNova-Loop-9B", "9B dense, a 32-layer loop run 56 times, 512K, text and images"),
           ("qwen36", "Qwen3.6-35B-A3B", "35B, 3B active: one card, or two (layer split); MTP drafts; up to 256K"),
@@ -2055,8 +2102,10 @@ def hf_sizes(e: dict, refresh: bool = False) -> list[dict]:
             continue
         n, i = (int(g["n"]) if g.get("n") else 1), (int(g["i"]) if g.get("i") else 1)
         t = tiers.setdefault((sub, tier), {"tier": tier, "sub": sub, "dir": dirn, "n": n, "files": []})
+        pin = (e.get("pin") or {}).get(f["path"])
+        size, sha = pin or (int(f.get("size") or 0), (f.get("lfs") or {}).get("oid"))
         t["files"].append({"path": f["path"], "name": f["path"].rsplit("/", 1)[-1], "i": i,
-                           "size": int(f.get("size") or 0), "sha256": (f.get("lfs") or {}).get("oid")})
+                           "size": size, "sha256": sha})
     table = next((f for f in files if f["path"] == e["table"]), None) if e.get("table") else None
     out = []
     rel = release_for(e) if e.get("mixed") else None     # (no release yet: install.sh builds one that takes them)
@@ -2078,7 +2127,8 @@ def hf_sizes(e: dict, refresh: bool = False) -> list[dict]:
         t["resident"] = max(0, t["download"] - ple)
         t["label"] = f"{t['sub']} {t['tier']}".strip()
         t["about"] = (e.get("quants") or {}).get(t["tier"]) or (e.get("quants") or {}).get(t["sub"]) or ""
-        t["known"] = bool(t["about"])             # the engine's registry lists this size
+        # A pinned artifact is not a tested size while its figures are unknown.
+        t["known"] = bool(t["about"]) and not e.get("memory_unknown")
         names = {"tier": t["tier"], "tl": t["tier"].lower(), "sub": t["sub"],
                  "sl": t["sub"].lower().replace("maya-", ""), "dir": t["dir"], "dl": t["dir"].lower()}
         t["dir"] = MODELS_DIR / e["dir"].format(**names)
@@ -2086,6 +2136,7 @@ def hf_sizes(e: dict, refresh: bool = False) -> list[dict]:
         t["id"] = e["id"].format(**names).replace("_", "-")
         t["parts"] = [[*p, t["dir"] / Path(p[1]).name] for p in e.get("parts", []) if p[2]]
         t["drafter"] = t["dir"] / e["drafter"].format(**names) if e.get("drafter") else None
+        t["drafter_pack"] = t["dir"] / e["drafter_pack"].format(**names) if e.get("drafter_pack") else None
         # where the Hub keeps it (default: beside the size's shards, under the same name)
         t["drafter_path"] = (e.get("drafter_path") or "{sub}/" + e["drafter"]).format(**names) \
             if e.get("drafter") else None
@@ -2147,12 +2198,14 @@ def model_need(m: dict) -> dict | None:
     conv = arg_of(cfg, "--conversation-cache-mib")
     conv = int(conv) * 2 ** 20 if conv and conv.isdigit() else 0
     # Qwen3.6's kv_token is FP16's (the engine's default); --kv int8: a byte a value and a 2-byte scale per 64
-    kv = e["kv_token"] * (KV_INT8_SHARE if e["arch"] == "qwen35moe" and arg_of(cfg, "--kv") == "int8" else 1)
+    kv = None if e.get("memory_unknown") else e["kv_token"] * (
+        KV_INT8_SHARE if e["arch"] == "qwen35moe" and arg_of(cfg, "--kv") == "int8" else 1)
     res = arg_of(m["cfg"], "--vram-reserve-mib")       # this layout's own (images), not the full layout's
     reserve = max(0, int(res) - 512) * 2 ** 20 if res and res.isdigit() else 0
     return {"family": e, "resident": max(0, total - ple), "download": total, "conv_cache": conv, "kv_token": kv,
             "reserve": reserve, "ple": ple if arg_of(m["cfg"], "--ple-gguf") else 0,
-            "conv_one": min(conv, ONE_CONV_MIB * 2 ** 20) if gpus_of(cfg) > 1 else conv}
+            "conv_one": min(conv, ONE_CONV_MIB * 2 ** 20) if gpus_of(cfg) > 1 else conv,
+            "memory_unknown": bool(e.get("memory_unknown"))}
 
 
 # ---- one card or all of them
@@ -2221,6 +2274,8 @@ def one_card_cfg(cfg: dict, need: dict, host: dict) -> dict:
     if mt is None:
         raise ValueError(f"cannot pick one card out of ONEAPI_DEVICE_SELECTOR={sel}")
     ft = fit(need, host_for(host, 1), ctx_of(cfg), par_of(cfg))
+    if ft.get("unknown"):
+        raise ValueError(f"{need['family']['title']}: {ft['words']}; no one-card RAM budget can be computed")
     new = {flag: None for flag in ONE_DROP}
     new["--resident-budget-gib"] = str(int(-(-(ft["over"] + 2 * GiB) // GiB)))     # + the lend region, rounded up
     for flag, cap in ONE_CAPS.items():
@@ -2391,6 +2446,8 @@ def gpus_error(cfg: dict, need: dict | None, host: dict, gpus: int, ctx: int, pa
         return f"this machine has {host.get('cards')} cards"
     if gpus == 1 and len(choices) > 1:
         ft = fit(need, host_for(host, 1), ctx, par)
+        if ft.get("unknown"):
+            return f"{fmt_ctx(ctx)} x {par}: {ft['words']}; choose explicitly while bring-up measurements are missing"
         if not ft["fits"]:
             rc, rp = recommend(need, host_for(host, 1))
             return (f"{fmt_ctx(ctx)} x {par} does not fit one card ({ft['words']}): "
@@ -2408,10 +2465,13 @@ KV_INT8_SHARE = 66 / 128      # an int8 KV cache's bytes against FP16's
 def fit(need: dict, host: dict, ctx: int, par: int) -> dict:
     """What `ctx` tokens for each of `par` requests costs and where the model then lives.
     tier 0: weights and KV in VRAM; 1: the experts that do not fit in RAM; 2: part streams from the SSD;
-    3: the KV alone does not fit beside the dense weights.
+    3: the KV alone does not fit beside the dense weights; 4: the family's figures are unmeasured (kv/share/over None).
     On one card (host_for), "fits" also asks for RAM for the experts the card cannot hold, the buffers beside them, the
     conversation cache and ONE_SPARE; nothing may stream from the SSD."""
     e = need["family"]
+    if e.get("memory_unknown") or need.get("memory_unknown"):
+        return {"kv": None, "share": None, "tier": 4, "words": "KV, overhead and production limits are unmeasured",
+                "note": "", "over": None, "fits": False, "ok": False, "unknown": True}
     if e.get("one_card") and not host.get("one_card") and not host.get("split"):
         host = host_for(host, 1)                 # more cards are copies of it (replicas), unless its layers split
     kv_token = need.get("kv_token", e["kv_token"])         # an installed model's own KV format
@@ -2460,8 +2520,11 @@ fit_mem = fit   # the TUI's own fit() places text in a column
 def recommend(need: dict, host: dict, par: int | None = None, ctx: int | None = None) -> tuple[int, int]:
     """The (context, concurrency) to use: concurrency first (XeWay serves several clients), as many requests as keep
     their KV within KV_SHARE_OK of the VRAM at 128K of context or more (else 32K or more), then the largest context
-    that still fits.  With `par` given: the largest context for it; with `ctx` given: the most requests for it."""
+    that still fits.  With `par` given: the largest context for it; with `ctx` given: the most requests for it.
+    (0, 0) means no recommendation: the family's memory and production figures are unmeasured."""
     e = need["family"]
+    if e.get("memory_unknown") or need.get("memory_unknown"):
+        return 0, 0
     ctxs = [c for c in CONTEXTS if c <= e["max_ctx"]]
     pars = [p for p in CONCURRENCY if p <= e.get("max_par", 8)] or [1]
     if ctx:
@@ -2616,22 +2679,38 @@ def release_for(e: dict) -> Path | None:
                                      str(r))) if cands else None
 
 
+def drafter_enabled(e: dict, rel: Path | None = None) -> bool:
+    """Whether the release may use the family's drafter; a separate feature gates an unverified drafter format."""
+    need = e.get("drafter_needs")
+    if not need:
+        return True
+    rel = rel or release_for(e)
+    return rel is not None and release_lists(rel, need)
+
+
+def hub_file_record(e: dict, repo: str, path: str, dst: Path, rec: dict | None) -> dict:
+    """One auxiliary Hub file, with a catalog pin taking precedence over the repository's mutable listing."""
+    pin = (e.get("pin") or {}).get(path)
+    if rec is None and pin:
+        raise ValueError(f"pinned artifact {path} is not listed in {repo}")
+    size, sha = pin or (int(((rec.get("lfs") or {}).get("size")) or rec.get("size") or 0) if rec else 0,
+                        (rec.get("lfs") or {}).get("oid") if rec else None)
+    return {"repo": repo, "path": path, "name": dst.name, "dst": dst, "size": size, "sha256": sha}
+
+
 def extra_files(e: dict, t: dict) -> list[dict]:
-    """The files of a size beyond its model shards, from the Hub: the vision encoder the family names, the MTP drafter
-    the family names.  Their bytes and sha256 come from the repository's own file list."""
+    """The files of a size beyond its model shards: its vision encoder and its enabled drafter."""
     out = []
     want = []
     if e.get("mmproj"):
         want.append((e["mmproj"]["repo"], e["mmproj"]["path"], t["dir"] / Path(e["mmproj"]["path"]).name))
-    if t.get("drafter") and not t["drafter"].is_file():
+    if t.get("drafter") and not t["drafter"].is_file() and drafter_enabled(e):
         want.append((e.get("drafter_repo") or e["repo"], t["drafter_path"], t["drafter"]))
     for repo, path, dst in want:
         if dst.is_file():
             continue
         rec = next((f for f in hf_files(repo) if f["path"] == path), None)
-        size = int(((rec.get("lfs") or {}).get("size")) or rec.get("size") or 0) if rec else 0
-        out.append({"repo": repo, "path": path, "name": dst.name, "dst": dst, "size": size,
-                    "sha256": ((rec.get("lfs") or {}).get("oid")) if rec else None})
+        out.append(hub_file_record(e, repo, path, dst, rec))
     return out
 
 
@@ -2778,10 +2857,8 @@ def hub_files_of(e: dict, t: dict) -> list[dict]:
         want.append((e.get("drafter_repo") or e["repo"], t["drafter_path"], t["drafter"]))
     for repo, path, dst in want:
         rec = next((f for f in hf_files(repo) if f["path"] == path), None)
-        if rec:
-            out.append({"repo": repo, "path": path, "dst": dst,
-                        "size": int(((rec.get("lfs") or {}).get("size")) or rec.get("size") or 0),
-                        "sha256": (rec.get("lfs") or {}).get("oid")})
+        if rec or (e.get("pin") or {}).get(path):
+            out.append(hub_file_record(e, repo, path, dst, rec))
     return out
 
 
@@ -2966,6 +3043,9 @@ def update_size(e: dict, t: dict, say=print, progress=None) -> bool:
             say(f"moved aside: {p} (made from the old files)")
     if t["pack"] is not None:
         put_aside(Path(t["pack"]), packs_aside)
+    if t.get("drafter_pack") and t.get("drafter") and \
+            any(c["name"] == t["drafter"].name for c in chk["changed"]):
+        put_aside(Path(t["drafter_pack"]), aside)
     halves_for = []
     for m in users:
         cfg = undo_layout(m["cfg"])
@@ -3013,12 +3093,18 @@ def disk_error(need: dict) -> str:
 
 
 def fetch(e: dict, t: dict, say=print, progress=None) -> str | None:
-    """Download size `t` of variant `e` (resumable, every file checked against the Hub's sha256): its shards, the files
-    that go beside it (a .strata model's tokenizer.json and chat template, a QSA indexer), its vision encoder and its
-    drafter; build the pack the GGUF families need and the tokenizer the server reads; write its config.  Returns the
-    new config's id, or None (every failure says why)."""
+    """Download size `t` of variant `e` (resumable, every file checked against its pinned or Hub sha256): its shards,
+    the files that go beside it (a .strata model's tokenizer.json and chat template, a QSA indexer), its vision encoder
+    and its drafter; build the pack the GGUF families need and the tokenizer the server reads; write its config.
+    Returns the new config's id, or None (every failure says why)."""
+    required_rel = release_for(e) if e.get("needs") else None
+    if e.get("needs") and required_rel is None:
+        say(f"no release under release/ lists BUILDINFO feature {e['needs']} for {e['title']}: nothing downloaded")
+        return None
     plan = fetch_plan(e, t)
-    err = disk_error(disk_need(e, t, plan))
+    drafter_extra = e.get("drafter_pack_size", 0) if t.get("drafter_pack") and drafter_enabled(e, required_rel) \
+        and not drafter_pack_current(e, t, required_rel) else 0
+    err = disk_error(disk_need(e, t, plan, drafter_extra))
     if err:
         say(err)
         return None
@@ -3065,12 +3151,12 @@ def fetch(e: dict, t: dict, say=print, progress=None) -> str | None:
         if progress:
             progress(f"checking {x['name']}")
         if x["size"] and part.stat().st_size != x["size"]:
-            say(f"{x['name']}: {part.stat().st_size} bytes downloaded, the Hub says {x['size']} - fetch it again")
+            say(f"{x['name']}: {part.stat().st_size} bytes downloaded, expected {x['size']} - fetch it again")
             return None
         got = sha256_of(part) if x["sha256"] else None
         if x["sha256"] and got != x["sha256"]:
             part.rename(part.with_suffix(".bad"))
-            say(f"{x['name']}: the sha256 does not match the Hub's - kept as .bad, not used")
+            say(f"{x['name']}: the sha256 does not match the expected artifact - kept as .bad, not used")
             return None
         part.rename(x["dst"])
         if got:
@@ -3079,7 +3165,7 @@ def fetch(e: dict, t: dict, say=print, progress=None) -> str | None:
     say(f"{t['label']}: {len(t['files'])} file(s) in {t['dir']}" +
         (f", {len(plan['get'])} downloaded" if plan["get"] else ""))
 
-    rel = release_for(e)
+    rel = required_rel or release_for(e)
     if rel is None:
         say(f"no release built for {e['geometry']} under release/ (./install.sh builds it): nothing was prepared"
             if e.get("geometry") else "no release under release/ to take the tools from: nothing was prepared")
@@ -3094,6 +3180,10 @@ def fetch(e: dict, t: dict, say=print, progress=None) -> str | None:
             say(f"the pack failed: {(r.stderr or r.stdout).strip().splitlines()[-1:]}")
             return None
         say(f"pack: {t['pack']}")
+    drafter_error = build_drafter_pack(e, t, rel, say, progress)
+    if drafter_error:
+        say(drafter_error)
+        return None
     if (e.get("tokenizer") or t["pack"] is None) and build_tokenizer(e, t, rel, say, progress):
         return None
     return write_config(e, t, say)
@@ -3124,16 +3214,102 @@ def build_tokenizer(e: dict, t: dict, rel: Path, say=print, progress=None) -> st
     return None if (tok / "vocab.json").is_file() else "the tokenizer was written without vocab.json"
 
 
+def drafter_pack_cfg(path: Path) -> dict:
+    """The cfg lines of a local DF2P pack, or {} when its header/index is not readable."""
+    try:
+        with path.open("rb") as fh:
+            header = fh.read(12)
+            if len(header) != 12 or header[:4] != b"DF2P":
+                return {}
+            version, index_len = struct.unpack("<II", header[4:])
+            if version != 1 or index_len > (16 << 20):
+                return {}
+            raw = fh.read(index_len)
+        if len(raw) != index_len:
+            return {}
+    except (OSError, struct.error):
+        return {}
+    out = {}
+    for line in raw.decode("utf-8", "replace").splitlines():
+        if line.startswith("cfg "):
+            parts = line.split(" ", 2)
+            if len(parts) == 3:
+                out[parts[1]] = parts[2]
+    return out
+
+
+def drafter_pack_current(e: dict, t: dict, rel: Path | None = None) -> bool:
+    """Whether the generated drafter pack is present, current beside its source, and has the expected contract."""
+    pack = t.get("drafter_pack")
+    if pack is None or not pack.is_file() or not drafter_enabled(e, rel):
+        return False
+    try:
+        size = e.get("drafter_pack_size")
+        if size is not None and pack.stat().st_size != size:
+            return False
+        src = t.get("drafter")
+        if src is not None and src.is_file() and pack.stat().st_mtime < src.stat().st_mtime:
+            return False
+    except OSError:
+        return False
+    expected = e.get("drafter_pack_cfg") or {}
+    cfg = drafter_pack_cfg(pack)
+    return bool(cfg) and all(cfg.get(k) == v for k, v in expected.items())
+
+
+def build_drafter_pack(e: dict, t: dict, rel: Path, say=print, progress=None) -> str | None:
+    """Convert a pinned drafter GGUF to its local DF2P pack, atomically; returns an error or None."""
+    pack = t.get("drafter_pack")
+    if pack is None or not drafter_enabled(e, rel) or drafter_pack_current(e, t, rel):
+        return None
+    src = t.get("drafter")
+    if src is None or not src.is_file():
+        return f"{src.name if src is not None else 'the drafter GGUF'} is missing after the fetch: no config written"
+    if progress:
+        progress(f"preparing {t['label']}'s DFlash pack")
+    py = rel / ".venv/bin/python"
+    revision = e.get("drafter_revision") or ""
+    source = e["repo"] + (f" {revision[:8]}" if revision else "")
+    tmp = pack.with_name(pack.name + ".tmp")
+    cmd = [str(py if py.exists() else sys.executable), "-I", str(rel / "tools/dflash2_pack.py"),
+           "--from-gguf", str(src), str(tmp), "--q4_0", "--source", source]
+    try:
+        r = subprocess.run(cmd, cwd=str(rel), capture_output=True, text=True, timeout=1800)
+    except (OSError, subprocess.TimeoutExpired) as ex:
+        tmp.unlink(missing_ok=True)
+        return f"the DFlash pack failed: {ex}"
+    if r.returncode != 0:
+        tmp.unlink(missing_ok=True)
+        lines = (r.stderr or r.stdout).strip().splitlines()
+        return f"the DFlash pack failed: {lines[-1] if lines else 'the converter exited without an error message'}"
+    try:
+        size = e.get("drafter_pack_size")
+        if size is not None and tmp.stat().st_size != size:
+            raise ValueError(f"the pack is {tmp.stat().st_size} bytes, expected {size}")
+        cfg = drafter_pack_cfg(tmp)
+        expected = e.get("drafter_pack_cfg") or {}
+        wrong = [f"{k}={cfg.get(k)!r} (expected {v!r})" for k, v in expected.items() if cfg.get(k) != v]
+        if not cfg or wrong:
+            raise ValueError("the pack index has " + (", ".join(wrong) if wrong else "no readable cfg lines"))
+        tmp.replace(pack)
+    except (OSError, ValueError) as ex:
+        tmp.unlink(missing_ok=True)
+        return f"the DFlash pack failed validation: {ex}"
+    say(f"DFlash pack: {pack}")
+    return None
+
+
 def write_plain_config(e: dict, t: dict, say=print) -> str | None:
-    """configs/<id>.json for a family XeWay has never installed (Inkling-2-Mini, SenseNova-Loop-9B): the flags the
-    engine's own installer writes for it (setup.py 9567-9570: --native, --max-context, and for a QSA family
-    --qsa-indexer + --qsa on), the release every other model runs, its own state, tokenizer and log."""
-    rel = default_release()
+    """configs/<id>.json for a plain family with no installed template: its engine flags, release, state, tokenizer
+    and log.  A family's BUILDINFO "needs" gate applies here too, never bypassed by the plain path."""
+    rel = release_for(e) if e.get("needs") else default_release()
     if rel is None:
-        say("no release under release/ to run it: no config written")
+        say(f"no release under release/ lists BUILDINFO feature {e['needs']} for {e['title']}: no config written"
+            if e.get("needs") else "no release under release/ to run it: no config written")
         return None
     new, shards = t["id"], [t["dir"] / x["name"] for x in t["files"]]
-    ctx = 32768 if e["max_ctx"] <= 32768 else 131072      # Inkling's own ceiling; the big-context families start mid-range
+    # An unmeasured family gets its metadata ceiling as an explicit bring-up setting, not a validated recommendation.
+    ctx = e["max_ctx"] if e.get("memory_unknown") else (32768 if e["max_ctx"] <= 32768 else 131072)
     args = ["--native", str(shards[0]), "--max-context", str(min(ctx, e["max_ctx"]))]
     if e.get("qsa"):
         idx = next((p[4] for p in t["parts"] if "indexer" in p[1]), None)
@@ -3151,7 +3327,27 @@ def write_plain_config(e: dict, t: dict, say=print) -> str | None:
                 return None
             shutil.copy2(ENGINE_DATA / name, CONFIGS / new / name)
             args += [flag, str(CONFIGS / new / name)]
-    cfg = {"exe": str(engine_dir(rel, "flash_next") / "strata"), "args": args, "cwd": str(CONFIGS / new),
+    drafter_status, drafter_on, drafter_runtime = "", False, None
+    if t.get("drafter") and e.get("drafter_kind"):
+        need = e.get("drafter_needs") or "drafter"
+        gate_on = drafter_enabled(e, rel)
+        known_args = e.get("drafter_args") if gate_on else None
+        if known_args:
+            drafter_runtime = t.get("drafter_pack") or t["drafter"]
+            if not drafter_runtime.is_file():
+                say(f"{drafter_runtime.name} is missing after the fetch: no config written")
+                return None
+            args += [a.format(drafter=str(t["drafter"]), drafter_pack=str(drafter_runtime),
+                              native=str(shards[0])) for a in known_args]
+            drafter_on = True
+            drafter_status = f"experimental: BUILDINFO feature {need} is present; compatibility is not validated"
+        elif gate_on:
+            drafter_status = (f"gated: BUILDINFO feature {need} is present, but no XeWay engine arguments are known; "
+                              "the sidecar is not configured")
+        else:
+            drafter_status = f"gated: BUILDINFO feature {need} is absent; compatibility is under investigation"
+    cfg = {"exe": str(engine_dir(rel, e.get("geometry") or "flash_next") / "strata"), "args": args,
+           "cwd": str(CONFIGS / new),
            "tokenizer": str(CONFIGS / new / "tokenizer"), 
            # the server picks the model card's sampling by this name ("qwen3.6..."); without a match it is greedy
            "model_name": new.replace("xeway-qwen36", "xeway-qwen3.6"),
@@ -3162,6 +3358,17 @@ def write_plain_config(e: dict, t: dict, say=print) -> str | None:
                                      "STRATA_YIELD_SHORT_FIRST": "1", "STRATA_ADMIT_SHORT_FIRST": "0"},
                       "port": DEFAULT_PORT, "network": False,
                       "hf": {"repo": e["repo"], "tier": t["tier"], "sub": t["sub"]}}}
+    if e.get("memory_unknown"):
+        cfg["xeway"]["memory_status"] = ("unmeasured: KV, fixed overhead, production context/concurrency and "
+                                         "throughput need measurement; max-context is the model metadata ceiling, "
+                                         "not a validated limit")
+    if drafter_status:
+        cfg["xeway"]["drafter"] = {"kind": e["drafter_kind"], "needs": e.get("drafter_needs"),
+                                   "status": drafter_status}
+        if drafter_on:
+            cfg["xeway"]["drafter"]["path"] = str(drafter_runtime)
+            if drafter_runtime != t["drafter"]:
+                cfg["xeway"]["drafter"]["source"] = str(t["drafter"])
     if e.get("vision_aside"):                             # pictures would turn the batch slots off: kept for later
         if vision_on_write(e, t, cfg, shards[0], say):
             cfg["xeway"]["vision_off"] = cfg.pop("vision")
@@ -3193,14 +3400,17 @@ def vision_on_write(e: dict, t: dict, cfg: dict, native: Path, say=print) -> boo
 def vision_reader(e: dict, mm, cfg: dict, native) -> dict | None:
     """The picture-reader section for a model: the family names a vision encoder, its file is here, and a reader this
     host can run is known (the release's own beside the engine, else one an installed config names).  None when any of
-    those is missing."""
+    those is missing.  The family's optional "vision_cfg" overrides the defaults (Glimmer needs max_tokens 4096,
+    min_tokens 0 and its video block)."""
     if not e.get("vision") or not mm or not Path(mm).is_file():
         return None
     own = Path(cfg.get("exe", "")).parent / "xestrata-vision"   # the release's own reader (make_release.sh copies it)
     exe = own if own.is_file() else vision_exe()
     if exe is None:
         return None
-    return {"exe": str(exe), "mmproj": str(mm), "model": str(native), "gpu": False, "max_tokens": 1024}
+    sec = {"exe": str(exe), "mmproj": str(mm), "model": str(native), "gpu": False, "max_tokens": 1024}
+    sec.update(e.get("vision_cfg") or {})
+    return sec
 
 
 def attachable_vision(cfg: dict, fam: dict | None = None) -> dict | None:
@@ -3467,6 +3677,8 @@ def write_config(e: dict, t: dict, say=print) -> str | None:
                 host = host_memory()
                 h = host_for(host, 1) if gpus_of(cfg) == 1 else {**host, "split": True}
                 ft = fit(need, h, ctx_of(cfg), par_of(cfg))
+                if ft.get("unknown"):
+                    raise ValueError(ft["words"])
                 old_b = arg_of(cfg, "--resident-budget-gib")
                 b = int(-(-(ft["over"] + 2 * GiB) // GiB))
                 if old_b and old_b.isdigit() and b > int(old_b):
@@ -3598,6 +3810,8 @@ def plain_ram_cfg(m: dict, host: dict | None = None) -> dict:
     host = host or host_memory()
     h = host_for(host, 1) if gpus_of(cfg) == 1 else {**host, "split": True}
     ft = fit(need, h, ctx_of(cfg), par_of(cfg))
+    if ft.get("unknown"):
+        return cfg                               # no expert-placement claim without the family's measurements
     cfg = json.loads(json.dumps(cfg))
     if ft["over"] > 0 and ft["tier"] < 2:
         set_flag(cfg, "--mmap-experts", False)
@@ -5833,10 +6047,14 @@ def main(argv: list[str]) -> int:
                 continue
             for t in sizes:
                 need = {"family": e, "resident": t["resident"], "download": t["download"], "conv_cache": 0}
-                c, par = recommend(need, host)
-                f = fit_mem(need, host, c, par)
                 state = f"config {t['config']}" if t["config"] else ("downloaded" if t["installed"] else
                                                                      f"{t['download'] / 1e9:.0f} GB to get")
+                if e.get("memory_unknown"):
+                    print(f"  {t['label']:<17} {t['download'] / 1e9:6.1f} GB  GGUF bytes; runtime memory and "
+                          f"production limits unmeasured  {state}")
+                    continue
+                c, par = recommend(need, host)
+                f = fit_mem(need, host, c, par)
                 print(f"  {t['label']:<17} {t['download'] / 1e9:6.1f} GB  needs {t['resident'] / GiB:5.1f} GiB  "
                       f"{f['words']:<21} {fmt_ctx(c)} x{par}  {state}")
         print("\nxeway get FAMILY SIZE downloads one (e.g. xeway get swift IQ3_S); the terminal UI's setup does the "
@@ -5850,8 +6068,10 @@ def main(argv: list[str]) -> int:
                 ms = [m["id"] for m in models() if not m.get("error") and family_of(m) is e]
                 print(f"  {e['family']:16} {e['title']:44} {len(e.get('quants', {}))} size(s) named "
                       f"{e['repo']}" + (f"  [{', '.join(ms)}]" if ms else ""))
-                print(f"  {'':16} vision {'yes' if e.get('vision') else 'no'}, context at most "
-                      f"{fmt_ctx(e['max_ctx'])}, concurrency at most {e.get('max_par', 8)}"
+                limits = (f"context metadata {fmt_ctx(e['max_ctx'])}, production context/concurrency unmeasured"
+                          if e.get("memory_unknown") else
+                          f"context at most {fmt_ctx(e['max_ctx'])}, concurrency at most {e.get('max_par', 8)}")
+                print(f"  {'':16} vision {'yes' if e.get('vision') else 'no'}, {limits}"
                       + (f", {e['license']}" if e.get("license") else ""))
         print("\nxeway sizes FAMILY lists the sizes it offers here; the terminal UI's setup fetches, packs and "
               "configures one")
@@ -5910,6 +6130,9 @@ def main(argv: list[str]) -> int:
         if t is None:
             print("no such family or size: xeway sizes lists them")
             return 1
+        if e.get("needs") and release_for(e) is None:
+            print(f"no release lists BUILDINFO feature {e['needs']} for {e['title']}: nothing downloaded")
+            return 1
         plan = fetch_plan(e, t)
         print(f"{e['title']} {t['label']}: {plan['bytes'] / 1e9:.1f} GB to download into {t['dir']}"
               + (f", {len(plan['link'])} file(s) reused from sizes already here" if plan["link"] else "")
@@ -5931,6 +6154,12 @@ def main(argv: list[str]) -> int:
             need = model_need(m)
             if need is None:
                 print(f"{m['id']}: not a family XeWay knows")
+                continue
+            if need.get("memory_unknown"):
+                ctx, par = ctx_of(m["cfg"]), par_of(m["cfg"])
+                print(f"{m['id']}: {need['resident'] / GiB:.1f} GiB of GGUF bytes; configured {fmt_ctx(ctx)} x{par}; "
+                      "KV, overhead and production limits are unmeasured")
+                print("    no recommendation until this model has been measured")
                 continue
             host = host_for(host_all, gpus_of(m["cfg"]))
             ctx, par = ctx_of(m["cfg"]), par_of(m["cfg"])

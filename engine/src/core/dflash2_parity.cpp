@@ -900,6 +900,133 @@ void test_taps(void* s) {
     report("tap_rows", check_rel(out.data(), ref_rows.data(), out.size(), 2e-5, worst), worst);
 }
 
+// Muse Glimmer 1.5's drafter shape: hidden 6656 (MAXJ 26 in df2_conv_rms_quant), FFN 19968, the fc's 5-tap
+// input 33280, vocabulary 202048.  Added for the GGUF pack path; runs on a GPU only.
+void test_conv_rms_quant_h6656(void* s) {
+    const int rows = 8, H = 6656, group = 16, groups = H / group;
+    const int dyn_w = H / 4;   // the two convolutions' kernels: [prepare, finish] x [2 taps] x H/16 groups
+    const float eps = 1e-5f;
+    std::vector<float> x((size_t) rows * H), dyn((size_t) rows * dyn_w), base((size_t) 4 * H),
+                       h((size_t) rows * H), gamma(H);
+    for (auto& v : x) v = rnd(-1, 1);
+    for (auto& v : dyn) v = rnd(-0.2f, 0.2f);
+    for (auto& v : base) v = rnd(-0.5f, 0.5f);
+    for (auto& v : h) v = rnd(-1, 1);
+    for (auto& v : gamma) v = rnd(0.5f, 1.5f);
+    // reference: h += conv(x) with the finish half of base, then RMS norm + planar quantization
+    std::vector<float> href = h;
+    for (int b = 0; b < rows; ++b)
+        for (int c = 0; c < H; ++c) {
+            float acc = 0;
+            for (int o = 0; o < 2 && b - o >= 0; ++o)
+                acc += (base[(2 + o) * H + c] + dyn[(size_t) b * dyn_w + (size_t) (dyn_w / 2) + o * groups + c / group])
+                       * x[(size_t) (b - o) * H + c];
+            href[(size_t) b * H + c] += acc;
+        }
+    std::vector<float> xn_ref((size_t) rows * H);
+    for (int r = 0; r < rows; ++r) {
+        double ss = 0;
+        for (int i = 0; i < H; ++i) ss += (double) href[(size_t) r * H + i] * href[(size_t) r * H + i];
+        const float scale = (float) (1.0 / std::sqrt(ss / H + eps));
+        for (int i = 0; i < H; ++i) xn_ref[(size_t) r * H + i] = href[(size_t) r * H + i] * scale * gamma[i];
+    }
+    std::vector<int8_t> xq_ref; std::vector<float> xd_ref;
+    quant_planar(xn_ref.data(), H, rows, xq_ref, xd_ref);
+    parity::Device dev;
+    const float *dx = dev.upload(x), *ddyn = dev.upload(dyn), *dbase = dev.upload(base);
+    const float *dh = dev.upload(h), *dgamma = dev.upload(gamma);
+    auto* dxn = dev.alloc<float>(xn_ref.size());
+    auto* dxq = dev.alloc<int8_t>(xq_ref.size());
+    auto* dxd = dev.alloc<float>(xd_ref.size());
+    // the finish convolution: dyn + dyn_w/2 (the second half), base + 2*H (the second conv's base)
+    k::df2_conv_rms_quant(dx, ddyn + dyn_w / 2, dyn_w, dbase + 2 * H, const_cast<float*>(dh), dgamma, dxn,
+                          rows, H, group, eps, dxq, dxd, s);
+    parity::sync();
+    std::vector<float> hn(rows * H), xn(xn_ref.size()), xd(xd_ref.size());
+    std::vector<int8_t> xq(xq_ref.size());
+    parity::copy_out(hn.data(), dh, hn.size());
+    parity::copy_out(xn.data(), dxn, xn.size());
+    parity::copy_out(xq.data(), dxq, xq.size());
+    parity::copy_out(xd.data(), dxd, xd.size());
+    double worst = 0;
+    int bad = check_rel(hn.data(), href.data(), hn.size(), 2e-5, worst);
+    bad += check_rel(xn.data(), xn_ref.data(), xn.size(), 2e-5, worst);
+    bad += xq == xq_ref ? 0 : 1;
+    bad += xd == xd_ref ? 0 : 1;
+    report("conv_rms_quant H=6656", bad, worst);
+}
+
+// GEMM at Muse Glimmer's shapes: the fc's 5-tap input (33280), the FFN (19968), the hidden (6656).
+void test_gemm_h6656(void* s, bool q4) {
+    struct Case { int n_out, n_in, ncols; };
+    const Case cases[] = {{6656, 33280, 2}, {19968, 6656, 8}, {6656, 19968, 1}, {4096, 6656, 8}, {1664, 6656, 8}};
+    for (const Case& c : cases) {
+        std::vector<float> w;
+        const std::vector<uint8_t> blocks = ggml_blocks(c.n_out, c.n_in, q4, w);
+        std::vector<float> x((size_t) c.ncols * c.n_in);
+        for (auto& v : x) v = rnd(-2, 2);
+        std::vector<int8_t> xq; std::vector<float> xd;
+        quant_planar(x.data(), c.n_in, c.ncols, xq, xd);
+        std::vector<float> y_ref;
+        gemm_ref(blocks, c.n_out, c.n_in, q4, xq, xd, c.ncols, y_ref);
+        parity::Device dev;
+        const uint8_t* dblocks = dev.upload(blocks);
+        const size_t plane = q4 ? (size_t) c.n_out * c.n_in / 2 : (size_t) c.n_out * c.n_in;
+        auto* dtile = dev.alloc<uint8_t>(plane + (size_t) c.n_out * (c.n_in / 32) * 2);
+        if (q4) k::df2_q4_tile(dblocks, dtile, dtile + plane, c.n_in, (int64_t) c.n_out * (c.n_in / 32), s);
+        else k::df2_q8_tile(dblocks, dtile, dtile + plane, c.n_in, (int64_t) c.n_out * (c.n_in / 32), s);
+        const int8_t* dxq = dev.upload(xq);
+        const float* dxd = dev.upload(xd);
+        auto* dy = dev.alloc<float>(y_ref.size());
+        k::Df2Mat mat{dtile, dy, c.n_out, q4};
+        k::df2_gemm(&mat, 1, dxq, dxd, c.n_in, c.ncols, s);
+        parity::sync();
+        std::vector<float> y(y_ref.size());
+        parity::copy_out(y.data(), dy, y.size());
+        double worst = 0;
+        const int bad = check_rel(y.data(), y_ref.data(), y.size(), 2e-5, worst);
+        char name[64];
+        std::snprintf(name, sizeof name, "gemm_h6656_%s %dx%d c%d", q4 ? "q4" : "q8", c.n_out, c.n_in, c.ncols);
+        report(name, bad, worst);
+    }
+}
+
+// Top-k at Muse Glimmer's vocabulary (202048 > 4096 * 48 blocks; fits in the 4096-block top-k).
+void test_topk_v202048(void* s) {
+    const int rows = 7, n = 202048;
+    std::vector<float> logits((size_t) rows * n);
+    for (auto& v : logits) v = rnd(-10, 10);
+    std::vector<int32_t> idx_map(n);
+    for (int i = 0; i < n; ++i) idx_map[i] = i;
+    std::vector<float> val_ref((size_t) rows * k::kDf2TopK);
+    std::vector<int32_t> tok_ref((size_t) rows * k::kDf2TopK);
+    for (int r = 0; r < rows; ++r) {
+        std::vector<int> order(n);
+        for (int i = 0; i < n; ++i) order[i] = i;
+        std::partial_sort(order.begin(), order.begin() + k::kDf2TopK, order.end(), [&](int a, int b) {
+            const float va = logits[(size_t) r * n + a], vb = logits[(size_t) r * n + b];
+            return va > vb || (va == vb && a < b);
+        });
+        for (int j = 0; j < k::kDf2TopK; ++j) {
+            val_ref[(size_t) r * k::kDf2TopK + j] = logits[(size_t) r * n + order[j]];
+            tok_ref[(size_t) r * k::kDf2TopK + j] = idx_map[order[j]];
+        }
+    }
+    parity::Device dev;
+    const float* dlogits = dev.upload(logits);
+    const int32_t* dmap = dev.upload(idx_map);
+    auto* dscratch = dev.alloc<uint32_t>((size_t) rows * k::kDf2TopBlocks * k::kDf2TopK * 2);
+    auto* dval = dev.alloc<float>(val_ref.size());
+    auto* dtok = dev.alloc<int32_t>(tok_ref.size());
+    k::df2_topk(dlogits, n, dmap, rows, dscratch, dval, dtok, s);
+    parity::sync();
+    std::vector<float> val(val_ref.size());
+    std::vector<int32_t> tok(tok_ref.size());
+    parity::copy_out(val.data(), dval, val.size());
+    parity::copy_out(tok.data(), dtok, tok.size());
+    report("topk_v202048", (val == val_ref ? 0 : 1) + (tok == tok_ref ? 0 : 1), 0);
+}
+
 }  // namespace
 
 int main() {
@@ -923,6 +1050,11 @@ int main() {
     test_select(s, true);
     test_select_sampled(s);
     test_taps(s);
+    // Muse Glimmer 1.5 shapes (H=6656, FFN=19968, vocab=202048): added for the GGUF pack path
+    test_conv_rms_quant_h6656(s);
+    test_gemm_h6656(s, true);
+    test_gemm_h6656(s, false);
+    test_topk_v202048(s);
     std::printf("dflash2_parity: %s\n", g_failed ? "FAILED" : "all within bound");
     return g_failed ? 1 : 0;
 }

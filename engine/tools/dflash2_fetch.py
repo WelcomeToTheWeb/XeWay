@@ -9,12 +9,12 @@ engine.
     python tools/dflash2_fetch.py verify --out DIR [--model KEY]   the pack on disk against its pinned size and SHA-256
 
 Only `fetch` reaches the network. Each model with a drafter (DRAFTERS: Qwen3.8-Flash-Next, the default; GLM-5.3-Flash;
-Qwen3.6-35B-A3B) has one of Inco AI's (Apache-2.0) at one revision; its safetensors file is packed (tools/
-dflash2_pack.py --q4_0, numpy only) into the engine's runtime file, checked against its pinned size and SHA-256, and
-the download is then removed. The selector's codebooks are converted to Q4_0 rows on this computer too (less VRAM,
-the same drafts); a conversion that does not match its pin is deleted and the bf16-selector pack stays. A Q8 pack from
-an earlier run keeps working. LICENSE and NOTICE.md (Inco AI, Apache-2.0; the selector idea is nazeshinjite's) are
-copied beside the pack.
+Qwen3.6-35B-A3B; Muse Glimmer 1.5) has one pinned at one revision; its source file is packed (tools/dflash2_pack.py
+--q4_0, numpy only) into the engine's runtime file, checked against its pinned size and SHA-256 where one is available,
+and the download is then removed. The selector's codebooks are converted to Q4_0 rows on this computer too (less VRAM);
+a conversion that does not match its pin is deleted and the bf16-selector pack stays. A Q8 pack from an earlier run
+keeps working. Each drafter's LICENSE and NOTICE.md are copied beside the pack; Muse Glimmer's GGUF path is a lossy
+Q4_K/BF16 -> Q4_0 conversion whose draft quality remains unverified.
 """
 import argparse
 import json
@@ -39,11 +39,12 @@ class Drafter:
     (None: packed on this computer and kept without a pin), the NOTICE in data/dflash2/."""
 
     def __init__(self, key, repo, revision, files, pack_name, pack_pin, converted_name, converted_pin, download_gb,
-                 pack_gb, notice, legacy=None):
+                 pack_gb, notice, legacy=None, gguf=False, mask_token=None):
         self.key, self.repo, self.revision, self.files = key, repo, revision, files
         self.pack_name, self.pack_pin = pack_name, pack_pin
         self.converted_name, self.converted_pin = converted_name, converted_pin
         self.download_gb, self.pack_gb, self.notice, self.legacy = download_gb, pack_gb, notice, legacy
+        self.gguf, self.mask_token = gguf, mask_token
         self.base_url = download_core.hf_endpoint() + "/%s/resolve/%s/" % (repo, revision)
 
 
@@ -81,6 +82,20 @@ DRAFTERS = {
         "qwen3.6-35b-a3b-dflash2.q4_0-selq4.pack",
         (296466432, "a635ae4af9497e35eca46d78c01d3f95c87709f7d1d2829ffd1dec08084acbed"),
         1.1, 0.45, "NOTICE-Qwen3.6-35B-A3B.md"),
+    # Muse Glimmer 1.5's DFlash drafter (unsloth's Q4_K_M GGUF, arch "dflash"): hidden 6656, 5 layers, the target's
+    # layer inputs 2/14/26/38/50 (the pack's taps are the completed outputs 1/13/25/37/49); vocabulary 202,048,
+    # mask token 201,818 (tokenizer.ggml.mask_token_id in the GGUF header).  A single GGUF file, packed by
+    # tools/dflash2_pack.py --from-gguf (Q4_K/BF16 dequantized and requantized to Q4_0; F32 norms and conv bases
+    # byte-copied).
+    "muse-glimmer-1.5": Drafter(
+        "muse-glimmer-1.5", "unsloth/Muse-Glimmer-1.5-30B-GGUF", "3fd47b689ebdc2e160b537717cae869a85e1811a",
+        (("dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf", 1883987232,
+          "06617fd223cfaaa9ced6eb06d926a63e28b91f3ddfe9601de39933203f0e4be9"),),
+        "muse-glimmer-1.5-dflash.q4_0.pack",
+        None,                                       # packed on this computer; pin after the first verified pack
+        "muse-glimmer-1.5-dflash.q4_0-selq4.pack",
+        None,
+        1.9, 1.71, "NOTICE-Muse-Glimmer-1.5.md", gguf=True, mask_token=201818),
 }
 DEFAULT = "qwen3.8-flash-next"
 # the Qwen3.8 drafter's names, for the callers that knew only it (setup's)
@@ -256,8 +271,8 @@ def notices(d: Drafter, out: Path):
 
 def convert(d: Drafter, out: Path):
     """The verified Q4_0 pack's selector codebooks as Q4_0 rows (no network). A conversion that does not match its
-    pin is deleted and the bf16-selector pack stays."""
-    print("  converting the selector's codebooks to Q4_0 (less graphics memory, the same drafts)")
+    pin is deleted and the bf16-selector pack stays. Draft equivalence is model-specific; Glimmer's is unverified."""
+    print("  converting the selector's codebooks to Q4_0 (less graphics memory; draft equivalence is not assumed)")
     conv = out / d.converted_name
     tmp = conv.with_name(conv.name + ".tmp")
     try:
@@ -288,7 +303,7 @@ def fetch(d: Drafter, out: Path):
             print("The DFlash2 drafter is already here (an earlier Q8 pack): %s" % legacy)
             notices(d, out)
             return
-    if not online(d.base_url + "config.json"):
+    if not online(d.base_url + (d.files[0][0] if d.gguf else "config.json")):
         raise SystemExit("the DFlash2 drafter's download address did not answer (no internet, or the host is down): "
                          "the model keeps its MTP draft layer; run setup again when the connection is back")
     found = present(hub_snapshots(d), d.files)
@@ -311,8 +326,13 @@ def fetch(d: Drafter, out: Path):
     print("  packing the drafter for the engine (Q4_0, numpy only)")
     q4 = out / d.pack_name
     tmp = q4.with_name(q4.name + ".tmp")         # the whole file or none: an unpinned pack is taken as it is
-    dflash2_pack.pack(str(src["model.safetensors"]), str(src["config.json"]), str(tmp), q4=True,
-                      source="%s %s" % (d.repo, d.revision[:8]))
+    if d.gguf:
+        gguf_name = d.files[0][0]
+        dflash2_pack.pack_from_gguf(str(src[gguf_name]), str(tmp), q4=True, mask_token=d.mask_token,
+                                    source="%s %s" % (d.repo, d.revision[:8]))
+    else:
+        dflash2_pack.pack(str(src["model.safetensors"]), str(src["config.json"]), str(tmp), q4=True,
+                          source="%s %s" % (d.repo, d.revision[:8]))
     tmp.replace(q4)
     if not pack_ok(q4, d.pack_pin):
         q4.unlink(missing_ok=True)

@@ -276,13 +276,13 @@ bool Dflash2Drafter::load(const std::string& path, int device, std::string& err)
         }
     }
     // what the kernels take (kernels/dflash2.hpp): 32 query and 8 K/V heads of 128, a rank-256 selector, products of
-    // a multiple of 512 inputs, a hidden of at most 4096 (df2_conv_rms_quant), at most 8 layers (the rings), and the
-    // whole vocabulary in one top-k (4096 x kDf2TopBlocks).  The three drafters (Qwen3.8-Flash-Next 2560, GLM-5.3-Flash
-    // 4096, Qwen3.6-35B-A3B 2048) are all of this shape.
+    // a multiple of 512 inputs, a hidden of at most 6656 (df2_conv_rms_quant), at most 8 layers (the rings), and the
+    // whole vocabulary in one top-k (4096 x kDf2TopBlocks).  The four drafters (Qwen3.8-Flash-Next 2560, GLM-5.3-Flash
+    // 4096, Qwen3.6-35B-A3B 2048, Muse Glimmer 1.5 6656) are all of this shape.
     const char* bad = tensors_.empty() ? "no tensors"
                     : NH_ != 32 || NKV_ != 8 || HD_ != 128 ? "not 32 query and 8 K/V heads of 128"
                     : rank_ != 256 ? "a selector rank other than 256"
-                    : N_ < 512 || N_ > 4096 || N_ % 512 != 0 ? "a hidden size the kernels do not take"
+                    : N_ < 512 || N_ > 6656 || N_ % 512 != 0 ? "a hidden size the kernels do not take"
                     : I_ <= 0 || I_ % 512 != 0 ? "an FFN width the kernels do not take"
                     : group_ != 16 ? "a conv group other than 16"
                     : L_ < 1 || L_ > 8 ? "more layers than the rings take"

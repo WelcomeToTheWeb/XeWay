@@ -42,6 +42,7 @@
 #include "strata/kernels/dequant_bf16.hpp"
 #include "strata/kernels/yskn.hpp"
 #include "strata/kernels/elementwise.hpp"
+#include "strata/kernels/ernie5_5.hpp"
 #include "strata/kernels/expert_act.hpp"
 #include "strata/kernels/flash_attn.hpp"
 #include "strata/kernels/glm5.hpp"
@@ -2481,6 +2482,7 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
     const int64_t E = s.n_expert, K = moe_kp();
     const int64_t FS = ffn_width(), qw = (has_gate_ ? 2 : 1) * NH * HD;   // (XeMaya: ffn_width, MiniMax-M3's too)
     const float eps = (float) s.rms_eps;
+    const float post_eps = s.post_norm_eps > 0 ? (float) s.post_norm_eps : eps;
     const bool loop = s.arch == ModelArch::SenseNovaLoop;
     const k::QsaShapes qs = attn_shapes();
     strata::gpu::Stream cs = cs_;
@@ -2701,6 +2703,10 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
             }
             if (first()) {
                 if (!prompt_embed(tokens + c0, T_real, p0, P, err)) return false;
+                // The sidecar's raw projector rows take the same single initial norm as token embeddings (see
+                // record_window): HF's separate perception_emb_norm is not an additional norm here.
+                if (glimmer_)
+                    k::rms_norm_rows(P.x, nullptr, 1, P.x, nullptr, (int) N, (int) T_real, eps, cs, true);
             } else if (!strata::gpu::copy_async(loop ? P.g_hs : P.x, hand_rd, (size_t) (T_real * (loop ? 2 * N : N)) * 4, cs)) {
                 err = std::string("plain prompt: staging: ") + strata::gpu::last_error();
                 return false;
@@ -3300,6 +3306,7 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                     hook(ProductHook::kV, b.v, P.x16, P.vcur);
                     const bool streamed = kv_streamed((size_t) a);
                     k::QsaAttnPools pools = kv_pools((size_t) a);
+                    const int rd = glimmer_ && !b.swa ? 0 : (int) s.rope_dims;
                     const bool fused_i4r = opt_.kv_i4r != 0 && k::kv_i4r_hd_ok(HD) &&
                                            (s.rope_dims == 0 || s.rope_dims == 64 || s.rope_dims == HD) &&
                                            !strata::prefill::prefill_fp32_ref_enabled();
@@ -3308,13 +3315,12 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                         // the 65535-row sliced native kernel for short-prefill graph capture, M-RoPE, or no gamma.
                         auto norm_rope = [&](const float* in, int64_t in_row, const float* gamma, float* out,
                                              int64_t heads, const int32_t* pos) {
-                            const bool can_fused = !fp32_ref && !for_graph && mrope_ == nullptr && gamma != nullptr &&
-                                                   (HD == 128 || HD == 256) &&
-                                                   (s.rope_dims == 64 || s.rope_dims == 128 || s.rope_dims == 256) &&
-                                                   s.rope_dims <= HD && in_row >= HD;
+                            const bool can_fused = !fp32_ref && !for_graph && !glimmer_ && mrope_ == nullptr &&
+                                                   gamma != nullptr && (HD == 128 || HD == 256) && rd != 0 &&
+                                                   (rd == 64 || rd == 128 || rd == 256) && rd <= HD && in_row >= HD;
                             if (can_fused) {
                                 k::rms_norm_rope_heads(in, heads * in_row, in_row, gamma, out, heads * HD, T, heads,
-                                                       (int) HD, (int) s.rope_dims, eps, p0, rope_of(b), cs);
+                                                       (int) HD, rd, eps, p0, rope_of(b), cs);
                                 return;
                             }
                             const int64_t per = 65535 / heads;
@@ -3323,11 +3329,10 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                                 if (gamma != nullptr) {
                                     k::native_qsa_rms_norm_rope(in + t0 * heads * in_row, (int) in_row, gamma,
                                                                 out + t0 * heads * HD, n_rows, (int) HD,
-                                                                (int) s.rope_dims, eps, rope_of(b), pos + t0 * heads,
-                                                                cs);
+                                                                rd, eps, rope_of(b), pos + t0 * heads, cs, false, !glimmer_);
                                 } else {
                                     k::native_rope_apply(in + t0 * heads * in_row, out + t0 * heads * HD, n_rows,
-                                                         (int) HD, (int) s.rope_dims, rope_of(b), pos + t0 * heads, cs);
+                                                         (int) HD, rd, rope_of(b), pos + t0 * heads, cs);
                                 }
                             }
                         };
@@ -3549,7 +3554,10 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                     else if (opt_.kv_tcq != 0) k::fwht256_signed(P.attn, T * NH, true, cs);
                     else if (opt_.kv_q4 != 0) k::fwht256_inplace_cuda(P.attn, T * NH, cs);
                     const float* ao = P.attn;
-                    if (has_gate_) {
+                    if (glimmer_) {
+                        proj_hn(b.out_gate, P.qfull);
+                        k::ernie5_5_sigmoid_mul(P.attn, P.qfull, T * NH * HD, cs);
+                    } else if (has_gate_) {
                         k::native_qsa_gate_apply(P.attn, P.qfull, P.attn32, (int) (T * NH), (int) HD, cs);
                         ao = P.attn32;
                     }
@@ -3644,8 +3652,8 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                 } else if (mix_is_16) {
                     prefill::add_16(prefill::ActSlot{P.x, 0}.bind(prefill::ActDtype::FP32, T, N),
                                     prefill::ActSlot{P.mix, 0}.bind(mix_dt, T, N), cs);
-                } else if (b.attn_post != nullptr) {   // plamo3: the mixer's output normed before the add
-                    k::native_qsa_rms_norm_weighted(P.mix, b.attn_post, P.hn, (int) N, (int) T, eps, cs);
+                } else if (b.attn_post != nullptr) {   // plamo3 and muse-glimmer: the mixer's output normed before the add
+                    k::native_qsa_rms_norm_weighted(P.mix, b.attn_post, P.hn, (int) N, (int) T, post_eps, cs);
                     k::add_inplace(P.x, P.hn, T * N, cs);
                 } else if (ffn_norm_ready) {
                     add_norm_fwht(P.mix, b.post_norm, nullptr);
@@ -3811,7 +3819,7 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                                     k::glm5_hc_post(P.moe_out, P.g_hs, P.g_post, P.g_comb, P.g_hs, N, T, cs, 2);
                                     if (s.physical_layer(l) == s.mhc_end - 1) k::glm5_hc_mean(P.g_hs, P.x, N, T, cs, 2);
                                 } else if (b.ffn_post != nullptr) {
-                                    k::native_qsa_rms_norm_weighted(P.moe_out, b.ffn_post, P.hn, (int) N, (int) T, eps, cs);
+                                    k::native_qsa_rms_norm_weighted(P.moe_out, b.ffn_post, P.hn, (int) N, (int) T, post_eps, cs);
                                     k::add_inplace(P.x, P.hn, T * N, cs);
                                 } else {
                                     add_ffn_out();
@@ -3913,8 +3921,8 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
                     if (mhc) {
                         k::glm5_hc_post(P.moe_out, P.g_hs, P.g_post, P.g_comb, P.g_hs, N, T, cs, 2);
                         if (s.physical_layer(l) == s.mhc_end - 1) k::glm5_hc_mean(P.g_hs, P.x, N, T, cs, 2);
-                    } else if (b.ffn_post != nullptr) {   // plamo3: the FFN's output normed before the add
-                        k::native_qsa_rms_norm_weighted(P.moe_out, b.ffn_post, P.hn, (int) N, (int) T, eps, cs);
+                    } else if (b.ffn_post != nullptr) {   // plamo3 and muse-glimmer: the FFN's output normed before the add
+                        k::native_qsa_rms_norm_weighted(P.moe_out, b.ffn_post, P.hn, (int) N, (int) T, post_eps, cs);
                         k::add_inplace(P.x, P.hn, T * N, cs);
                     } else {
                         add_ffn_out();

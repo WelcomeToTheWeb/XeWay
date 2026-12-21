@@ -17,6 +17,7 @@
 // closer form.
 
 #include "strata/core/vision.hpp"
+#include "strata/core/vision_glimmer.hpp"
 #include "strata/core/vision_loan.hpp"
 #include "strata/image/qi_gguf.hpp"
 
@@ -941,8 +942,28 @@ bool Vision::read(const std::string& path, std::string& err) {
     if (is_yskn_file(path)) return read_yskn(path, err);
     if (rad::RadReader::probe(path)) return read_rad(path, err);
     try {
+        glimmer_weights_.reset();
+        glimmer_ = false;
         g_ = std::make_unique<GgufFile>(path);
         const MetaValue* pt = g_->get("clip.vision.projector_type");
+        if (pt != nullptr && pt->type == MetaType::STRING && pt->s == "muse-glimmer-1.5") {
+            if (!pool_) throw std::runtime_error("vision: muse-glimmer-1.5 currently requires open_cpu; GPU and staged-loan graphs are not implemented");
+            glimmer_weights_ = std::make_unique<glimmer::VisionWeights>(glimmer::read_vision_weights(*g_));
+            const glimmer::VisionSpec& spec = glimmer_weights_->spec;
+            C_ = spec.width;
+            heads_ = spec.heads;
+            hd_ = spec.head_dim();
+            ffn_ = spec.ffn_width;
+            patch_ = spec.patch;
+            merge_ = spec.merge;
+            out_dim_ = spec.text_width;
+            grid_ = spec.pos_grid;
+            eps_ = spec.norm_eps;
+            weight_bytes_ = g_->file_size() - g_->data_start();
+            glimmer_ = true;
+            i8_ = false;
+            return true;
+        }
         const bool inkling2 = pt != nullptr && pt->type == MetaType::STRING && pt->s == "inkling2v";
         has_cls_ = inkling2;
         neox_rope_ = !inkling2;
@@ -1285,7 +1306,58 @@ void Vision::layout(const float* rgb, int64_t width, int64_t height, std::vector
                 }
 }
 
+int64_t Vision::video_pool_factor() const {
+    return glimmer_ ? glimmer_weights_->spec.video_pool_factor : 0;
+}
+
+int64_t Vision::video_max_frame_tokens() const {
+    return glimmer_ ? glimmer_weights_->spec.video_max_frame_tokens : 0;
+}
+
+VisionOut Vision::encode_pair(const float* first_rgb, const float* second_rgb, int64_t width, int64_t height,
+                              bool video) {
+    if (!glimmer_) throw std::runtime_error("vision: temporal-pair encoding requires muse-glimmer-1.5");
+    return encode_glimmer_pair(first_rgb, second_rgb, width, height, video);
+}
+
+VisionOut Vision::encode_glimmer_pair(const float* first_rgb, const float* second_rgb, int64_t width, int64_t height,
+                                      bool video) {
+    if (glimmer_weights_ == nullptr) throw std::runtime_error("vision: Glimmer weights are not loaded");
+    if (first_rgb == nullptr || second_rgb == nullptr) throw std::runtime_error("vision: null Glimmer RGB input");
+    const glimmer::VisionSpec& spec = glimmer_weights_->spec;
+    const int64_t divisor = patch_ * merge_ * (video ? spec.video_pool_factor : 1);
+    if (width <= 0 || height <= 0 || width % divisor != 0 || height % divisor != 0)
+        throw std::runtime_error("vision: Glimmer input sides must be divisible by patch * merge * pool");
+    const kernels::cpu::ScopedThreadPin pin(host_cpu_);
+    auto image = [&](const float* rgb) {
+        glimmer::PreprocessedImage out;
+        out.grid.pixel_w = width;
+        out.grid.pixel_h = height;
+        out.grid.patch_w = width / patch_;
+        out.grid.patch_h = height / patch_;
+        out.grid.output_w = width / divisor;
+        out.grid.output_h = height / divisor;
+        out.grid.max_output_tokens = out.grid.output_w * out.grid.output_h;
+        out.rgb.assign(rgb, rgb + (size_t) (3 * width * height));
+        return out;
+    };
+    const glimmer::PreprocessedImage first = image(first_rgb);
+    const glimmer::PreprocessedImage second = image(second_rgb);
+    const glimmer::VisionEncoding encoded =
+        glimmer::encode_pair_host(first, second, *glimmer_weights_, video ? spec.video_pool_factor : 1);
+    VisionOut out;
+    out.rows = encoded.output_tokens;
+    out.dim = spec.text_width;
+    out.grid_h = encoded.output_h;
+    out.grid_w = encoded.output_w;
+    out.main = glimmer::project_raw(encoded.rows.data(), encoded.output_tokens, glimmer_weights_->projector,
+                                    spec.projector());
+    if (out.main.size() != (size_t) (out.rows * out.dim)) throw std::runtime_error("vision: Glimmer output shape mismatch");
+    return out;
+}
+
 VisionOut Vision::encode(const float* rgb, int64_t width, int64_t height) {
+    if (glimmer_) return encode_glimmer_pair(rgb, rgb, width, height, false);
     if (pool_) return encode_cpu(rgb, width, height);
     std::vector<float> pf;
     std::vector<int32_t> yx;

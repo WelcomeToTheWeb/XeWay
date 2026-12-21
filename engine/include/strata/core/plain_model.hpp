@@ -311,8 +311,8 @@ struct PlainOptions {
     bool coupled_draft = false;
     double spec_min_p = 0.0;
     /// --draft mtp|dflash2|auto|off: which drafter proposes (the shared option, generate's too): the model file's MTP
-    /// layer, a DFlash2 pack of the model's (--draft-model: GLM-5.3-Flash's and Qwen3.6-35B-A3B's, tools/
-    /// dflash2_fetch.py), or none; auto (--serve) measures them at the start and keeps the fastest
+    /// layer, a DFlash2 pack of the model's (--draft-model: GLM-5.3-Flash's, Qwen3.6-35B-A3B's and Muse Glimmer
+    /// 1.5's, tools/dflash2_fetch.py), or none; auto (--serve) measures them at the start and keeps the fastest
     /// (strata/spec/draft_probe.hpp).
     std::string draft = "mtp";
     std::string draft_model;   ///< --draft-model: the model's DFlash2 pack
@@ -1261,6 +1261,7 @@ private:
         const float *conv = nullptr, *conv_bias = nullptr, *dt = nullptr, *a = nullptr, *ssm_d = nullptr,
                     *ssm_norm = nullptr;
         W q, k, v, o;                                         // attention
+        W out_gate;                                           // muse-glimmer's separate attention-output gate
         const float *q_norm = nullptr, *k_norm = nullptr;
         /// plamo3: the RMSNorms after the attention and after the FFN (their outputs normed before the residual's add),
         /// the fused [q | k | v] and [gate | up] matrices q, k, v, sh_gate and sh_up are row ranges of, and whether the
@@ -2082,6 +2083,7 @@ private:
     bool has_shared_ = false;        ///< the gated shared expert (qwen35moe)
     bool dense_ = false;             ///< a dense FFN in every block and no experts (qwen35, plamo3)
     bool plamo_ = false;             ///< plamo3: fused products, norms after the mixer and the FFN, sliding windows
+    bool glimmer_ = false;           ///< muse-glimmer: separate output gate, SWA-only RoPE and post-norm epsilon
     bool nemotron_ = false;          ///< nemotron_h / nemotron_h_moe: single-mixer Mamba-2 + NoPE Attention + 2-proj ReLU^2 MoE
     strata::kernels::Mamba2Params mamba2_params() const {
         strata::kernels::Mamba2Params p;

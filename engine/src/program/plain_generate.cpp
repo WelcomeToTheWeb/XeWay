@@ -181,8 +181,9 @@ bool dense_gguf(const std::string& path, const std::string& arch) {
     }
 }
 
-// The tokens that end a generation: the GGUF's end-of-sequence, end-of-turn and end-of-message tokens it names
-std::vector<int32_t> eos_tokens(const std::string& path) {
+// The tokens that end a generation: the GGUF's end-of-sequence, end-of-turn and end-of-message tokens it names.
+// Muse Glimmer defaults to EOT only; an explicit --eos-ids list never comes through this default loader.
+std::vector<int32_t> eos_tokens(const std::string& path, const std::string& arch) {
     std::vector<int32_t> ids;
     if (std::filesystem::is_directory(path) && strata::core::ernie5_5::is_ernie5_5_dir(path)) return {2, 8};
     if (std::filesystem::is_directory(path) && strata::is_suzume_safetensors_dir(path)) {
@@ -240,9 +241,8 @@ std::vector<int32_t> eos_tokens(const std::string& path) {
         for (const char* key :
              {"tokenizer.ggml.eos_token_id", "tokenizer.ggml.eot_token_id", "tokenizer.ggml.eom_token_id"}) {
             const MetaValue* v = m.meta().get(key);
-            if (v != nullptr && v->is_num() &&
-                std::find(ids.begin(), ids.end(), (int32_t) v->u) == ids.end())
-                ids.push_back((int32_t) v->u);
+            if (v != nullptr && v->is_num())
+                strata::program::append_default_eos_id(arch, key, (int32_t) v->u, ids);
         }
     } catch (const std::exception&) {
         return {};   // an unreadable file has no stop ids to add; loading it reports why
@@ -1156,7 +1156,7 @@ bool load_control_vectors(ControlVectors& cv, int64_t L, int64_t N, const std::s
 // The VRAM that must stay free beside DFlash2 while the start measures it (generate.cpp's kProbeFreeMib)
 constexpr int64_t kProbeFreeMib = 160;
 
-// DFlash2 beside a plain model (--draft dflash2|auto with --draft-model: GLM-5.3-Flash's, Qwen3.6-35B-A3B's): the
+// DFlash2 beside a plain model (--draft dflash2|auto with --draft-model: GLM-5.3-Flash's, Qwen3.6-35B-A3B's, Muse Glimmer 1.5's): the
 // pack's shape (read before the load, which takes its taps), the drafter and its widest window
 struct PlainDrafters {
     strata::core::Dflash2Drafter df2;
@@ -1366,12 +1366,16 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
     std::shared_ptr<const strata::core::ConversationDiskOrigin> live_origin;
     int64_t live_prompt = 0;     // how many of them the last request sent (its prompt)
     // --vision: the pictures' rows (img_rows, row_ptr by position), the cells' M-RoPE positions (pos3, the identity
-    // while no request has pictures)
-    int32_t image_pad = -1;
+    // while no request has pictures).  Glimmer uses NORM RoPE and sequential positions; its image and video markers
+    // are distinct tokens but share the same raw-projector embedding contract.
+    int32_t image_pad = -1, video_pad = -1;
     if (opt.vision) {
         if (arch == "inkling2_loop") {
             image_pad = token_id(opt.gguf, "<|unused_200054|>");
             if (image_pad < 0) image_pad = 200054;
+        } else if (arch == "muse-glimmer") {
+            image_pad = token_id(opt.gguf, "<|patch|>");
+            video_pad = token_id(opt.gguf, "<|video|>");
         } else {
             image_pad = token_id(opt.gguf, "<|image_pad|>");
             if (image_pad < 0 && arch == "qwen35") image_pad = 248056;
@@ -2676,8 +2680,9 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
             std::fflush(stdout);
             continue;
         }
-        if (geni && (!opt.vision || image_pad < 0)) {
-            std::printf("ERR %s\n", opt.vision ? "the model has no <|image_pad|> token" : "this engine was started without --vision");
+        const bool media_ids_ok = image_pad >= 0 && (arch != "muse-glimmer" || video_pad >= 0);
+        if (geni && (!opt.vision || !media_ids_ok)) {
+            std::printf("ERR %s\n", opt.vision ? "the model lacks its media marker tokens" : "this engine was started without --vision");
             std::fflush(stdout);
             continue;
         }
@@ -2877,12 +2882,16 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
             if (geni) {
                 (void) strata::program::read_geni_media_file(emb_path, N, media_cache, req_media_blocks, ve);
             }
-            // mtmd's positions: a picture's cells t = p, h = p + y, w = p + x; the text after it at p + max(nx, ny)
+            // M-RoPE: a picture's cells t = p, h = p + y, w = p + x; the text after it at p + max(nx, ny).
+            // Glimmer's NORM RoPE instead gives every text and media cell its ordinary sequential position.
+            const bool sequential_media = arch == "muse-glimmer";
+            auto is_media = [&](int32_t t) { return t == image_pad || (video_pad >= 0 && t == video_pad); };
             int64_t p = 0, i = 0;
             size_t k = 0;
             while (ve.empty() && i < n) {
-                if (!geni || ids[(size_t) i] != image_pad) { put(i++, p, p, p); ++p; continue; }
-                if (k >= req_media_blocks.size()) { ve = "the prompt has more pictures than the embeddings file"; break; }
+                if (!geni || !is_media(ids[(size_t) i])) { put(i++, p, p, p); ++p; continue; }
+                if (k >= req_media_blocks.size()) { ve = "the prompt has more media items than the embeddings file"; break; }
+                const int32_t media_id = ids[(size_t) i];
                 const strata::program::MediaBlock& im = req_media_blocks[k++];
                 req_img_pos.push_back({i});
                 const int64_t grid[3] = {im.n_rows, im.nx, im.ny};
@@ -2891,18 +2900,19 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                         ? fnv1a(&img_keys[k - 1], sizeof(uint64_t), h)
                         : fnv1a(im.rows->data(), im.rows->size() * sizeof(float), h);
                 for (int64_t j = 0; j < im.n_rows && ve.empty(); ++j)
-                    if (i + j >= n || ids[(size_t) (i + j)] != image_pad)
-                        ve = "picture " + std::to_string(k) + " has " + std::to_string((long long) im.n_rows) +
-                             " rows but fewer <|image_pad|> tokens";
+                    if (i + j >= n || ids[(size_t) (i + j)] != media_id)
+                        ve = "media item " + std::to_string(k) + " has " + std::to_string((long long) im.n_rows) +
+                             " rows but fewer matching media tokens";
                 for (int64_t j = 0; j < im.n_rows && ve.empty(); ++j) {
-                    put(i + j, p, p + j / im.nx, p + j % im.nx);
+                    if (sequential_media) put(i + j, p + j, p + j, p + j);
+                    else put(i + j, p, p + j / im.nx, p + j % im.nx);
                     row_ptr[(size_t) (i + j)] = im.rows->data() + (size_t) j * (size_t) N;
                     keys[(size_t) (i + j)] = j == 0 ? -1 - (int32_t) (h & 0x3fffffff) : -1;
                 }
                 i += im.n_rows;
-                p += std::max(im.nx, im.ny);
+                p += sequential_media ? im.n_rows : std::max(im.nx, im.ny);
             }
-            if (ve.empty() && k != req_media_blocks.size()) ve = "the embeddings file has more pictures than the prompt";
+            if (ve.empty() && k != req_media_blocks.size()) ve = "the embeddings file has more media items than the prompt";
             for (int64_t c = n; ve.empty() && c < ctx; ++c, ++p) put(c, p, p, p);   // the answer's cells
             if (ve.empty() && !model.set_positions(pos3.data(), ctx, err)) ve = err;
             if (!ve.empty()) {
@@ -3357,7 +3367,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                 const int64_t mfloor = std::max(resume, root_at);
                 const int64_t mbelow = turn_at > 0 ? turn_at : n - 1;
                 media_prefix_at = strata::program::media_prefix_boundary(req_img_pos, mfloor, mbelow);
-                const int64_t mend = strata::program::media_end_boundary(req_img_pos, ids, image_pad, -1);
+                const int64_t mend = strata::program::media_end_boundary(req_img_pos, ids, image_pad, video_pad);
                 if (mend > mfloor && mend < mbelow) media_at = mend;
             }
             for (const int64_t p : {root_at, media_prefix_at, media_at, pin_at, turn_at})
@@ -4536,7 +4546,7 @@ static void plain_usage(const std::string& arch) {
                  "  --top-p F            sample from the smallest set of this probability (default 0.95)\n"
                  "  --stop-eos           stop at an end-of-generation token\n"
                  "  --eos-ids LIST       those tokens (default the GGUF's end-of-sequence and end-of-turn tokens;\n"
-                 "                       implies --stop-eos)\n"
+                 "                       Glimmer: end-of-turn only; implies --stop-eos)\n"
                  "  --pool-workers N     the CPU's expert threads (default every physical core but one)\n"
                  "  --expert-profile PATH        fill the VRAM tier from this profile at load\n"
                  "  --expert-profile-save PATH   write what this run learned as a profile\n"
@@ -4595,7 +4605,8 @@ static void plain_usage(const std::string& arch) {
                  "                       each is at least --spec-min-p P likely under the MTP layer\n"
                  "  --draft-vocab PATH   the drafts over this token subset (int32 ids, data/draft_vocab*.bin)\n"
                  "  --draft mtp|dflash2|auto|off  which drafter proposes (default mtp; the model's MTP layer).  dflash2:\n"
-                 "                       the model's DFlash2 pack (--draft-model; GLM-5.3-Flash, Qwen3.6-35B-A3B);\n"
+                 "                       the model's DFlash2 pack (--draft-model; GLM-5.3-Flash, Qwen3.6-35B-A3B,\n"
+                 "                       Muse Glimmer 1.5);\n"
                  "                       auto: --serve measures the MTP, DFlash2 and none at its start and keeps the\n"
                  "                       fastest; without --serve the MTP\n"
                  "  --draft-model FILE   the model's DFlash2 pack, or its YASAKANI block drafter .yskn\n"
@@ -4702,7 +4713,8 @@ static void plain_usage(const std::string& arch) {
                  "  --ram-reserve-mib N  leave N MiB of RAM free for other programs (setup's --ram-reserve-gib): the\n"
                  "                       experts' RAM copy keeps at least it beside it, and it is the least\n"
                  "                       --conversation-cache-min-free-mib (also XESTRATA_RAM_RESERVE_MIB; 0 = none)\n"
-                 "  --vision             --serve takes pictures too (GENI; qwen35, qwen35moe and sensenova_loop, the rows from xestrata-vision)\n"
+                 "  --vision             --serve takes pictures too (GENI; qwen35, qwen35moe, sensenova_loop and inkling2_loop;\n"
+                 "                       muse-glimmer is a host reference slice only; runtime encoding unverified)\n"
                  "  --vision-mmproj FILE stage mmproj in host RAM for in-engine Dynamic Vision Loan (0 idle VRAM)\n"
                  "  --vision-max-tokens N  max image tokens per picture for Dynamic Vision Loan (0: unlimited)\n"
                  "  --vision-min-tokens N  min image tokens per picture for Dynamic Vision Loan\n"
@@ -5255,12 +5267,17 @@ int plain_main(int argc, char** argv) {
 
     if (sp.greedy) sp.temperature = 0.0f;
     if (stop_eos && eos.empty()) {
-        eos = eos_tokens(gguf);
+        eos = eos_tokens(gguf, arch);
         if (eos.empty() && is_ernie_arch(arch)) eos = {2, 8};
-    if (eos.empty() && arch == "suzume") eos = eos_tokens(gguf);
+    if (eos.empty() && arch == "suzume") eos = eos_tokens(gguf, arch);
     }
-    if (opt.vision && arch != "qwen35" && arch != "qwen35moe" && arch != "sensenova_loop" && arch != "inkling2_loop") {
-        std::fprintf(stderr, "xestrata (%s): --vision is off: pictures are read for qwen35, qwen35moe, sensenova_loop and inkling2_loop\n", arch.c_str());
+    if (opt.vision && arch == "muse-glimmer")
+        std::fprintf(stderr, "xestrata (%s): --vision is unverified: only the host reference slice exists; "
+                     "the full runtime encoder is not implemented\n", arch.c_str());
+    if (opt.vision && arch != "qwen35" && arch != "qwen35moe" && arch != "sensenova_loop" &&
+        arch != "inkling2_loop" && arch != "muse-glimmer") {
+        std::fprintf(stderr, "xestrata (%s): --vision is off: pictures are read for qwen35, qwen35moe, sensenova_loop "
+                     "and inkling2_loop; muse-glimmer runtime encoding is unverified\n", arch.c_str());
         opt.vision = false;
     }
     // the CPU: asked for, or a dense model (Qwen3.5, PLaMo 3) on a PC whose SYCL runtime lists no GPU it can use
@@ -5381,7 +5398,7 @@ int plain_main(int argc, char** argv) {
         }
         strata::core::set_memory_limit_bytes((uint64_t) mib << 20);
     }
-    // --draft: the model file's MTP layer, the model's DFlash2 pack (--draft-model: GLM-5.3-Flash's, Qwen3.6-35B-A3B's),
+    // --draft: the model file's MTP layer, the model's DFlash2 pack (--draft-model: GLM-5.3-Flash's, Qwen3.6-35B-A3B's, Muse Glimmer 1.5's),
     // or none.  dflash2: the pack alone (no MTP layer loaded), its taps and its windows' recurrent copies taken at the
     // load.  auto with --serve: the MTP layer loads, and DFlash2 only at the end of the start, beside everything else,
     // to be measured against it and no drafter (strata/spec/draft_probe.hpp): the expert tier is sized as for the MTP
@@ -5634,7 +5651,7 @@ int plain_main(int argc, char** argv) {
             std::fprintf(stderr, "xestrata (%s): wide-copy calibration skipped: %s\n", arch.c_str(), cerr.c_str());
     }
     if (serve) {
-        std::vector<int32_t> serve_eos = eos.empty() ? eos_tokens(gguf) : eos;
+        std::vector<int32_t> serve_eos = eos.empty() ? eos_tokens(gguf, arch) : eos;
         if (serve_eos.empty() && is_ernie_arch(arch)) serve_eos = {2, 8};
         if (serve_eos.empty() && model.is_suzume()) serve_eos = model.suzume_eos_tokens();
         return plain_serve(model, opt, arch, serve_eos, profile_save, save_min, cache, folder, cvecs, dr, wide_calib,

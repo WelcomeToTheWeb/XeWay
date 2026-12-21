@@ -14,6 +14,7 @@
 // Resident: prints "READY <n_embd>", then per stdin line
 //   ENC <image path> <output path>                    ->  "OK <n_tokens> <nx> <ny> <ms>"  or  "ERR <message>"
 //   ENCB <max> <min> <image path> <output path>       ->  same, with per-image budget (max <= startup --max-tokens)
+//   ENCV <frame1 path> <frame2 path> <output path>    ->  same, Glimmer temporal pair with video pool (Glimmer only)
 //   QUIT
 // The output file is  int32 {0x31455653 'SVE1', n_tokens, nx, ny, n_embd}  then float32 [n_tokens][n_embd], row i at
 // grid position (x = i % nx, y = i / nx): the format the engines' GENI reads.
@@ -24,6 +25,7 @@
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/core/runtime.hpp"
 #include "strata/core/vision.hpp"
+#include "strata/core/vision_glimmer.hpp"
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/kernels/cpu/bf16_gemm.hpp"
 #include "strata/kernels/cpu/i8_gemm.hpp"
@@ -42,6 +44,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -150,6 +153,23 @@ bool parse_encb(const std::string& line, int64_t& req_max, int64_t& req_min, std
     img = paths.substr(0, sp3);
     out = paths.substr(sp3 + 1);
     return !img.empty() && !out.empty();
+}
+
+// "ENCV <frame1> <frame2> <out>": Glimmer temporal pair with video pool.  The two frame paths and the output path are
+// separated by spaces; paths may themselves contain spaces, so the output path is after the last space and the two
+// frame paths are split at the last space before it.
+bool parse_encv(const std::string& line, std::string& img1, std::string& img2, std::string& out) {
+    if (line.rfind("ENCV ", 0) != 0) return false;
+    const std::string rest = line.substr(5);
+    const size_t sp_out = rest.rfind(' ');
+    if (sp_out == std::string::npos || sp_out == 0) return false;
+    out = rest.substr(sp_out + 1);
+    const std::string frames = rest.substr(0, sp_out);
+    const size_t sp_frames = frames.rfind(' ');
+    if (sp_frames == std::string::npos || sp_frames == 0) return false;
+    img1 = frames.substr(0, sp_frames);
+    img2 = frames.substr(sp_frames + 1);
+    return !img1.empty() && !img2.empty() && !out.empty();
 }
 
 // Header-only check of a text GGUF: when the file exists with a GGUF magic and "<arch>.embedding_length" is present,
@@ -513,12 +533,27 @@ int main(int argc, char** argv) {
                      vision.cpu_i8() ? "int8" : "BF16",
                      vision.cpu_i8() ? strata::kernels::cpu::i8_gemm_isa_name(strata::kernels::cpu::i8_gemm_isa())
                                      : strata::kernels::cpu::bf16_gemm_isa_name(strata::kernels::cpu::bf16_gemm_isa()));
+    if (vision.glimmer() && min_tokens > 0) {
+        std::printf("ERR muse-glimmer-1.5 uses smart_resize and does not support --min-tokens\n");
+        std::fflush(stdout);
+        return 1;
+    }
     const int64_t align = vision.patch() * vision.merge();
     // Warm up at the rejection boundary (max_tokens + max_tokens / 8 rows; 2048x2048 when max_tokens == 0) before
     // READY: the encoder's GPU work buffers are sized up front so no accepted picture triggers a reallocation after the
     // text engine has claimed VRAM.  The CPU's buffers are host memory, so it only verifies the size rule.
-    const Size check_sz = reader_size(2048, 2048, align, min_tokens, max_tokens);
-    const int64_t check_tokens = (check_sz.w / align) * (check_sz.h / align);
+    Size check_sz;
+    int64_t check_tokens = 0;
+    if (vision.glimmer()) {
+        const int64_t budget = max_tokens > 0 ? max_tokens : strata::core::glimmer::kDefaultMaxOutputTokens;
+        const strata::core::glimmer::Grid grid =
+            strata::core::glimmer::make_grid(2048, 2048, vision.patch(), vision.merge(), budget);
+        check_sz = {grid.pixel_w, grid.pixel_h};
+        check_tokens = grid.output_tokens();
+    } else {
+        check_sz = reader_size(2048, 2048, align, min_tokens, max_tokens);
+        check_tokens = (check_sz.w / align) * (check_sz.h / align);
+    }
     int64_t warm_tokens = 0, n_embd = 0;
     if (!gpu) {
         warm_tokens = check_tokens;
@@ -562,8 +597,17 @@ int main(int argc, char** argv) {
         while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
         if (line == "QUIT") break;
         std::string img, out_path;
+        std::string img2;
         int64_t eff_max = max_tokens, eff_min = min_tokens;
-        if (parse_encb(line, eff_max, eff_min, img, out_path)) {
+        bool is_encv = false;
+        if (parse_encv(line, img, img2, out_path)) {
+            is_encv = true;
+            if (!vision.glimmer()) {
+                std::printf("ERR ENCV requires a muse-glimmer-1.5 mmproj\n");
+                std::fflush(stdout);
+                continue;
+            }
+        } else if (parse_encb(line, eff_max, eff_min, img, out_path)) {
             if (max_tokens > 0 && eff_max > max_tokens) {
                 std::printf("ERR ENCB max_tokens (%lld) exceeds startup --max-tokens (%lld)\n",
                             (long long) eff_max, (long long) max_tokens);
@@ -571,23 +615,69 @@ int main(int argc, char** argv) {
                 continue;
             }
         } else if (!parse_enc(line, img, out_path)) {
-            std::printf("ERR expected: ENC <image> <output> or ENCB <max> <min> <image> <output>\n");
+            std::printf("ERR expected: ENC <image> <output>, ENCB <max> <min> <image> <output> or "
+                        "ENCV <frame1> <frame2> <output>\n");
             std::fflush(stdout);
             continue;
         }
         const auto t0 = std::chrono::steady_clock::now();
-        int64_t w = 0, h = 0;
-        const std::vector<uint8_t> rgba = strata::image::load_rgba8(img, w, h, err);
-        if (rgba.empty() || w <= 0 || h <= 0) {
-            std::printf("ERR cannot read the image %s (%s)\n", img.c_str(), err.c_str());
-            std::fflush(stdout);
-            continue;
-        }
-        const Size sz = reader_size(w, h, align, eff_min, eff_max);
         strata::core::VisionOut out;
+        int64_t eff_limit = eff_max;
         try {
-            const std::vector<float> rgb = picture_planes(rgba, w, h, sz);
-            out = vision.encode(rgb.data(), sz.w, sz.h);
+            if (is_encv) {
+                // Glimmer temporal pair: preprocess both frames at the video grid (patch * merge * pool alignment,
+                // video_max_frame_tokens budget), then encode as a pair with the pre-shuffle average pool.
+                const int64_t pool = vision.video_pool_factor();
+                const int64_t video_budget = vision.video_max_frame_tokens();
+                if (pool <= 0 || video_budget <= 0)
+                    throw std::runtime_error("muse-glimmer-1.5 video geometry is not available");
+                const int64_t video_merge = vision.merge() * pool;
+                int64_t w1 = 0, h1 = 0, w2 = 0, h2 = 0;
+                const std::vector<uint8_t> rgba1 = strata::image::load_rgba8(img, w1, h1, err);
+                if (rgba1.empty() || w1 <= 0 || h1 <= 0)
+                    throw std::runtime_error("cannot read the frame " + img + " (" + err + ")");
+                const std::vector<uint8_t> rgba2 = strata::image::load_rgba8(img2, w2, h2, err);
+                if (rgba2.empty() || w2 <= 0 || h2 <= 0)
+                    throw std::runtime_error("cannot read the frame " + img2 + " (" + err + ")");
+                const std::vector<float> planes1 = strata::image::image_planes(
+                    rgba1, w1, h1, 3, strata::image::PlaneAlpha::Keep, strata::image::PlaneRange::Byte);
+                const std::vector<float> planes2 = strata::image::image_planes(
+                    rgba2, w2, h2, 3, strata::image::PlaneAlpha::Keep, strata::image::PlaneRange::Byte);
+                const strata::core::glimmer::PreprocessedImage first = strata::core::glimmer::preprocess_rgb255(
+                    planes1, w1, h1, vision.patch(), video_merge, video_budget);
+                const strata::core::glimmer::PreprocessedImage second = strata::core::glimmer::preprocess_rgb255(
+                    planes2, w2, h2, vision.patch(), video_merge, video_budget);
+                if (first.grid.pixel_w != second.grid.pixel_w || first.grid.pixel_h != second.grid.pixel_h)
+                    throw std::runtime_error("ENCV frames resolved to different grids (" +
+                                             std::to_string(first.grid.pixel_w) + "x" +
+                                             std::to_string(first.grid.pixel_h) + " vs " +
+                                             std::to_string(second.grid.pixel_w) + "x" +
+                                             std::to_string(second.grid.pixel_h) + ")");
+                out = vision.encode_pair(first.rgb.data(), second.rgb.data(),
+                                         first.grid.pixel_w, first.grid.pixel_h, true);
+                eff_limit = video_budget;
+            } else {
+                int64_t w = 0, h = 0;
+                const std::vector<uint8_t> rgba = strata::image::load_rgba8(img, w, h, err);
+                if (rgba.empty() || w <= 0 || h <= 0) {
+                    std::printf("ERR cannot read the image %s (%s)\n", img.c_str(), err.c_str());
+                    std::fflush(stdout);
+                    continue;
+                }
+                if (vision.glimmer()) {
+                    if (eff_min > 0) throw std::invalid_argument("muse-glimmer-1.5 does not support min_tokens");
+                    const int64_t budget = eff_max > 0 ? eff_max : strata::core::glimmer::kDefaultMaxOutputTokens;
+                    const std::vector<float> planes = strata::image::image_planes(
+                        rgba, w, h, 3, strata::image::PlaneAlpha::Keep, strata::image::PlaneRange::Byte);
+                    const strata::core::glimmer::PreprocessedImage image = strata::core::glimmer::preprocess_rgb255(
+                        planes, w, h, vision.patch(), vision.merge(), budget);
+                    out = vision.encode(image.rgb.data(), image.grid.pixel_w, image.grid.pixel_h);
+                } else {
+                    const Size sz = reader_size(w, h, align, eff_min, eff_max);
+                    const std::vector<float> rgb = picture_planes(rgba, w, h, sz);
+                    out = vision.encode(rgb.data(), sz.w, sz.h);
+                }
+            }
         } catch (const std::exception& e) {
             std::printf("ERR %s\n", e.what());
             std::fflush(stdout);
@@ -601,9 +691,9 @@ int main(int argc, char** argv) {
         }
         // never silently produce many times the budget (I7, #3690): over the limit (a rounding margin of an eighth)
         // the picture is refused, as mtmd's reader refused it
-        if (eff_max > 0 && n > eff_max + eff_max / 8) {
+        if (eff_limit > 0 && n > eff_limit + eff_limit / 8) {
             std::printf("ERR the picture became %lld image tokens, over the limit of %lld (vision.max_tokens); send a "
-                        "smaller picture or raise the limit\n", (long long) n, (long long) eff_max);
+                        "smaller picture or raise the limit\n", (long long) n, (long long) eff_limit);
             std::fflush(stdout);
             continue;
         }

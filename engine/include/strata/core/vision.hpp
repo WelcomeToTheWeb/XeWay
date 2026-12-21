@@ -23,6 +23,10 @@ namespace strata {
 class GgufFile;
 }
 
+namespace strata::core::glimmer {
+struct VisionWeights;
+}
+
 namespace strata::core {
 
 /// The encoder's output: rows tokens of dim (main), and one such block per DeepStack layer (host FP32).
@@ -80,6 +84,16 @@ public:
     int64_t merge() const { return merge_; }
     /// The embeddings' width (the text model's).
     int64_t dim() const { return out_dim_; }
+    /// Whether this is the Muse Glimmer 1.5 host encoder rather than the Qwen/Inkling graph.
+    bool glimmer() const { return glimmer_; }
+    /// Glimmer 1.5 video geometry; zero for other encoders.
+    int64_t video_pool_factor() const;
+    int64_t video_max_frame_tokens() const;
+
+    /// Encode one temporal pair.  This is only valid for Glimmer; video=true applies its pre-shuffle average pool.
+    /// Both inputs are normalized planar RGB with identical dimensions.  The output is raw fc3, normalized once by
+    /// the engine, just like encode()'s Glimmer result.
+    VisionOut encode_pair(const float* first_rgb, const float* second_rgb, int64_t width, int64_t height, bool video);
 
 private:
     struct W {
@@ -127,6 +141,8 @@ private:
     void layout(const float* rgb, int64_t width, int64_t height, std::vector<float>& patches, std::vector<int32_t>& yx,
                 std::vector<float>& pos) const;
     VisionOut encode_cpu(const float* rgb, int64_t width, int64_t height);
+    VisionOut encode_glimmer_pair(const float* first_rgb, const float* second_rgb, int64_t width, int64_t height,
+                                  bool video);
     void product(const uint16_t* x16, const W& w, float* y, int64_t T);
     void product_cpu(const float* x, const W& w, float* y, int64_t T);
     void grow(int64_t patches);
@@ -161,6 +177,8 @@ private:
     kernels::cpu::VisionAttention attn_;
     std::vector<float> cx_, ch_, cy_, cbig_;
     std::unique_ptr<GgufFile> g_;
+    std::unique_ptr<glimmer::VisionWeights> glimmer_weights_;
+    bool glimmer_ = false;
     prefill::Gemm gemm_;
     std::vector<void*> allocs_;
     uint64_t weight_bytes_ = 0;

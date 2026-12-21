@@ -2,14 +2,18 @@
 # SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 # SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
 """tools/dflash2_pack.py - a DFlash2 drafter (Inco AI's, Apache-2.0: Qwen3.8-Flash-Next's, GLM-5.3-Flash's,
-Qwen3.6-35B-A3B's) as the engine's runtime file.
+Qwen3.6-35B-A3B's, Muse Glimmer 1.5's) as the engine's runtime file.
 
     python tools/dflash2_pack.py model.safetensors config.json out.pack [--q4_0] [--q4_0-selector]
+    python tools/dflash2_pack.py --from-gguf model.gguf out.pack [--q4_0] [--q4_0-selector] [--mask-token N]
+                               [--source TEXT]
     python tools/dflash2_pack.py --convert-selector in.pack out.pack
 
 The safetensors file is read with numpy alone (the person's PC has neither torch nor the safetensors package).
 The quantization matches ggml's reference rows byte for byte, so the pack's size and SHA-256 are the same on every
-machine and tools/dflash2_fetch.py pins them.
+machine and tools/dflash2_fetch.py pins them.  The GGUF path (--from-gguf) reads a DFlash-architecture GGUF
+(tools/gguf_reader.py): Q4_K matrices and BF16 projections are dequantized to float32 and requantized with the same
+quant functions; F32 norms and conv bases and BF16 selector codebooks are byte-copied where the layout matches.
 
 Format (little endian): "DF2P", u32 version (1), u32 index_len, a text index (padded with spaces so the data starts
 on a 4096 multiple), then the tensors, each 256-byte aligned at its offset (from the end of the index).  Index lines:
@@ -24,8 +28,12 @@ or codebook row set folds its leading dims into rows), "end".  dtypes:
 import json
 import struct
 import sys
+from pathlib import Path
 
 import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import gguf_reader  # noqa: E402
 
 
 class SafeTensors:
@@ -185,6 +193,202 @@ def pack(st_path, cfg_path, out_path, say=print, q4=False, q4_selector=False,
     return base + off
 
 
+# GGUF (arch "dflash") tensor name -> DF2P pack name.  The GGUF stores dimensions fastest-first, so a
+# matrix listed as [in, out] is read back as the [out, in] row-major array the pack writer expects.
+# `kind` drives the conversion: "mat" (dequantize to f32, requantize q4_0/q8_0), "vec" (F32 byte-copy),
+# "conv_base" (F32 byte-copy, 4*H floats), "codebook" (BF16 byte-copy, or Q4_0 rows with q4_selector).
+_GGUF_MAP = {
+    "fc.weight": ("fc.weight", "mat"),
+    "enc.output_norm.weight": ("hidden_norm.weight", "vec"),
+    "output_norm.weight": ("norm.weight", "vec"),
+    "selector_hidden.weight": ("candidate_selector.hidden_projection.weight", "mat"),
+    "selector_predecessor.weight": ("candidate_selector.predecessor_codebook", "codebook"),
+    "selector_successor.weight": ("candidate_selector.successor_codebook", "codebook"),
+}
+_GGUF_BLK_MAP = {
+    "attn_norm.weight": ("input_layernorm.weight", "vec"),
+    "ffn_norm.weight": ("post_attention_layernorm.weight", "vec"),
+    "attn_q.weight": ("self_attn.q_proj.weight", "mat"),
+    "attn_k.weight": ("self_attn.k_proj.weight", "mat"),
+    "attn_v.weight": ("self_attn.v_proj.weight", "mat"),
+    "attn_output.weight": ("self_attn.o_proj.weight", "mat"),
+    "attn_q_norm.weight": ("self_attn.q_norm.weight", "vec"),
+    "attn_k_norm.weight": ("self_attn.k_norm.weight", "vec"),
+    "ffn_gate.weight": ("mlp.gate_proj.weight", "mat"),
+    "ffn_up.weight": ("mlp.up_proj.weight", "mat"),
+    "ffn_down.weight": ("mlp.down_proj.weight", "mat"),
+    "attn_conv_proj.weight": ("attention_conv.kernel_projection.weight", "mat"),
+    "attn_conv_base": ("attention_conv.base_kernel", "conv_base"),
+    "ffn_conv_proj.weight": ("mlp_conv.kernel_projection.weight", "mat"),
+    "ffn_conv_base": ("mlp_conv.base_kernel", "conv_base"),
+}
+
+
+def pack_from_gguf(gguf_path, out_path, say=print, q4=True, q4_selector=False, mask_token=None,
+                   source="unsloth/Muse-Glimmer-1.5-30B-GGUF"):
+    """Pack a DFlash-architecture GGUF (tools/gguf_reader.py) into the engine's DF2P v1 runtime file.
+
+    Q4_K matrices and BF16 projections are dequantized to float32 and requantized with quant_q4_0 /
+    quant_q8_0 (the same functions the safetensors path uses).  F32 norms and the conv base kernels are
+    byte-copied; the BF16 selector codebooks are byte-copied (or requantized to Q4_0 rows with
+    `q4_selector`).  GGUF `target_layers` are layer inputs; the engine's taps are completed-output
+    indexes, so each is lowered by one.  Returns the bytes written.
+    """
+    g = gguf_reader.GGUFFile(Path(gguf_path))
+    md = g.metadata
+    arch = md.get("general.architecture")
+    if arch != "dflash":
+        raise ValueError("expected general.architecture 'dflash', got %r" % arch)
+    p = arch + "."
+
+    def meta(key, default=None):
+        v = md.get(p + key, default)
+        if v is None:
+            raise ValueError("the GGUF has no %s%s" % (p, key))
+        return v
+
+    H = int(meta("embedding_length"))
+    L = int(meta("block_count"))
+    NH = int(meta("attention.head_count"))
+    NKV = int(meta("attention.head_count_kv"))
+    HD = int(meta("attention.key_length"))
+    INTER = int(meta("feed_forward_length"))
+    WINDOW = int(meta("attention.sliding_window"))
+    THETA = float(meta("rope.freq_base"))
+    EPS = float(meta("attention.layer_norm_rms_epsilon"))
+    BLOCK = int(meta("block_size"))
+    CONV_KERNEL = int(meta("conv_kernel_size"))
+    CONV_GROUP = int(meta("conv_group_size"))
+    RANK = int(meta("selector_rank"))
+    TOP_K = int(meta("selector_top_k"))
+    target_layers = [int(x) for x in meta("target_layers")]
+    # GGUF target_layers are inputs to layer L; the engine taps completed outputs, hence L-1
+    taps = [x - 1 for x in target_layers]
+    if mask_token is None:
+        # the real artifact carries tokenizer.ggml.mask_token_id, not dflash.mask_token_id
+        mask_token = md.get(p + "mask_token_id")
+        if mask_token is None:
+            mask_token = md.get("tokenizer.ggml.mask_token_id")
+    if mask_token is None:
+        raise ValueError("the GGUF has no mask_token_id (dflash.* or tokenizer.ggml.*); pass --mask-token")
+    mask_token = int(mask_token)
+
+    # the vocabulary from the selector codebook's row count (GGUF dims [rank, vocab] -> numpy [vocab, rank])
+    vocab = None
+    for t in g.tensors:
+        if t.name == "selector_predecessor.weight" and len(t.shape) == 2:
+            # GGUF dims are fastest-first: [rank, vocab], so shape[1] is the vocabulary size
+            vocab = t.shape[1]
+    if vocab is None:
+        raise ValueError("no selector_predecessor.weight to read the vocabulary from")
+
+    tensors = []
+    blobs = []
+
+    def add(name, dtype, shape, data):
+        tensors.append({"name": name, "dtype": dtype, "shape": list(shape), "bytes": len(data)})
+        blobs.append(data)
+
+    def emit(gguf_name, pack_name, kind):
+        t, data = gguf_reader.tensor_bytes(g, gguf_name)
+        shape = gguf_reader.numpy_shape(t.shape)
+        if kind == "mat":
+            w = gguf_reader.tensor_f32(g, gguf_name)
+            if w.ndim != 2:
+                raise ValueError("%s: expected a matrix, got shape %s" % (gguf_name, shape))
+            add(pack_name, "q4_0" if q4 else "q8_0", w.shape,
+                quant_q4_0(w) if q4 else quant_q8_0(w))
+        elif kind == "vec":
+            if t.type_name != "F32":
+                raise ValueError("%s: expected F32, got %s" % (gguf_name, t.type_name))
+            add(pack_name, "f32", shape, data)
+        elif kind == "conv_base":
+            if t.type_name != "F32":
+                raise ValueError("%s: expected F32, got %s" % (gguf_name, t.type_name))
+            # [H, 2, 2] GGUF -> numpy [2, 2, H] -> flat 4*H floats, byte-copied
+            add(pack_name, "f32", (int(np.prod(shape)),), data)
+        elif kind == "codebook":
+            if t.type_name != "BF16":
+                raise ValueError("%s: expected BF16, got %s" % (gguf_name, t.type_name))
+            if q4_selector:
+                w = gguf_reader.dequant_bf16(data, shape)
+                add(pack_name, "q4_0", shape, quant_q4_0(w))
+            else:
+                add(pack_name, "bf16", shape, data)
+        else:
+            raise ValueError("unknown kind %r" % kind)
+
+    # top-level tensors
+    for gguf_name, (pack_name, kind) in _GGUF_MAP.items():
+        emit(gguf_name, pack_name, kind)
+    # per-layer tensors
+    for ly in range(L):
+        for suffix, (pack_suffix, kind) in _GGUF_BLK_MAP.items():
+            emit("blk.%d.%s" % (ly, suffix), "layers.%d.%s" % (ly, pack_suffix), kind)
+
+    # validate the shapes the engine's kernels expect (cf. Dflash2Drafter::load)
+    def shape_of(name):
+        for t in tensors:
+            if t["name"] == name:
+                return t["shape"]
+        raise ValueError("missing %s" % name)
+
+    if shape_of("fc.weight") != [H, len(taps) * H]:
+        raise ValueError("fc.weight: expected [%d, %d], got %s" % (H, len(taps) * H, shape_of("fc.weight")))
+    for ly in range(L):
+        pfx = "layers.%d." % ly
+        if shape_of(pfx + "self_attn.q_proj.weight") != [NH * HD, H]:
+            raise ValueError("%sq_proj: expected [%d, %d]" % (pfx, NH * HD, H))
+        if shape_of(pfx + "self_attn.k_proj.weight") != [NKV * HD, H]:
+            raise ValueError("%sk_proj: expected [%d, %d]" % (pfx, NKV * HD, H))
+        if shape_of(pfx + "self_attn.o_proj.weight") != [H, NH * HD]:
+            raise ValueError("%so_proj: expected [%d, %d]" % (pfx, H, NH * HD))
+        if shape_of(pfx + "mlp.gate_proj.weight") != [INTER, H]:
+            raise ValueError("%sgate_proj: expected [%d, %d]" % (pfx, INTER, H))
+        if shape_of(pfx + "mlp.down_proj.weight") != [H, INTER]:
+            raise ValueError("%sdown_proj: expected [%d, %d]" % (pfx, H, INTER))
+        if shape_of(pfx + "attention_conv.kernel_projection.weight") != [H // 4, H]:
+            raise ValueError("%sattn_conv_proj: expected [%d, %d]" % (pfx, H // 4, H))
+        if shape_of(pfx + "attention_conv.base_kernel") != [4 * H]:
+            raise ValueError("%sattn_conv_base: expected [%d]" % (pfx, 4 * H))
+    if shape_of("candidate_selector.hidden_projection.weight") != [RANK, H]:
+        raise ValueError("selector_hidden: expected [%d, %d]" % (RANK, H))
+    if shape_of("candidate_selector.predecessor_codebook") != [vocab, RANK]:
+        raise ValueError("selector_predecessor: expected [%d, %d]" % (vocab, RANK))
+
+    meta_cfg = {
+        "hidden": H, "layers": L, "heads": NH, "kv_heads": NKV, "head_dim": HD, "inter": INTER,
+        "window": WINDOW, "rope_theta": THETA, "eps": EPS, "block": BLOCK, "conv_group": CONV_GROUP,
+        "conv_kernel": CONV_KERNEL, "mask_token": mask_token, "rank": RANK, "top_k": TOP_K,
+        "taps": taps, "vocab": vocab, "source": source,
+    }
+    off = 0
+    for t in tensors:
+        off = (off + 255) & ~255
+        t["offset"] = off
+        off += t["bytes"]
+    lines = []
+    for k, v in meta_cfg.items():
+        if k == "taps":
+            v = ",".join(str(x) for x in v)
+        lines.append("cfg %s %s" % (k, str(v).replace(" ", "_")))
+    for t in tensors:
+        sh = t["shape"] + [1] * (2 - len(t["shape"])) if len(t["shape"]) < 2 else t["shape"]
+        lines.append("t %s %s %d %d %d %d"
+                     % (t["name"], t["dtype"], int(np.prod(sh[:-1])), sh[-1], t["offset"], t["bytes"]))
+    lines.append("end")
+    js = ("\n".join(lines) + "\n").encode()
+    js += b" " * ((-(len(js) + 12)) % 4096)
+    with open(out_path, "wb") as o:
+        o.write(b"DF2P" + struct.pack("<II", 1, len(js)) + js)
+        base = o.tell()
+        for t, b in zip(tensors, blobs):
+            o.seek(base + t["offset"])
+            o.write(b)
+    say("wrote %s: %d tensors, %.1f MB" % (out_path, len(tensors), (base + off) / 1e6))
+    return base + off
+
+
 def read_index(path):
     """A DF2P pack's (cfg lines, tensor dicts, data base offset). Raises ValueError on a file that is not one."""
     with open(path, "rb") as fh:
@@ -269,6 +473,31 @@ def convert_selector_q4(src_path, dst_path, say=print, rows_per_step=16384):
 def main():
     if len(sys.argv) == 4 and sys.argv[1] == "--convert-selector":
         convert_selector_q4(sys.argv[2], sys.argv[3])
+        return
+    if len(sys.argv) >= 4 and sys.argv[1] == "--from-gguf":
+        flags = ("--q4_0", "--q4_0-selector")
+        mask_token = None
+        source = None
+        args = []
+        i = 2
+        while i < len(sys.argv):
+            a = sys.argv[i]
+            if a == "--mask-token":
+                mask_token = int(sys.argv[i + 1])
+                i += 2
+            elif a == "--source":
+                source = sys.argv[i + 1]
+                i += 2
+            elif a in flags:
+                i += 1
+            else:
+                args.append(a)
+                i += 1
+        if len(args) < 2:
+            sys.exit(__doc__)
+        kwargs = {} if source is None else {"source": source}
+        pack_from_gguf(args[0], args[1], q4="--q4_0" in sys.argv[1:] or "--q4_0-selector" in sys.argv[1:],
+                       q4_selector="--q4_0-selector" in sys.argv[1:], mask_token=mask_token, **kwargs)
         return
     flags = ("--q4_0", "--q4_0-selector")
     args = [a for a in sys.argv[1:] if a not in flags]

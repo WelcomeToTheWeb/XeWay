@@ -16,6 +16,13 @@ fps: frames a second of video; max_frames: the most one video becomes (a longer 
 length); frame_tokens: a frame is scaled down to about this many image tokens (32 x 32 pixels each, the patch times
 the merge), never up.  ffmpeg and ffprobe read the video.  Without the block (or with "enabled" not true) a video
 part is left out of the prompt exactly as before (frontend.VIDEO_ON stays False).
+
+Muse Glimmer 1.5 reads video differently: its patch embedding has two independent temporal kernels (W0, W1), so frames
+go in as *pairs* through the reader's ENCV command, each pair encoded as one segmented sequence with a 2x2 average
+pool before the pixel shuffle.  ``glimmer_pairs`` below samples and pairs the frames the pinned processor's way:
+``n = int(total_frames * sampling_fps / avg_fps)`` clamped to [2, max_frames], rounded down to even, sampled with
+float64 ``linspace(0, total_frames - 1, n).long()`` (truncation), the last frame repeated when n is odd.  A pair's
+timestamp is its first source frame's ``frame_index / source_fps``.
 """
 from __future__ import annotations
 
@@ -168,3 +175,149 @@ def read_local(path: str) -> bytes:
     if os.path.getsize(path) > VIDEO_MAX:
         raise ValueError(f"the video file is over {VIDEO_MAX >> 20} MiB")
     return Path(path).read_bytes()
+
+
+# ---- Muse Glimmer 1.5 paired-frame video -------------------------------------------------------------------------
+#
+# The pinned 1.5 processor defaults (processor_config.json): 600 max frames, 2 fps sampling, 256 output tokens a pair.
+GLIMMER_DEFAULTS = {"fps": 2.0, "max_frames": 600, "frame_tokens": 256}
+GLIMMER_LIMITS = {"fps": (0.05, 8.0), "max_frames": (2, 600), "frame_tokens": (32, 4096)}
+
+
+def glimmer_config(cfg: dict) -> dict | None:
+    """The config's Glimmer video settings, or None when Glimmer video is off.  Like ``config`` but with the 1.5
+    processor's defaults and limits, and only when the vision section names Glimmer."""
+    vision = cfg.get("vision")
+    if not isinstance(vision, dict) or not vision.get("glimmer"):
+        return None
+    video = vision.get("video")
+    if not isinstance(video, dict) or video.get("enabled") is not True:
+        return None
+    out = {}
+    for k, d in GLIMMER_DEFAULTS.items():
+        lo, hi = GLIMMER_LIMITS[k]
+        try:
+            v = float(video.get(k, d))
+        except (TypeError, ValueError):
+            v = d
+        if not math.isfinite(v):
+            v = d
+        v = min(hi, max(lo, v))
+        out[k] = int(v) if isinstance(d, int) else v
+    return out
+
+
+def glimmer_sample_indices(total_frames: int, sampling_fps: float, source_fps: float,
+                           max_frames: int) -> list[int]:
+    """The source-frame indices the pinned MuseGlimmerProcessor samples, as a list of ints.
+
+    n = int(total_frames * sampling_fps / source_fps), clamped to at least 2 and at most max_frames (and total_frames),
+    then rounded down to even with minimum 2.  Sampling is float64 linspace(0, total_frames - 1, n).long() --
+    truncation toward zero, matching numpy.  When the clamped n is odd the last frame is repeated to make an even
+    count (a one-frame input becomes a duplicated pair).
+    """
+    if total_frames <= 0:
+        raise ValueError("the video has no frames")
+    if source_fps <= 0:
+        source_fps = sampling_fps
+    n = int(total_frames * sampling_fps / source_fps)
+    n = max(2, min(n, max_frames, total_frames))
+    if n % 2 == 1:
+        n = max(2, n - 1)
+    if n > total_frames and total_frames >= 2:
+        n = total_frames if total_frames % 2 == 0 else total_frames - 1
+    # float64 linspace(0, total_frames - 1, n).long(): truncation toward zero
+    if n <= 1:
+        return [0, 0]
+    step = (total_frames - 1) / (n - 1)
+    indices = [int(i * step) for i in range(n)]
+    indices[-1] = total_frames - 1
+    if len(indices) % 2 == 1:
+        indices.append(indices[-1])
+    return indices
+
+
+def glimmer_pairs(data: bytes, settings: dict, workdir: str | None = None) -> list[dict]:
+    """A video's bytes -> the temporal pairs the Glimmer reader encodes: a list of dicts, each with ``timestamp``
+    (the first source frame's seconds), ``frame1`` and ``frame2`` (JPEG bytes), and ``tokens`` (the pair's output
+    token count, filled by the caller after encoding).
+
+    Frames are extracted at the source frame indices ``glimmer_sample_indices`` picks, scaled so each pair's grid
+    fits the video token budget (patch * merge * pool alignment, ``frame_tokens`` budget).  The caller sends each
+    pair to the reader as ENCV <frame1> <frame2> <out> and splices the result under <|video|> pads.
+    """
+    if len(data) > VIDEO_MAX:
+        raise ValueError(f"the video is over {VIDEO_MAX >> 20} MiB")
+    if not data:
+        raise ValueError("the video is empty")
+    ffmpeg, ffprobe = tools()
+    with tempfile.TemporaryDirectory(prefix="xestrata-glimmer-video-", dir=workdir) as tmp:
+        src = Path(tmp) / "source"
+        src.write_bytes(data)
+        info = probe(ffprobe, src)
+        # source fps from ffprobe (avg_frame_rate), falling back to the sampling fps
+        source_fps = settings["fps"]
+        try:
+            r = subprocess.run([ffprobe, "-v", "error", "-select_streams", "v:0", "-show_entries",
+                                "stream=avg_frame_rate,r_frame_rate", "-of", "json", str(src)],
+                               capture_output=True, text=True, timeout=FFMPEG_S)
+            if r.returncode == 0:
+                sinfo = json.loads(r.stdout or "{}")
+                streams = sinfo.get("streams") or []
+                if streams:
+                    for key in ("avg_frame_rate", "r_frame_rate"):
+                        rate = streams[0].get(key) or ""
+                        if "/" in rate:
+                            num, den = rate.split("/", 1)
+                            if float(den) > 0 and float(num) > 0:
+                                source_fps = float(num) / float(den)
+                                break
+        except (subprocess.TimeoutExpired, ValueError, KeyError, ZeroDivisionError):
+            pass
+        # total frame count: duration * source_fps, or probe it exactly
+        total_frames = 0
+        if info["duration"]:
+            total_frames = max(1, int(round(info["duration"] * source_fps)))
+        if total_frames <= 0:
+            try:
+                r = subprocess.run([ffprobe, "-v", "error", "-select_streams", "v:0", "-count_frames",
+                                    "-show_entries", "stream=nb_read_frames", "-of", "json", str(src)],
+                                   capture_output=True, text=True, timeout=FFMPEG_S)
+                if r.returncode == 0:
+                    sinfo = json.loads(r.stdout or "{}")
+                    streams = sinfo.get("streams") or []
+                    if streams:
+                        total_frames = int(streams[0].get("nb_read_frames") or 0)
+            except (subprocess.TimeoutExpired, ValueError, KeyError):
+                pass
+        if total_frames <= 0:
+            raise ValueError("the video's frame count could not be determined")
+        indices = glimmer_sample_indices(total_frames, settings["fps"], source_fps, settings["max_frames"])
+        # extract each needed source frame as a JPEG; select filter picks exact frame indices
+        pairs: list[dict] = []
+        extracted: dict[int, Path] = {}
+        needed = sorted(set(indices))
+        for idx in needed:
+            out = Path(tmp) / f"src{idx:06d}.jpg"
+            try:
+                r = subprocess.run([ffmpeg, "-v", "error", "-nostdin", "-i", str(src), "-an", "-sn",
+                                    "-vf", f"select=eq(n\\,{idx})", "-frames:v", "1", "-q:v", "3", str(out)],
+                                   capture_output=True, text=True, timeout=FFMPEG_S)
+            except subprocess.TimeoutExpired:
+                raise ValueError("the video could not be read: ffmpeg took too long") from None
+            if r.returncode != 0 or not out.is_file():
+                why = ((r.stderr or "").strip().splitlines() or ["no frame came out"])[-1]
+                raise ValueError(f"the video could not be read: {why}")
+            extracted[idx] = out
+        for i in range(0, len(indices), 2):
+            i0, i1 = indices[i], indices[i + 1]
+            ts = i0 / source_fps
+            pairs.append({
+                "timestamp": ts,
+                "frame1": extracted[i0].read_bytes(),
+                "frame2": extracted[i1].read_bytes(),
+                "source_index0": i0,
+                "source_index1": i1,
+                "tokens": 0,
+            })
+        return pairs

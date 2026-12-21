@@ -8,7 +8,8 @@ enum has no member for type 42 (`Q2_0`), which is newer than the library. That i
 finding - the format this engine is specialized for is ahead of the standard tooling.
 
 This is the reference implementation for `src/artifact/` (architecture §15: "GGUF v3 reader (mmap,
-no ggml dependency)"). It parses the header only; tensor data is never read.
+no ggml dependency)"). It parses the header for every caller; the DFlash converter also uses the numpy tensor-data
+readers below (F32, BF16 and Q4_K).
 """
 from __future__ import annotations
 
@@ -17,7 +18,10 @@ import dataclasses
 import os
 import pathlib
 import struct
-from typing import Any
+from typing import Any, TYPE_CHECKING
+
+if TYPE_CHECKING:
+    import numpy as np
 
 GGUF_MAGIC = 0x46554747  # "GGUF" little-endian
 
@@ -228,3 +232,131 @@ def split_fused(g: "GGUFFile") -> list:
         out.append(TensorInfo(m.group(1) + pair[1], [t.shape[0], rows - first], t.type_id, t.type_name,
                               t.offset + first * row_bytes))
     return out
+
+
+# ---------------------------------------------------------------------------
+# Tensor data reading and dequantization (numpy only, no ggml).
+#
+# GGUF stores tensor dimensions fastest-first: a matrix that numpy sees as
+# [out, in] (row-major) is listed in the file as [in, out].  The helpers below
+# return numpy arrays in the file's own dimension order reversed, which is the
+# [out, in] row-major layout the DF2P pack writer expects.
+# ---------------------------------------------------------------------------
+
+def numpy_shape(gguf_dims: list[int]) -> list[int]:
+    """GGUF dimension order (fastest first) -> numpy row-major shape."""
+    return list(reversed(gguf_dims))
+
+
+def dequant_q4_k(data: bytes, n_elements: int) -> "np.ndarray":
+    """Dequantize ggml Q4_K blocks (144 bytes per 256 values) to float32.
+
+    Block layout (ggml block_q4_K): fp16 d (super-scale for scales), fp16 dmin
+    (super-scale for mins), 12 bytes of packed 6-bit scales and mins (8 each),
+    then 128 bytes of 4-bit quants (two values per byte).  Each 64-value group
+    uses two sub-block scales: the low nibbles take scale 2g, the high nibbles
+    scale 2g+1.  Reference: ggml dequantize_row_q4_K / get_scale_min_k4.
+    """
+    import numpy as np
+    if n_elements % 256:
+        raise ValueError(f"Q4_K: {n_elements} elements not a multiple of 256")
+    n_blocks = n_elements // 256
+    blocks = np.frombuffer(data, dtype=np.uint8)
+    if blocks.size != n_blocks * 144:
+        raise ValueError(f"Q4_K: expected {n_blocks * 144} bytes, got {blocks.size}")
+    blocks = blocks.reshape(n_blocks, 144)
+
+    d = blocks[:, 0:2].copy().view(np.float16).astype(np.float32).reshape(n_blocks, 1)
+    dmin = blocks[:, 2:4].copy().view(np.float16).astype(np.float32).reshape(n_blocks, 1)
+    scales = blocks[:, 4:16]     # [n_blocks, 12]
+    qs = blocks[:, 16:144]       # [n_blocks, 128]
+
+    # get_scale_min_k4: 8 scales and 8 mins of 6 bits each from the 12 bytes
+    sc = np.empty((n_blocks, 8), dtype=np.uint8)
+    mn = np.empty((n_blocks, 8), dtype=np.uint8)
+    for j in range(4):
+        sc[:, j] = scales[:, j] & 63
+        mn[:, j] = scales[:, j + 4] & 63
+    for j in range(4, 8):
+        sc[:, j] = (scales[:, j + 4] & 0xF) | ((scales[:, j - 4] >> 6) << 4)
+        mn[:, j] = (scales[:, j + 4] >> 4) | ((scales[:, j] >> 6) << 4)
+
+    d1 = d * sc.astype(np.float32)       # [n_blocks, 8] per-sub-block scale
+    m1 = dmin * mn.astype(np.float32)    # [n_blocks, 8] per-sub-block min
+
+    out = np.empty((n_blocks, 256), dtype=np.float32)
+    for g in range(4):
+        q = qs[:, g * 32:(g + 1) * 32]                          # [n_blocks, 32]
+        lo = (q & 0xF).astype(np.float32)
+        hi = (q >> 4).astype(np.float32)
+        out[:, g * 64:g * 64 + 32] = d1[:, 2 * g, None] * lo - m1[:, 2 * g, None]
+        out[:, g * 64 + 32:g * 64 + 64] = d1[:, 2 * g + 1, None] * hi - m1[:, 2 * g + 1, None]
+    return out.reshape(-1)
+
+
+def dequant_bf16(data: bytes, shape: list[int]) -> "np.ndarray":
+    """Widen BF16 data to float32 exactly (the high 16 bits of each fp32)."""
+    import numpy as np
+    bits = np.frombuffer(data, dtype=np.uint16)
+    n = 1
+    for d in shape:
+        n *= d
+    if bits.size != n:
+        raise ValueError(f"BF16: expected {n} elements, got {bits.size}")
+    return (bits.astype(np.uint32) << 16).view(np.float32).reshape(shape)
+
+
+def read_f32(data: bytes, shape: list[int]) -> "np.ndarray":
+    """Read raw F32 data as a float32 array of the given numpy shape."""
+    import numpy as np
+    n = 1
+    for d in shape:
+        n *= d
+    a = np.frombuffer(data, dtype=np.float32)
+    if a.size != n:
+        raise ValueError(f"F32: expected {n} elements, got {a.size}")
+    return a.reshape(shape).copy()
+
+
+def read_bf16_bits(data: bytes, shape: list[int]) -> "np.ndarray":
+    """Read raw BF16 data as uint16 bits (for a byte-copy into a pack)."""
+    import numpy as np
+    n = 1
+    for d in shape:
+        n *= d
+    a = np.frombuffer(data, dtype=np.uint16)
+    if a.size != n:
+        raise ValueError(f"BF16: expected {n} elements, got {a.size}")
+    return a.reshape(shape).copy()
+
+
+def tensor_bytes(g: "GGUFFile", name: str) -> tuple[TensorInfo, bytes]:
+    """Read one tensor's raw bytes from the file.  Returns (TensorInfo, data)."""
+    for t in g.tensors:
+        if t.name == name:
+            nbytes = t.expected_bytes()
+            if nbytes is None:
+                raise ValueError(f"{name}: no block geometry for type {t.type_name}")
+            with open(g.path, "rb") as fh:
+                fh.seek(g.data_start + t.offset)
+                data = fh.read(nbytes)
+            if len(data) != nbytes:
+                raise ValueError(f"{name}: expected {nbytes} bytes, got {len(data)}")
+            return t, data
+    raise KeyError(f"tensor {name!r} not in {g.path.name}")
+
+
+def tensor_f32(g: "GGUFFile", name: str) -> "np.ndarray":
+    """Read a tensor and dequantize it to a float32 numpy array ([out, in] row-major for matrices).
+
+    Handles F32, BF16 and Q4_K.  The returned array's shape is the GGUF dimension
+    order reversed (numpy row-major)."""
+    t, data = tensor_bytes(g, name)
+    shape = numpy_shape(t.shape)
+    if t.type_name == "F32":
+        return read_f32(data, shape)
+    if t.type_name == "BF16":
+        return dequant_bf16(data, shape)
+    if t.type_name == "Q4_K":
+        return dequant_q4_k(data, t.elements).reshape(shape)
+    raise ValueError(f"{name}: unsupported type {t.type_name} for float32 conversion")

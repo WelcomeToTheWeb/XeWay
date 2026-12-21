@@ -16,16 +16,19 @@ namespace strata::kernels {
 // original contract exactly, linear/YaRN apply ggml's rope_yarn - the interpolation mix, the
 // corr_dims ramp along the pairs, and the mscale magnitude correction folded into cos and sin.
 // The struct's knobs are process constants, so kernel arguments baked at graph capture stay valid.
+// n_rot 0 is NoPE: copy the contiguous rows to out (or no-op for x == out); positions and scaling are unused.
 void native_rope_apply(const float* x, float* out, int rows, int head_dim,
                        int n_rot, const RopeScaling& scaling, const int* positions, void* stream);
 
 /// (upstream 088e8a82, #783 PR-f) native_qsa_rms_norm_weighted + native_rope_apply in one launch, bit-identical to the
 /// pair (rope_parity): x rows are `in_stride` apart (2 * head_dim reads a q row out of a q|gate row), out rows are
 /// head_dim apart, x may equal out when in_stride == head_dim. head_dim 128 or 256, n_rot 64 or head_dim.
+/// n_rot 0 is the norm-only form for a NoPE layer and requires in_stride == head_dim.
 /// bf16_table rounds the sine and cosine to BF16 for an indexer trained with such a rotary table.
+/// neox selects half-split pairs (i, i + n_rot/2); false selects adjacent pairs (2i, 2i+1), as muse-glimmer does.
 void native_qsa_rms_norm_rope(const float* x, int in_stride, const float* gamma, float* out, int rows, int head_dim,
                               int n_rot, float epsilon, const RopeScaling& scaling, const int* positions, void* stream,
-                              bool bf16_table = false);
+                              bool bf16_table = false, bool neox = true);
 /// Whether callers take the fused kernel for this geometry: on unless STRATA_NO_NORM_ROPE=1.
 bool native_norm_rope_usable(int head_dim, int n_rot);
 }

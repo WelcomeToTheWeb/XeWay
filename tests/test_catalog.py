@@ -4,6 +4,7 @@ Run: python3 -m unittest discover -s tests"""
 import hashlib
 import importlib.machinery
 import importlib.util
+import struct
 import sys
 import tempfile
 import unittest
@@ -240,6 +241,228 @@ class NemoChonk(unittest.TestCase):
                              ("atomicchat-NemoChonk-Nano-95B-A7B-IQ2_M", "nemochonk-atomicchat")):
             m = {"id": "x", "cfg": {"args": ["--native", f"/m/{folder}/NemoChonk-Nano-95B-A7B-Preview-x.gguf"]}}
             self.assertEqual(X.family_of(m)["family"], want)
+
+
+G_REPO = "unsloth/Muse-Glimmer-1.5-30B-GGUF"
+G_MAIN = "Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf"
+G_MMPROJ = "mmproj-Muse-Glimmer-1.5-30B-BF16.gguf"
+G_DFLASH = "dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf"
+G_DFLASH_PACK = "muse-glimmer-1.5-dflash.q4_0.pack"
+G_REVISION = "3fd47b689ebdc2e160b537717cae869a85e1811a"
+G_PINS = {
+    G_MAIN: (15686273120, "638bff03d01a73b9a6efb869f8044e629f42664e947d1fc41956cdc192d584fa"),
+    G_MMPROJ: (3852786720, "96ae317bb6741636efe642451abe709c223b6d435977b0ba3134e0483ad2f057"),
+    G_DFLASH: (1883987232, "06617fd223cfaaa9ced6eb06d926a63e28b91f3ddfe9601de39933203f0e4be9"),
+}
+# Deliberately wrong mutable Hub metadata: the catalog's pins must be what a plan uses.
+G_HUB = {G_REPO: [rec(G_MAIN, 11, hashlib.sha256(b"main hub").hexdigest()),
+                  rec(G_MMPROJ, 12, hashlib.sha256(b"mmproj hub").hexdigest()),
+                  rec(G_DFLASH, 13, hashlib.sha256(b"dflash hub").hexdigest()),
+                  rec("Muse-Glimmer-1.5-30B-Q4_K_M.gguf", 14),
+                  rec("mmproj-Muse-Glimmer-1.5-30B-INT4.gguf", 15)]}
+
+
+class MuseGlimmer(unittest.TestCase):
+    """The pinned multimodal catalog entry, its two release gates, and its explicitly unmeasured fit."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        for d in ("models", "configs", "state"):
+            (self.root / d).mkdir()
+        for name, val in (("HERE", self.root), ("MODELS_DIR", self.root / "models"),
+                          ("PACKS_DIR", self.root / "packs"), ("CONFIGS", self.root / "configs"),
+                          ("STATE", self.root / "state"), ("models", list), ("template_for", lambda e: None),
+                          ("hf_files", lambda repo, refresh=False: G_HUB[repo])):
+            p = mock.patch.object(X, name, val)
+            p.start()
+            self.addCleanup(p.stop)
+        self.e = X.variant("glimmer-unsloth")
+
+    def release(self, name: str, features: str) -> Path:
+        r = self.root / "release" / name
+        (r / "engine").mkdir(parents=True)
+        (r / "engine/strata").touch()
+        (r / "engine/xestrata-vision").touch()
+        (r / "BUILDINFO").write_text(f"geometry:     flash_next\nfeatures:     {features}\n")
+        return r
+
+    def size(self) -> dict:
+        sizes = X.hf_sizes(self.e)
+        self.assertEqual(len(sizes), 1)
+        return sizes[0]
+
+    def files(self, drafter: bool = False) -> dict:
+        t = self.size()
+        t["dir"].mkdir(parents=True, exist_ok=True)
+        for name in (G_MAIN, G_MMPROJ):
+            (t["dir"] / name).write_bytes(b"fake")
+        if drafter:
+            (t["dir"] / G_DFLASH).write_bytes(b"fake")
+            (t["dir"] / G_DFLASH_PACK).write_bytes(b"fake pack")
+        return t
+
+    def config(self, t: dict) -> dict:
+        import json
+        return json.loads((self.root / "configs" / f"{t['id']}.json").read_text())
+
+    def tui(self):
+        if str(ROOT) not in sys.path:
+            sys.path.insert(0, str(ROOT))
+        return importlib.import_module("xeway_tui.model")
+
+    def assert_plan(self, plan: dict, paths: tuple[str, ...]):
+        by_path = {x["path"]: x for x in plan["get"]}
+        self.assertEqual(set(by_path), set(paths))
+        for path in paths:
+            size, sha = G_PINS[path]
+            self.assertEqual((by_path[path]["size"], by_path[path]["sha256"]), (size, sha))
+        self.assertEqual(plan["bytes"], sum(G_PINS[path][0] for path in paths))
+
+    def test_group_quant_family_matching_and_pins(self):
+        self.assertIs(X.variant("glimmer"), self.e)
+        self.assertIn("glimmer", [g[0] for g in X.GROUPS])
+        self.assertEqual(self.e["arch"], "muse-glimmer")
+        t = self.size()
+        self.assertEqual(t["tier"], "UD-Q4_K_XL")
+        self.assertEqual(t["id"], "xeway-glimmer-unsloth-ud-q4-k-xl")
+        self.assertEqual([x["path"] for x in t["files"]], [G_MAIN])
+        self.assertEqual((t["files"][0]["size"], t["files"][0]["sha256"]), G_PINS[G_MAIN])
+        self.assertEqual(t["download"], G_PINS[G_MAIN][0])
+        self.assertFalse(t["known"])                 # pinned does not mean tested
+        m = {"id": "x", "cfg": {"args": ["--native", str(t["dir"] / G_MAIN)]}}
+        self.assertIs(X.family_of(m), self.e)
+        self.assertEqual(X.quant_of(m), "UD-Q4_K_XL")
+
+    def test_plain_needs_gate_refuses_fetch_and_config(self):
+        self.release("xeway-1.2.0", "shared-pass")
+        t = self.size()
+        self.assertIsNone(X.release_for(self.e))
+        said = []
+        self.assertIsNone(X.fetch(self.e, t, say=said.append))
+        self.assertIn("nothing downloaded", said[-1])
+        self.assertFalse(t["dir"].exists())
+        said.clear()
+        self.assertIsNone(X.write_config(self.e, t, say=said.append))
+        self.assertIn("glimmer", said[-1])
+        self.assertFalse((self.root / "configs" / f"{t['id']}.json").exists())
+
+    def test_fetch_plan_pins_mmproj_and_separately_gates_dflash(self):
+        rel = self.release("xeway-1.3.0", "glimmer")
+        t = self.size()
+        self.assert_plan(X.fetch_plan(self.e, t), (G_MAIN, G_MMPROJ))
+        (rel / "BUILDINFO").write_text("geometry:     flash_next\nfeatures:     glimmer glimmer-dflash\n")
+        self.assert_plan(X.fetch_plan(self.e, t), (G_MAIN, G_MMPROJ, G_DFLASH))
+
+    def test_config_uses_feature_release_mmproj_and_marks_unmeasured(self):
+        self.release("xeway-1.2.0", "shared-pass")
+        new = self.release("xeway-1.3.0", "glimmer")
+        t = self.files()
+        self.assertEqual(X.release_for(self.e), new)
+        self.assertEqual(X.write_config(self.e, t, say=lambda s: None), t["id"])
+        cfg = self.config(t)
+        self.assertEqual(cfg["exe"], str(new / "engine/strata"))
+        self.assertEqual(X.arg_of(cfg, "--native"), str(t["dir"] / G_MAIN))
+        self.assertEqual(X.arg_of(cfg, "--max-context"), "1048576")   # metadata ceiling, not a validated limit
+        self.assertNotIn("parallel", cfg)
+        self.assertEqual(cfg["vision"]["mmproj"], str(t["dir"] / G_MMPROJ))
+        self.assertIn("--vision", cfg["args"])
+        # Glimmer vision_cfg: CPU reader, smart_resize budget 4096, no min_tokens, 1.5 video defaults
+        self.assertIs(cfg["vision"]["gpu"], False)
+        self.assertEqual(cfg["vision"]["max_tokens"], 4096)
+        self.assertEqual(cfg["vision"]["min_tokens"], 0)
+        self.assertIs(cfg["vision"]["glimmer"], True)
+        self.assertEqual(cfg["vision"]["video"]["enabled"], True)
+        self.assertEqual(cfg["vision"]["video"]["fps"], 2.0)
+        self.assertEqual(cfg["vision"]["video"]["max_frames"], 600)
+        self.assertEqual(cfg["vision"]["video"]["frame_tokens"], 256)
+        self.assertNotIn("--spec-draft-model", cfg["args"])
+        self.assertEqual(cfg["xeway"]["family"], "glimmer-unsloth")
+        self.assertIn("unmeasured", cfg["xeway"]["memory_status"])
+        self.assertIn("gated", cfg["xeway"]["drafter"]["status"])
+        self.assertNotIn("path", cfg["xeway"]["drafter"])
+
+    def test_dflash_feature_configures_the_converted_pack_as_unverified(self):
+        self.release("xeway-1.3.0", "glimmer glimmer-dflash")
+        t = self.files(drafter=True)
+        self.assertEqual(X.write_config(self.e, t, say=lambda s: None), t["id"])
+        cfg = self.config(t)
+        self.assertEqual(X.arg_of(cfg, "--draft"), "dflash2")
+        self.assertEqual(X.arg_of(cfg, "--draft-model"), str(t["drafter_pack"]))
+        self.assertNotIn("--spec-draft-model", cfg["args"])
+        self.assertNotIn("--spec-type", cfg["args"])
+        self.assertIn("not validated", cfg["xeway"]["drafter"]["status"])
+        self.assertEqual(cfg["xeway"]["drafter"]["path"], str(t["drafter_pack"]))
+        self.assertEqual(cfg["xeway"]["drafter"]["source"], str(t["drafter"]))
+        features = dict(self.tui().features(X, self.e))
+        self.assertTrue(features["DFlash drafts (gated, unverified)"])
+
+    def test_dflash_config_refuses_a_missing_generated_pack(self):
+        self.release("xeway-1.3.0", "glimmer glimmer-dflash")
+        t = self.files(drafter=True)
+        t["drafter_pack"].unlink()
+        said = []
+        self.assertIsNone(X.write_config(self.e, t, say=said.append))
+        self.assertIn(G_DFLASH_PACK, said[-1])
+        self.assertFalse((self.root / "configs" / f"{t['id']}.json").exists())
+
+    def test_dflash_pack_conversion_is_atomic_and_checked(self):
+        rel = self.release("xeway-1.3.0", "glimmer glimmer-dflash")
+        (rel / "tools").mkdir()
+        (rel / "tools/dflash2_pack.py").touch()
+        t = self.files(drafter=True)
+        t["drafter_pack"].unlink()
+        e = dict(self.e)
+        e["drafter_pack_size"] = 4096       # a minimal index-only DF2P for this host-side test
+
+        def fake_run(cmd, **kwargs):
+            out = Path(cmd[cmd.index("--from-gguf") + 2])
+            lines = [f"cfg {k} {v}" for k, v in e["drafter_pack_cfg"].items()] + ["end"]
+            js = ("\n".join(lines) + "\n").encode()
+            js += b" " * ((-(len(js) + 12)) % 4096)
+            out.write_bytes(b"DF2P" + struct.pack("<II", 1, len(js)) + js)
+            self.assertEqual(out.stat().st_size, 4096)
+            return X.subprocess.CompletedProcess(cmd, 0, "", "")
+
+        with mock.patch.object(X.subprocess, "run", side_effect=fake_run) as run:
+            self.assertIsNone(X.build_drafter_pack(e, t, rel, say=lambda s: None))
+        cmd = run.call_args.args[0]
+        self.assertEqual(cmd[cmd.index("--source") + 1], f"{G_REPO} {G_REVISION[:8]}")
+        self.assertIn("--q4_0", cmd)
+        self.assertNotIn("--mask-token", cmd)       # the converter reads tokenizer.ggml.mask_token_id itself
+        self.assertTrue(X.drafter_pack_current(e, t, rel))
+
+        before = t["drafter_pack"].read_bytes()
+        e["drafter_pack_size"] = 4097             # force reconversion, then reject the new file's size
+        with mock.patch.object(X.subprocess, "run", side_effect=fake_run):
+            error = X.build_drafter_pack(e, t, rel, say=lambda s: None)
+        self.assertIn("expected 4097", error)
+        self.assertEqual(t["drafter_pack"].read_bytes(), before)
+        self.assertFalse(t["drafter_pack"].with_name(t["drafter_pack"].name + ".tmp").exists())
+
+    def test_unmeasured_fit_and_tui_invent_no_figures(self):
+        for key in ("kv_token", "seq_gib", "fixed_gib", "max_par"):
+            self.assertNotIn(key, self.e)
+        need = {"family": self.e, "resident": G_PINS[G_MAIN][0], "conv_cache": 0}
+        ft = X.fit(need, {}, 1048576, 1)
+        self.assertTrue(ft["unknown"])
+        self.assertIsNone(ft["kv"])
+        self.assertIsNone(ft["share"])
+        self.assertIsNone(ft["over"])
+        self.assertEqual(X.recommend(need, {}), (0, 0))
+        M = self.tui()
+        wz = object.__new__(M.Wizard)             # the params gauge must not receive None KV figures
+        wz.e, wz.f, wz.X = self.e, {"gpus": 1, "ctx": 4096, "par": 1}, X
+        wz.need, wz.host_now = lambda: need, lambda: {}
+        self.assertIsNone(wz.fit_now())
+        self.assertTrue(wz.summary("params").startswith("unmeasured; explicit"))
+        badge = M.quant_fit(X, self.e, {"resident": G_PINS[G_MAIN][0]}, {"cards": 1})
+        self.assertEqual((badge["short"], badge["ctx"], badge["par"]), ("unmeasured", 0, 0))
+        self.assertEqual(M.card_counts(X, self.e, 2), [1])
+        features = dict(M.features(X, self.e))
+        self.assertFalse(features["Batching"])
+        self.assertFalse(features["DFlash drafts (gated, unverified)"])
 
 
 if __name__ == "__main__":

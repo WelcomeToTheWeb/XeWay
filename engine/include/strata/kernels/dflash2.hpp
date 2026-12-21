@@ -84,7 +84,7 @@ void df2_conv_quant(const float* x, const float* dyn, int dyn_stride, const floa
 /// silu(gate) * up of `rows` rows of I, quantized.
 void df2_swiglu_quant(const float* gate, const float* up, int rows, int I, void* xq, float* xd, void* stream);
 /// h += conv(x) (the finish convolution with the residual), then the RMS norm of the new h (weights gamma) -> xn
-/// (optional) and the planar quantization.  rows <= 8, H <= 4096 (H a multiple of 32).
+/// (optional) and the planar quantization.  rows <= 8, H <= 6656 (H a multiple of 32).
 void df2_conv_rms_quant(const float* x, const float* dyn, int dyn_stride, const float* base, float* h,
                         const float* gamma, float* xn, int rows, int H, int group, float eps, void* xq, float* xd,
                         void* stream);

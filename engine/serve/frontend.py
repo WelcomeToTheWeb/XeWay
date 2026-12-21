@@ -33,7 +33,7 @@ from urllib.parse import unquote
 
 import jinja2
 from jinja2.sandbox import ImmutableSandboxedEnvironment
-from serve import envvars
+from serve import envvars, glimmer_dialect
 
 LOGGER = logging.getLogger(__name__)
 # The earlier turns' thinking kept where a template drops it unless asked (Qwen3.6-35B-A3B's preserve_thinking; the
@@ -98,8 +98,14 @@ class ChatTemplate:
         # XeMaya: DeepSeek-V4.1's templates: a call is a `<｜DSML｜ calls>` block, read through serve/dsml.py
         # XeWay: Hy4-flash's template builds its tags as '<arg_key{}>'.format(HYTK), so the literal tag is not in it
         glm = re.search(r"<arg_key(?:\{\})?>", self.source) is not None
+        # Muse Glimmer's recipient channels and ATEM calls (serve/glimmer_dialect.py reads them).  This is a
+        # parser-only call form: it does not advertise constrained-grammar decoding.
+        self.glimmer = glimmer_dialect.is_glimmer_template(self.source)
+        self.media_markers = glimmer_dialect.DEFAULT_MEDIA if self.glimmer else None
+        self.glimmer_commentary = self.glimmer and ('"commentary"' in self.source or "'commentary'" in self.source)
+        self.glimmer_pinned = self.glimmer and "reasoning_effort_map" in self.source
         # XeWay: Mistral 5's templates (NemoChonk): `[TOOL_CALLS]NAME[ARGS]{...}` calls, read through serve/mistral5.py
-        self.call_form = ("glm" if glm else "dsml" if "｜DSML｜" in self.source
+        self.call_form = ("atem" if self.glimmer else "glm" if glm else "dsml" if "｜DSML｜" in self.source
                           else "mistral5" if "[TOOL_CALLS]" in self.source else "qwen")
         # XeMaya: Hy4-flash's templates (hy_start / hy_middle turns): its `</think>` is one special token written
         # straight before the answer or a call, no line break, so #537's quoted-tag rule does not apply to it
@@ -124,6 +130,10 @@ class ChatTemplate:
         low, medium and high, medium its default; Qwen3.8-Flash-Next's low, medium and high (xhigh); Inkling-2-Mini's
         none, low, medium and high with low default; a template that only turns its thinking on and off, on; none at
         all, no levels."""
+        if self.glimmer:
+            if self.glimmer_pinned:
+                return {"levels": ["low", "medium", "high", "xhigh"], "default": "xhigh"}
+            return {"levels": ["none", "low", "medium", "high"], "default": "high"}
         if self.inkling:
             from serve import inkling_dialect
             return {"levels": ["none", "low", "medium", "high"], "default": inkling_dialect.normalize_effort(None)}
@@ -150,6 +160,8 @@ class ChatTemplate:
                     if i == len(messages) - 1 or keep_empty or not (isinstance(m, dict) and m.get("role") == "assistant"
                                                                     and not _text_of(m.get("content")).strip()
                                                                     and not _has_image(m.get("content"))
+                                                                    and not (self.glimmer and
+                                                                             m.get("reasoning_content"))
                                                                     and not m.get("tool_calls"))]
         if self.harmony:   # as llama.cpp's LLM-jp-4.1 path: the reasoning in the field the template reads, `thinking`,
             # and no content beside the calls of a turn that made them
@@ -165,6 +177,12 @@ class ChatTemplate:
         inkling_forced = bool(kwargs.pop("_inkling_forced", False))
         inkling_think_opt = kwargs.pop("_inkling_think", None)
         inkling_think = False
+        if self.glimmer:
+            messages = glimmer_dialect.prepare_messages(messages)
+            media = glimmer_dialect.media_from_kwargs(
+                kwargs, self.media_markers or glimmer_dialect.DEFAULT_MEDIA)
+            kwargs = {**kwargs, **media.template_kwargs()}
+            kwargs = glimmer_dialect.template_kwargs(kwargs, pinned=self.glimmer_pinned)
         if self.inkling:
             from serve import inkling_dialect
             kwargs = inkling_dialect.template_kwargs(kwargs)
@@ -204,6 +222,8 @@ class ChatTemplate:
             kwargs = {**kwargs, "reasoning": kwargs["enable_thinking"] is not False}
         text = self.template.render(messages=messages, tools=tools, add_generation_prompt=add_generation_prompt,
                                     **{**TEMPLATE_DEFAULTS, **kwargs})
+        if self.glimmer:
+            text = glimmer_dialect.replace_template_markers(text, media)
         if self.inkling:
             from serve import inkling_dialect
             text = inkling_dialect.finish_prompt(
@@ -255,6 +275,15 @@ class ChatTemplate:
                 except ValueError:
                     return False
                 return got == calls and all(reply in prompt for reply in replies)
+            if self.call_form == "atem":
+                found = re.findall(r"<\|start\|>assistant to=(strata_caps_call_\d+)<\|message\|>"
+                                   r"<atem:function_calls>\n<atem:invoke name=\"[^\"]+\">\n(.*?)"
+                                   r"</atem:invoke>\n</atem:function_calls>", prompt, re.S)
+                got = [{"name": name,
+                        "arguments": dict(re.findall(r"<atem:parameter name=\"([^\"]+)\">(.*?)</atem:parameter>",
+                                                     body, re.S))}
+                       for name, body in found]
+                return got == calls and all(reply in prompt for reply in replies)
             if self.call_form == "glm":
                 found = re.findall(r"<tool_call>(strata_caps_call_\d+.*?)</tool_call>", prompt, re.S)
                 bodies = [glm_call_body(b) for b in found]
@@ -272,7 +301,9 @@ class ChatTemplate:
                           "reasoning_content": "strata_caps_reasoning"}, user]
         form_tag = "<arg_key>" if self.call_form == "glm" else "<function="
         opener = "<tool_call>"
-        if self.call_form == "mistral5":
+        if self.call_form == "atem":
+            opener, form_tag = "<atem:function_calls>", "<atem:invoke"
+        elif self.call_form == "mistral5":
             opener = form_tag = "[AVAILABLE_TOOLS]"
         return {"supports_tools": all(s in tool_prompt for s in
                                       ("strata_caps_call_0", "strata_caps_description", opener, form_tag)),
@@ -334,6 +365,17 @@ def effort_kwargs(value) -> dict:
         return {}
     if value is False:
         return {"enable_thinking": False}
+    if _FAMILY == "glimmer_upstream":
+        glimmer_level = glimmer_dialect.normalize_effort(value, pinned=False)
+        if glimmer_level not in ("none", "low", "medium", "high"):
+            raise ValueError(f"unknown reasoning effort {value!r}: use none, low, medium or high")
+        return ({"enable_thinking": False} if glimmer_level == "none"
+                else {"reasoning_effort": glimmer_level})
+    if _FAMILY == "glimmer":
+        glimmer_level = glimmer_dialect.normalize_effort(value)
+        if glimmer_level not in ("low", "medium", "high", "xhigh"):
+            raise ValueError(f"unknown reasoning effort {value!r}: use low, medium, high or xhigh")
+        return {"reasoning_effort": glimmer_level}
     if _FAMILY == "inkling2":
         from serve import inkling_dialect
         level = inkling_dialect.normalize_effort(value)
@@ -508,9 +550,10 @@ VISION_TAGS = {"<|vision_start|>": "\U000F0E03", "<|image_pad|>": "\U000F0E04", 
 # template writes the tool-result markers around a tool message itself; only the text inside a message is marked.
 TOOL_LITERAL_TAGS = {"</tool_call>": "\U000F0E07", "<tool_call>": "\U000F0E08", "<tool_response>": "\U000F0E09",
                      "</tool_response>": "\U000F0E0A"}
-LITERAL_TAGS = {**THINK_TAGS, **VISION_TAGS, **TOOL_LITERAL_TAGS}
+GLIMMER_LITERAL_TAGS = glimmer_dialect.marker_literal_tags()
+LITERAL_TAGS = {**THINK_TAGS, **VISION_TAGS, **TOOL_LITERAL_TAGS, **GLIMMER_LITERAL_TAGS}
 THINK_MARKS = {v: k for k, v in LITERAL_TAGS.items()}
-CONTROL_MARK0 = 0xF0E10      # the control tokens' marks start here, clear of the two sets above
+CONTROL_MARK0 = glimmer_dialect.LITERAL_MARK0 + len(GLIMMER_LITERAL_TAGS)  # clear of every literal mark above
 
 
 def literal_tags(controls) -> dict[str, str]:
@@ -792,8 +835,8 @@ def require_messages(messages: list) -> None:
 
 def _name_tool_results(messages: list[dict]) -> None:
     """Give each tool result the name of the function whose call it answers (#7051), while call ids are present.
-    Only Inkling's template reads message.name on tool turns; other families stay untouched."""
-    if _FAMILY != "inkling2":
+    Inkling and Glimmer read message.name on tool turns; other families stay untouched."""
+    if _FAMILY not in ("inkling2", "glimmer"):
         return
     for i, m in enumerate(messages):
         if m["role"] != "tool" or m.get("name"):
@@ -941,6 +984,9 @@ def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
             kwargs = {"enable_thinking": v}
         elif k == "reasoning_effort" and "enable_thinking" not in kwargs:
             kwargs.update(effort_kwargs(v))
+        elif k in glimmer_dialect.MEDIA_KWARG_KEYS:
+            # Keep Glimmer's media options visible to Service.prompt_ids; unsupported pad IDs are refused there.
+            kwargs[k] = v
     # the earlier turns' thinking, where the template takes the switch (TEMPLATE_DEFAULTS keeps it otherwise)
     keep = (req.get("chat_template_kwargs") or {}).get("preserve_thinking")
     if isinstance(keep, bool):
@@ -1610,7 +1656,11 @@ def forced_call(tool_choice, tools: list[dict] | None, form: str = "qwen",
     There is no grammar here: the server writes this opening itself, so the model can only go on with a call.
     "required" / Anthropic "any": any of the tools; a named function: that one.  "none" is handled by the caller
     (no tools).  A value it cannot honour (an unknown shape, a name that is not one of the tools, "required" with no
-    tools) is a ValueError - a 400, as OpenAI and Anthropic answer it - not a request that runs as "auto"."""
+    tools) is a ValueError - a 400, as OpenAI and Anthropic answer it - not a request that runs as "auto".
+    ATEM named calls get their native opening; required with several tools only prefixes `` to=`` and is not
+    grammar-constrained."""
+    if form == "atem":
+        return glimmer_dialect.to_glimmer_force(forced_call(tool_choice, tools, "qwen", callable_tools))
     if form == "dsml":      # XeMaya: DeepSeek-V4.1, the same opening in the model's own spelling (serve/dsml.py)
         from serve import dsml
         return dsml.to_dsml_force(forced_call(tool_choice, tools, "qwen", callable_tools))

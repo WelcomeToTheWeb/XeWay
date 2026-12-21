@@ -16,6 +16,7 @@
 // The fixtures carry only the metadata the reader looks at, and one F32[8] tensor so the file has a data section.
 #include "strata/artifact/model_spec.hpp"
 
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -85,6 +86,14 @@ Kv f32s(const std::string& k, const std::vector<float>& v) {
     put<uint32_t>(e.val, 6);   // of F32
     put<uint64_t>(e.val, v.size());
     for (float x : v) put<float>(e.val, x);
+    return e;
+}
+Kv bools(const std::string& k, const std::vector<bool>& v) {
+    Kv e{k, {}};
+    put<uint32_t>(e.val, 9);   // ARRAY
+    put<uint32_t>(e.val, 7);   // of BOOL
+    put<uint64_t>(e.val, v.size());
+    for (bool x : v) put<uint8_t>(e.val, x ? 1 : 0);
     return e;
 }
 
@@ -207,6 +216,20 @@ std::vector<Kv> qwen3moe() {
             f32(a + "rope.freq_base", 5e5f), u32(a + "expert_count", 128), u32(a + "expert_used_count", 8),
             u32(a + "expert_feed_forward_length", 960)};
 }
+
+std::vector<Kv> muse_glimmer() {
+    const std::string a = "muse-glimmer.";
+    std::vector<bool> pattern(52);
+    for (size_t i = 0; i < pattern.size(); ++i) pattern[i] = i % 4 < 3;
+    return {str("general.architecture", "muse-glimmer"), u32(a + "block_count", 52),
+            u32(a + "context_length", 1048576), u32(a + "embedding_length", 6656),
+            u32(a + "feed_forward_length", 19968), u32(a + "attention.head_count", 32),
+            u32(a + "attention.head_count_kv", 2), u32(a + "attention.key_length", 128),
+            u32(a + "attention.value_length", 128), f32(a + "attention.layer_norm_rms_epsilon", 1e-5f),
+            f32(a + "rope.freq_base", 500000.0f), f32(a + "final_logit_softcapping", 20.0f),
+            f32(a + "logit_scale", 0.1961161345243454f), u32(a + "attention.sliding_window", 2048),
+            bools(a + "attention.sliding_window_pattern", pattern)};
+}
 }  // namespace
 
 // NemoChonk-Nano-95B-A7B-Preview's keys (AtomicChat's GGUF header, 2026-12-17)
@@ -273,6 +296,45 @@ static int run() {
         bool any = false;
         for (bool r : s.recurrent) any = any || r;
         check(s.n_layer == 32 && !any && s.n_expert_shared == 0 && s.n_head_kv[0] == 4, "full attention only, no shared expert");
+    }
+
+    std::printf("muse-glimmer (Muse Glimmer 1.5)\n");
+    {
+        strata::ModelSpec s;
+        err.clear();
+        const bool ok = read(muse_glimmer(), s, err);
+        check(ok, ("reads: " + err).c_str());
+        check(s.arch == strata::ModelArch::MuseGlimmer && s.n_layer == 52 && s.n_nextn == 0 && s.dense(),
+              "52 dense trunk layers, no MTP");
+        check(s.layer_swa(0) && s.layer_swa(2) && !s.layer_swa(3) && s.layer_swa(48) && !s.layer_swa(51),
+              "three SWA layers then a full-attention NoPE layer");
+        check(s.swa_window == 2048 && s.rope_base_swa == s.rope_base && s.rope_swa_only,
+              "the window and SWA RoPE base");
+        check(std::fabs(s.logit_scale - 0.1961161345243454) < 1e-7 && s.final_logit_softcap == 20.0 &&
+                  s.post_norm_eps == 1e-8,
+              "logit scale, final softcap and the distinct post-norm epsilon");
+        bool recurrent = false;
+        for (bool r : s.recurrent) recurrent = recurrent || r;
+        check(!recurrent && s.n_ff == 19968 && s.n_head_kv[0] == 2, "no recurrent layers, dense FFN and KV heads");
+
+        auto erase_key = [](std::vector<Kv>& kvs, const std::string& key) {
+            for (auto it = kvs.begin(); it != kvs.end(); ++it)
+                if (it->key == key) { kvs.erase(it); return; }
+        };
+        auto kvs = muse_glimmer();
+        erase_key(kvs, "muse-glimmer.logit_scale");
+        check(!read(kvs, s, err) && err.find("logit_scale") != std::string::npos, "a missing logit scale, named");
+        kvs = muse_glimmer();
+        erase_key(kvs, "muse-glimmer.attention.sliding_window");
+        check(!read(kvs, s, err) && err.find("sliding_window") != std::string::npos, "a missing window, named");
+        kvs = muse_glimmer();
+        for (Kv& kv : kvs)
+            if (kv.key == "muse-glimmer.attention.sliding_window_pattern")
+                kv = bools(kv.key, std::vector<bool>(51, true));
+        check(!read(kvs, s, err) && err.find("another length") != std::string::npos, "a short pattern refused");
+        kvs = muse_glimmer();
+        erase_key(kvs, "muse-glimmer.attention.sliding_window_pattern");
+        check(read(kvs, s, err) && s.layer_swa(2) && !s.layer_swa(3), "the period-4 fallback pattern");
     }
 
     std::printf("refusals\n");

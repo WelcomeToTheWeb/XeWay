@@ -124,7 +124,7 @@ xeway
 
 Press **n** for a new setup. It walks you through each choice, one step at a time:
 
-1. **Family**: the architecture (Qwen4-35B-A3B, Qwen 3.8 Flash-Next, Qwen3.6, Hy4-Flash, NemoChonk, Inkling, SenseNova, GLM-5.3-Flash).
+1. **Family**: the architecture (Qwen4-35B-A3B, Qwen 3.8 Flash-Next, Qwen3.6, Hy4-Flash, NemoChonk, Muse Glimmer 1.5 (experimental), Inkling, SenseNova, GLM-5.3-Flash).
 2. **Model**: whose build of it (Unsloth, Swift 1.5, AtomicChat, huihui-ai, ISTA-DASLab, ...). Names drop the family prefix, leaving the maker or fine-tune.
 3. **Quant**: every size on Hugging Face, each marked **✓ fits**, **~ RAM** (runs, partly from RAM) or
    **✗ too big** for your machine.
@@ -141,6 +141,16 @@ Press **n** for a new setup. It walks you through each choice, one step at a tim
 Steps that don't apply to a model are skipped. Nothing is written until **Finish**: then XeWay downloads the files
 (resumable, checked against Hugging Face's SHA-256), prepares them for the engine, writes the config and starts the
 server. The first download takes a while; later starts take seconds to a few minutes.
+
+**Muse Glimmer 1.5 is an experimental bring-up entry.** Fetch and setup refuse a release without the BUILDINFO
+`glimmer` feature. DFlash separately needs `glimmer-dflash`; with it, setup converts the pinned sidecar GGUF to a
+local DF2P pack and configures `--draft dflash2 --draft-model PACK`. That conversion is lossy and its runtime and
+draft quality are unverified. The host FP32 vision encoder is complete and verified against the pinned mmproj (HF
+parity allclose); the sidecar has Glimmer image and temporal-pair video commands, but end-to-end image/video runtime
+through the server is not yet qualified and the engine's GPU/staged Glimmer graphs are unimplemented. Its 1M context
+is metadata only, and its memory figures, production limits and throughput are unmeasured, so the UI marks it
+**unmeasured** rather than showing a fit recommendation.
+[MODELS.md](MODELS.md#muse-glimmer-15-experimental) lists the exact pinned artifacts and generated-pack size.
 
 ### The terminal UI
 

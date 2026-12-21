@@ -1281,9 +1281,9 @@ if(STRATA_ENABLE_XE)
   # (Qwen3-VL's ViT, src/core/vision.cpp), with the attention, row kernels, and host image decode/resize helpers
   # (src/kernels/xe/image_attn.cpp, image_sdpa.cpp, vision_rows.cpp, src/image/qi_image_io.cpp, img_crop.cpp,
   # img_color.cpp), and strata-vision, the standalone picture reader on GPU or CPU.
-  add_library(strata_vision STATIC src/core/vision.cpp src/kernels/xe/image_attn.cpp src/kernels/xe/image_sdpa.cpp
-                           src/kernels/xe/vision_rows.cpp src/image/qi_image_io.cpp src/image/img_crop.cpp
-                           src/image/img_color.cpp)
+  add_library(strata_vision STATIC src/core/vision.cpp src/core/vision_glimmer.cpp src/kernels/xe/image_attn.cpp
+                           src/kernels/xe/image_sdpa.cpp src/kernels/xe/vision_rows.cpp src/image/qi_image_io.cpp
+                           src/image/image_preprocess.cpp src/image/img_crop.cpp src/image/img_color.cpp)
   target_include_directories(strata_vision PUBLIC include)
   target_include_directories(strata_vision SYSTEM PRIVATE third_party/main/stb)
   set_source_files_properties(src/image/qi_image_io.cpp PROPERTIES COMPILE_OPTIONS "-w")
@@ -2205,9 +2205,24 @@ if(STRATA_BUILD_TESTS)
   add_executable(message_boundary_test src/program/message_boundary_test.cpp)
   target_include_directories(message_boundary_test PRIVATE include)
   add_test(NAME message_boundary_test COMMAND message_boundary_test)
+  add_executable(eos_policy_test src/program/eos_policy_test.cpp)
+  target_include_directories(eos_policy_test PRIVATE include)
+  add_test(NAME eos_policy_test COMMAND eos_policy_test)
   add_executable(vision_loan_test src/core/vision_loan_test.cpp)
   target_include_directories(vision_loan_test PRIVATE include)
   add_test(NAME vision_loan_test COMMAND vision_loan_test)
+  # Muse Glimmer's host geometry, GGUF readers and reference ops (synthetic, no GPU or model weights)
+  add_executable(vision_glimmer_test src/core/vision_glimmer_test.cpp src/core/vision_glimmer.cpp
+                                       src/image/image_preprocess.cpp src/image/qi_image_io.cpp)
+  target_include_directories(vision_glimmer_test PRIVATE include)
+  target_include_directories(vision_glimmer_test SYSTEM PRIVATE third_party/main/stb)
+  add_test(NAME vision_glimmer_test COMMAND vision_glimmer_test)
+  add_executable(vision_glimmer_runtime_test src/core/vision_glimmer_test.cpp)
+  target_include_directories(vision_glimmer_runtime_test PRIVATE include)
+  target_include_directories(vision_glimmer_runtime_test SYSTEM PRIVATE third_party/main/stb)
+  target_compile_definitions(vision_glimmer_runtime_test PRIVATE STRATA_GLIMMER_RUNTIME_TEST=1)
+  target_link_libraries(vision_glimmer_runtime_test PRIVATE strata_vision)
+  add_test(NAME vision_glimmer_runtime_test COMMAND vision_glimmer_runtime_test)
   # the serve loop's conversation-cache retention policy (header-only, no library to link)
   add_executable(conv_cache_test src/program/conv_cache_test.cpp)
   target_include_directories(conv_cache_test PRIVATE include)

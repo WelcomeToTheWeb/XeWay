@@ -87,7 +87,7 @@ from serve import places  # noqa: E402
 from serve import downgrades  # noqa: E402
 from serve import model_terms  # noqa: E402
 from serve import notices  # noqa: E402
-from serve import envvars, ernie5_5_kind, inkling_dialect, inkling_kind  # noqa: E402
+from serve import envvars, ernie5_5_kind, glimmer_dialect, glimmer_kind, inkling_dialect, inkling_kind  # noqa: E402
 from serve import autotune  # noqa: E402
 from serve import search as search_api  # noqa: E402
 from serve import skills as skills_api  # noqa: E402
@@ -1146,16 +1146,22 @@ def btrace(*a):
 EOS_IDS = {248044, 248046}   # <|endoftext|>, <|im_end|>: the engine's default --eos-ids (Qwen3.8-Flash-Next's)
 
 
-def stop_token_ids(tok) -> set[int]:
+def stop_token_ids(tok, *, glimmer: bool = False) -> set[int]:
     """The tokens that end a reply: the model's end-of-sequence, end-of-turn and end-of-message tokens as its GGUF
     names them (the engine stops at the same ones), and `<|im_end|>` / `<|endoftext|>` where the vocabulary has them
     as single tokens; the Harmony format's `<|return|>` and `<|call|>` too (llm-jp-4.1: llama.cpp ends the generation
     at them, not at `<|end|>`, which closes the reasoning).  Qwen3.8-Flash-Next's EOS_IDS when the tokenizer names
-    none."""
+    none.  Glimmer is the exception: only `<|eot|>` ends its turn; EOS and the message-separating `<|eom|>` are not
+    default stop ids.  An explicit engine `--eos-ids` list is a separate override."""
     special = getattr(tok, "special_ids", None) or {}
+    if glimmer:
+        ids = {int(v) for k, v in special.items() if k == "tokenizer.ggml.eot_token_id"}
+        ids.update(glimmer_kind.end_ids(tok))
+        return ids
     ids = {int(v) for k, v in special.items()
            if k in ("tokenizer.ggml.eos_token_id", "tokenizer.ggml.eot_token_id", "tokenizer.ggml.eom_token_id")}
-    for text in (IM_END, "<|endoftext|>", "<|return|>", "<|call|>", *ernie5_5_kind.END_TEXTS):
+    texts: tuple[str, ...] = (IM_END, "<|endoftext|>", "<|return|>", "<|call|>", *ernie5_5_kind.END_TEXTS)
+    for text in texts:
         try:
             one = tok.encode(text, parse_special=True)
         except (KeyError, ValueError):
@@ -1163,6 +1169,44 @@ def stop_token_ids(tok) -> set[int]:
         if len(one) == 1:
             ids.add(one[0])
     return ids or set(EOS_IDS)
+
+
+def engine_stop_override(engine) -> set[int] | None:
+    """The explicit --eos-ids list in the text engine's spawn arguments, if it has one.
+
+    The C++ parsers replace their destination vector for each occurrence, so the last occurrence wins here too.  A
+    malformed list is an error rather than a silently different Python stop policy; the engine would reject it too.
+    """
+    spawn = getattr(engine, "spawn", None)
+    if not isinstance(spawn, (tuple, list)) or len(spawn) < 2 or not isinstance(spawn[1], (tuple, list)):
+        return None
+    args = [str(arg) for arg in spawn[1]]
+    override: set[int] | None = None
+    for i, arg in enumerate(args):
+        if arg != "--eos-ids":
+            continue
+        if i + 1 >= len(args):
+            raise ValueError("--eos-ids needs a token id list")
+        parts = [part for part in re.split(r"[\s,]+", args[i + 1].strip()) if part]
+        if not parts:
+            raise ValueError("--eos-ids needs a non-empty token id list")
+        ids: set[int] = set()
+        for part in parts:
+            try:
+                token = int(part, 10)
+            except ValueError:
+                raise ValueError(f"invalid --eos-ids token id {part!r}") from None
+            if not 0 <= token <= 0x7FFFFFFF:
+                raise ValueError(f"--eos-ids token id is outside [0, 2147483647]: {part!r}")
+            ids.add(token)
+        override = ids
+    return override
+
+
+def active_stop_token_ids(tok, engine, *, glimmer: bool = False) -> set[int]:
+    """Use the engine's explicit override verbatim, or the model's default stop policy."""
+    override = engine_stop_override(engine)
+    return override if override is not None else stop_token_ids(tok, glimmer=glimmer)
 
 
 # The engine's own words for a verifier that cannot go on (its GPU waits were released, or an earlier window never
@@ -6250,6 +6294,7 @@ class Service:
         self._cc_tok_cache_bytes = 0
         self._cc_tok_lock = threading.Lock()
         self.inkling = bool(getattr(template, "inkling", False))
+        self.glimmer = bool(getattr(template, "glimmer", False))
         if self.inkling and engine is not None:
             setattr(engine, "inkling_engine", True)
         self.reasoning_budget_tokens = 0                 # #123: the config's default thinking budget (0: none)
@@ -6278,7 +6323,8 @@ class Service:
         self.long_job: Any = None                         # a video job's state while it holds the image engine
         self.long_jobs: list = []                         # every video job's, one a card (videos.hold_long_job)
         self.restore_after_load = None                    # a session file an image job saved before it unloaded
-        self.stop_ids = stop_token_ids(tokenizer)
+        self.stop_ids = active_stop_token_ids(tokenizer, engine, glimmer=self.glimmer)
+        self.suppress_ids = glimmer_kind.suppressed_ids(tokenizer) - self.stop_ids if self.glimmer else set()
         if hasattr(engine, "eos_ids"):
             engine.eos_ids = self.stop_ids
         # #567: a prompt re-encodes only what follows the last special token it shares with a recent prompt (the
@@ -7561,6 +7607,10 @@ class Service:
         thinking) is rendered as a default one up to the answer - the same prompt start, so the conversation cache
         keeps it - and its effort follows in a short system turn right before the answer (thinking off: the template's
         empty thinking block).  The engine (--tail-role-token) checkpoints in front of that turn."""
+        if getattr(self, "glimmer", False):
+            # Glimmer puts its numeric reasoning effort in the system turn; do not splice Qwen's EFFORT_TURN onto it.
+            kwargs = {"enable_thinking": True, **kwargs}
+            return self.template.render(messages, tools=tools, **kwargs)
         if getattr(self, "inkling", False):
             tk = inkling_dialect.template_kwargs(kwargs)
             on = bool(tk["enable_thinking"])
@@ -7615,6 +7665,14 @@ class Service:
             "prefix_reuse_rate": round(reused / ptoks, 4) if ptoks else 0.0,
         }
 
+    def _prompt_literals(self, kwargs) -> dict[str, str]:
+        """Literal marks for this render, including any request-specific Glimmer media spellings."""
+        if not getattr(self, "glimmer", False):
+            return self.literals
+        markers = glimmer_dialect.media_from_kwargs(
+            kwargs, getattr(self.template, "media_markers", None) or glimmer_dialect.DEFAULT_MEDIA)
+        return glimmer_dialect.extend_literal_tags(self.literals, markers)
+
     def encode_prompt(self, messages, tools, kwargs, store: bool = True, *, forced: bool = False) -> list[int]:
         """The request's prompt: the template rendered and tokenized.  #537: a <think> / </think> written inside a
         message's text is encoded as the text it is, not as the model's reasoning markers (the template's own are).
@@ -7630,11 +7688,12 @@ class Service:
                 return self.prompts.encode(e_prompt, e_plain, store)
             return self.tok.encode(e_prompt, parse_special=True, plain=e_plain) if e_plain else \
                 self.tok.encode(e_prompt, parse_special=True)
-        marked, marked_tools, changed = mark_think_literals(messages, tools, self.literals)
+        literals = self._prompt_literals(kwargs)
+        marked, marked_tools, changed = mark_think_literals(messages, tools, literals)
         prompt = self.render_prompt(marked, marked_tools, kwargs, forced=forced)
         plain: list[tuple[int, int]] | tuple[()] = ()
         if changed:
-            prompt, plain = unmark_think_literals(prompt, self.literals)
+            prompt, plain = unmark_think_literals(prompt, literals)
         if self.prompts is not None:            # #567: only what follows the last special shared with a recent prompt
             return self.prompts.encode(prompt, plain, store)
         return self.tok.encode(prompt, parse_special=True, plain=plain) if plain else \
@@ -7810,7 +7869,8 @@ class Service:
         where the call opens the reply) the reply starts with it (see run); with thinking it is written after the
         thinking, as part of the reply."""
         return self.tok.encode(force, parse_special=True) \
-            if force and (kwargs.get("enable_thinking", True) is False or self.inkling) else []
+            if force and (kwargs.get("enable_thinking", True) is False or self.inkling
+                          or getattr(self, "glimmer", False)) else []
 
     def _cc_count_tokens(self, text: str) -> int:
         if not text:
@@ -7910,6 +7970,9 @@ class Service:
         if not images:
             self._vision_release_if_immediate()
         if images:
+            if getattr(self, "glimmer", False):
+                glimmer_dialect.require_engine_media_markers(glimmer_dialect.media_from_kwargs(
+                    kwargs, getattr(self.template, "media_markers", None) or glimmer_dialect.DEFAULT_MEDIA))
             if self.vision is None:
                 if self.text_only:
                     raise ValueError("images are not available: " + self.text_only)
@@ -7917,8 +7980,10 @@ class Service:
                     raise ValueError("images are unavailable: " + self.vision_error)
                 raise ValueError("this server was started without the vision encoder (run setup again and choose "
                                  "'vision'), so it cannot read images")
-            pad = self.tok.encode(IMAGE_PAD, parse_special=True)[0]
-            start = self.tok.encode(VISION_START, parse_special=True)[0]
+            pad = start = None
+            if not getattr(self, "glimmer", False):
+                pad = self.tok.encode(IMAGE_PAD, parse_special=True)[0]
+                start = self.tok.encode(VISION_START, parse_special=True)[0]
 
             # An image URL is downloaded first, outside the FIFO: under it, a slow server held every other request
             # for as long as urlopen waited.  When an image_source policy is active, non-data sources are read under
@@ -7964,6 +8029,14 @@ class Service:
                     if need_fifo and self._vision_release_immediately():
                         self._vision_release_locked("right after encoding")
             self.prep_timings.vision_ms = round((time.monotonic() - t_vis) * 1000.0, 2)
+            if getattr(self, "glimmer", False):
+                ids = glimmer_dialect.expand_media_ids(
+                    ids, encoded,
+                    markers=glimmer_dialect.media_from_kwargs(
+                        kwargs, getattr(self.template, "media_markers", None) or glimmer_dialect.DEFAULT_MEDIA),
+                    encode_special=lambda text: self.tok.encode(text, parse_special=True),
+                    encode_text=lambda text: self.tok.encode(text, parse_special=False))
+                return messages, ids, encoded_ids, encoded
             # one <|image_pad|> per image -> one per image token.  Only the markers the template writes for an image
             # (right after <|vision_start|>) are images: the same text inside a message (an agent reading these docs,
             # #150) is kept as plain text, or it took an image's place and the counts no longer matched.
@@ -8135,6 +8208,9 @@ class Service:
             if isinstance(req, dict):
                 req["xestrata_effort"] = word
             return ids, level > 0.0 and not force, max_new
+        if getattr(self, "glimmer", False) and force:
+            # The native prefix is already in ids and _run feeds it to the reader; there is no Qwen close/call token.
+            return ids, False, max_new
         tmpl_thinking = getattr(self.template, "thinking", None)
         if isinstance(tmpl_thinking, dict) and not tmpl_thinking.get("levels"):
             return ids, False, max_new
@@ -8174,7 +8250,8 @@ class Service:
 
         def head_ids(msgs):
             """The ids the rendered `msgs` start with (a message's trailing marker cut at PREFIX_END when there)."""
-            marked, marked_tools, changed = mark_think_literals(msgs, tools, self.literals)
+            literals = self._prompt_literals(kwargs)
+            marked, marked_tools, changed = mark_think_literals(msgs, tools, literals)
             effort = kwargs.get("reasoning_effort")
             qwen4 = getattr(self.template, "qwen4_efforts", False)
             off = kwargs.get("enable_thinking") is False or (qwen4 and effort == "off")
@@ -8188,7 +8265,7 @@ class Service:
             if cut >= 0:
                 text = text[:cut]
             if changed:
-                text, plain = unmark_think_literals(text, self.literals)
+                text, plain = unmark_think_literals(text, literals)
                 return self.tok.encode(text, parse_special=True, plain=plain)
             return self.tok.encode(text, parse_special=True)
 
@@ -8420,7 +8497,8 @@ class Service:
 
     def _phase_token_ids(self, parser: Any, inkling: bool = False) -> dict[str, list[int]]:
         """Dialect-aware single special-token ID sets driving the C++ 3-phase sampler FSM."""
-        if self.tok is None or getattr(self.template, "harmony", False):
+        # ATEM's channel transitions are multi-token strings, not the C++ FSM's single-marker phases yet.
+        if self.tok is None or getattr(self.template, "harmony", False) or getattr(self.template, "glimmer", False):
             return {}
         think_m: tuple[str, ...]
         ans_m: tuple[str, ...]
@@ -8688,7 +8766,9 @@ class Service:
                               # #4622: well-formed call of an undeclared name is a call too, opt-in as deferred tool
                               deferred=deferred or self.undeclared_tool_calls == "call"))
         parser.think_end_glued = getattr(self.template, "think_end_glued", False)   # XeMaya: Hy4-flash
-        if getattr(self.template, "inkling", False):    # Inkling-2-Mini's channel tokens (serve/inkling_dialect.py)
+        if getattr(self.template, "glimmer", False):    # Muse Glimmer's recipient channels and ATEM calls
+            parser = glimmer_kind.Reader(parser, commentary=getattr(self.template, "glimmer_commentary", False))
+        elif getattr(self.template, "inkling", False):  # Inkling-2-Mini's channel tokens (serve/inkling_dialect.py)
             parser = inkling_kind.Reader(parser)
         elif getattr(self.template, "ernie5_5", False):  # ERNIE 5.5's dialect (serve/ernie5_5_dialect.py)
             parser = ernie5_5_kind.Reader(parser)
@@ -8988,6 +9068,11 @@ class Service:
                                     finish = "stop"
                                     raw_ids.append(t)
                                     break
+                                if t in getattr(self, "suppress_ids", ()):
+                                    # Glimmer EOS is a control token, not answer text; EOT alone ends the default turn.
+                                    raw_ids.append(t)
+                                    seg.append(t)       # keep any continuation's raw prompt aligned with the engine
+                                    continue
                                 if force and t == call_tok and parser.state == "content":
                                     opens = True        # the model opens a call before the forced one: that one here
                                     break
@@ -10308,6 +10393,27 @@ def completion_prompt_ids(tok, req: dict) -> tuple[list[int], str]:
     raise ValueError("prompt must be a non-empty string or list of token IDs")
 
 
+def aligned_completion_lps(raw_lps, gen_ids, stop_ids, suppress_ids=()):
+    """Pair visible completion tokens with their LP rows, excluding control tokens without shifting the rest.
+
+    Every row needs a token ID: a null ID cannot be filtered or positioned safely after a control token.  IDs must
+    agree with the generated stream; silently indexing a filtered list would attach one token's distribution to its
+    neighbor.  Missing rows remain missing, as before, and are reported as null LPs later.
+    """
+    if any(tid is None for tid, _ in raw_lps):
+        raise ValueError("engine returned logprobs without a token ID")
+    rows = [(tid, line) for tid, line in raw_lps if tid not in stop_ids and tid not in suppress_ids]
+    out = []
+    for idx, gtid in enumerate(gen_ids):
+        if idx >= len(rows):
+            break
+        tid, line = rows[idx]
+        if tid != gtid:
+            raise ValueError("engine logprob token IDs do not match the generated token stream")
+        out.append((gtid, line))
+    return out
+
+
 def run_completion_request(svc: Service, req: dict, cancel: threading.Event) -> dict:
     """Handle `POST /v1/completions` for the text LLM: raw prompt scoring (`echo` / `prompt_logprobs`) and optional
     generation (`max_tokens >= 0`), returning unnormalized full-vocabulary logprobs."""
@@ -10486,6 +10592,8 @@ def run_completion_request(svc: Service, req: dict, cancel: threading.Event) -> 
                             if itid in svc.stop_ids:
                                 finish = "stop"
                                 break
+                            if itid in getattr(svc, "suppress_ids", ()):
+                                continue
                             raw_gen.append(itid)
                             if stop_list:
                                 decoded = svc.tok.decode(raw_gen)
@@ -10506,18 +10614,18 @@ def run_completion_request(svc: Service, req: dict, cancel: threading.Event) -> 
                     if lp_k is not None and gen_ids:
                         lp_buf = getattr(cancel, "_xestrata_lp_lines", None)
                         raw_lps = list(lp_buf) if lp_buf else []
-                        for idx, gtid in enumerate(gen_ids):
-                            if idx < len(raw_lps):
-                                _, lp_line = raw_lps[idx]
-                                parsed = parse_raw_lp_line(lp_line)
-                                if parsed is None:
-                                    raise EngineNonFinite("non-finite logprobs returned by engine")
-                                glp, galts = parsed
-                                gen_lps.append(glp)
-                                gtop: dict[str, float] = {_completion_token_text(svc.tok, gtid): glp}
-                                for aid, alp in galts:
-                                    gtop.setdefault(_completion_token_text(svc.tok, aid), alp)
-                                gen_top_lps.append(gtop)
+                        pairs = aligned_completion_lps(raw_lps, gen_ids, svc.stop_ids,
+                                                       getattr(svc, "suppress_ids", ()))
+                        for gtid, lp_line in pairs:
+                            parsed = parse_raw_lp_line(lp_line)
+                            if parsed is None:
+                                raise EngineNonFinite("non-finite logprobs returned by engine")
+                            glp, galts = parsed
+                            gen_lps.append(glp)
+                            gtop: dict[str, float] = {_completion_token_text(svc.tok, gtid): glp}
+                            for aid, alp in galts:
+                                gtop.setdefault(_completion_token_text(svc.tok, aid), alp)
+                            gen_top_lps.append(gtop)
             finally:
                 with svc.status_lock:
                     svc.status.update(busy=False, phase="idle")
@@ -10606,6 +10714,7 @@ class LogprobEntries:
 
     def __init__(self, svc, allowed=(), owner=None):
         self.tok, self.stop_ids = svc.tok, svc.stop_ids
+        self.suppress_ids = getattr(svc, "suppress_ids", ())
         self.allowed = list(allowed)
         self.inc = codecs.getincrementaldecoder("utf-8")(errors="replace")
         self.pending: list = []                    # entries read but not yet given to a piece of text
@@ -10648,7 +10757,7 @@ class LogprobEntries:
         for lines in (old, self.lines):
             while lines:
                 t, line = lines.popleft()
-                if t is None or t in self.stop_ids:
+                if t is None or t in self.stop_ids or t in self.suppress_ids:
                     continue
                 f = line.split()
                 if len(f) < 2:
@@ -16864,6 +16973,13 @@ def _run_main(state: dict[str, Any], stop_requested: threading.Event) -> int:
         template = None
     elif ernie5_5_kind.is_ernie5_5(cfg):
         template = ernie5_5_kind.Ernie5_5Template()
+    elif glimmer_kind.is_glimmer(cfg):
+        tpl = tpath / "chat_template.jinja"
+        tpl, swapped = glimmer_kind.pick_template(tpl)
+        if swapped:
+            print("[xestrata] this pack has no Muse Glimmer ATEM chat template; using the owned Glimmer template",
+                  flush=True)
+        template = ChatTemplate(tpl)
     elif has_rad:
         import strata_tokenizer as ST
         rad_tpl = ST.rad_chat_template(tpath)
@@ -17147,7 +17263,8 @@ def _run_main(state: dict[str, Any], stop_requested: threading.Event) -> int:
         raise SystemExit(f"[xestrata] config \"env_to_user\" must be true or false, not {etu!r}")
     import serve.frontend as _frontend
     _frontend.ENV_TO_USER = etu
-    _frontend.set_family("inkling2" if svc.inkling else None)
+    _frontend.set_family(("glimmer" if getattr(svc.template, "glimmer_pinned", True) else "glimmer_upstream")
+                         if svc.glimmer else "inkling2" if svc.inkling else None)
     rs = cfg.get("repeat_stop_tokens", REPEAT_STOP_TOKENS)   # #606: opt-out with 0
     if isinstance(rs, bool) or not isinstance(rs, int) or rs < 0:
         raise SystemExit(f"[xestrata] config \"repeat_stop_tokens\" must be a whole number >= 0 (0 = off), not {rs!r}")

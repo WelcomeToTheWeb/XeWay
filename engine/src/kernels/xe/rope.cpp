@@ -10,12 +10,14 @@
 // here pow, cos and sin are the precise SYCL functions.
 #include "strata/kernels/rope.hpp"
 #include "strata/kernels/native_rope.hpp"
+#include "strata/kernels/native_qsa.hpp"
 #include "strata/kernels/bf16_bits.hpp"
 #include "strata/kernels/mrope.hpp"
 #include "strata/kernels/qk_norm_rope.hpp"
 #include "strata/kernels/row_stats.hpp"
 #include "device_target.hpp"
 #include "strata/core/on_device.hpp"
+#include "strata/core/gpu.hpp"
 #include "strata/core/runtime.hpp"
 #define STRATA_DEVICE_ARCH_TAG_TU xe_rope
 #include "strata/kernels/device_arch_tag.hpp"
@@ -551,6 +553,19 @@ void rms_norm_rope_heads_bf16(const uint16_t* in, int64_t ld_in, int64_t head_st
 
 void native_rope_apply(const float* x, float* out, int rows, int head_dim,
                        int n_rot, const RopeScaling& scaling, const int* positions, void* stream) {
+    if (n_rot == 0) {   // NoPE: the rotary operation is the identity, including on the unfused fallback paths
+        if (!x || !out || !stream || rows < 1 || rows > 65535 || (head_dim != 128 && head_dim != 256) ||
+            reinterpret_cast<uintptr_t>(x) % 4 || reinterpret_cast<uintptr_t>(out) % 4)
+            throw std::invalid_argument("native RoPE NoPE requires aligned F32 rows, width 128/256 and an explicit stream");
+        const size_t bytes = size_t(rows) * head_dim * sizeof(float);
+        if (x != out) {
+            if (overlaps(x, bytes, out, bytes))
+                throw std::invalid_argument("native RoPE NoPE buffers partially overlap");
+            if (!strata::gpu::copy_async(out, x, bytes, stream, "native RoPE NoPE copy"))
+                throw std::runtime_error(std::string("native RoPE NoPE copy: ") + strata::gpu::last_error());
+        }
+        return;
+    }
     if (!x || !out || !positions || !stream || rows < 1 || rows > 65535 ||
         (head_dim != 128 && head_dim != 256) || (n_rot != 64 && n_rot != head_dim) ||
         rope_scaling_invalid(scaling) != nullptr ||
@@ -584,7 +599,16 @@ bool native_norm_rope_usable(int head_dim, int n_rot) {
 // path stays.
 void native_qsa_rms_norm_rope(const float* x, int in_stride, const float* gamma, float* out, int rows, int head_dim,
                               int n_rot, float epsilon, const RopeScaling& scaling, const int* positions, void* stream,
-                              bool bf16_table) {
+                              bool bf16_table, bool neox) {
+    if (n_rot == 0) {
+        if (!x || !gamma || !out || !stream || rows < 1 || rows > 65535 || in_stride != head_dim ||
+            !std::isfinite(epsilon) || epsilon < 0.0f ||
+            reinterpret_cast<uintptr_t>(x) % 4 || reinterpret_cast<uintptr_t>(gamma) % 4 ||
+            reinterpret_cast<uintptr_t>(out) % 4)
+            throw std::invalid_argument("native_qsa_rms_norm_rope: invalid norm-only arguments");
+        native_qsa_rms_norm_weighted(x, gamma, out, head_dim, rows, epsilon, stream);
+        return;
+    }
     if (!x || !gamma || !out || !positions || !stream || rows < 1 || rows > 65535 ||
         (head_dim != 128 && head_dim != 256) || in_stride < head_dim || (n_rot != 64 && n_rot != head_dim) ||
         !std::isfinite(epsilon) ||
@@ -615,8 +639,11 @@ void native_qsa_rms_norm_rope(const float* x, int in_stride, const float* gamma,
                 partial += v * v;
             }
             const int half = n_rot / 2;
+            const int pair0 = neox ? tid : 2 * tid;
+            const int pair1 = neox ? tid + half : 2 * tid + 1;
             const float x_tid = tid < n_cols ? in[tid] : 0.0f;
-            const float x_hi = tid < half ? in[tid + half] : 0.0f;
+            const float x_pair0 = tid < half ? in[pair0] : 0.0f;
+            const float x_pair1 = tid < half ? in[pair1] : 0.0f;
             for (int offset = 16; offset; offset >>= 1) partial += sycl::permute_group_by_xor(sg, partial, offset);
             const int lane = tid % 32;
             if (lane == 0) sums[tid / 32] = partial;
@@ -628,7 +655,7 @@ void native_qsa_rms_norm_rope(const float* x, int in_stride, const float* gamma,
             if (tid >= n_rot && tid < n_cols) {
                 o[tid] = scale * x_tid * gamma[tid];
             } else if (tid < half) {
-                const float a = scale * x_tid * gamma[tid], b = scale * x_hi * gamma[tid + half];
+                const float a = scale * x_pair0 * gamma[pair0], b = scale * x_pair1 * gamma[pair1];
                 const int p = mrope_pos(mtab, positions[row], tid);
                 float c, s;
                 if (bf16_table) {
@@ -637,8 +664,8 @@ void native_qsa_rms_norm_rope(const float* x, int in_stride, const float* gamma,
                 } else if (!rope_tab_cs(tab, p, tid, c, s)) {
                     rope_cos_sin((float) p * sycl::pow(theta_scale, float(tid)), scaled, ka, tid, c, s);
                 }
-                o[tid] = a * c - b * s;
-                o[tid + half] = a * s + b * c;
+                o[pair0] = a * c - b * s;
+                o[pair1] = a * s + b * c;
             }
         });
     });

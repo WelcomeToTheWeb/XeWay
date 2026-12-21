@@ -14,6 +14,8 @@
 //   qwen3moe   Qwen3 MoE (llm-jp-4.1-32b-a3b): full attention only, no shared expert
 //   plamo3     PLaMo 3 (PLaMo 3 Translate): full attention, sliding-window layers between every 8th, fused QKV and
 //              gate|up, RMSNorms after the attention and the FFN as well as before
+//   muse-glimmer Muse Glimmer 1.5: dense SWA/NoPE layers, a separate attention-output gate, post-norms, an initial
+//              embedding norm and a scaled, soft-capped head
 //   glm5-next  GLM-5.3-Flash: KDA + NoPE MLA with a k-pool indexer, mHC, leading dense layers, MTP.  Also spelled
 //              `glm5next` (Project Maya's quants, after unsloth's first GGUFs), with the same keys under that name.
 //   inkling2_loop Inkling-2-Mini (Thinking Machines): hybrid sliding-window / relative-attention layers with short
@@ -52,7 +54,7 @@ enum class ModelArch {
     Qwen4Exp, Qwen35Moe, Qwen3Moe, Glm5Next, Qwen35, Plamo3, Qwen3, Inkling2Loop, SenseNovaLoop, GigaChat4, Ernie55,
     NemotronH, DeepseekV2, Suzume,
     DeepSeek41, MiniMaxM3, Hy4Flash,   // XeMaya
-    NemoChonk                          // XeWay
+    NemoChonk, MuseGlimmer             // XeWay
 };
 
 /// Per-layer block role for single-mixer hybrid architectures (e.g. nemotron_h / nemotron_h_moe).
@@ -94,7 +96,7 @@ struct ModelSpec {
     /// A dense model: a SwiGLU FFN in every block and no experts.
     bool dense() const {
         return arch == ModelArch::Qwen35 || arch == ModelArch::Plamo3 || arch == ModelArch::Qwen3 ||
-               arch == ModelArch::SenseNovaLoop || arch == ModelArch::Suzume;
+               arch == ModelArch::SenseNovaLoop || arch == ModelArch::Suzume || arch == ModelArch::MuseGlimmer;
     }
 
     // inkling2_loop (Inkling-2-Mini).  No RoPE: the relative-position bias carries the positions.  The GGUF's keys
@@ -116,6 +118,9 @@ struct ModelSpec {
     double log_scale_alpha = 0;
     double situ_beta = 0, situ_linear_beta = 0; ///< beta*tanh(gate/beta)*sigmoid(gate) * lb*tanh(up/lb)
     double final_logit_softcap = 0;
+    double logit_scale = 1.0;             ///< multiplier after the LM head and before the final softcap
+    double post_norm_eps = 0;             ///< post-attention/FFN RMSNorm epsilon; 0 uses rms_eps
+    bool rope_swa_only = false;           ///< full-attention layers omit RoPE (muse-glimmer)
     int64_t vocab_padded = 0, vocab_unpadded = 0;
     bool expert_gate_bias = false;              ///< blk.*.exp_probs_b.bias present
 
@@ -818,6 +823,7 @@ inline bool read_model_spec(const GgufFile& g, ModelSpec& s, std::string& err) {
     else if (A == "qwen3moe") s.arch = ModelArch::Qwen3Moe;
     else if (A == "glm5-next" || A == "glm5next") s.arch = ModelArch::Glm5Next;
     else if (A == "plamo3") s.arch = ModelArch::Plamo3;
+    else if (A == "muse-glimmer") s.arch = ModelArch::MuseGlimmer;
     // Qwen3 and Qwen3-VL's language part (the image models' text encoders): every layer full attention, dense
     else if (A == "qwen3" || A == "qwen3vl") s.arch = ModelArch::Qwen3;
     else if (A == "inkling2_loop" || A == "inkling2") s.arch = ModelArch::Inkling2Loop;
@@ -831,7 +837,7 @@ inline bool read_model_spec(const GgufFile& g, ModelSpec& s, std::string& err) {
     else {
         err = "architecture '" + A + "' is not supported (qwen4exp, qwen35moe, qwen35, qwen3moe, glm5-next, plamo3, "
               "qwen3, qwen3vl, inkling2_loop, sensenova_loop, gigachat4, ernie55, ernie5_5, nemotron_h_moe, nemotron_h, "
-              "deepseek41, minimax-m3, hy_v4_flash, nemochonk)";
+              "deepseek41, minimax-m3, hy_v4_flash, nemochonk, muse-glimmer)";
         return false;
     }
 
@@ -931,6 +937,42 @@ inline bool read_model_spec(const GgufFile& g, ModelSpec& s, std::string& err) {
                 const int64_t n = spec_int(g, A, "attention.sliding_window_pattern", 8);
                 for (int64_t i = 0; i < n_all; ++i) s.swa[(size_t) i] = n == 0 || i % n < n - 1;
             }
+        }
+    } else if (s.arch == ModelArch::MuseGlimmer) {
+        const MetaValue* wv = spec_get(g, A, "attention.sliding_window");
+        s.swa_window = spec_int(g, A, "attention.sliding_window");
+        if (!wv || !wv->is_num() || s.swa_window <= 0) {
+            err = A + ".attention.sliding_window must be a positive number";
+            return false;
+        }
+        s.rope_base_swa = spec_num(g, A, "rope.freq_base_swa", s.rope_base);
+        std::vector<double> pat;
+        const MetaValue* pv = spec_get(g, A, "attention.sliding_window_pattern");
+        if (pv && pv->type == MetaType::ARRAY) {
+            if (!spec_per_layer(g, A, "attention.sliding_window_pattern", n_all, pat)) {
+                err = A + ".attention.sliding_window_pattern has another length than block_count";
+                return false;
+            }
+            for (int64_t i = 0; i < n_all; ++i) s.swa[(size_t) i] = pat[(size_t) i] != 0;
+        } else {
+            for (int64_t i = 0; i < n_all; ++i) s.swa[(size_t) i] = i % 4 < 3;
+        }
+        const MetaValue* ls = spec_get(g, A, "logit_scale");
+        if (!ls || !ls->is_num() || !std::isfinite(ls->num())) {
+            err = "missing or invalid " + A + ".logit_scale";
+            return false;
+        }
+        s.logit_scale = ls->num();
+        s.final_logit_softcap = spec_num(g, A, "final_logit_softcapping");
+        if (!std::isfinite(s.final_logit_softcap) || s.final_logit_softcap < 0) {
+            err = A + ".final_logit_softcapping must be finite and non-negative";
+            return false;
+        }
+        s.post_norm_eps = 1e-8;   // muse-glimmer.cpp: distinct from attention.layer_norm_rms_epsilon
+        s.rope_swa_only = true;
+        if (s.n_nextn != 0) {
+            err = A + ": MTP layers are not supported";
+            return false;
         }
     } else if (s.arch == ModelArch::Inkling2Loop) {
         // inkling2.cpp reads the pattern as one flag per layer; the GGUF writes true for a sliding-window layer.
@@ -1072,6 +1114,7 @@ inline bool read_model_spec(const GgufFile& g, ModelSpec& s, std::string& err) {
     case ModelArch::Suzume:
     case ModelArch::Qwen3Moe:
     case ModelArch::Plamo3:
+    case ModelArch::MuseGlimmer:
     case ModelArch::Qwen3:
     case ModelArch::Inkling2Loop:
     case ModelArch::DeepSeek41:

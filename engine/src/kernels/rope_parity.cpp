@@ -490,6 +490,98 @@ int main(int argc, char** argv) try {
             strata::gpu::free(d_fus6);
             strata::gpu::free(d_pos6);
         }
+
+        // ---- 7. muse-glimmer's adjacent-pair (NORM) RoPE and NoPE norm-only form.  The adjacent reference is
+        // independent of rope_neox_pair: pair i reads 2*i and 2*i+1, not i and i + n_rot/2.
+        {
+            const int hd7 = 128, nr7 = 128, rows7 = 24;
+            strata::kernels::RopeScaling scaling7;
+            scaling7.freq_base = 500000.0;
+            std::vector<float> x7((size_t) rows7 * hd7), gamma7((size_t) hd7), ref7(x7.size()), got7(x7.size());
+            std::vector<int> pos7((size_t) rows7);
+            for (auto& v : x7) v = gauss2(rng2);
+            for (auto& g : gamma7) g = 0.5f + std::fabs(gauss2(rng2));
+            for (int r = 0; r < rows7; ++r) pos7[(size_t) r] = (r * 7) % 32;
+            float *d_x7 = nullptr, *d_g7 = nullptr, *d_out7 = nullptr, *d_ref7 = nullptr;
+            int* d_pos7 = nullptr;
+            const size_t bytes7 = x7.size() * sizeof(float);
+            check(strata::gpu::alloc_device(&d_x7, bytes7), "malloc x7");
+            check(strata::gpu::alloc_device(&d_g7, gamma7.size() * sizeof(float)), "malloc g7");
+            check(strata::gpu::alloc_device(&d_out7, bytes7), "malloc out7");
+            check(strata::gpu::alloc_device(&d_ref7, bytes7), "malloc ref7");
+            check(strata::gpu::alloc_device(&d_pos7, pos7.size() * sizeof(int)), "malloc pos7");
+            check(strata::gpu::copy(d_x7, x7.data(), bytes7), "copy x7");
+            check(strata::gpu::copy(d_g7, gamma7.data(), gamma7.size() * sizeof(float)), "copy g7");
+            check(strata::gpu::copy(d_pos7, pos7.data(), pos7.size() * sizeof(int)), "copy pos7");
+            strata::kernels::native_qsa_rms_norm_rope(d_x7, hd7, d_g7, d_out7, rows7, hd7, nr7, 1e-5f, scaling7,
+                                                      d_pos7, cs5, false, false);
+            check(strata::gpu::stream_sync(cs5), "sync7 adjacent");
+            check(strata::gpu::copy(got7.data(), d_out7, bytes7), "back out7");
+            long long adjacent_bad = 0;
+            double worst7 = 0.0;
+            for (int r = 0; r < rows7; ++r) {
+                const float* xr = x7.data() + (size_t) r * hd7;
+                float* rr = ref7.data() + (size_t) r * hd7;
+                float ss = 0.0f;
+                for (int d = 0; d < hd7; ++d) ss += xr[d] * xr[d];
+                const float norm = 1.0f / std::sqrt(ss / hd7 + 1e-5f);
+                float row_scale = 1e-30f;
+                for (int i = 0; i < nr7 / 2; ++i) {
+                    const double angle = (double) pos7[(size_t) r] *
+                                         std::pow(scaling7.freq_base, -2.0 * i / nr7);
+                    const float c = (float) std::cos(angle), s = (float) std::sin(angle);
+                    const int i0 = 2 * i, i1 = i0 + 1;
+                    const float a = norm * xr[i0] * gamma7[(size_t) i0];
+                    const float b = norm * xr[i1] * gamma7[(size_t) i1];
+                    rr[i0] = a * c - b * s;
+                    rr[i1] = a * s + b * c;
+                    row_scale = std::max(row_scale, std::max(std::fabs(rr[i0]), std::fabs(rr[i1])));
+                }
+                for (int d = 0; d < hd7; ++d) {
+                    const double rel = std::fabs((double) rr[d] - got7[(size_t) r * hd7 + d]) / row_scale;
+                    worst7 = std::max(worst7, rel);
+                    if (!(rel <= 5e-5)) ++adjacent_bad;
+                }
+            }
+            std::printf("  muse-glimmer adjacent RoPE          %s (%lld of %zu over 5e-5, worst rel %.3e)\n",
+                        adjacent_bad ? "*** WRONG ***" : "agrees", adjacent_bad, ref7.size(), worst7);
+            bad += (int) adjacent_bad;
+
+            check(strata::gpu::copy(d_ref7, d_x7, bytes7), "copy ref7");
+            strata::kernels::native_qsa_rms_norm_weighted(d_ref7, d_g7, d_ref7, hd7, rows7, 1e-5f, cs5);
+            strata::kernels::native_qsa_rms_norm_rope(d_x7, hd7, d_g7, d_out7, rows7, hd7, 0, 1e-5f, scaling7,
+                                                      d_pos7, cs5, false, false);
+            check(strata::gpu::stream_sync(cs5), "sync7 norm-only");
+            check(strata::gpu::copy(got7.data(), d_out7, bytes7), "back norm-only");
+            std::vector<float> href7((size_t) rows7 * hd7);
+            check(strata::gpu::copy(href7.data(), d_ref7, bytes7), "back ref7");
+            long long norm_bad = 0;
+            for (size_t i = 0; i < href7.size(); ++i)
+                norm_bad += std::memcmp(&href7[i], &got7[i], 4) != 0;   // NOLINT(bugprone-suspicious-memory-comparison)
+            std::printf("  muse-glimmer NoPE RMSNorm           %s (%lld of %zu elements differ)\n",
+                        norm_bad ? "*** WRONG ***" : "bit-identical", norm_bad, href7.size());
+            bad += (int) norm_bad;
+
+            strata::kernels::native_rope_apply(d_x7, d_out7, rows7, hd7, 0, scaling7, nullptr, cs5);
+            check(strata::gpu::stream_sync(cs5), "sync7 NoPE copy");
+            check(strata::gpu::copy(got7.data(), d_out7, bytes7), "back NoPE copy");
+            check(strata::gpu::copy(d_ref7, d_x7, bytes7), "copy ref7 NoPE");
+            strata::kernels::native_rope_apply(d_ref7, d_ref7, rows7, hd7, 0, scaling7, nullptr, cs5);
+            check(strata::gpu::stream_sync(cs5), "sync7 NoPE in-place");
+            check(strata::gpu::copy(href7.data(), d_ref7, bytes7), "back NoPE in-place");
+            long long identity_bad = 0;
+            for (size_t i = 0; i < x7.size(); ++i)
+                identity_bad += std::memcmp(&x7[i], &got7[i], 4) != 0 ||
+                                std::memcmp(&x7[i], &href7[i], 4) != 0;   // NOLINT(bugprone-suspicious-memory-comparison)
+            std::printf("  muse-glimmer NoPE identity        %s (%lld of %zu elements differ)\n",
+                        identity_bad ? "*** WRONG ***" : "bit-identical", identity_bad, x7.size());
+            bad += (int) identity_bad;
+            strata::gpu::free(d_x7);
+            strata::gpu::free(d_g7);
+            strata::gpu::free(d_out7);
+            strata::gpu::free(d_ref7);
+            strata::gpu::free(d_pos7);
+        }
     }
 
     std::printf("\nrope: %d failures\n", bad);
