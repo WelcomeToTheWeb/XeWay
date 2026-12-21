@@ -31,6 +31,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <thread>
+#include <type_traits>
 
 namespace strata::core {
 namespace {
@@ -125,11 +126,37 @@ struct NcStage {
     size_t embd_row = 0;
     const float *head_read = nullptr, *out_norm = nullptr;
     Mat out;
-    // the sequence's state
+    // the sequence's state (the selected slot's; the others' live in slot_save)
     std::vector<float*> gdp_state, gdp_hist;
     std::vector<float*> gdp_snap, hist_snap;   // a window's rows' states (max_t > 1), for rollback
     bool snapping = false;
+    bool snap_valid = false;   // rollback scratch belongs to the latest successful snapping forward on this slot
     std::vector<uint16_t*> kc, vc, ikc;
+    // time-sliced slots (opt.slots > 1): the non-selected slots' sequence state, saved beside the active members and
+    // restored by select_slot.  Slot 0's entry fills on the first switch away from slot 0; slots 1.. are allocated at load.
+    int n_slots = 1;
+    int cur_slot = 0;
+    struct SlotSave {
+        std::vector<float*> gdp_state, gdp_hist;
+        std::vector<float*> gdp_snap, hist_snap;
+        std::vector<uint16_t*> kc, vc, ikc;
+        float* d_bias = nullptr;
+        uint32_t* d_allowed = nullptr;
+        int allowed_rows = 0;
+        int64_t pos = 0;
+        std::vector<int32_t> history;
+        k::SamplerParams sampler;
+        float* pend = nullptr;
+        float* pend_snap = nullptr;   // this slot's snapping window's normed rows, for MTP rollback
+        bool pend_ok = false;
+        int64_t mtp_done = 0;
+        bool snapping = false;
+        bool snap_valid = false;
+    };
+    static_assert(std::is_nothrow_move_constructible_v<SlotSave>);
+    static_assert(std::is_nothrow_move_assignable_v<SlotSave>);
+    static_assert(std::is_nothrow_copy_assignable_v<k::SamplerParams>);
+    std::vector<SlotSave> slot_save;
     // a chunk's buffers
     float *x = nullptr, *st = nullptr, *tmp = nullptr, *cur = nullptr, *rt = nullptr, *upd = nullptr, *aux = nullptr;
     void* xq = nullptr;
@@ -877,6 +904,15 @@ struct NcStage {
             if (ps == nullptr || !(st_ahead = dalloc<float>(T * N * 3, err))) return false;
         }
         if ((size_t) (T * N * 3) * 4 > kStaging) { err = "nemochonk: a chunk's streams outgrow the staging buffer"; return false; }
+        if (opt.slots > 1) {
+            n_slots = opt.slots;
+            slot_save.resize((size_t) n_slots);
+            for (int i = 1; i < n_slots; ++i)
+                if (!alloc_slot_state(slot_save[(size_t) i], err)) return false;
+            if (mtp && !(slot_save[0].pend_snap =
+                             dalloc<float>(std::max<int64_t>(opt.max_t, decode_rows) * N, err)))
+                return false;
+        }
         return reset(err) && fp16_copies(err);
     }
 
@@ -885,9 +921,123 @@ struct NcStage {
         for (float* p : gdp_state) gpu::memset_async(p, 0, (size_t) (H * V * D) * 4, cs);
         for (float* p : gdp_hist) gpu::memset_async(p, 0, (size_t) ((KC - 1) * C) * 4, cs);
         pos = 0;
+        snapping = false;
+        snap_valid = false;
         pend_ok = false;
         mtp_done = 0;
         if (!gpu::stream_sync(cs)) { err = std::string("nemochonk: reset: ") + gpu::last_error(); return false; }
+        return true;
+    }
+
+    // an additional slot's independent sequence state: recurrent state/history zeroed, pos=0; the K/V/indexer
+    // caches' contents before pos need not be zeroed.  All through dalloc, so owned/bytes stay correct.
+    bool alloc_slot_state(SlotSave& ss, std::string& err) {
+        set_current_device(dev);
+        for (const Layer& b : layers) {
+            if (b.rec) {
+                float* stt = dalloc<float>(H * V * D, err);
+                float* hist = dalloc<float>((KC - 1) * C, err);
+                if (stt == nullptr || hist == nullptr) return false;
+                ss.gdp_state.push_back(stt);
+                ss.gdp_hist.push_back(hist);
+                if (opt.max_t > 1) {
+                    float* s1 = dalloc<float>(opt.max_t * H * V * D, err);
+                    float* s2 = dalloc<float>(opt.max_t * (KC - 1) * C, err);
+                    if (s1 == nullptr || s2 == nullptr) return false;
+                    ss.gdp_snap.push_back(s1);
+                    ss.hist_snap.push_back(s2);
+                }
+            } else {
+                uint16_t* k_ = dalloc<uint16_t>(opt.cells * HD, err);
+                uint16_t* v_ = dalloc<uint16_t>(opt.cells * HD, err);
+                uint16_t* i_ = dalloc<uint16_t>(opt.cells * ID, err);
+                if (k_ == nullptr || v_ == nullptr || i_ == nullptr) return false;
+                ss.kc.push_back(k_);
+                ss.vc.push_back(v_);
+                ss.ikc.push_back(i_);
+            }
+        }
+        if (mtp) {
+            // load_mtp_tensors appended the head's cells after the trunk's; mirror that exact layout for this slot.
+            if (mL.idx != (int) ss.kc.size()) {
+                err = "nemochonk: the MTP head's slot cache layout does not match the trunk";
+                return false;
+            }
+            uint16_t* k_ = dalloc<uint16_t>(opt.cells * HD, err);
+            uint16_t* v_ = dalloc<uint16_t>(opt.cells * HD, err);
+            uint16_t* i_ = dalloc<uint16_t>(opt.cells * ID, err);
+            if (k_ == nullptr || v_ == nullptr || i_ == nullptr) return false;
+            ss.kc.push_back(k_);
+            ss.vc.push_back(v_);
+            ss.ikc.push_back(i_);
+            if (!(ss.pend = dalloc<float>(N, err)) ||
+                !(ss.pend_snap = dalloc<float>(std::max<int64_t>(opt.max_t, decode_rows) * N, err)))
+                return false;
+        }
+        for (float* p : ss.gdp_state) gpu::memset_async(p, 0, (size_t) (H * V * D) * 4, cs);
+        for (float* p : ss.gdp_hist) gpu::memset_async(p, 0, (size_t) ((KC - 1) * C) * 4, cs);
+        if (!gpu::stream_sync(cs)) { err = std::string("nemochonk: slot init: ") + gpu::last_error(); return false; }
+        ss.pos = 0;
+        ss.pend_ok = false;
+        ss.mtp_done = 0;
+        ss.snapping = false;
+        ss.snap_valid = false;
+        return true;
+    }
+
+    // switch the active sequence state to slot n: save the current members into slot_save[cur_slot], load
+    // slot_save[n] into them.  Between whole forwards only; the stream sync makes the switch safe.
+    bool select_slot(int n, std::string& err) {
+        if (n < 0 || n >= n_slots) {
+            err = "nemochonk: slot " + std::to_string(n) + " out of range (0.." + std::to_string(n_slots - 1) + ")";
+            return false;
+        }
+        if (n == cur_slot) return true;
+        set_current_device(dev);
+        if (!gpu::stream_sync(cs)) { err = std::string("nemochonk: select_slot: ") + gpu::last_error(); return false; }
+        if (ps != nullptr && !gpu::stream_sync(ps)) {
+            err = std::string("nemochonk: select_slot: ") + gpu::last_error();
+            return false;
+        }
+        SlotSave& cur = slot_save[(size_t) cur_slot];
+        cur.gdp_state = gdp_state;
+        cur.gdp_hist = gdp_hist;
+        cur.gdp_snap = gdp_snap;
+        cur.hist_snap = hist_snap;
+        cur.kc = kc;
+        cur.vc = vc;
+        cur.ikc = ikc;
+        cur.d_bias = d_bias;
+        cur.d_allowed = d_allowed;
+        cur.allowed_rows = allowed_rows;
+        cur.pos = pos;
+        cur.history = history;
+        cur.sampler = sampler;
+        cur.pend = pend;
+        cur.pend_ok = pend_ok;
+        cur.mtp_done = mtp_done;
+        cur.snapping = snapping;
+        cur.snap_valid = snap_valid;
+        const SlotSave& tgt = slot_save[(size_t) n];
+        gdp_state = tgt.gdp_state;
+        gdp_hist = tgt.gdp_hist;
+        gdp_snap = tgt.gdp_snap;
+        hist_snap = tgt.hist_snap;
+        kc = tgt.kc;
+        vc = tgt.vc;
+        ikc = tgt.ikc;
+        d_bias = tgt.d_bias;
+        d_allowed = tgt.d_allowed;
+        allowed_rows = tgt.allowed_rows;
+        pos = tgt.pos;
+        history = tgt.history;
+        sampler = tgt.sampler;
+        pend = tgt.pend;
+        pend_ok = tgt.pend_ok;
+        mtp_done = tgt.mtp_done;
+        snapping = tgt.snapping;
+        snap_valid = tgt.snap_valid;
+        cur_slot = n;
         return true;
     }
 
@@ -1321,6 +1471,15 @@ struct NcStage {
             k::nc_hc_read(st + from * N * 3, head_read, tmp, (T - from) * N, cs);
             k::native_qsa_rms_norm_weighted(tmp, out_norm, hn + from * N, (int) N, (int) (T - from), eps, cs);
             out_dump("result_norm", -1, hn + (T - 1) * N, N, 1);
+            if (snapping && mtp && n_slots > 1) {
+                // hn is shared scratch.  Keep this slot's rows so another slot can run before rollback().
+                float* snap = slot_save[(size_t) cur_slot].pend_snap;
+                if (snap == nullptr ||
+                    !gpu::copy_async(snap, hn, (size_t) (T * N) * 4, cs, "nemochonk mtp pend snapshot")) {
+                    err = std::string("nemochonk: MTP pend snapshot: ") + gpu::last_error();
+                    return false;
+                }
+            }
             if (nrows > 0) {
                 proj(out, hn + (T - nrows) * N, head_logits, nrows);
                 if (picks != nullptr && !sample(nrows, p0 + T - nrows, picks, err)) return false;
@@ -1374,6 +1533,7 @@ struct NcStage {
     // after a snapping window of T rows at p0: keep its first `keep`
     bool rollback(int64_t p0, int64_t keep, std::string& err) {
         set_current_device(dev);
+        if (!snap_valid) { err = "nemochonk: rollback has no valid snapping window"; return false; }
         if (keep < 1 || p0 + keep > pos) { err = "nemochonk: rollback out of the window"; return false; }
         if (p0 + keep < pos) {
             const size_t sv = (size_t) (H * V * D), sh = (size_t) ((KC - 1) * C);
@@ -1382,12 +1542,22 @@ struct NcStage {
                 gpu::copy_async(gdp_hist[i], hist_snap[i] + (size_t) (keep - 1) * sh, sh * 4, cs, "nemochonk rollback");
             }
             if (mtp) {
-                gpu::copy_async(pend, hn + (keep - 1) * N, (size_t) N * 4, cs, "nemochonk mtp pend");
+                const float* row = hn + (keep - 1) * N;
+                if (n_slots > 1) {
+                    const float* snap = slot_save[(size_t) cur_slot].pend_snap;
+                    if (snap == nullptr) {
+                        err = "nemochonk: MTP rollback has no per-slot pend snapshot";
+                        return false;
+                    }
+                    row = snap + (keep - 1) * N;
+                }
+                gpu::copy_async(pend, row, (size_t) N * 4, cs, "nemochonk mtp pend");
                 mtp_done = std::min(mtp_done, p0 + keep - 1);
             }
             pos = p0 + keep;
         }
         if (!gpu::stream_sync(cs)) { err = std::string("nemochonk: rollback: ") + gpu::last_error(); return false; }
+        snap_valid = false;
         return true;
     }
 
@@ -1542,6 +1712,7 @@ NemoChonk::~NemoChonk() = default;
 bool NemoChonk::load(const GgufModel& m, const ModelSpec& s, const Options& opt, std::string& err) {
     try {
         p_->opt = opt;
+        if (opt.slots < 1) { err = "nemochonk: slots must be at least 1"; return false; }
         const int64_t n = opt.layers > 0 ? std::min(opt.layers, s.n_layer) : s.n_layer;
         std::vector<int64_t> cut{0};
         for (int64_t c : opt.split)
@@ -1582,7 +1753,10 @@ bool NemoChonk::forward(const int32_t* tokens, int64_t T, bool all_rows, int32_t
             return false;
         }
         const bool want = picks != nullptr || logits != nullptr;
-        for (auto& st : p_->stages) st->snapping = snap;
+        for (auto& st : p_->stages) {
+            st->snapping = snap;
+            st->snap_valid = false;
+        }
         const int64_t ch = p_->chunk_for(T);
         if (ns > 1 && !snap && !all_rows && T > ch && p_->pipelined)
             return p_->forward_pipelined(tokens, T, picks, logits, err);
@@ -1595,6 +1769,8 @@ bool NemoChonk::forward(const int32_t* tokens, int64_t T, bool all_rows, int32_t
                                           i + 1 == ns && end && want ? (all_rows ? n : 1) : 0, picks, logits, err))
                     return false;
         }
+        if (snap)
+            for (auto& st : p_->stages) st->snap_valid = true;
         return true;
     } catch (const std::exception& e) {
         err = std::string("nemochonk: forward: ") + e.what();
@@ -1603,6 +1779,10 @@ bool NemoChonk::forward(const int32_t* tokens, int64_t T, bool all_rows, int32_t
 }
 
 bool NemoChonk::rollback(int64_t pos0, int64_t keep, std::string& err) {
+    for (const auto& st : p_->stages) {
+        if (!st->snap_valid) { err = "nemochonk: rollback has no valid snapping window"; return false; }
+        if (keep < 1 || pos0 + keep > st->pos) { err = "nemochonk: rollback out of the window"; return false; }
+    }
     for (auto& st : p_->stages)
         if (!st->rollback(pos0, keep, err)) return false;
     return true;
@@ -1695,6 +1875,7 @@ bool NemoChonk::restore(int64_t tokens, const std::vector<std::vector<uint8_t>>&
         });
         if (!ok) { err = "nemochonk: the snapshot does not fit this model's state"; return false; }
         st->pos = meta[0];
+        st->snap_valid = false;
     }
     NcStage& L = p_->last();
     L.mtp_done = meta[1];
@@ -1719,6 +1900,14 @@ bool NemoChonk::embed(int32_t tok, float* dst) const {
 bool NemoChonk::reset(std::string& err) {
     for (auto& st : p_->stages)
         if (!st->reset(err)) return false;
+    return true;
+}
+int NemoChonk::slot_count() const { return p_->stages.empty() ? 0 : p_->opt.slots; }
+int NemoChonk::slot() const { return p_->stages.empty() ? 0 : p_->stages[0]->cur_slot; }
+bool NemoChonk::select_slot(int slot, std::string& err) {
+    if (p_->stages.empty()) { err = "nemochonk: not loaded"; return false; }
+    for (auto& st : p_->stages)
+        if (!st->select_slot(slot, err)) return false;
     return true;
 }
 int64_t NemoChonk::pos() const { return p_->stages.empty() ? 0 : p_->stages[0]->pos; }

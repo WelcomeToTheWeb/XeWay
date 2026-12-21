@@ -1404,7 +1404,14 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
         Clock::time_point t0;
         std::shared_ptr<const strata::core::ConversationDiskOrigin> disk_origin;
     };
-    std::vector<BSlot> bs((size_t) model.batch_slot_count());
+    const int nc_slots = model.nc_slot_count();
+    const bool nc_batch = nc_slots > 1;   // time-sliced NemoChonk requests, not dense batch rows
+    if (nc_batch && folder.on()) {
+        std::fprintf(stderr, "xestrata (%s): NemoChonk slots require conversation save off (ckpt=0 requests only)\n",
+                     arch.c_str());
+        return 1;
+    }
+    std::vector<BSlot> bs((size_t) (nc_batch ? nc_slots : model.batch_slot_count()));
     bool nonfinite_batch = false;
     auto batch_on = [&] { return std::any_of(bs.begin(), bs.end(), [](const BSlot& b) { return b.active; }); };
     auto slot_done = [&](size_t b, const char* why) {
@@ -1418,8 +1425,8 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
     // through the stages, each stage on another group at once (pipe_step); their windows carry no drafts, so
     // --batch-mtp is off beside them, as there
     int groups = 1;
-    bool slot_drafts = model.batch_drafts();
-    if (!bs.empty()) {
+    bool slot_drafts = nc_batch ? false : model.batch_drafts();
+    if (!bs.empty() && !nc_batch) {
         namespace bg = strata::program::batch_groups;
         bg::Input bin;
         bin.set = opt.batch_groups != 0;
@@ -1460,10 +1467,42 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
         else if (s.produced >= s.max_new) slot_done(b, "length");
         return s.active;
     };
+    // NemoChonk's slots are whole independent spec windows, switched between calls, not rows in one dense window.
+    auto nc_slot_step = [&](std::string& berr) -> bool {
+        for (size_t b = 0; b < bs.size(); ++b) {
+            BSlot& s = bs[b];
+            if (!s.active) continue;
+            if (s.stop) { slot_done(b, "cancel"); continue; }
+            if (s.p + 1 >= ctx) { slot_done(b, "length"); continue; }
+            if (!model.nc_select_slot((int) b, berr)) return false;
+            model.set_sampler(s.sp);
+            const int64_t left = s.max_new - s.produced;
+            if (left <= 0) { slot_done(b, "length"); continue; }
+            std::vector<int32_t> out((size_t) std::max(1, opt.max_t));
+            int n_emit = 0;
+            if (!model.spec_step(eos, std::min<int64_t>(left, opt.max_t), out.data(), n_emit, nullptr, berr))
+                return false;
+            if (n_emit <= 0) {
+                berr = "nemochonk slot " + std::to_string(b) + " made no decode progress";
+                return false;
+            }
+            for (int i = 0; i < n_emit; ++i) {
+                const bool going = take(b, out[(size_t) i]);
+                if (!going && i + 1 < n_emit) {
+                    berr = "nemochonk slot " + std::to_string(b) + " emitted past its stop";
+                    return false;
+                }
+                if (!going) break;
+            }
+        }
+        std::fflush(stdout);
+        return true;
+    };
     // one batch window over the active slots.  --batch-mtp: a slot's row is followed by its draft while the window
     // has room; the slot moves two tokens when the draft is the token after its row, else its recurrent states go
     // back to its first row's.  Then the MTP layer reads the rows each going slot kept, and drafts its next token.
     auto batch_step = [&](std::string& berr) -> bool {
+        if (nc_batch) return nc_slot_step(berr);
         std::vector<int32_t> toks, outs;
         std::vector<int> rows;
         std::vector<int64_t> at;
@@ -1794,7 +1833,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                 .add("vram_elastic", model.vram_elastic() ? 1 : 0)
                 .add("batch_slots", bs.size())
                 .add("batch_groups", groups)
-                .add("slot_cache", bs.empty() ? 0 : 1)
+                .add("slot_cache", nc_batch ? 0 : (bs.empty() ? 0 : 1))
                 .add("experts_ram", model.experts_ram())
                 .add("igc_workaround", igc.empty() ? "none" : igc.c_str())
                 .add("svm_workaround", svm.empty() ? "none" : svm)
@@ -1803,6 +1842,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                 .add("cvec", cvecs.summary)
                 .add("vision_dynamic", vision_dyn_ready ? 1 : 0)
                 .add("media_cache", opt.vision ? 1 : 0);
+            if (nc_batch) info.add("nc_slots", nc_slots);
             if (model.has_qsa()) info.add("qsa", 1);
             if (model.is_loop()) {
                 const char* dr_name = model.has_dspark() ? "dspark"
@@ -2060,6 +2100,139 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
         }
     }
     if (!probe_running) announce();
+    // NemoChonk's BGEN admission reads straight into the selected slot.  The generic GEN path below keeps its live
+    // session and copy_session contract for dense batch models; this path has no live session or checkpoint reuse.
+    auto nc_admit = [&](int b, long long max_new, char* endp) -> bool {
+        auto refuse = [&](const std::string& why) {
+            std::printf("ERR BGEN: %s\n", why.c_str());
+            std::fflush(stdout);
+            return true;
+        };
+        if (endp == nullptr || max_new < 1) return refuse("a bad max_new or request");
+        static const std::vector<std::string> basic{"temperature", "top_p", "top_k", "min_p", "seed"};
+        bool ckpt_seen = false, ckpt_zero = true;
+        for (const char* q = endp; *q != '\0';) {
+            while (*q == ' ') ++q;
+            const char* start = q;
+            while (*q != '\0' && *q != ' ') ++q;
+            if (q == start) break;
+            const std::string tok(start, (size_t) (q - start));
+            const size_t eq = tok.find('=');
+            if (eq == std::string::npos) break;
+            const std::string key = tok.substr(0, eq), val = tok.substr(eq + 1);
+            if (key == "ckpt") {
+                ckpt_seen = true;
+                if (val != "0") ckpt_zero = false;
+            } else if (key == "draft") {
+                if (val != "mtp") return refuse("only draft=mtp is supported by NemoChonk slots");
+            } else if (std::find(basic.begin(), basic.end(), key) == basic.end()) {
+                return refuse("key " + key + " is not supported by NemoChonk slots (basic sampling and ckpt=0 only)");
+            }
+        }
+        if (!ckpt_seen || !ckpt_zero) return refuse("NemoChonk slots require ckpt=0 (no checkpoint reuse)");
+        strata::kernels::SamplerParams sp;
+        sp.greedy = true;
+        sp.temperature = 0.0f;
+        sp.top_p = 1.0f;
+        bool req_ckpt = true;
+        std::string req_draft;
+        strata::program::GenKeyFields kf;
+        kf.temperature = &sp.temperature;
+        kf.top_p = &sp.top_p;
+        kf.top_k = &sp.top_k;
+        kf.min_p = &sp.min_p;
+        kf.seed = &sp.seed;
+        kf.ckpt_bool = &req_ckpt;
+        kf.draft = &req_draft;
+        strata::program::parse_gen_keys(endp, kf);
+        if (req_ckpt || (!req_draft.empty() && req_draft != "mtp"))
+            return refuse("NemoChonk slots require ckpt=0 and draft=mtp");
+        if (model.window_drafts() <= 0) return refuse("NemoChonk slots require the MTP head");
+        sp.greedy = sp.temperature <= 0.0f;
+        std::vector<int32_t> ids;
+        if (!parse_ids(endp, ids) || ids.empty()) return refuse("bad request: the ids");
+        const int64_t n = (int64_t) ids.size();
+        if (n + max_new + 8 > ctx)
+            return refuse("prompt (" + std::to_string((long long) n) + ") + max_new (" +
+                          std::to_string(max_new) + ") exceeds the context (" + std::to_string((long long) ctx) + ")");
+        if (std::any_of(ids.begin(), ids.end(), [&](int32_t t) { return t < 0 || t >= V; }))
+            return refuse("a token id is outside the vocabulary");
+        std::string aerr;
+        if (!model.nc_select_slot(b, aerr) || !model.reset(aerr)) return refuse(aerr);
+        bs[(size_t) b] = BSlot{};
+        if (!model.set_logit_bias({}, aerr) || !model.set_allowed(nullptr, aerr) ||
+            !model.set_history(nullptr, 0, aerr))
+            return refuse(aerr);
+        model.set_sampler(sp);
+        stop_req.store(false);
+        yield_req.store(false);
+        const auto t0 = Clock::now();
+        model.set_prompt_progress([&](int64_t read, int64_t total) {
+            const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+            std::printf("PP %lld %lld %.0f %.1f\n", (long long) read, (long long) total, ms,
+                        ms > 0.0 ? 1000.0 * (double) read / ms : 0.0);
+            std::fflush(stdout);
+            strata::core::progress_at("reading the prompt, done up to token", read);
+            strata::core::progress_beat();
+        });
+        model.set_prompt_stop(&stop_req);
+        int32_t first = -1;
+        const bool ok = model.prompt(ids.data(), n, 0, &first, nullptr, aerr);
+        model.set_prompt_stop(nullptr);
+        model.set_prompt_progress(nullptr);
+        const int64_t stopped = model.prompt_stopped();
+        if (!ok) {
+            const std::string why = aerr.empty() ? "the prompt failed" : aerr;
+            std::string rerr;
+            (void) model.reset(rerr);
+            return refuse(why);
+        }
+        const auto t1 = Clock::now();
+        const double prompt_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        if (stop_req.load() || stopped >= 0) {
+            std::string rerr;
+            (void) model.reset(rerr);
+            strata::program::print_done({0, n, prompt_ms, 0.0, "cancel", 0, 0, 0, 0, 0, 0, 0, 0.0,
+                                         stopped >= 0 ? stopped : 0, 0, {}});
+            std::printf("BADM %d 0\n", b);
+            std::fflush(stdout);
+            return true;
+        }
+        const bool eos_first = std::find(eos.begin(), eos.end(), first) != eos.end();
+        const bool done_after_first = max_new <= 1 || eos_first;
+        if (!done_after_first && !stop_req.load() &&
+            !model.spec_start(first, n, aerr, false)) {
+            std::string rerr;
+            (void) model.reset(rerr);
+            return refuse(aerr);
+        }
+        std::printf("T %d\n", first);
+        std::fflush(stdout);
+        const auto t2 = Clock::now();
+        const double decode_ms = std::chrono::duration<double, std::milli>(t2 - t1).count();
+        const bool canceled = stop_req.load();
+        if (canceled) {
+            std::string rerr;
+            (void) model.reset(rerr);
+        }
+        const char* finish = eos_first ? "stop" : canceled ? "cancel" : "length";
+        strata::program::print_done({1, n, prompt_ms, decode_ms, finish, 0, 0, 0, 0, 0, 0, 0, 0.0, n, 0, {}});
+        const bool cont = !done_after_first && !canceled;
+        if (cont) {
+            BSlot& sl = bs[(size_t) b];
+            sl.active = true;
+            sl.x = first;
+            sl.p = n;
+            sl.produced = 1;
+            sl.max_new = max_new;
+            sl.sp = sp;
+            sl.ids = ids;
+            sl.t0 = Clock::now();
+        }
+        std::printf("BADM %d %d\n", b, cont ? 1 : 0);
+        std::fflush(stdout);
+        return true;
+    };
     std::string line;
     // what the tier learned, every save_min minutes before the next request (at QUIT: after the loop), as
     // Qwen3.8-Flash-Next's serve does (#477)
@@ -2124,9 +2297,23 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                 std::fflush(stdout);
                 continue;
             }
+            if (nc_batch) {
+                if (bimg) {
+                    std::printf("ERR BGEN: images are not supported by NemoChonk slots\n");
+                    std::fflush(stdout);
+                    continue;
+                }
+                if (!nc_admit((int) b, mn, e2)) return 1;
+                continue;
+            }
             admit_slot = (int) b;
             admit_max_new = mn;
             line.replace(0, (size_t) (e2 - line.c_str()), bimg ? "GENI 1" : "GEN 1");
+        }
+        if (nc_batch && !probe_running && (line.rfind("GEN ", 0) == 0 || line.rfind("GENI ", 0) == 0)) {
+            std::printf("ERR GEN: NemoChonk slots take BGEN with ckpt=0, not the live-session GEN path\n");
+            std::fflush(stdout);
+            continue;
         }
         // --conversation-save: files past their age go between requests too, not only at the next start
         if (folder.on() && Clock::now() - folder_expired_at >= std::chrono::minutes(10)) {
@@ -2146,6 +2333,11 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
         yield_req.store(false);  // nor a BYIELD for a read that had ended (P4.1)
         // ARENA DROP <mib> <file>: the shared arena's coldest experts marked dropped before an unload (server.py)
         if (line.rfind("ARENA DROP ", 0) == 0) {
+            if (nc_batch) {
+                std::printf("ERR ARENA DROP: not supported by NemoChonk slots\n");
+                std::fflush(stdout);
+                continue;
+            }
             std::string answer;
             if (!model.arena_drop(line, answer, err)) std::printf("ERR %s\n", err.c_str());
             else std::printf("%s\n", answer.c_str());
@@ -2155,6 +2347,11 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
         }
         // VRAM [reserve_mib] (#533, --vram-elastic): the tier shrinks or grows between requests (server.py's vram)
         if (line == "VRAM" || line.rfind("VRAM ", 0) == 0) {
+            if (nc_batch) {
+                std::printf("ERR VRAM: not supported by NemoChonk slots\n");
+                std::fflush(stdout);
+                continue;
+            }
             char* end = nullptr;
             const bool bare = line.size() <= 5;
             const long long reserve = bare ? -1 : std::strtoll(line.c_str() + 5, &end, 10);
@@ -2179,6 +2376,10 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                 std::printf("SERR %s 0 %s\n", kind, one.c_str());
                 std::fflush(stdout);
             };
+            if (nc_batch) {
+                refuse(save ? "SAVE" : "RESTORE", "NemoChonk slots require ckpt=0 and do not save sessions");
+                continue;
+            }
             strata::core::PlainModel::Snapshot snap;
             size_t bytes = 0;
             if (save) {
@@ -2226,6 +2427,11 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
         // the rows and their width, then the rows (TextEncoder::read_states).  The live conversation is set aside first
         // and put back after, so the next request takes it up as it would have.  ENCODED <rows> <ms>, or ERR.
         if (line.rfind("ENCODE ", 0) == 0) {
+            if (nc_batch) {
+                std::printf("ERR ENCODE: not supported by NemoChonk slots\n");
+                std::fflush(stdout);
+                continue;
+            }
             strata::core::ProgressBusyScope busy_scope;
             const size_t gap = line.find(' ', 7);
             const std::string ids_path = line.substr(7, gap == std::string::npos ? 0 : gap - 7);
@@ -2289,6 +2495,11 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
             continue;
         }
         if (strata::program::is_enc_command(line)) {
+            if (nc_batch) {
+                std::printf("ERR media commands are not supported by NemoChonk slots\n");
+                std::fflush(stdout);
+                continue;
+            }
             strata::program::handle_enc_command(
                 line, vision_dyn, vision_dyn_ready, opt.vision_max_tokens, opt.vision_min_tokens, N, media_cache,
                 [&](const std::vector<uint64_t>& block_sizes,
@@ -4290,7 +4501,8 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
         for (size_t b = 0; b < bs.size(); ++b) {   // the slots' conversations as well
             strata::core::PlainModel::Snapshot snap;
             std::string serr;
-            if ((bs[b].held || bs[b].active) && model.save_slot((int) b, (int64_t) bs[b].ids.size(), snap, serr)) {
+            if (!nc_batch && (bs[b].held || bs[b].active) &&
+                model.save_slot((int) b, (int64_t) bs[b].ids.size(), snap, serr)) {
                 std::vector<int32_t> fids = bs[b].ids;
                 std::vector<Checkpoint> fcks = bs[b].checks;
                 to_folder(std::move(fids), std::move(snap), std::move(fcks), "at the end", /*flush_if_full=*/true);

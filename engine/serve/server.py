@@ -1336,6 +1336,7 @@ class StrataEngine:
     gpu_busy = None
     last_err: str | None = None          # #997: an ERR that was its last stdout line (death_note says it)
     batch = 0                            # --batch: the engine's batch slots (0: one request at a time)
+    nc_time_sliced = False               # INFO nc_slots=N>1: NemoChonk time-sliced BGEN slots, never the solo path
     kept_arena: "KeptArena | None" = None   # main() sets it: the experts' arena kept across an image job's unload
     ledger_key: str | None = None           # main() sets it: its card's VRAM ledger (image, translation)
     eos_ids = EOS_IDS                    # the tokens that end a reply (Service sets the model's: stop_token_ids)
@@ -1553,6 +1554,19 @@ class StrataEngine:
         # it runs (INFO batch_slots=N: it may have fewer than asked, or none, when they do not fit)
         asked = next((int(args[args.index(k) + 1]) for k in ("--batch", "--slots") if k in args[:-1]), 0)
         self.batch = int(self.info.get("batch_slots") or 0)
+        # NemoChonk time-sliced slots (INFO nc_slots=N with N>1: plain_generate.cpp's nc_batch).  The engine runs N
+        # BGEN slots it time-slices itself and takes BGEN directly - its nc path refuses the live-session GEN line -
+        # so the server keeps every request in its slot: no solo GEN, no solo promotion, no BYIELD, no hand-back,
+        # and no conversation checkpoints recorded for them (its BGEN path takes ckpt=0 requests only and re-reads
+        # the full prompt into the selected slot).  Default off: absent or N<=1 changes nothing above.  An engine
+        # that reports no batch_slots of its own runs nc_slots slots here.
+        try:
+            nc_slots = int(self.info.get("nc_slots") or 0)
+        except (TypeError, ValueError):
+            nc_slots = 0
+        self.nc_time_sliced = nc_slots > 1
+        if self.nc_time_sliced and not self.batch:
+            self.batch = nc_slots
         if asked and self.batch != asked:
             print(f"[xestrata] parallel requests: {asked} asked, the engine runs {self.batch or 'one at a time'} "
                   "(its log says why)", flush=True)
@@ -2366,7 +2380,9 @@ class StrataEngine:
             releasing = self.slot_releasing
             if not already_releasing:
                 releasing.add(slot)
-            checkpoints = getattr(self, "conv_checkpoints", None)
+            # nc time-sliced mode: ckpt=0 requests record no engine conversation checkpoint, so there is nothing
+            # to mirror in the background wait (the slot_held bookkeeping above stays)
+            checkpoints = None if self.nc_time_sliced else getattr(self, "conv_checkpoints", None)
         try:
             self._send(f"BSTOP {slot}")
         except EngineDied:
@@ -2594,7 +2610,10 @@ class StrataEngine:
     def _may_go_solo(self, left: int, times: int, embeddings) -> bool:
         """A request decoding in a slot that is alone now (no other slot busy, nobody waiting) goes back to the solo
         path with its MTP drafts: the engine continues it from the slot's sessions (its slot cache; INFO
-        slot_cache=1).  XESTRATA_PARALLEL_SOLO=0 keeps it in the slot."""
+        slot_cache=1).  XESTRATA_PARALLEL_SOLO=0 keeps it in the slot.  NemoChonk time-sliced mode (INFO
+        nc_slots=N>1) never: a lone request stays in its slot."""
+        if self.nc_time_sliced:
+            return False
         if (embeddings or times >= self.SOLO_AGAIN_MAX or left < self.SOLO_AGAIN_MIN_LEFT or
                 not (self.info or {}).get("slot_cache") or envvars.get("PARALLEL_SOLO") == "0"):
             return False
@@ -2773,6 +2792,10 @@ class StrataEngine:
                     solo = alone and left > 1 and not embeddings and route == 0
                 else:
                     solo = alone and left > 1
+                if self.nc_time_sliced:
+                    # nc time-sliced mode: never the solo path - no GEN, no solo promotion, no hand-back; the
+                    # request is read into its slot with BGEN and stays there (time-sliced, not native overlap)
+                    solo = False
                 if solo:
                     if getattr(self, "inkling_engine", False) and self.batch:
                         if (self.batch == 1 and not self._side_note_said
@@ -2808,8 +2831,8 @@ class StrataEngine:
                     def give_way():
                         nonlocal reserved, reserved_lease
                         # XeWay P3.4a: rlen, the tokens the engine will actually read (_read_len), not len(prompt)
-                        if (self.batch > 1 and reserved is None and not out and not embeddings and
-                                yields < self.YIELDS_MAX and
+                        if (self.batch > 1 and not self.nc_time_sliced and reserved is None and not out
+                                and not embeddings and yields < self.YIELDS_MAX and
                                 self._shorter_waiting(rlen)):
                             with self.slot_cv:          # claim the slot before another waiter can take it
                                 picked = self.pick_slot(prompt, cache_key)
@@ -2987,7 +3010,7 @@ class StrataEngine:
 
                     def ask():        # as give_way above, for the slot this admission reads into
                         nonlocal asked
-                        if (self.batch > 1 and not asked and not first_token and
+                        if (self.batch > 1 and not self.nc_time_sliced and not asked and not first_token and
                                 not embeddings and yields < self.YIELDS_MAX and
                                 self._shorter_waiting(rlen)):
                             self._send(f"BYIELD {slot}")
@@ -3082,7 +3105,8 @@ class StrataEngine:
                             if hasattr(self, "conv_checkpoints"):
                                 self.conv_checkpoints.clear_slot(slot)
                             raise EngineNonFinite("the engine's logits became non-finite (upstream Strata #879)")
-                        if hasattr(self, "conv_checkpoints") and self.slot_held[slot]:
+                        if (hasattr(self, "conv_checkpoints") and self.slot_held[slot]
+                                and not self.nc_time_sliced):   # nc slots: ckpt=0, no engine checkpoint to mirror
                             self.conv_checkpoints.record_slot(
                                 slot, self.slot_held[slot], turn_id=self.TURN_ID, prompt_len=len(prompt)
                             )
@@ -3180,11 +3204,11 @@ class StrataEngine:
                     stream = list(prompt) + out[gen0:] if gen0 is not None and len(out) > gen0 else None
                     self.slot_held[slot] = stream[:-1] if stream else []     # as the BDONE wait leaves it
                     if hasattr(self, "conv_checkpoints"):
-                        if self.slot_held[slot]:
+                        if self.slot_held[slot] and not self.nc_time_sliced:
                             self.conv_checkpoints.record_slot(
                                 slot, self.slot_held[slot], turn_id=self.TURN_ID, prompt_len=len(prompt)
                             )
-                        else:
+                        elif not self.slot_held[slot]:
                             self.conv_checkpoints.clear_slot(slot)
                     if slot_lease is not None:
                         slot_lease.release()

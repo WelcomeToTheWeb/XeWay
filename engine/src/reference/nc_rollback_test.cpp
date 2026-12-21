@@ -188,6 +188,19 @@ int main(int argc, char** argv) {
         std::vector<std::vector<uint8_t>> prefix;
         std::vector<uint8_t> typesize;
         if (!nc.save(pos0, prefix, typesize, err)) throw std::runtime_error(err);
+
+        // A restore invalidates the old verify-window scratch.  Only a fresh snapping forward may arm rollback again.
+        if (!nc.restore(pos0, prefix, err)) throw std::runtime_error(err);
+        if (nc.rollback(pos0, 1, err))
+            throw std::runtime_error("nc_rollback_test: rollback after restore unexpectedly succeeded");
+        const std::vector<int32_t> armed_window{first, (first + 1) % vocab};
+        std::vector<int32_t> armed_picks(armed_window.size());
+        if (!nc.forward(armed_window.data(), (int64_t) armed_window.size(), true, armed_picks.data(), nullptr, true, err))
+            throw std::runtime_error(err);
+        if (!nc.rollback(pos0, 1, err))
+            throw std::runtime_error("nc_rollback_test: a fresh snapping forward did not arm rollback: " + err);
+        if (!nc.restore(pos0, prefix, err)) throw std::runtime_error(err);
+
         std::printf("nc_rollback_test: prefix %lld, vocab %d, %.2f GiB\n", (long long) pos0, vocab,
                     nc.device_bytes() / 1073741824.0);
 

@@ -28,6 +28,9 @@ public:
         std::vector<int> devices;     ///< the GPU (runtime ordinal) of each layer range (empty: 0)
         int64_t max_t = 1;       ///< the most rows a draft-checking window has (its rows' recurrent states are kept)
         std::string mtp;         ///< the MTP head's GGUF (llama.cpp's --mtp draft: blk.<n_layer>.nextn.*); empty: none
+        int slots = 1;           ///< time-sliced sequence slots (1: the existing single-sequence behavior; >1:
+                                 ///<   independent recurrent/KV/sampler/MTP state per slot, switched between whole
+                                 ///<   forwards)
     };
     /// A dump of a device buffer of `rows` rows of `width` floats, under llama.cpp's name for it (attn_norm, gdp_out,
     /// kqv_out, l_out, result_norm) and its layer (-1: none).
@@ -63,8 +66,16 @@ public:
     size_t state_bytes(int64_t tokens) const;
     /// A token's embedding row (n_embd floats, host)
     bool embed(int32_t tok, float* dst) const;
-    /// Forget the sequence (states, conv histories, the cache's positions).
+    /// Forget the sequence (states, conv histories, the cache's positions) on the selected slot.
     bool reset(std::string& err);
+    /// Time-sliced slots (Options::slots): forward/save/restore/rollback/reset/draft and the sampler setters
+    /// (set_sampler/set_logit_bias/set_allowed/set_history) operate on the currently selected slot.  Slots share
+    /// the weights and the chunk scratch; each has its own recurrent state, K/V/indexer caches, position and
+    /// last-stage sampler/history/bias/allowed state, and the MTP head's cells/pending row when present.  A switch
+    /// happens only between whole forwards.
+    int slot_count() const;
+    int slot() const;
+    bool select_slot(int slot, std::string& err);
     int64_t pos() const;
     int64_t vocab() const;
     uint64_t device_bytes() const;

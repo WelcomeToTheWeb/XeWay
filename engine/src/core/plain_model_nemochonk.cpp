@@ -15,10 +15,19 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <utility>
 
 namespace strata::core {
 
 struct PlainModel::NcState {
+    struct SlotState {
+        int32_t pending_tok = -1;
+        int64_t pending_pos = 0;
+        std::vector<int32_t> drafts;
+        NemoChonkDraftGate draft_gate;
+        strata::kernels::SamplerParams sampler;
+    };
+
     NemoChonk nc;
     int64_t chunk = 2048;   // the runner's most tokens a prompt chunk
     int32_t pending_tok = -1;
@@ -26,9 +35,12 @@ struct PlainModel::NcState {
     std::vector<int32_t> drafts;
     int n_draft = 0;
     int64_t windows = 0, drafted = 0, accepted = 0, evaluated = 0;
-    std::vector<int64_t> evaluated_by_position, accepted_by_position;   // zero-based draft rows
+    std::vector<int64_t> evaluated_by_position, accepted_by_position;   // aggregate over slots, zero-based draft rows
+    int64_t copy_windows = 0, copy_draft_skips = 0;   // aggregate over slots; the active gate's counters move with it
     double ms_check = 0, ms_draft = 0;
     NemoChonkDraftGate draft_gate;
+    std::vector<SlotState> slot_save;
+    int cur_slot = 0;
     int wide_exact = strata::kernels::kVerifyNarrowT;   // calibrated verify-row cap; narrow until calibration passes
     bool lazy_mtp = false;   // NC_MTP_LAZY=1: skip the chain only after a sustained, fully accepted copy streak
 };
@@ -51,7 +63,7 @@ void PlainModel::nc_free(NcState* s) {
                      "ms_check=%.3f ms_draft=%.3f\n",
                      (long long) s->windows, (long long) s->drafted, (long long) s->accepted, (long long) s->evaluated,
                      evaluated_positions.c_str(), accepted_positions.c_str(),
-                     (long long) s->draft_gate.copy_windows, (long long) s->draft_gate.copy_draft_skips,
+                     (long long) s->copy_windows, (long long) s->copy_draft_skips,
                      s->ms_check, s->ms_draft);
     }
     delete s;
@@ -80,8 +92,23 @@ std::string find_mtp(const std::string& gguf, const std::string& given) {
 
 bool PlainModel::load_nemochonk(std::string& err) {
     try {
+        int slots = 1;
+        if (const char* s = std::getenv("NC_SLOTS")) {
+            char* end = nullptr;
+            const long value = std::strtol(s, &end, 10);
+            if (end == s || *end != '\0' || (value != 1 && value != 2)) {
+                err = "nemochonk: NC_SLOTS must be 1 or 2";
+                return false;
+            }
+            slots = (int) value;
+        }
+        if (slots > 1 && (phase_sampling_.active() || base_sampler_.edt)) {
+            err = "nemochonk: phase sampling cannot be configured before a multi-slot load";
+            return false;
+        }
         nc_.reset(new NcState);
         NemoChonk::Options o;
+        o.slots = slots;
         if (opt_.max_cells == 0) {
             const int64_t ctx = spec_.context_length > 0 ? spec_.context_length : 65536;
             opt_.max_cells = std::min<int64_t>(ctx, 65536);
@@ -119,10 +146,28 @@ bool PlainModel::load_nemochonk(std::string& err) {
             nc_.reset();
             return false;
         }
+        nc_->slot_save.resize((size_t) slots);
+        nc_->cur_slot = 0;
+        for (auto& saved : nc_->slot_save) saved.sampler = sampler_;
         nc_->n_draft = nc_->nc.has_mtp() ? std::max(0, std::min(opt_.spec - 1, (int) o.max_t - 1)) : 0;
         n_vocab_ = nc_->nc.vocab();
         has_mtp_ = nc_->nc.has_mtp();
         n_mtp_ = nc_drafts();
+        if (slots > 1) {
+            // The core's freshly allocated slots have default sampler records.  Start every opt-in slot from the
+            // PlainModel record so the host getter and the device agree even before the first set_sampler call.
+            for (int slot = 0; slot < slots; ++slot) {
+                if (!nc_select_slot(slot, err)) {
+                    nc_.reset();
+                    return false;
+                }
+                nc_set_sampler(sampler_);
+            }
+            if (!nc_select_slot(0, err)) {
+                nc_.reset();
+                return false;
+            }
+        }
         // a warm-up window, then a clean state: the decode kernels' first-use costs (the MMVQ's layout timing, the
         // window's kernels' first launches) at load, not in a first reply's first windows (12-18: 9 ms more a window
         // for the first 64).  NC_WARMUP=0: none.
@@ -145,11 +190,40 @@ bool PlainModel::load_nemochonk(std::string& err) {
                              std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
             else
                 std::fprintf(stderr, "xestrata (nemochonk): warm-up skipped (%s)\n", werr.c_str());
+            for (int slot = 1; slot < slots; ++slot) {
+                if (!nc_select_slot(slot, err)) {
+                    nc_.reset();
+                    return false;
+                }
+                const auto ts = std::chrono::steady_clock::now();
+                drafts.clear();
+                werr.clear();
+                const bool slot_ok =
+                    nc_->nc.forward(toks.data(), warm_t, true, picks.data(), nullptr, warm_t > 1, werr) &&
+                    (warm_t <= 1 || nc_->nc.rollback(0, 1, werr)) &&
+                    (!nc_->nc.has_mtp() || nc_drafts() <= 0 || nc_->nc.draft(1, nc_drafts(), drafts, werr)) &&
+                    nc_->nc.forward(toks.data(), 1, true, picks.data(), nullptr, false, werr);
+                if (!nc_reset(err)) {
+                    nc_.reset();
+                    return false;
+                }
+                if (slot_ok)
+                    std::fprintf(stderr, "xestrata (nemochonk): warm-up slot %d window %.2f s\n", slot,
+                                 std::chrono::duration<double>(std::chrono::steady_clock::now() - ts).count());
+                else
+                    std::fprintf(stderr, "xestrata (nemochonk): warm-up slot %d skipped (%s)\n", slot, werr.c_str());
+            }
+            if (slots > 1 && !nc_select_slot(0, err)) {
+                nc_.reset();
+                return false;
+            }
         }
         std::fprintf(stderr,
                      "xestrata (nemochonk): %.2f GiB on %d GPU(s), %lld cells, window %d rows, %d draft(s) a window\n",
                      nc_->nc.device_bytes() / 1073741824.0, std::max(ndev, 1), (long long) o.cells, (int) o.max_t,
                      nc_drafts());
+        if (slots > 1)
+            std::fprintf(stderr, "xestrata (nemochonk): %d time-sliced slots (NC_SLOTS)\n", slots);
         return true;
     } catch (const std::exception& e) {
         err = std::string("nemochonk: ") + e.what();
@@ -165,6 +239,49 @@ bool PlainModel::nc_reset(std::string& err) {
     S.drafts.clear();
     S.draft_gate.reset_streak();
     return S.nc.reset(err);
+}
+
+int PlainModel::nc_slot_count() const {
+    return nc_ ? nc_->nc.slot_count() : 0;
+}
+
+int PlainModel::nc_slot() const {
+    return nc_ ? nc_->cur_slot : 0;
+}
+
+bool PlainModel::nc_select_slot(int slot, std::string& err) {
+    if (nc_ == nullptr) {
+        err = "plain model: NemoChonk is not loaded";
+        return false;
+    }
+    NcState& S = *nc_;
+    if (slot < 0 || slot >= (int) S.slot_save.size()) {
+        err = "plain model: NemoChonk slot " + std::to_string(slot) + " out of range";
+        return false;
+    }
+    if (slot == S.cur_slot) return true;
+    if (S.slot_save.size() > 1 && (phase_sampling_.active() || base_sampler_.edt)) {
+        err = "plain model: phase sampling cannot cross NemoChonk slot switches";
+        return false;
+    }
+    // The device switch is first: a failed switch leaves the host's active request untouched.  A cross-stage sync
+    // failure is fatal to the caller, since the core may already have switched an earlier stage.
+    if (!S.nc.select_slot(slot, err)) return false;
+    NcState::SlotState old;
+    old.pending_tok = S.pending_tok;
+    old.pending_pos = S.pending_pos;
+    old.drafts = std::move(S.drafts);
+    old.draft_gate = S.draft_gate;
+    old.sampler = sampler_;
+    NcState::SlotState& target = S.slot_save[(size_t) slot];
+    S.pending_tok = target.pending_tok;
+    S.pending_pos = target.pending_pos;
+    S.drafts = std::move(target.drafts);
+    S.draft_gate = target.draft_gate;
+    sampler_ = target.sampler;
+    S.slot_save[(size_t) S.cur_slot] = std::move(old);
+    S.cur_slot = slot;
+    return true;
 }
 
 // The state is a sequence: a call at a position before its end starts it again from 0 (a recurrent model cannot
@@ -192,9 +309,16 @@ bool PlainModel::nc_prompt(const int32_t* tokens, int64_t n, int64_t pos, int32_
                            std::string& err) {
     NemoChonk& nc = nc_->nc;
     if (!nc_seek(nc, pos, err)) return false;
+    // The multi-slot server stops an admission between whole chunks.  The default one-slot path keeps its old walk.
+    const bool stoppable = prompt_stop_ != nullptr && nc.slot_count() > 1;
+    if (stoppable) prompt_stopped_ = -1;
     // the progress line's pieces (the runner chunks inside): 16 chunks, so the stages' pipeline seldom drains
-    const int64_t step = 16 * nc_->chunk;
+    const int64_t step = stoppable ? nc_->chunk : 16 * nc_->chunk;
     for (int64_t at = 0; at < n; at += step) {
+        if (stoppable && prompt_stop_->load()) {
+            prompt_stopped_ = at;
+            return true;
+        }
         const int64_t m = std::min(step, n - at);
         const bool last = at + m == n;
         if (!nc.forward(tokens + at, m, false, last ? out : nullptr, last ? logits : nullptr, false, err)) return false;
@@ -217,65 +341,140 @@ bool PlainModel::nc_spec_start(int32_t first, int64_t pos, std::string& err, boo
     return true;
 }
 
-bool PlainModel::nc_spec_step(const std::vector<int32_t>& stop, int64_t limit, int32_t* emitted, int& n_emit,
-                              float* logits, std::string& err, const int32_t* follow, const int32_t* ext, int n_ext,
-                              bool ext_only) {
-    NcState& S = *nc_;
-    n_emit = 0;
-    if (S.pending_tok < 0 || limit <= 0) return true;
-    std::vector<int32_t> win{S.pending_tok};
-    const int room = std::max(0, std::min(opt_.max_t, S.wide_exact) - 1);
+namespace {
+
+struct NcSpecHostRef {
+    int32_t& pending_tok;
+    int64_t& pending_pos;
+    std::vector<int32_t>& drafts;
+    NemoChonkDraftGate& draft_gate;
+};
+
+struct NcSpecConfig {
+    int max_t;
+    int wide_exact;
+    int n_draft;
+    int64_t max_cells;
+    bool lazy_mtp;
+};
+
+struct NcSpecPlan {
+    std::vector<int32_t> win;
+    int64_t pos0 = 0;
+    int room = 0;
+    bool copy_proposal = false;
+    bool copy_filled = false;
+};
+
+struct NcSpecAcceptance {
+    int accepted = 0;
+    int evaluated = 0;
+};
+
+template <class Cut>
+NcSpecPlan nc_spec_plan(const NcSpecHostRef& host, const NcSpecConfig& config, const int32_t* ext, int n_ext,
+                        bool ext_only, Cut&& cut) {
+    NcSpecPlan plan;
+    plan.win.push_back(host.pending_tok);
+    plan.room = std::max(0, std::min(config.max_t, config.wide_exact) - 1);
     if (ext != nullptr && n_ext > 0) {
-        for (int i = 0; i < std::min(n_ext, room); ++i) win.push_back(ext[i]);
+        for (int i = 0; i < std::min(n_ext, plan.room); ++i) plan.win.push_back(ext[i]);
     } else if (!ext_only) {
-        for (int i = 0; i < std::min((int) S.drafts.size(), room); ++i) win.push_back(S.drafts[(size_t) i]);
+        for (int i = 0; i < std::min((int) host.drafts.size(), plan.room); ++i)
+            plan.win.push_back(host.drafts[(size_t) i]);
     }
-    int T = (int) win.size();
-    const auto pcut = strata::program::cut_window_at_phase(phase_sampling_, cur_phase_, win.data(), T);
-    if (pcut.T < T) {
-        win.resize((size_t) pcut.T);
-        T = pcut.T;
+    cut(plan.win);
+    plan.pos0 = host.pending_pos;
+    plan.copy_proposal = ext != nullptr && n_ext > 0;
+    return plan;
+}
+
+void nc_spec_clamp_plan(NcSpecPlan& plan, const NcSpecConfig& config) {
+    const int64_t rows = std::min<int64_t>((int64_t) plan.win.size(), config.max_cells - plan.pos0);
+    if (rows < 1) {
+        plan.win.clear();
+        return;
     }
-    const int64_t pos0 = S.pending_pos;
-    if (!nc_seek(S.nc, pos0, err)) return false;
-    T = (int) std::min<int64_t>(T, opt_.max_cells - pos0);
-    if (T < 1) return true;
-    const bool copy_filled = ext != nullptr && n_ext > 0 && T > 1;
-    std::vector<int32_t> picked((size_t) T, 0);
-    const auto t0 = Clock::now();
-    if (!S.nc.forward(win.data(), T, true, picked.data(), logits, T > 1, err)) return false;
-    S.ms_check += ms_since(t0);
-    int accepted = 0, evaluated = 0;
+    plan.win.resize((size_t) rows);
+    plan.copy_filled = plan.copy_proposal && rows > 1;
+}
+
+NcSpecAcceptance nc_spec_accept(const NcSpecPlan& plan, const std::vector<int32_t>& picked, const int32_t* follow,
+                                const std::vector<int32_t>& stop, int64_t limit, int32_t* emitted, int& n_emit) {
+    NcSpecAcceptance result;
+    n_emit = 0;
+    const int T = (int) plan.win.size();
     for (int i = 0; i < T; ++i) {
         const int32_t tok = follow ? follow[i] : picked[(size_t) i];
         emitted[n_emit++] = tok;
         const bool is_stop = std::find(stop.begin(), stop.end(), tok) != stop.end();
         if (is_stop || n_emit >= limit) break;
         if (i + 1 >= T) break;
-        ++evaluated;   // unlike offered, this counts only a comparison that actually ran
-        if (tok == win[(size_t) i + 1]) ++accepted;
+        ++result.evaluated;   // unlike offered, this counts only a comparison that actually ran
+        if (tok == plan.win[(size_t) i + 1]) ++result.accepted;
         else break;
     }
+    return result;
+}
+
+template <class Phase>
+int nc_spec_finish(const NcSpecHostRef& host, const NcSpecConfig& config, const NcSpecPlan& plan, int accepted,
+                   const int32_t* emitted, int n_emit, bool ext_only, int64_t& copy_windows,
+                   int64_t& copy_draft_skips, Phase&& advance) {
+    const int T = (int) plan.win.size();
+    const int64_t gate_windows_before = host.draft_gate.copy_windows;
+    const bool copy_confirmed = host.draft_gate.observe(plan.copy_filled, T, accepted);
+    copy_windows += host.draft_gate.copy_windows - gate_windows_before;
+    advance();
+    host.pending_pos = plan.pos0 + accepted + 1;
+    host.pending_tok = emitted[n_emit - 1];
+    host.drafts.clear();
+    const int n_draft = std::min(config.n_draft, plan.room);
+    const int64_t gate_skips_before = host.draft_gate.copy_draft_skips;
+    const bool skip_draft = n_draft > 0 && !ext_only && host.draft_gate.should_skip(config.lazy_mtp, copy_confirmed);
+    copy_draft_skips += host.draft_gate.copy_draft_skips - gate_skips_before;
+    return !ext_only && !skip_draft ? n_draft : 0;
+}
+
+}  // namespace
+
+bool PlainModel::nc_spec_step(const std::vector<int32_t>& stop, int64_t limit, int32_t* emitted, int& n_emit,
+                              float* logits, std::string& err, const int32_t* follow, const int32_t* ext, int n_ext,
+                              bool ext_only) {
+    NcState& S = *nc_;
+    n_emit = 0;
+    if (S.pending_tok < 0 || limit <= 0) return true;
+    const NcSpecHostRef host{S.pending_tok, S.pending_pos, S.drafts, S.draft_gate};
+    const NcSpecConfig config{opt_.max_t, S.wide_exact, S.n_draft, opt_.max_cells, S.lazy_mtp};
+    NcSpecPlan plan = nc_spec_plan(host, config, ext, n_ext, ext_only, [&](std::vector<int32_t>& win) {
+        const int T = (int) win.size();
+        const auto pcut = strata::program::cut_window_at_phase(phase_sampling_, cur_phase_, win.data(), T);
+        if (pcut.T < T) win.resize((size_t) pcut.T);
+    });
+    if (!nc_seek(S.nc, plan.pos0, err)) return false;
+    nc_spec_clamp_plan(plan, config);
+    const int T = (int) plan.win.size();
+    if (T < 1) return true;
+    std::vector<int32_t> picked((size_t) T, 0);
+    const auto t0 = Clock::now();
+    if (!S.nc.forward(plan.win.data(), T, true, picked.data(), logits, T > 1, err)) return false;
+    S.ms_check += ms_since(t0);
+    const NcSpecAcceptance acceptance = nc_spec_accept(plan, picked, follow, stop, limit, emitted, n_emit);
     if (T > 1) {
         ++S.windows;
         S.drafted += T - 1;
-        S.accepted += accepted;
-        S.evaluated += evaluated;
+        S.accepted += acceptance.accepted;
+        S.evaluated += acceptance.evaluated;
         const size_t positions = (size_t) (T - 1);
         if (S.accepted_by_position.size() < positions) S.accepted_by_position.resize(positions, 0);
         if (S.evaluated_by_position.size() < positions) S.evaluated_by_position.resize(positions, 0);
-        for (int i = 0; i < evaluated; ++i) ++S.evaluated_by_position[(size_t) i];
-        for (int i = 0; i < accepted; ++i) ++S.accepted_by_position[(size_t) i];
-        if (!S.nc.rollback(pos0, accepted + 1, err)) return false;
+        for (int i = 0; i < acceptance.evaluated; ++i) ++S.evaluated_by_position[(size_t) i];
+        for (int i = 0; i < acceptance.accepted; ++i) ++S.accepted_by_position[(size_t) i];
+        if (!S.nc.rollback(plan.pos0, acceptance.accepted + 1, err)) return false;
     }
-    const bool copy_confirmed = S.draft_gate.observe(copy_filled, T, accepted);
-    advance_phase(emitted, n_emit);
-    S.pending_pos = pos0 + accepted + 1;
-    S.pending_tok = emitted[n_emit - 1];
-    S.drafts.clear();
-    const int n_draft = std::min(S.n_draft, room);
-    const bool skip_draft = n_draft > 0 && !ext_only && S.draft_gate.should_skip(S.lazy_mtp, copy_confirmed);
-    if (!ext_only && !skip_draft && n_draft > 0) {
+    const int n_draft = nc_spec_finish(host, config, plan, acceptance.accepted, emitted, n_emit, ext_only,
+                                       S.copy_windows, S.copy_draft_skips, [&] { advance_phase(emitted, n_emit); });
+    if (n_draft > 0) {
         const auto td = Clock::now();
         if (!S.nc.draft(S.pending_tok, n_draft, S.drafts, err)) return false;
         S.ms_draft += ms_since(td);
@@ -344,7 +543,10 @@ bool PlainModel::nc_restore_state(const Snapshot& snap, std::string& err) {
 
 size_t PlainModel::nc_state_bytes(int64_t tokens) const { return nc_->nc.state_bytes(tokens); }
 bool PlainModel::nc_embed_token(int32_t tok, float* dst) const { return nc_->nc.embed(tok, dst); }
-void PlainModel::nc_set_sampler(const strata::kernels::SamplerParams& sp) { nc_->nc.set_sampler(sp); }
+void PlainModel::nc_set_sampler(const strata::kernels::SamplerParams& sp) {
+    nc_->nc.set_sampler(sp);
+    if (!nc_->slot_save.empty()) nc_->slot_save[(size_t) nc_->cur_slot].sampler = sp;
+}
 bool PlainModel::nc_set_logit_bias(const std::vector<float>& bias, std::string& err) {
     return nc_->nc.set_logit_bias(bias, err);
 }

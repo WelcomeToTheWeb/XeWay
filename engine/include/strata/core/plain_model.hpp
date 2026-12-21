@@ -471,6 +471,13 @@ public:
     /// device from session `from` to session `to` (-1: the live one, else a slot), the recurrent parts alone with
     /// `recurrent_only`; save_slot is save_state's for slot b.  Into the live session, the pending draft is dropped.
     int batch_slot_count() const;
+    /// NemoChonk's opt-in time-sliced sequence slots (NC_SLOTS=1 or 2), switched between whole forwards.  These are
+    /// independent requests, not --batch rows: batch_slot_count() stays zero and the dense batching path is not used.
+    /// Phase sampling/EDT cannot cross a multi-slot switch; snapshots remain caller-scoped, so restore must select the
+    /// same slot that saved them.
+    int nc_slot_count() const;
+    int nc_slot() const;
+    bool nc_select_slot(int slot, std::string& err);
     bool copy_session(int from, int to, int64_t tokens, bool recurrent_only, std::string& err);
     bool save_slot(int b, int64_t tokens, Snapshot& snap, std::string& err);
     /// A batch window: row t is token tokens[t] of slot slot[t] at its position pos[t], out[t] the token after it,
