@@ -4,6 +4,7 @@
 // generate run it: the model is core::NemoChonk (core/nemochonk.cpp), this file the serve loop's contract around it
 // (the sampler, the masks, the snapshots, and the MTP head's drafts checked in windows, as ERNIE's spec_step does).
 #include "strata/core/nemochonk.hpp"
+#include "nemochonk_snapshot.hpp"
 #include "strata/core/nemochonk_draft.hpp"
 #include "strata/core/plain_model.hpp"
 #include "strata/core/runtime.hpp"
@@ -43,6 +44,39 @@ struct PlainModel::NcState {
     int cur_slot = 0;
     int wide_exact = strata::kernels::kVerifyNarrowT;   // calibrated verify-row cap; narrow until calibration passes
     bool lazy_mtp = false;   // NC_MTP_LAZY=1: skip the chain only after a sustained, fully accepted copy streak
+
+    nc_snapshot::HostState host_snapshot(const strata::kernels::SamplerParams& sp) const {
+        nc_snapshot::HostState h;
+        h.slot = cur_slot;
+        h.pending_tok = pending_tok;
+        h.pending_pos = pending_pos;
+        h.drafts = drafts;
+        h.n_draft = n_draft;
+        h.wide_exact = wide_exact;
+        h.lazy_mtp = lazy_mtp;
+        h.copy_streak = draft_gate.copy_streak;
+        h.copy_windows = draft_gate.copy_windows;
+        h.copy_draft_skips = draft_gate.copy_draft_skips;
+        h.sampler = sp;
+        return h;
+    }
+
+    void commit_host_snapshot(const nc_snapshot::HostState& h, const strata::kernels::SamplerParams& sp) {
+        pending_tok = h.pending_tok;
+        pending_pos = h.pending_pos;
+        drafts = h.drafts;
+        draft_gate.copy_streak = h.copy_streak;
+        draft_gate.copy_windows = h.copy_windows;
+        draft_gate.copy_draft_skips = h.copy_draft_skips;
+        if (!slot_save.empty()) {
+            SlotState& saved = slot_save[(size_t) cur_slot];
+            saved.pending_tok = pending_tok;
+            saved.pending_pos = pending_pos;
+            saved.drafts = drafts;
+            saved.draft_gate = draft_gate;
+            saved.sampler = sp;
+        }
+    }
 };
 
 void PlainModel::nc_free(NcState* s) {
@@ -529,19 +563,112 @@ bool PlainModel::nc_spec_step_wide(const int32_t* ext, int n_ext, const std::vec
 }
 
 bool PlainModel::nc_save_state(int64_t tokens, Snapshot& snap, std::string& err) {
+    if (nc_ == nullptr) {
+        err = "plain model: NemoChonk is not loaded";
+        return false;
+    }
+    if (phase_sampling_.active() || base_sampler_.edt) {
+        err = "plain model: NemoChonk checkpoints do not include phase sampling or EDT state";
+        return false;
+    }
     snap = Snapshot{};
     snap.tokens = tokens;
-    return nc_->nc.save(tokens, snap.parts, snap.typesize, err);
+    NcState& S = *nc_;
+    const auto valid_token = [this](int32_t token) { return token >= 0 && (int64_t) token < n_vocab_; };
+    if (S.pending_tok < -1 || S.pending_pos < 0 || (S.pending_tok >= 0 && S.pending_pos != tokens) ||
+        (S.pending_tok >= 0 && !valid_token(S.pending_tok)) || (S.pending_tok < 0 && !S.drafts.empty())) {
+        err = "plain model: cannot save NemoChonk host state in the middle of a verify window";
+        return false;
+    }
+    for (int32_t token : S.drafts) {
+        if (!valid_token(token)) {
+            err = "plain model: cannot save an invalid NemoChonk draft token";
+            return false;
+        }
+    }
+    if (S.drafts.size() > nc_snapshot::kMaxHostDrafts) {
+        err = "plain model: too many NemoChonk drafts to save";
+        return false;
+    }
+    if (!S.nc.save(tokens, snap.parts, snap.typesize, err)) return false;
+    if (snap.parts.size() < 5 || snap.parts[snap.parts.size() - 4] != nc_snapshot::sampler_part(sampler_)) {
+        err = "plain model: NemoChonk host and device sampler state differ";
+        return false;
+    }
+    std::vector<uint8_t> host = nc_snapshot::host_part(S.host_snapshot(sampler_));
+    if (host.empty()) {
+        err = "plain model: too many NemoChonk drafts to save";
+        return false;
+    }
+    snap.parts.push_back(std::move(host));
+    snap.typesize.push_back(0);
+    return true;
 }
 
 bool PlainModel::nc_restore_state(const Snapshot& snap, std::string& err) {
-    nc_->pending_tok = -1;
-    nc_->drafts.clear();
-    nc_->draft_gate.reset_streak();
-    return nc_->nc.restore(snap.tokens, snap.parts, err);
+    if (nc_ == nullptr || snap.parts.empty()) {
+        err = "plain model: empty NemoChonk snapshot";
+        return false;
+    }
+    if (phase_sampling_.active() || base_sampler_.edt) {
+        err = "plain model: NemoChonk checkpoints do not include phase sampling or EDT state";
+        return false;
+    }
+    NcState& S = *nc_;
+    if (snap.parts[0].size() == nc_snapshot::kLegacyMetaBytes) {
+        if (!S.nc.restore(snap.tokens, snap.parts, err)) return false;
+        S.pending_tok = -1;
+        S.drafts.clear();
+        S.draft_gate.reset_streak();
+        return true;
+    }
+
+    nc_snapshot::HostState host;
+    if (!nc_snapshot::read_host_part(snap.parts.back(), host)) {
+        err = "plain model: invalid NemoChonk host snapshot part";
+        return false;
+    }
+    if (host.slot != S.cur_slot) {
+        err = "plain model: NemoChonk snapshot slot does not match the selected slot";
+        return false;
+    }
+    if (host.n_draft != S.n_draft || host.wide_exact != S.wide_exact || host.lazy_mtp != S.lazy_mtp) {
+        err = "plain model: NemoChonk snapshot draft configuration does not match";
+        return false;
+    }
+    const auto valid_token = [this](int32_t token) { return token >= 0 && (int64_t) token < n_vocab_; };
+    if (host.pending_tok < -1 || host.pending_pos < 0 || (host.pending_tok >= 0 && host.pending_pos != snap.tokens) ||
+        (host.pending_tok >= 0 && !valid_token(host.pending_tok)) || (host.pending_tok < 0 && !host.drafts.empty())) {
+        err = "plain model: invalid pending token in NemoChonk host snapshot";
+        return false;
+    }
+    for (int32_t token : host.drafts) {
+        if (!valid_token(token)) {
+            err = "plain model: invalid draft token in NemoChonk host snapshot";
+            return false;
+        }
+    }
+    if (snap.parts.size() < 6 || snap.parts[snap.parts.size() - 5] != nc_snapshot::sampler_part(host.sampler)) {
+        err = "plain model: NemoChonk host and device sampler state differ in the snapshot";
+        return false;
+    }
+    if (!S.nc.restore(snap.tokens, snap.parts, err, 1)) return false;
+    sampler_ = host.sampler;
+    S.nc.set_sampler(sampler_);
+    S.commit_host_snapshot(host, sampler_);
+    return true;
 }
 
-size_t PlainModel::nc_state_bytes(int64_t tokens) const { return nc_->nc.state_bytes(tokens); }
+PlainModel::NcStateBytes PlainModel::nc_state_bytes_by_category(int64_t tokens) const {
+    if (nc_ == nullptr) return {};
+    NcStateBytes bytes = nc_->nc.state_bytes_by_category(tokens);
+    const nc_snapshot::HostState host = nc_->host_snapshot(sampler_);
+    bytes.host = nc_snapshot::kHostFixedBytes + host.drafts.size() * sizeof(int32_t);
+    bytes.total = bytes.sum();
+    return bytes;
+}
+
+size_t PlainModel::nc_state_bytes(int64_t tokens) const { return nc_state_bytes_by_category(tokens).total; }
 bool PlainModel::nc_embed_token(int32_t tok, float* dst) const { return nc_->nc.embed(tok, dst); }
 void PlainModel::nc_set_sampler(const strata::kernels::SamplerParams& sp) {
     nc_->nc.set_sampler(sp);

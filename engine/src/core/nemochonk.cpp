@@ -5,6 +5,7 @@
 #include "strata/core/nemochonk.hpp"
 
 #include "strata/core/gpu.hpp"
+#include "nemochonk_snapshot.hpp"
 #include "strata/core/on_device.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
 #include "strata/kernels/elementwise.hpp"
@@ -1589,11 +1590,24 @@ struct NcStage {
         if (mtp && !f(pend, (size_t) N * 4, 4)) return false;
         return true;
     }
-    size_t state_bytes(int64_t tokens) const {
-        size_t n = gdp_state.size() * (size_t) (H * V * D + (KC - 1) * C) * 4;
-        n += kc.size() * (size_t) (tokens * (2 * HD + ID)) * 2;
-        if (mtp) n += (size_t) N * 4 + 16;
-        return n + 16;
+    NemoChonk::StateBytes state_bytes_by_category(int64_t tokens) const {
+        NemoChonk::StateBytes b;
+        b.recurrent = gdp_state.size() * (size_t) (H * V * D) * 4;
+        b.conv_history = gdp_hist.size() * (size_t) ((KC - 1) * C) * 4;
+        const size_t trunk = mtp && !kc.empty() ? kc.size() - 1 : kc.size();
+        for (size_t a = 0; a < trunk; ++a) {
+            b.kv += (size_t) tokens * (size_t) HD * 2 * 2;
+            b.indexer += (size_t) tokens * (size_t) ID * 2;
+        }
+        if (mtp) {
+            if (trunk < kc.size()) {
+                b.mtp_kv = (size_t) tokens * (size_t) HD * 2 * 2;
+                b.mtp_indexer = (size_t) tokens * (size_t) ID * 2;
+            }
+            b.mtp_pending = (size_t) N * 4;
+        }
+        b.total = b.sum();
+        return b;
     }
 };
 
@@ -1838,13 +1852,11 @@ bool NemoChonk::draft(int32_t tok, int n, std::vector<int32_t>& out, std::string
 
 bool NemoChonk::save(int64_t tokens, std::vector<std::vector<uint8_t>>& parts, std::vector<uint8_t>& typesize,
                      std::string& err) {
+    if (p_->stages.empty()) { err = "nemochonk: not loaded"; return false; }
     if (tokens != pos()) { err = "nemochonk: a snapshot is of the sequence's whole length only"; return false; }
     parts.clear();
     typesize.clear();
-    NcStage& L = p_->last();
-    const int64_t meta[3] = {tokens, L.mtp_done, L.pend_ok ? 1 : 0};
-    const auto* mb = reinterpret_cast<const uint8_t*>(meta);
-    parts.emplace_back(mb, mb + sizeof meta);
+    parts.emplace_back();   // the v2 header is filled after the device-part count is known
     typesize.push_back(0);
     for (auto& st : p_->stages) {
         set_current_device(st->dev);
@@ -1856,38 +1868,200 @@ bool NemoChonk::save(int64_t tokens, std::vector<std::vector<uint8_t>>& parts, s
         });
         if (!ok) { err = std::string("nemochonk: save: ") + gpu::last_error(); return false; }
     }
+    NcStage& L = p_->last();
+    nc_snapshot::Meta meta;
+    meta.tokens = tokens;
+    meta.mtp_done = L.mtp_done;
+    meta.pend_ok = L.pend_ok ? 1 : 0;
+    meta.slot = L.cur_slot;
+    meta.slots = L.n_slots;
+    meta.stages = (int32_t) p_->stages.size();
+    meta.vocab = (uint64_t) L.n_vocab;
+    meta.max_t = (int32_t) L.opt.max_t;
+    meta.mtp = L.mtp;
+    meta.history_bytes = L.history.size() * sizeof(int32_t);
+    meta.bias_bytes = L.d_bias != nullptr ? (size_t) L.n_vocab * sizeof(float) : 0;
+    const size_t words = (size_t) ((L.n_vocab + 31) / 32);
+    meta.allowed_rows = L.d_allowed != nullptr ? (uint32_t) L.allowed_rows : 0;
+    meta.allowed_words = meta.allowed_rows != 0 ? (uint32_t) words : 0;
+
+    parts.push_back(nc_snapshot::sampler_part(L.sampler));
+    typesize.push_back(0);
+    nc_snapshot::Writer history;
+    for (int32_t token : L.history) history.i32(token);
+    parts.push_back(history.take());
+    typesize.push_back(0);
+    parts.emplace_back((size_t) meta.bias_bytes);
+    typesize.push_back(4);
+    if (meta.bias_bytes != 0 && !gpu::copy(parts.back().data(), L.d_bias, (size_t) meta.bias_bytes)) {
+        err = std::string("nemochonk: save bias: ") + gpu::last_error();
+        return false;
+    }
+    const size_t allowed_bytes = (size_t) meta.allowed_rows * (size_t) meta.allowed_words * sizeof(uint32_t);
+    parts.emplace_back(allowed_bytes);
+    typesize.push_back(0);
+    if (allowed_bytes != 0 && !gpu::copy(parts.back().data(), L.d_allowed, allowed_bytes)) {
+        err = std::string("nemochonk: save allowed: ") + gpu::last_error();
+        return false;
+    }
+    meta.device_parts = (int32_t) (parts.size() - 1);
+    parts[0] = nc_snapshot::meta_part(meta);
     return true;
 }
 
-bool NemoChonk::restore(int64_t tokens, const std::vector<std::vector<uint8_t>>& parts, std::string& err) {
-    if (parts.empty() || parts[0].size() != 3 * sizeof(int64_t)) { err = "nemochonk: not a NemoChonk snapshot"; return false; }
-    int64_t meta[3];
-    std::memcpy(meta, parts[0].data(), sizeof meta);
-    if (meta[0] != tokens && tokens >= 0) { err = "nemochonk: the snapshot's length differs"; return false; }
+bool NemoChonk::restore(int64_t tokens, const std::vector<std::vector<uint8_t>>& parts, std::string& err,
+                        size_t trailing_parts) {
+    if (parts.empty() || p_->stages.empty() || trailing_parts > 1) {
+        err = "nemochonk: not a NemoChonk snapshot";
+        return false;
+    }
+    NcStage& L = p_->last();
+    nc_snapshot::Meta meta;
+    int64_t legacy[3] = {};
+    const bool v2 = parts[0].size() != nc_snapshot::kLegacyMetaBytes;
+    if (v2) {
+        if (!nc_snapshot::read_meta_part(parts[0], meta)) {
+            err = "nemochonk: bad v2 snapshot header";
+            return false;
+        }
+    } else if (!nc_snapshot::read_legacy_meta_part(parts[0], legacy) || trailing_parts != 0) {
+        err = "nemochonk: bad legacy snapshot header";
+        return false;
+    }
+    const int64_t state_tokens = v2 ? meta.tokens : legacy[0];
+    const int64_t mtp_done = v2 ? meta.mtp_done : legacy[1];
+    const bool pend_ok = v2 ? meta.pend_ok != 0 : legacy[2] != 0;
+    if ((tokens >= 0 && state_tokens != tokens) || state_tokens < 0 || state_tokens > L.opt.cells) {
+        err = "nemochonk: the snapshot's length differs";
+        return false;
+    }
+    if (v2 && (meta.pend_ok < 0 || meta.pend_ok > 1 || meta.mtp_done < 0 || meta.mtp_done > state_tokens ||
+               (meta.pend_ok == 0 && meta.mtp_done != 0))) {
+        err = "nemochonk: the snapshot's MTP position is invalid";
+        return false;
+    }
+    if (v2 && (meta.slot != L.cur_slot || meta.slots != L.n_slots || meta.stages != (int32_t) p_->stages.size() ||
+               meta.vocab != (uint64_t) L.n_vocab || meta.max_t != (int32_t) L.opt.max_t || meta.mtp != L.mtp)) {
+        err = "nemochonk: the snapshot's slot or model shape differs";
+        return false;
+    }
+
+    size_t legacy_parts = 0;
+    for (auto& st : p_->stages) {
+        const bool ok = st->each_part(state_tokens, [&](void*, size_t b, int) {
+            const size_t index = 1 + legacy_parts;
+            if (index >= parts.size() || parts[index].size() != b) return false;
+            ++legacy_parts;
+            return true;
+        });
+        if (!ok) {
+            err = "nemochonk: the snapshot does not fit this model's state";
+            return false;
+        }
+    }
+    const size_t device_parts = legacy_parts + (v2 ? 4 : 0);
+    if ((v2 && meta.device_parts != (int32_t) device_parts) || parts.size() != 1 + device_parts + trailing_parts) {
+        err = "nemochonk: the snapshot's part count differs";
+        return false;
+    }
+
+    strata::kernels::SamplerParams sampler;
+    std::vector<int32_t> history;
+    std::vector<float> bias;
+    std::vector<uint32_t> allowed;
+    if (v2) {
+        const size_t tail = 1 + legacy_parts;
+        if (!nc_snapshot::read_sampler_part(parts[tail], sampler) ||
+            meta.history_bytes != parts[tail + 1].size() || meta.history_bytes % sizeof(int32_t) != 0 ||
+            meta.bias_bytes != parts[tail + 2].size() ||
+            (meta.bias_bytes != 0 && meta.bias_bytes != (uint64_t) L.n_vocab * sizeof(float))) {
+            err = "nemochonk: bad sampler, history, or bias part";
+            return false;
+        }
+        nc_snapshot::Reader history_reader(parts[tail + 1]);
+        while (history_reader.remaining() != 0) {
+            int32_t token = 0;
+            if (!history_reader.i32(token)) {
+                err = "nemochonk: truncated history part";
+                return false;
+            }
+            history.push_back(token);
+        }
+        bias.resize((size_t) meta.bias_bytes / sizeof(float));
+        nc_snapshot::Reader bias_reader(parts[tail + 2]);
+        for (float& value : bias)
+            if (!bias_reader.f32(value)) {
+                err = "nemochonk: truncated bias part";
+                return false;
+            }
+        const size_t words = (size_t) ((L.n_vocab + 31) / 32);
+        const size_t allowed_bytes = (size_t) meta.allowed_rows * (size_t) meta.allowed_words * sizeof(uint32_t);
+        if (meta.allowed_rows > (uint32_t) L.opt.max_t ||
+            (meta.allowed_rows == 0 && (meta.allowed_words != 0 || allowed_bytes != 0)) ||
+            (meta.allowed_rows != 0 && meta.allowed_words != words) || allowed_bytes != parts[tail + 3].size()) {
+            err = "nemochonk: bad allowed-mask geometry";
+            return false;
+        }
+        allowed.resize(allowed_bytes / sizeof(uint32_t));
+        nc_snapshot::Reader allowed_reader(parts[tail + 3]);
+        for (uint32_t& value : allowed)
+            if (!allowed_reader.u32(value)) {
+                err = "nemochonk: truncated allowed-mask part";
+                return false;
+            }
+    }
+
     size_t at = 1;
     for (auto& st : p_->stages) {
         set_current_device(st->dev);
-        const bool ok = st->each_part(meta[0], [&](void* d, size_t b, int) {
-            if (at >= parts.size() || parts[at].size() != b) return false;
+        const bool ok = st->each_part(state_tokens, [&](void* d, size_t b, int) {
             const bool r = b == 0 || gpu::copy(d, parts[at].data(), b);
             ++at;
             return r;
         });
-        if (!ok) { err = "nemochonk: the snapshot does not fit this model's state"; return false; }
-        st->pos = meta[0];
+        if (!ok) {
+            err = "nemochonk: the snapshot does not fit this model's state";
+            return false;
+        }
+        st->pos = state_tokens;
         st->snap_valid = false;
     }
-    NcStage& L = p_->last();
-    L.mtp_done = meta[1];
-    L.pend_ok = meta[2] != 0;
+    L.mtp_done = mtp_done;
+    L.pend_ok = pend_ok;
+    if (v2) {
+        L.sampler = sampler;
+        L.history = std::move(history);
+        if (!set_logit_bias(bias, err) ||
+            !set_allowed(allowed.empty() ? nullptr : allowed.data(), (int) meta.allowed_rows, err))
+            return false;
+    }
     return true;
 }
 
-size_t NemoChonk::state_bytes(int64_t tokens) const {
-    size_t n = 0;
-    for (const auto& st : p_->stages) n += st->state_bytes(tokens);
-    return n;
+NemoChonk::StateBytes NemoChonk::state_bytes_by_category(int64_t tokens) const {
+    StateBytes total;
+    if (p_->stages.empty()) return total;
+    total.meta = nc_snapshot::kMetaBytes;
+    for (const auto& st : p_->stages) {
+        const StateBytes b = st->state_bytes_by_category(tokens);
+        total.recurrent += b.recurrent;
+        total.conv_history += b.conv_history;
+        total.kv += b.kv;
+        total.indexer += b.indexer;
+        total.mtp_kv += b.mtp_kv;
+        total.mtp_indexer += b.mtp_indexer;
+        total.mtp_pending += b.mtp_pending;
+    }
+    const NcStage& L = p_->last();
+    total.sampler = nc_snapshot::kSamplerBytes;
+    total.history = L.history.size() * sizeof(int32_t);
+    total.bias = L.d_bias != nullptr ? (size_t) L.n_vocab * sizeof(float) : 0;
+    total.allowed = L.d_allowed != nullptr ? (size_t) L.allowed_rows * (size_t) ((L.n_vocab + 31) / 32) * sizeof(uint32_t) : 0;
+    total.total = total.sum();
+    return total;
 }
+
+size_t NemoChonk::state_bytes(int64_t tokens) const { return state_bytes_by_category(tokens).total; }
 
 bool NemoChonk::embed(int32_t tok, float* dst) const {
     if (p_->stages.empty()) return false;

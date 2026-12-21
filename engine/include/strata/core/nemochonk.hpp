@@ -59,10 +59,24 @@ public:
     /// and chains n greedy drafts for the positions after it into `out`.
     bool has_mtp() const;
     bool draft(int32_t tok, int n, std::vector<int32_t>& out, std::string& err);
-    /// The sequence's state (pos() must be `tokens`): its parts (typesize: 4 F32, 2 F16, 0 bytes); restore sets pos.
+    struct StateBytes {
+        size_t meta = 0, recurrent = 0, conv_history = 0, kv = 0, indexer = 0;
+        size_t mtp_kv = 0, mtp_indexer = 0, mtp_pending = 0;
+        size_t sampler = 0, history = 0, bias = 0, allowed = 0, host = 0, total = 0;
+        size_t sum() const {
+            return meta + recurrent + conv_history + kv + indexer + mtp_kv + mtp_indexer + mtp_pending +
+                   sampler + history + bias + allowed + host;
+        }
+    };
+    /// The selected slot's sequence state (pos() must be `tokens`): its parts (typesize: 4 F32, 2 F16, 0 bytes).
+    /// New saves use the slotted v2 header and include sampler/history/bias/allowed.  Restore accepts that format or
+    /// the legacy 24-byte-header format, and must select the slot that was selected for save.
     bool save(int64_t tokens, std::vector<std::vector<uint8_t>>& parts, std::vector<uint8_t>& typesize,
               std::string& err);
-    bool restore(int64_t tokens, const std::vector<std::vector<uint8_t>>& parts, std::string& err);
+    /// trailing_parts is the opaque host-part count used by PlainModel; direct device restores leave it zero.
+    bool restore(int64_t tokens, const std::vector<std::vector<uint8_t>>& parts, std::string& err,
+                 size_t trailing_parts = 0);
+    StateBytes state_bytes_by_category(int64_t tokens) const;
     size_t state_bytes(int64_t tokens) const;
     /// A token's embedding row (n_embd floats, host)
     bool embed(int32_t tok, float* dst) const;

@@ -2479,6 +2479,10 @@ if(STRATA_NATIVE_EXPERTS)
     target_link_libraries(nc_rollback_test PRIVATE strata_kernels strata_artifact ggml-base)
   endif()
   if(STRATA_BUILD_TESTS)
+    # NemoChonk's fixed-width snapshot codecs: sampler bits, legacy/v2 framing and host drafts; no model or GPU
+    add_executable(nc_snapshot_test tests/core/nc_snapshot_test.cpp)
+    target_include_directories(nc_snapshot_test PRIVATE include)
+    add_test(NAME nc_snapshot_test COMMAND nc_snapshot_test)
     # the Q5_1 block dequantizer (a Q5_1 PLE table, upstream #651) against ggml's, synthetic blocks: no model, no GPU
     add_executable(dequant_q5_1_test tests/core/dequant_q5_1_test.cpp)
     target_link_libraries(dequant_q5_1_test PRIVATE strata_artifact ggml-base)

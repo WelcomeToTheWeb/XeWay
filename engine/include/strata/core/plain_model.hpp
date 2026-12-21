@@ -32,6 +32,7 @@
 #pragma once
 
 #include "strata/artifact/model_spec.hpp"
+#include "strata/core/nemochonk.hpp"
 #include "strata/core/conversation_arena.hpp"
 #include "strata/core/draft_head.hpp"
 #include "strata/core/expert_cache.hpp"
@@ -444,8 +445,9 @@ public:
     void guard_logits(const float* logits, int rows, int vocab, strata::gpu::Stream stream) const;
     /// The state of the first `tokens` tokens on the host (a conversation set aside: plain_serve's conversation
     /// cache and session files): every attention layer's K/V pages that hold them, every recurrent layer's state and
-    /// convolution history, GLM's DSA caches.  The device is synchronized first; restore puts it back as it was, the
-    /// pending draft dropped.
+    /// convolution history, GLM's DSA caches.  The device is synchronized first; restore puts it back as it was.
+    /// NemoChonk v2 also resumes the pending draft and sampler; legacy NemoChonk snapshots keep the old drop behavior.
+    /// NemoChonk saves and restores are refused while phase sampling or EDT is active: that machine is not in the snapshot.
     struct Snapshot {
         int64_t tokens = 0;
         std::vector<std::vector<uint8_t>> parts;
@@ -1003,6 +1005,8 @@ private:
     void nc_set_wide_exact(int width);
     bool nc_save_state(int64_t tokens, Snapshot& snap, std::string& err);
     bool nc_restore_state(const Snapshot& snap, std::string& err);
+    using NcStateBytes = NemoChonk::StateBytes;
+    NcStateBytes nc_state_bytes_by_category(int64_t tokens) const;
     size_t nc_state_bytes(int64_t tokens) const;
     bool nc_embed_token(int32_t tok, float* dst) const;
     void nc_set_sampler(const strata::kernels::SamplerParams& sp);
