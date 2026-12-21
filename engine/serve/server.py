@@ -2061,6 +2061,44 @@ class StrataEngine:
                 raise EngineDied("the engine did not answer the ENC command")
         return replies
 
+    def encode_video_pairs(self, jobs: list[tuple[Path, Path, Path]], *, register: bool = False,
+                           timeout: float | None = VISION_ENCODE_S) -> list[str]:
+        """`ENCV`/`ENCVM` batch over the engine's pipe for Glimmer Dynamic Vision Loan.
+        Returns one `"OK <n> <nx> <ny> <ms>[ media=<handle>]"` line per temporal pair; raises ValueError on `ENC ERR`."""
+        if not jobs:
+            return []
+        for f1, f2, out in jobs:
+            s = str(f1) + str(f2) + str(out)
+            if " " in s or any(c in s for c in "\r\n\0"):
+                raise ValueError("invalid video encode paths")
+        proc = self.proc
+        if not self.alive() or proc is None or proc.stdin is None:
+            raise EngineDied("the engine is not running")
+        head = "ENCVM" if register else "ENCV"
+        triples = " ".join(f"{f1} {f2} {out}" for f1, f2, out in jobs)
+        proc.stdin.write(f"{head} {triples}\n")
+        proc.stdin.flush()
+        deadline = time.time() + max(10.0, float(timeout or 60.0)) * max(1, len(jobs))
+        replies: list[str] = []
+        while len(replies) < len(jobs):
+            try:
+                line = self.lines.get(timeout=max(0.1, deadline - time.time()))
+            except queue.Empty:
+                raise EngineDied("the engine did not answer the ENCV command") from None
+            if line is None:
+                raise EngineDied("the engine ended")
+            line = line.strip()
+            if line.startswith("ENC ERR "):
+                raise ValueError(line[8:].strip() or "the engine refused ENCV")
+            if line.startswith("ERR "):
+                raise ValueError(line[4:].strip() or "the engine refused ENCV")
+            if line.startswith("ENC OK "):
+                replies.append(line[4:])
+                continue
+            if time.time() > deadline:
+                raise EngineDied("the engine did not answer the ENCV command")
+        return replies
+
     RESTART_RETRY_S = 15.0   # between the tries of restart(): a dying engine's VRAM may take a while to come back
 
     @staticmethod
@@ -4632,12 +4670,21 @@ class Vision:
         grid and applies the pre-shuffle average pool.  Only valid for a muse-glimmer-1.5 mmproj; other readers
         reject ENCV.  `keep`: files the caller still needs (never evicted by this call)."""
         self._wait_async_start()
-        if self.dead:
-            raise ValueError("images are unavailable: " + self.dead)
-        if self.proc is None or self.proc.stdin is None:
-            raise ValueError("the picture reader is not running")
         with self.lock:
             self._ensure_dir()
+            if getattr(self, "_needs_restart", False) and getattr(self, "spawn", None) is not None:
+                self._needs_restart = False
+                try:
+                    self._start()
+                    self.restarts = getattr(self, "restarts", 0) + 1
+                except (OSError, RuntimeError) as e:
+                    if not self.dead:
+                        self.dead = f"vision restart failed: {e}"
+                    raise ValueError("images are unavailable: " + self.dead) from None
+            if self.dead:
+                raise ValueError("images are unavailable: " + self.dead)
+            if self.proc is None or self.proc.stdin is None:
+                raise ValueError("the picture reader is not running")
             stem = "pair-" + hashlib.sha256(first + b"\x00" + second).hexdigest()[:32]
             img1, img2 = self.dir / f"{stem}.a.img", self.dir / f"{stem}.b.img"
             out = self.dir / f"{stem}.sve"
@@ -4980,6 +5027,48 @@ class EngineVision(Vision):
             if not getattr(self, "cache_batches", 0):
                 self._evict_cache({str(results[k][0]) for _, _, _, k, _ in items})
             return [results[k] for _, _, _, k, _ in items]
+
+    def encode_pair(self, first: bytes, second: bytes, keep=()) -> tuple[Path, int]:
+        if not self._dynamic_available() or not hasattr(self.engine, "encode_video_pairs"):
+            with self.lock:
+                if not self.on_cpu:
+                    why = ("the engine was started without dynamic vision support"
+                           if not self._dynamic_fallback else (self.fallback_why or "dynamic vision unavailable"))
+                    self._activate_cpu_fallback(why)
+            return super().encode_pair(first, second, keep=keep)
+        with self.lock:
+            self._sync_engine_epoch()
+            self._ensure_dir()
+            info = getattr(self.engine, "info", None) or {}
+            register = str(info.get("media_cache")) == "1"
+            stem = "pair-" + hashlib.sha256(first + b"\x00" + second).hexdigest()[:32]
+            tag = uuid.uuid4().hex[:8]
+            img1 = self.dir / f"{stem}-{tag}.a.img"
+            img2 = self.dir / f"{stem}-{tag}.b.img"
+            part = self.dir / f"{stem}-{tag}.part"
+            out = self.dir / f"{stem}.sve"
+            try:
+                img1.write_bytes(first)
+                img2.write_bytes(second)
+                line = self.engine.encode_video_pairs([(img1, img2, part)], register=register)[0]
+                parts = line.split()
+                n = int(parts[1])
+                os.replace(part, out)
+                handle = next((w[6:] for w in parts if w.startswith("media=")), None)
+                if register and handle:
+                    self._path_handles[str(out)] = handle
+                self._evict_cache({str(p) for p in keep} | {str(out)})
+                return out, n
+            except ValueError as e:
+                msg = str(e)
+                if ("no_room" in msg or "not loaded" in msg or "cannot lend" in msg or "not available" in msg):
+                    self._activate_cpu_fallback(msg)
+                    return super().encode_pair(first, second, keep=keep)
+                raise ValueError("the video pair could not be read: " + msg) from None
+            finally:
+                for p in (img1, img2, part):
+                    with contextlib.suppress(OSError):
+                        p.unlink(missing_ok=True)
 
 
 class Translation:
@@ -6559,8 +6648,8 @@ class Service:
         decoding (INFO grammar=1: not with --batch-groups above 1).  STRATA_GRAMMAR=0 keeps
         every reply unconstrained (checked after it, as before).  -> whether it was attached."""
         info = getattr(self.engine, "info", None) or {}
-        if grammar is None or str(info.get("grammar")) != "1" or not self.tokenizer_dir or \
-                envvars.get("GRAMMAR") == "0":
+        if grammar is None or getattr(self, "glimmer", False) or str(info.get("grammar")) != "1" or \
+                not self.tokenizer_dir or envvars.get("GRAMMAR") == "0":
             return False
         req["strata_grammar"] = {**grammar, "vocab": self.tokenizer_dir, "prefix": ""}
         return True
@@ -8022,14 +8111,16 @@ class Service:
         glimmer_video_sources = (videos_of(messages)
                                  if getattr(self, "glimmer", False) and getattr(self, "glimmer_video", None)
                                  else [])
-        video_encoded: list = []          # (sve_path, tokens) per temporal pair, in prompt order
-        video_groups: list = []           # one [(timestamp, tokens), ...] list per <|video|> marker
+        video_encoded_by_video: list[list[tuple[Path, int]]] = []  # per <|video|> marker: [(sve_path, tokens), ...]
+        video_groups: list = []                                    # per <|video|> marker: [(timestamp, tokens), ...]
         if not images and not glimmer_video_sources:
             self._vision_release_if_immediate()
         if images or glimmer_video_sources:
+            glimmer_markers = None
             if getattr(self, "glimmer", False):
-                glimmer_dialect.require_engine_media_markers(glimmer_dialect.media_from_kwargs(
-                    kwargs, getattr(self.template, "media_markers", None) or glimmer_dialect.DEFAULT_MEDIA))
+                glimmer_markers = glimmer_dialect.media_from_kwargs(
+                    kwargs, getattr(self.template, "media_markers", None) or glimmer_dialect.DEFAULT_MEDIA)
+                glimmer_dialect.require_engine_media_markers(glimmer_markers)
             if self.vision is None:
                 if self.text_only:
                     raise ValueError("images are not available: " + self.text_only)
@@ -8042,30 +8133,24 @@ class Service:
                 pad = self.tok.encode(IMAGE_PAD, parse_special=True)[0]
                 start = self.tok.encode(VISION_START, parse_special=True)[0]
 
-            # Glimmer video pairs first: each pair goes through ENCV, producing one SVE file and one timestamped
-            # group per pair.  Done before images so a video-only request still starts the reader.
+            # Extract video frames and download image URLs outside the FIFO so slow ffmpeg/network I/O never stalls
+            # other requests waiting on the GPU.
+            video_pair_batches: list[list[dict]] = []
             if glimmer_video_sources:
                 gsettings = self.glimmer_video
-                for vsrc in glimmer_video_sources:
-                    if cancel is not None and cancel.is_set():
-                        raise ClientGone()
-                    vdata = self.video_bytes(vsrc)
-                    pairs = video_frames.glimmer_pairs(vdata, gsettings,
-                                                       workdir=str(self.vision.dir) if self.vision else None)
-                    groups: list = []
-                    for pair in pairs:
+                try:
+                    for vsrc in glimmer_video_sources:
                         if cancel is not None and cancel.is_set():
                             raise ClientGone()
-                        sve_path, n_tokens = self.vision.encode_pair(
-                            pair["frame1"], pair["frame2"],
-                            keep=[p for p, _ in encoded] + [p for p, _ in video_encoded])
-                        video_encoded.append((sve_path, n_tokens))
-                        groups.append((pair["timestamp"], n_tokens))
-                    video_groups.append(groups)
+                        vdata = self.video_bytes(vsrc)
+                        video_pair_batches.append(
+                            video_frames.glimmer_pairs(vdata, gsettings,
+                                                       workdir=str(self.vision.dir) if self.vision else None))
+                except BaseException:
+                    self._vision_release_if_immediate()
+                    raise
 
-            # An image URL is downloaded first, outside the FIFO: under it, a slow server held every other request
-            # for as long as urlopen waited.  When an image_source policy is active, non-data sources are read under
-            # that policy here too so remote requests never hand an arbitrary path to the vision encoder.
+            details: list = []
             if images:
                 allowed = image_source.current_sources()
 
@@ -8084,41 +8169,76 @@ class Service:
                 except BaseException:
                     self._vision_release_if_immediate()
                     raise
-                # Encode on the GPU only while the engine is idle: the engine and a GPU image encoder must not contend
-                # on the GPU.  A resident non-elastic CPU encoder uses no GPU, so it can overlap with another request's
-                # GPU work outside self.fifo (serialized on self.vision.lock).
-                cap = self._new_image_token_cap()
-                need_fifo = (getattr(self.vision, "elastic", False)
-                             or (self.vision.reader_kind() if hasattr(self.vision, "reader_kind") else "gpu") != "cpu")
-                turn_ctx = self._turn(cancel) if need_fifo else contextlib.nullcontext()
-                t_vis = time.monotonic()
-                with turn_ctx, (self.vision.batch() if hasattr(self.vision, "batch") else contextlib.nullcontext()):
-                    try:
-                        cached = hasattr(self.vision, "all_cached") and self.vision.all_cached(images, details)
-                        if need_fifo and not cached:
-                            self._vision_up()
+
+            # Encode on the GPU only while the engine is idle: the engine and a GPU image encoder must not contend
+            # on the GPU.  A resident non-elastic CPU encoder uses no GPU, so it can overlap with another request's
+            # GPU work outside self.fifo (serialized on self.vision.lock).
+            cap = self._new_image_token_cap()
+            need_fifo = (getattr(self.vision, "elastic", False)
+                         or (self.vision.reader_kind() if hasattr(self.vision, "reader_kind") else "gpu") != "cpu")
+            turn_ctx = self._turn(cancel) if need_fifo else contextlib.nullcontext()
+            t_vis = time.monotonic()
+            with turn_ctx, (self.vision.batch() if hasattr(self.vision, "batch") else contextlib.nullcontext()):
+                try:
+                    cached = (not video_pair_batches and bool(images)
+                              and hasattr(self.vision, "all_cached") and self.vision.all_cached(images, details))
+                    if need_fifo and not cached:
+                        self._vision_up()
+                    if images:
                         encoded = (self.vision.encode_all(images, cancel, details=details, max_new_tokens=cap)
                                    if hasattr(self.vision, "encode_all")
                                    else [self.vision.encode(src) for src in images])
-                    except ImageTokenLimitError:
-                        self.forget_prompt(encoded_ids)
-                        raise
-                    finally:
-                        self.last_image_at = time.time()
-                        if need_fifo and self._vision_release_immediately():
-                            self._vision_release_locked("right after encoding")
-                self.prep_timings.vision_ms = round((time.monotonic() - t_vis) * 1000.0, 2)
+                    if video_pair_batches:
+                        keep_paths = [p for p, _ in encoded]
+                        for pairs in video_pair_batches:
+                            v_enc: list[tuple[Path, int]] = []
+                            groups: list = []
+                            for pair in pairs:
+                                if cancel is not None and cancel.is_set():
+                                    raise ClientGone()
+                                sve_path, n_tokens = self.vision.encode_pair(
+                                    pair["frame1"], pair["frame2"], keep=keep_paths)
+                                v_enc.append((sve_path, n_tokens))
+                                keep_paths.append(sve_path)
+                                groups.append((pair["timestamp"], n_tokens))
+                            video_encoded_by_video.append(v_enc)
+                            video_groups.append(groups)
+                except ImageTokenLimitError:
+                    self.forget_prompt(encoded_ids)
+                    raise
+                finally:
+                    self.last_image_at = time.time()
+                    if need_fifo and self._vision_release_immediately():
+                        self._vision_release_locked("right after encoding")
+            self.prep_timings.vision_ms = round((time.monotonic() - t_vis) * 1000.0, 2)
             if getattr(self, "glimmer", False):
-                all_encoded = encoded + video_encoded
+                enc_special = lambda text: self.tok.encode(text, parse_special=True)
+                img_tok_ids = enc_special(glimmer_markers.image)
+                image_id = img_tok_ids[0] if len(img_tok_ids) == 1 else None
+                video_id = None
+                if video_groups:
+                    vid_tok_ids = enc_special(glimmer_markers.video)
+                    video_id = vid_tok_ids[0] if len(vid_tok_ids) == 1 else None
+                pre_ids = ids
                 ids = glimmer_dialect.expand_media_ids(
-                    ids, encoded, videos=video_groups,
-                    markers=glimmer_dialect.media_from_kwargs(
-                        kwargs, getattr(self.template, "media_markers", None) or glimmer_dialect.DEFAULT_MEDIA),
-                    encode_special=lambda text: self.tok.encode(text, parse_special=True),
+                    pre_ids, encoded, videos=video_groups,
+                    markers=glimmer_markers,
+                    encode_special=enc_special,
                     encode_text=lambda text: self.tok.encode(text, parse_special=False))
+                # Order SVE blocks to match exact left-to-right prompt order of <|image|> and <|video|> spans.
+                all_encoded: list = []
+                img_at = vid_at = 0
+                for tok_id in pre_ids:
+                    if image_id is not None and tok_id == image_id:
+                        all_encoded.append(encoded[img_at])
+                        img_at += 1
+                    elif video_id is not None and tok_id == video_id:
+                        all_encoded.extend(video_encoded_by_video[vid_at])
+                        vid_at += 1
                 return messages, ids, encoded_ids, all_encoded
             if not images:
-                return messages, ids, encoded_ids, video_encoded
+                flat_video = [item for grp in video_encoded_by_video for item in grp]
+                return messages, ids, encoded_ids, flat_video
             # one <|image_pad|> per image -> one per image token.  Only the markers the template writes for an image
             # (right after <|vision_start|>) are images: the same text inside a message (an agent reading these docs,
             # #150) is kept as plain text, or it took an image's place and the counts no longer matched.
@@ -17106,7 +17226,7 @@ def _run_main(state: dict[str, Any], stop_requested: threading.Event) -> int:
         svc.tokenizer_dir = str(tpath.resolve())
     svc.public_urls = True                             # #28: a request's image URL only from a public address
     svc.video = video_frames.config(cfg)               # the vision section's "video": a chat's video as frames
-    svc.glimmer_video = video_frames.glimmer_config(cfg)  # Glimmer 1.5: temporal pairs via ENCV, not flat frames
+    svc.glimmer_video = video_frames.glimmer_config(cfg, force=svc.glimmer)  # Glimmer 1.5: temporal pairs via ENCV, not flat frames
     if svc.glimmer_video:
         svc.video = svc.glimmer_video
         frontend_api.VIDEO_ON = True

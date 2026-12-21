@@ -184,11 +184,11 @@ GLIMMER_DEFAULTS = {"fps": 2.0, "max_frames": 600, "frame_tokens": 256}
 GLIMMER_LIMITS = {"fps": (0.05, 8.0), "max_frames": (2, 600), "frame_tokens": (32, 4096)}
 
 
-def glimmer_config(cfg: dict) -> dict | None:
+def glimmer_config(cfg: dict, *, force: bool = False) -> dict | None:
     """The config's Glimmer video settings, or None when Glimmer video is off.  Like ``config`` but with the 1.5
-    processor's defaults and limits, and only when the vision section names Glimmer."""
+    processor's defaults and limits, and only when the vision section names Glimmer (or ``force=True``)."""
     vision = cfg.get("vision")
-    if not isinstance(vision, dict) or not vision.get("glimmer"):
+    if not isinstance(vision, dict) or (not force and not vision.get("glimmer")):
         return None
     video = vision.get("video")
     if not isinstance(video, dict) or video.get("enabled") is not True:

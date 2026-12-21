@@ -4,7 +4,10 @@
 
 #include "strata/core/vision_glimmer.hpp"
 #ifdef STRATA_GLIMMER_RUNTIME_TEST
+#include "strata/core/gpu.hpp"
+#include "strata/core/runtime.hpp"
 #include "strata/core/vision.hpp"
+#include "strata/prefill/gemm.hpp"
 #endif
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/kernels/bf16_bits.hpp"
@@ -724,11 +727,171 @@ bool test_vision_interface() {
 
         strata::core::Vision staged;
         std::string staged_error;
-        if (!expect(!staged.open_staged(path.string(), staged_error) &&
-                        staged_error.find("open_cpu") != std::string::npos,
-                    "the unimplemented staged Glimmer graph fails clearly instead of misloading")) return false;
+        if (!expect(staged.open_staged(path.string(), staged_error), staged_error.c_str())) return false;
+        const std::vector<uint64_t> blocks = staged.staged_block_sizes(16);
+        if (!expect(staged.staged() && staged.glimmer() && staged.dim() == 20 && staged.video_pool_factor() == 2 &&
+                        !blocks.empty() && staged.arena_bytes(16) > 0,
+                    "Vision::open_staged stages the Glimmer GPU graph and reports arena block sizes")) return false;
     } catch (const std::exception& e) {
         return expect(false, e.what());
+    }
+    return true;
+}
+
+bool test_vision_gpu_parity(const std::string& real_mmproj) {
+    void* stream = strata::core::Runtime::get().create_stream();
+    strata::prefill::Gemm::prepare();
+    strata::prefill::Gemm::settle();
+    struct GemmGuard {
+        ~GemmGuard() { strata::prefill::Gemm::finish(); }
+    } gemm_guard;
+
+    auto cosine = [](const std::vector<float>& a, const std::vector<float>& b) -> double {
+        double dot = 0.0, na = 0.0, nb = 0.0;
+        for (size_t i = 0; i < a.size(); ++i) {
+            dot += (double) a[i] * (double) b[i];
+            na += (double) a[i] * (double) a[i];
+            nb += (double) b[i] * (double) b[i];
+        }
+        return (na > 0.0 && nb > 0.0) ? dot / (std::sqrt(na) * std::sqrt(nb)) : 0.0;
+    };
+    auto max_diff = [](const std::vector<float>& a, const std::vector<float>& b) -> float {
+        float m = 0.0f;
+        for (size_t i = 0; i < a.size(); ++i) m = std::max(m, std::fabs(a[i] - b[i]));
+        return m;
+    };
+
+    auto alloc_spans = [&](const std::vector<uint64_t>& sizes, std::vector<void*>& owned,
+                           std::vector<std::pair<uint8_t*, uint64_t>>& spans) -> bool {
+        // Pack into <= 512 MiB device allocations so Intel L0 single-allocation limits are never hit.
+        constexpr uint64_t kSpanCap = 512ull << 20;
+        uint64_t cur = 0;
+        auto flush = [&]() -> bool {
+            if (cur == 0) return true;
+            void* p = strata::gpu::alloc_device((size_t) cur);
+            if (!p) return false;
+            owned.push_back(p);
+            spans.push_back({static_cast<uint8_t*>(p), cur});
+            cur = 0;
+            return true;
+        };
+        for (uint64_t s : sizes) {
+            const uint64_t aligned = (s + 255u) & ~uint64_t(255u);
+            if (cur > 0 && cur + aligned > kSpanCap) {
+                if (!flush()) return false;
+            }
+            cur += aligned;
+            if (cur >= kSpanCap) {
+                if (!flush()) return false;
+            }
+        }
+        return flush();
+    };
+
+    // 1. Synthetic mmproj: GPU direct + staged-loan vs CPU FP32 host reference (image + pair + video).
+    {
+        const std::filesystem::path path = make_encoder_mmproj_file(tiny_vision_spec());
+        const RemoveFile cleanup{path};
+        strata::core::Vision cpu_v, gpu_v, staged_v;
+        std::string err;
+        if (!expect(cpu_v.open_cpu(path.string(), 1, err), err.c_str())) return false;
+        if (!expect(gpu_v.open(path.string(), stream, err), err.c_str())) return false;
+        if (!expect(staged_v.open_staged(path.string(), err), err.c_str())) return false;
+        const g::PreprocessedImage first = tiny_image(4, 4, 31);
+        const g::PreprocessedImage second = tiny_image(4, 4, 47);
+
+        const strata::core::VisionOut cpu_img = cpu_v.encode(first.rgb.data(), 4, 4);
+        const strata::core::VisionOut gpu_img = gpu_v.encode(first.rgb.data(), 4, 4);
+        const strata::core::VisionOut cpu_vid = cpu_v.encode_pair(first.rgb.data(), second.rgb.data(), 4, 4, true);
+        const strata::core::VisionOut gpu_vid = gpu_v.encode_pair(first.rgb.data(), second.rgb.data(), 4, 4, true);
+
+        const float img_md = max_diff(cpu_img.main, gpu_img.main);
+        const float vid_md = max_diff(cpu_vid.main, gpu_vid.main);
+        const double img_cos = cosine(cpu_img.main, gpu_img.main);
+        const double vid_cos = cosine(cpu_vid.main, gpu_vid.main);
+        std::printf("vision_glimmer_gpu synth: img max_diff=%.6f cos=%.6f; vid max_diff=%.6f cos=%.6f\n",
+                    img_md, img_cos, vid_md, vid_cos);
+        if (!expect(gpu_img.rows == cpu_img.rows && gpu_img.dim == cpu_img.dim && img_md < 2e-3f && img_cos > 0.99,
+                    "GPU Glimmer image encode matches host FP32 reference")) return false;
+        if (!expect(gpu_vid.rows == cpu_vid.rows && gpu_vid.dim == cpu_vid.dim && vid_md < 2e-3f && vid_cos > 0.97,
+                    "GPU Glimmer video encode_pair matches host FP32 reference")) return false;
+
+        // Staged loan attach -> encode -> encode_pair -> detach
+        std::vector<void*> owned;
+        std::vector<std::pair<uint8_t*, uint64_t>> spans;
+        struct FreeSpans {
+            std::vector<void*>& ptrs;
+            ~FreeSpans() { for (void* p : ptrs) strata::gpu::free(p); }
+        } free_spans{owned};
+        if (!expect(alloc_spans(staged_v.staged_block_sizes(16), owned, spans), "allocate staged spans")) return false;
+        if (!expect(staged_v.attach(stream, spans, 16, err), err.c_str())) return false;
+        const strata::core::VisionOut st_img = staged_v.encode(first.rgb.data(), 4, 4);
+        const strata::core::VisionOut st_vid = staged_v.encode_pair(first.rgb.data(), second.rgb.data(), 4, 4, true);
+        staged_v.detach();
+        const float st_img_md = max_diff(gpu_img.main, st_img.main);
+        const float st_vid_md = max_diff(gpu_vid.main, st_vid.main);
+        std::printf("vision_glimmer_staged synth vs gpu: img max_diff=%.6f; vid max_diff=%.6f\n", st_img_md, st_vid_md);
+        if (!expect(st_img_md < 1e-4f && st_vid_md < 1e-4f,
+                    "Staged-loan Glimmer encode matches direct GPU encode")) return false;
+    }
+
+    // 2. Real mmproj (if supplied): GPU + staged-loan vs CPU FP32 host on small image (56x56) and video (56x56).
+    if (!real_mmproj.empty()) {
+        strata::core::Vision cpu_v, staged_v;
+        auto gpu_v = std::make_unique<strata::core::Vision>();
+        std::string err;
+        if (!expect(cpu_v.open_cpu(real_mmproj, 1, err), err.c_str())) return false;
+        if (!expect(gpu_v->open(real_mmproj, stream, err), err.c_str())) return false;
+        const int64_t side = 56;
+        const g::PreprocessedImage first = tiny_image(side, side, 101);
+        const g::PreprocessedImage second = tiny_image(side, side, 203);
+        const strata::core::VisionOut cpu_img = cpu_v.encode(first.rgb.data(), side, side);
+        const strata::core::VisionOut gpu_img = gpu_v->encode(first.rgb.data(), side, side);
+        const strata::core::VisionOut cpu_vid = cpu_v.encode_pair(first.rgb.data(), second.rgb.data(), side, side, true);
+        const strata::core::VisionOut gpu_vid = gpu_v->encode_pair(first.rgb.data(), second.rgb.data(), side, side, true);
+        const float img_md = max_diff(cpu_img.main, gpu_img.main);
+        const float vid_md = max_diff(cpu_vid.main, gpu_vid.main);
+        const double img_cos = cosine(cpu_img.main, gpu_img.main);
+        const double vid_cos = cosine(cpu_vid.main, gpu_vid.main);
+        std::printf("vision_glimmer_gpu real(%lldx%lld): img rows=%lld max_diff=%.5f cos=%.6f; vid rows=%lld max_diff=%.5f cos=%.6f\n",
+                    (long long) side, (long long) side, (long long) gpu_img.rows, img_md, img_cos,
+                    (long long) gpu_vid.rows, vid_md, vid_cos);
+        if (!expect(gpu_img.rows == 4 && gpu_img.dim == 6656 && img_cos > 0.995,
+                    "Real mmproj GPU image encode matches host FP32 reference")) return false;
+        if (!expect(gpu_vid.rows == 1 && gpu_vid.dim == 6656 && vid_cos > 0.995,
+                    "Real mmproj GPU video encode_pair matches host FP32 reference")) return false;
+
+        // Also exercise multi-window (non-global sparse layers, >32x32 patches = 476x476 -> 34x34 patches, ragged windows)
+        const int64_t big_side = 476;
+        const g::PreprocessedImage big_img = tiny_image(big_side, big_side, 77);
+        const strata::core::VisionOut gpu_big = gpu_v->encode(big_img.rgb.data(), big_side, big_side);
+        bool all_finite = !gpu_big.main.empty();
+        for (float v : gpu_big.main) if (!std::isfinite(v)) { all_finite = false; break; }
+        std::printf("vision_glimmer_gpu real ragged(%lldx%lld): rows=%lld grid=%lldx%lld finite=%d\n",
+                    (long long) big_side, (long long) big_side, (long long) gpu_big.rows,
+                    (long long) gpu_big.grid_w, (long long) gpu_big.grid_h, all_finite ? 1 : 0);
+        if (!expect(gpu_big.rows == 17 * 17 && gpu_big.dim == 6656 && all_finite,
+                    "Real mmproj GPU handles ragged sparse-window grids (>32x32 patches)")) return false;
+
+        // Free gpu_v before staged test to avoid holding two 4 GB copies at once.
+        gpu_v.reset();
+        if (!expect(staged_v.open_staged(real_mmproj, err), err.c_str())) return false;
+        std::vector<void*> owned;
+        std::vector<std::pair<uint8_t*, uint64_t>> spans;
+        struct FreeSpans {
+            std::vector<void*>& ptrs;
+            ~FreeSpans() { for (void* p : ptrs) strata::gpu::free(p); }
+        } free_spans{owned};
+        if (!expect(alloc_spans(staged_v.staged_block_sizes(16), owned, spans), "allocate real staged spans")) return false;
+        if (!expect(staged_v.attach(stream, spans, 16, err), err.c_str())) return false;
+        const strata::core::VisionOut st_img = staged_v.encode(first.rgb.data(), side, side);
+        const strata::core::VisionOut st_vid = staged_v.encode_pair(first.rgb.data(), second.rgb.data(), side, side, true);
+        staged_v.detach();
+        const float st_img_md = max_diff(gpu_img.main, st_img.main);
+        const float st_vid_md = max_diff(gpu_vid.main, st_vid.main);
+        std::printf("vision_glimmer_staged real vs gpu: img max_diff=%.6f; vid max_diff=%.6f\n", st_img_md, st_vid_md);
+        if (!expect(st_img_md < 1e-3f && st_vid_md < 1e-3f,
+                    "Real mmproj staged-loan matches direct GPU encode")) return false;
     }
     return true;
 }
@@ -750,9 +913,20 @@ int main(int argc, char** argv) {
         if (!test_encoder_helpers()) return 1;
         if (!test_complete_encoder()) return 1;
 #ifdef STRATA_GLIMMER_RUNTIME_TEST
+        bool run_gpu = false;
+        std::vector<std::string> pos_args;
+        for (int i = 1; i < argc; ++i) {
+            if (std::strcmp(argv[i], "--gpu") == 0) run_gpu = true;
+            else pos_args.emplace_back(argv[i]);
+        }
         if (!test_vision_interface()) return 1;
-#endif
+        if (run_gpu && !test_vision_gpu_parity(pos_args.empty() ? "" : pos_args[0])) return 1;
+        if (!run_gpu && !pos_args.empty() &&
+            !test_real_artifact(pos_args[0], pos_args.size() > 1 ? pos_args[1] : ""))
+            return 1;
+#else
         if (argc > 1 && !test_real_artifact(argv[1], argc > 2 ? argv[2] : "")) return 1;
+#endif
         std::printf("vision_glimmer_test OK (%d checks)\n", g_checks);
         return 0;
     } catch (const std::exception& e) {

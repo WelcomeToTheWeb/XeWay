@@ -5271,13 +5271,10 @@ int plain_main(int argc, char** argv) {
         if (eos.empty() && is_ernie_arch(arch)) eos = {2, 8};
     if (eos.empty() && arch == "suzume") eos = eos_tokens(gguf, arch);
     }
-    if (opt.vision && arch == "muse-glimmer")
-        std::fprintf(stderr, "xestrata (%s): --vision is unverified: only the host reference slice exists; "
-                     "the full runtime encoder is not implemented\n", arch.c_str());
     if (opt.vision && arch != "qwen35" && arch != "qwen35moe" && arch != "sensenova_loop" &&
         arch != "inkling2_loop" && arch != "muse-glimmer") {
-        std::fprintf(stderr, "xestrata (%s): --vision is off: pictures are read for qwen35, qwen35moe, sensenova_loop "
-                     "and inkling2_loop; muse-glimmer runtime encoding is unverified\n", arch.c_str());
+        std::fprintf(stderr, "xestrata (%s): --vision is off: pictures are read for qwen35, qwen35moe, sensenova_loop, "
+                     "inkling2_loop and muse-glimmer\n", arch.c_str());
         opt.vision = false;
     }
     // the CPU: asked for, or a dense model (Qwen3.5, PLaMo 3) on a PC whose SYCL runtime lists no GPU it can use

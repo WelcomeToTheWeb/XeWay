@@ -547,5 +547,194 @@ class GlimmerServerTests(unittest.TestCase):
                 {"current_date": "2026-12-21", "image_marker": "<IMG>", "video_marker": "<VID>"}, store=False)
 
 
+class GlimmerInterleavedMediaOrderTests(unittest.TestCase):
+    def test_prompt_ids_preserves_interleaved_image_video_geni_order(self):
+        import contextlib
+        import io
+        import tempfile
+        import threading
+        from pathlib import Path
+        from serve import server
+
+        # Test Vision.encode_pair directly with a mock pipe process.
+        with tempfile.TemporaryDirectory() as tmp:
+            v = server.Vision.__new__(server.Vision)
+            v.lock = threading.Lock()
+            v.dir = Path(tmp)
+            v.dead = ""
+            v.cache = {}
+            v.cache_max = 16
+            v._wait_async_start = lambda: None
+            v._ensure_dir = lambda: None
+            v._evict_cache = lambda keep=(): None
+            sent_cmds = []
+
+            class FakeStdin:
+                def write(self, s):
+                    sent_cmds.append(s)
+
+                def flush(self):
+                    pass
+
+            class FakeProc:
+                stdin = FakeStdin()
+
+            v.proc = FakeProc()
+            v._line = lambda timeout=None: "OK 12 4 3 15"
+            out_path, n = v.encode_pair(b"frameA", b"frameB")
+            self.assertEqual(n, 12)
+            self.assertTrue(sent_cmds and sent_cmds[0].startswith("ENCV "))
+            self.assertEqual(out_path.parent, Path(tmp))
+
+        # Test Service.prompt_ids interleaved [video, image, video] order -> all_encoded matches exact token order.
+        M = G.DEFAULT_MEDIA
+
+        class FakeTok:
+            MAP = {
+                M.image: 200015,
+                M.image_start: 200016,
+                M.image_end: 200017,
+                M.video: 200018,
+                M.video_start: 200019,
+                M.video_end: 200020,
+                M.video_separator: 200021,
+            }
+
+            def encode(self, text, parse_special=True):
+                if parse_special and text in self.MAP:
+                    return [self.MAP[text]]
+                # Split on special tokens for prompt encoding
+                if parse_special:
+                    out = []
+                    pos = 0
+                    while pos < len(text):
+                        hit = None
+                        for tok, tid in self.MAP.items():
+                            if text.startswith(tok, pos):
+                                hit = (tok, tid)
+                                break
+                        if hit:
+                            out.append(hit[1])
+                            pos += len(hit[0])
+                        else:
+                            out.append(100 + (ord(text[pos]) % 50))
+                            pos += 1
+                    return out
+                return [500 + i for i in range(max(1, len(text)))]
+
+        class FakeTpl:
+            glimmer = True
+            media_markers = M
+
+            def render(self, messages, tools=None, add_generation_prompt=True, **kwargs):
+                parts = []
+                for m in messages:
+                    c = m["content"]
+                    if isinstance(c, list):
+                        for item in c:
+                            if item["type"] == "image":
+                                parts.append(M.image)
+                            elif item["type"] == "video":
+                                parts.append(M.video)
+                            elif item["type"] == "text":
+                                parts.append(item["text"])
+                return " ".join(parts)
+
+        class FakeVision:
+            dir = Path("/tmp")
+            elastic = False
+
+            def reader_kind(self):
+                return "cpu"
+
+            def batch(self):
+                return contextlib.nullcontext()
+
+            def encode_all(self, imgs, cancel=None, details=None, max_new_tokens=None):
+                return [(Path(f"/tmp/img_{i}.sve"), 3) for i in range(len(imgs))]
+
+            def encode_pair(self, f1, f2, keep=()):
+                tag = f1.decode()
+                return Path(f"/tmp/{tag}.sve"), 2
+
+        svc = server.Service.__new__(server.Service)
+        svc.glimmer = True
+        svc.glimmer_video = {"fps": 2.0, "max_frames": 8, "temporal_patch": 2}
+        svc.video = svc.glimmer_video
+        svc.tok = FakeTok()
+        svc.template = FakeTpl()
+        svc.vision = FakeVision()
+        svc.text_only = ""
+        svc.vision_error = ""
+        svc.literals = G.marker_literal_tags()
+        svc.prep_timings = type("T", (), {})()
+        svc.last_image_at = 0.0
+        svc._vision_release_if_immediate = lambda: None
+        svc._vision_release_immediately = lambda: False
+        svc._new_image_token_cap = lambda: None
+        svc.video_bytes = lambda src: src.encode()
+        svc.expand_videos = lambda msgs, cancel=None: msgs
+        svc.forget_prompt = lambda ids: None
+        svc.shared = {}
+        svc._context_compress = lambda m, *a, **kw: m
+        svc.render_prompt = lambda messages, tools, kwargs, **kw: FakeTpl().render(messages, tools=tools, **kwargs)
+        svc.encode_prompt = lambda messages, tools, kwargs, **kw: svc.tok.encode(
+            FakeTpl().render(messages, tools=tools, **kwargs), parse_special=True)
+
+        orig_pairs = server.video_frames.glimmer_pairs
+
+        def fake_pairs(vdata, settings, workdir=None):
+            name = vdata.decode()
+            if name == "vidA":
+                return [{"frame1": b"vidA_p0", "frame2": b"vidA_p0", "timestamp": 0.5},
+                        {"frame1": b"vidA_p1", "frame2": b"vidA_p1", "timestamp": 1.5}]
+            return [{"frame1": b"vidB_p0", "frame2": b"vidB_p0", "timestamp": 0.5}]
+
+        server.video_frames.glimmer_pairs = fake_pairs
+        try:
+            msgs = [{
+                "role": "user",
+                "content": [
+                    {"type": "video", "source": "vidA"},
+                    {"type": "image", "source": "data:image/png;base64,AAAA"},
+                    {"type": "video", "source": "vidB"},
+                    {"type": "text", "text": "compare"},
+                ],
+            }]
+            _, expanded_ids, _, all_encoded = svc.prompt_ids(msgs, None, {})
+        finally:
+            server.video_frames.glimmer_pairs = orig_pairs
+
+        # Exact prompt order must be: vidA pair 0, vidA pair 1, img 0, vidB pair 0.
+        self.assertEqual(
+            [p.name for p, _ in all_encoded],
+            ["vidA_p0.sve", "vidA_p1.sve", "img_0.sve", "vidB_p0.sve"],
+        )
+        # And the pad runs in expanded_ids must appear in the exact same order and lengths: 2, 2, 3, 2.
+        runs = []
+        i = 0
+        while i < len(expanded_ids):
+            if expanded_ids[i] in (200015, 200018):
+                tok = expanded_ids[i]
+                j = i
+                while j < len(expanded_ids) and expanded_ids[j] == tok:
+                    j += 1
+                runs.append((tok, j - i))
+                i = j
+            else:
+                i += 1
+        self.assertEqual(runs, [(200018, 2), (200018, 2), (200015, 3), (200018, 2)])
+
+    def test_attach_grammar_skips_qwen_grammar_for_glimmer_channels(self):
+        from serve import server
+        svc = server.Service.__new__(server.Service)
+        svc.glimmer = True
+        svc.tokenizer_dir = "/tmp"
+        svc.engine = type("E", (), {"info": {"grammar": "1"}})()
+        req = {}
+        self.assertFalse(svc.attach_grammar(req, {"kind": "json_schema", "text": "{}"}))
+        self.assertNotIn("strata_grammar", req)
+
+
 if __name__ == "__main__":
     unittest.main()

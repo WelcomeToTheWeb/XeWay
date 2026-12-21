@@ -58,5 +58,16 @@ int main() {
         media_end_boundary(k2, two_img, pad) != 50) return 1;
     checks += 5;
 
+    // Mixed image + video pad runs (e.g. Muse Glimmer 1.5 <|image|> and <|video|>).
+    constexpr int64_t video_pad = 200018;
+    std::vector<int64_t> mixed(90, 5);
+    for (int i = 10; i < 20; ++i) mixed[i] = pad;
+    for (int i = 40; i < 58; ++i) mixed[i] = video_pad;
+    std::vector<ImgKey> kmix = {{10}, {40}};
+    if (media_end_boundary(kmix, mixed, pad, video_pad) != 58 ||
+        media_end_boundary(kmix, mixed, pad, -1) != -1 ||
+        media_prefix_boundary(kmix, 0, 90) != 40) return 1;
+    checks += 3;
+
     std::printf("message_boundary_test OK (%d checks)\n", checks);
 }

@@ -5,6 +5,7 @@
 #pragma once
 
 #include "strata/core/vision.hpp"
+#include "strata/core/vision_glimmer.hpp"
 #include "strata/core/vision_preprocess.hpp"
 #include "strata/image/qi_image_io.hpp"
 #include "strata/program/media_cache.hpp"
@@ -57,31 +58,114 @@ inline void handle_enc_command(const std::string& line, strata::core::Vision& vi
         std::string out_path;
         strata::core::vision_prep::Size sz;
         std::vector<float> rgb;
+        std::vector<float> rgb2;
+        bool video = false;
         Clock::time_point t0;
     };
+    auto rgba8_to_rgb255_planes = [](const std::vector<uint8_t>& rgba, int64_t w, int64_t h) {
+        const size_t hw = (size_t) w * (size_t) h;
+        std::vector<float> out(3 * hw);
+        for (size_t i = 0; i < hw; ++i) {
+            out[i] = (float) rgba[i * 4 + 0];
+            out[hw + i] = (float) rgba[i * 4 + 1];
+            out[2 * hw + i] = (float) rgba[i * 4 + 2];
+        }
+        return out;
+    };
     std::vector<PrepImg> prepped;
-    prepped.reserve(cmd.jobs.size());
     int64_t max_patches = 0;
-    for (const auto& [img_path, out_path] : cmd.jobs) {
-        const auto t0 = Clock::now();
-        int64_t w = 0, h = 0;
-        std::string ierr;
-        const std::vector<uint8_t> rgba = strata::image::load_rgba8(img_path, w, h, ierr);
-        if (rgba.empty() || w <= 0 || h <= 0) {
-            fail = "cannot read the image " + img_path + (ierr.empty() ? "" : " (" + ierr + ")");
-            break;
+    if (cmd.video) {
+        if (!vision_dyn.glimmer()) {
+            std::printf("ENC ERR ENCV requires a muse-glimmer-1.5 mmproj\n");
+            std::fflush(stdout);
+            return;
         }
-        const strata::core::vision_prep::Size sz =
-            strata::core::vision_prep::reader_size(w, h, align, eff_min, eff_max);
-        const int64_t n_tok = (sz.w / align) * (sz.h / align);
-        if (eff_max > 0 && n_tok > eff_max + eff_max / 8) {
-            fail = "the picture became " + std::to_string((long long) n_tok) + " image tokens, over the limit of " +
-                   std::to_string((long long) eff_max) + " (vision.max_tokens)";
-            break;
+        const int64_t pool = vision_dyn.video_pool_factor();
+        const int64_t video_budget = vision_dyn.video_max_frame_tokens();
+        if (pool <= 0 || video_budget <= 0) {
+            std::printf("ENC ERR muse-glimmer-1.5 video geometry is not available\n");
+            std::fflush(stdout);
+            return;
         }
-        const int64_t patches = (sz.w / patch) * (sz.h / patch);
-        max_patches = std::max(max_patches, patches);
-        prepped.push_back({out_path, sz, strata::core::vision_prep::picture_planes(rgba, w, h, sz), t0});
+        const int64_t video_merge = vision_dyn.merge() * pool;
+        prepped.reserve(cmd.video_jobs.size());
+        for (const auto& [f1_path, f2_path, out_path] : cmd.video_jobs) {
+            const auto t0 = Clock::now();
+            int64_t w1 = 0, h1 = 0, w2 = 0, h2 = 0;
+            std::string ierr;
+            const std::vector<uint8_t> rgba1 = strata::image::load_rgba8(f1_path, w1, h1, ierr);
+            if (rgba1.empty() || w1 <= 0 || h1 <= 0) {
+                fail = "cannot read the frame " + f1_path + (ierr.empty() ? "" : " (" + ierr + ")");
+                break;
+            }
+            const std::vector<uint8_t> rgba2 = strata::image::load_rgba8(f2_path, w2, h2, ierr);
+            if (rgba2.empty() || w2 <= 0 || h2 <= 0) {
+                fail = "cannot read the frame " + f2_path + (ierr.empty() ? "" : " (" + ierr + ")");
+                break;
+            }
+            try {
+                const std::vector<float> p1 = rgba8_to_rgb255_planes(rgba1, w1, h1);
+                const std::vector<float> p2 = rgba8_to_rgb255_planes(rgba2, w2, h2);
+                strata::core::glimmer::PreprocessedImage img1 = strata::core::glimmer::preprocess_rgb255(
+                    p1, w1, h1, patch, video_merge, video_budget);
+                strata::core::glimmer::PreprocessedImage img2 = strata::core::glimmer::preprocess_rgb255(
+                    p2, w2, h2, patch, video_merge, video_budget);
+                if (img1.grid.pixel_w != img2.grid.pixel_w || img1.grid.pixel_h != img2.grid.pixel_h) {
+                    fail = "ENCV frames resized to different grids";
+                    break;
+                }
+                const int64_t patches = img1.grid.patch_w * img1.grid.patch_h;
+                max_patches = std::max(max_patches, patches);
+                prepped.push_back({out_path, {img1.grid.pixel_w, img1.grid.pixel_h}, std::move(img1.rgb),
+                                   std::move(img2.rgb), true, t0});
+            } catch (const std::exception& ex) {
+                fail = ex.what();
+                break;
+            }
+        }
+    } else {
+        prepped.reserve(cmd.jobs.size());
+        for (const auto& [img_path, out_path] : cmd.jobs) {
+            const auto t0 = Clock::now();
+            int64_t w = 0, h = 0;
+            std::string ierr;
+            const std::vector<uint8_t> rgba = strata::image::load_rgba8(img_path, w, h, ierr);
+            if (rgba.empty() || w <= 0 || h <= 0) {
+                fail = "cannot read the image " + img_path + (ierr.empty() ? "" : " (" + ierr + ")");
+                break;
+            }
+            if (vision_dyn.glimmer()) {
+                if (eff_min > 0) {
+                    fail = "muse-glimmer-1.5 does not support min_tokens";
+                    break;
+                }
+                try {
+                    const int64_t budget = eff_max > 0 ? eff_max : strata::core::glimmer::kDefaultMaxOutputTokens;
+                    const std::vector<float> planes = rgba8_to_rgb255_planes(rgba, w, h);
+                    strata::core::glimmer::PreprocessedImage image = strata::core::glimmer::preprocess_rgb255(
+                        planes, w, h, patch, vision_dyn.merge(), budget);
+                    const int64_t patches = image.grid.patch_w * image.grid.patch_h;
+                    max_patches = std::max(max_patches, patches);
+                    prepped.push_back({out_path, {image.grid.pixel_w, image.grid.pixel_h}, std::move(image.rgb), {},
+                                       false, t0});
+                } catch (const std::exception& ex) {
+                    fail = ex.what();
+                    break;
+                }
+                continue;
+            }
+            const strata::core::vision_prep::Size sz =
+                strata::core::vision_prep::reader_size(w, h, align, eff_min, eff_max);
+            const int64_t n_tok = (sz.w / align) * (sz.h / align);
+            if (eff_max > 0 && n_tok > eff_max + eff_max / 8) {
+                fail = "the picture became " + std::to_string((long long) n_tok) + " image tokens, over the limit of " +
+                       std::to_string((long long) eff_max) + " (vision.max_tokens)";
+                break;
+            }
+            const int64_t patches = (sz.w / patch) * (sz.h / patch);
+            max_patches = std::max(max_patches, patches);
+            prepped.push_back({out_path, sz, strata::core::vision_prep::picture_planes(rgba, w, h, sz), {}, false, t0});
+        }
     }
     if (!fail.empty() || max_patches <= 0) {
         std::printf("ENC ERR %s\n", fail.empty() ? "no images to encode" : fail.c_str());
@@ -117,7 +201,8 @@ inline void handle_enc_command(const std::string& line, strata::core::Vision& vi
             for (const PrepImg& item : prepped) {
                 strata::core::VisionOut out;
                 try {
-                    out = vision_dyn.encode(item.rgb.data(), item.sz.w, item.sz.h);
+                    out = item.video ? vision_dyn.encode_pair(item.rgb.data(), item.rgb2.data(), item.sz.w, item.sz.h, true)
+                                     : vision_dyn.encode(item.rgb.data(), item.sz.w, item.sz.h);
                 } catch (const std::exception& ex) {
                     fail = ex.what();
                     break;

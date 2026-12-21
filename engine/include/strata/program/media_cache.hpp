@@ -17,6 +17,7 @@
 #include <random>
 #include <sstream>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -95,14 +96,17 @@ private:
 struct EncCommand {
     bool retain = false;
     bool has_budget = false;
+    bool video = false;
     int64_t max_tokens = 0;
     int64_t min_tokens = 0;
     std::vector<std::pair<std::string, std::string>> jobs;
+    std::vector<std::tuple<std::string, std::string, std::string>> video_jobs;
 };
 
 inline bool is_enc_command(const std::string& line) {
     return line.rfind("ENC ", 0) == 0 || line.rfind("ENCM ", 0) == 0 ||
-           line.rfind("ENCB ", 0) == 0 || line.rfind("ENCMB ", 0) == 0;
+           line.rfind("ENCB ", 0) == 0 || line.rfind("ENCMB ", 0) == 0 ||
+           line.rfind("ENCV ", 0) == 0 || line.rfind("ENCVM ", 0) == 0;
 }
 
 inline bool parse_enc_command(const std::string& line, EncCommand& out, std::string& err) {
@@ -125,8 +129,14 @@ inline bool parse_enc_command(const std::string& line, EncCommand& out, std::str
     } else if (head == "ENCMB") {
         out.retain = true;
         out.has_budget = true;
+    } else if (head == "ENCV") {
+        out.retain = false;
+        out.video = true;
+    } else if (head == "ENCVM") {
+        out.retain = true;
+        out.video = true;
     } else {
-        err = "expected: ENC, ENCM, ENCB or ENCMB";
+        err = "expected: ENC, ENCM, ENCB, ENCMB, ENCV or ENCVM";
         return false;
     }
     if (out.has_budget) {
@@ -153,6 +163,16 @@ inline bool parse_enc_command(const std::string& line, EncCommand& out, std::str
     std::vector<std::string> words;
     std::string w;
     while (in >> w) words.push_back(std::move(w));
+    if (out.video) {
+        if (words.empty() || words.size() % 3 != 0) {
+            err = "expected triples of <frame1> <frame2> <out> in " + head;
+            return false;
+        }
+        out.video_jobs.reserve(words.size() / 3);
+        for (size_t i = 0; i < words.size(); i += 3)
+            out.video_jobs.emplace_back(std::move(words[i]), std::move(words[i + 1]), std::move(words[i + 2]));
+        return true;
+    }
     if (words.empty() || words.size() % 2 != 0) {
         err = "expected pairs of <image> <out> in " + head;
         return false;

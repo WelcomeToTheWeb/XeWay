@@ -84,7 +84,7 @@ public:
     int64_t merge() const { return merge_; }
     /// The embeddings' width (the text model's).
     int64_t dim() const { return out_dim_; }
-    /// Whether this is the Muse Glimmer 1.5 host encoder rather than the Qwen/Inkling graph.
+    /// Whether this is the Muse Glimmer 1.5 encoder rather than the Qwen/Inkling graph.
     bool glimmer() const { return glimmer_; }
     /// Glimmer 1.5 video geometry; zero for other encoders.
     int64_t video_pool_factor() const;
@@ -143,6 +143,8 @@ private:
     VisionOut encode_cpu(const float* rgb, int64_t width, int64_t height);
     VisionOut encode_glimmer_pair(const float* first_rgb, const float* second_rgb, int64_t width, int64_t height,
                                   bool video);
+    VisionOut encode_glimmer_gpu(const float* first_rgb, const float* second_rgb, int64_t width, int64_t height,
+                                 bool video);
     void product(const uint16_t* x16, const W& w, float* y, int64_t T);
     void product_cpu(const float* x, const W& w, float* y, int64_t T);
     void grow(int64_t patches);
@@ -179,6 +181,10 @@ private:
     std::unique_ptr<GgufFile> g_;
     std::unique_ptr<glimmer::VisionWeights> glimmer_weights_;
     bool glimmer_ = false;
+    int64_t glimmer_video_pool_ = 0;
+    int64_t glimmer_video_max_tokens_ = 0;
+    float glimmer_rope_theta_ = 10000.f;
+    W glimmer_patch0_, glimmer_patch1_, glimmer_fc3_;
     prefill::Gemm gemm_;
     std::vector<void*> allocs_;
     uint64_t weight_bytes_ = 0;

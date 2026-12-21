@@ -158,5 +158,45 @@ class Expand(unittest.TestCase):
         self.assertEqual(len(svc.video_cache), 1)
 
 
+class GlimmerVideoPairs(unittest.TestCase):
+    def test_glimmer_config_defaults_and_clamps(self):
+        self.assertIsNone(video_frames.glimmer_config({}))
+        self.assertIsNone(video_frames.glimmer_config({"vision": {"glimmer": True, "video": {"enabled": False}}}))
+        self.assertIsNone(video_frames.glimmer_config({"vision": {"video": {"enabled": True}}}))
+        got = video_frames.glimmer_config({"vision": {"glimmer": True, "video": {"enabled": True}}})
+        self.assertEqual(got, {"fps": 2.0, "max_frames": 600, "frame_tokens": 256})
+        got_forced = video_frames.glimmer_config({"vision": {"video": {"enabled": True}}}, force=True)
+        self.assertEqual(got_forced, {"fps": 2.0, "max_frames": 600, "frame_tokens": 256})
+        clamped = video_frames.glimmer_config(
+            {"vision": {"glimmer": True, "video": {"enabled": True, "fps": 99, "max_frames": 9999}}})
+        self.assertEqual(clamped["fps"], 8.0)
+        self.assertEqual(clamped["max_frames"], 600)
+
+    def test_glimmer_sample_indices_even_and_odd(self):
+        # 5 frames at 2 fps -> even count >= 2
+        idx = video_frames.glimmer_sample_indices(5, 2.0, 2.0, 600)
+        self.assertEqual(len(idx) % 2, 0)
+        self.assertGreaterEqual(len(idx), 2)
+        # Single frame duplicates into a 2-frame pair
+        idx1 = video_frames.glimmer_sample_indices(1, 2.0, 2.0, 600)
+        self.assertEqual(idx1, [0, 0])
+        # Long video capped at max_frames
+        idx2 = video_frames.glimmer_sample_indices(2000, 2.0, 20.0, 10)
+        self.assertLessEqual(len(idx2), 10)
+        self.assertEqual(len(idx2) % 2, 0)
+
+    @unittest.skipUnless(HAVE_FFMPEG, "ffmpeg and ffprobe are not installed")
+    def test_glimmer_pairs_from_clip(self):
+        data = clip(2.0, "320x240", rate=6)
+        pairs = video_frames.glimmer_pairs(data, {"fps": 2.0, "max_frames": 8, "frame_tokens": 256})
+        self.assertGreaterEqual(len(pairs), 2)
+        for p in pairs:
+            self.assertIn("frame1", p)
+            self.assertIn("frame2", p)
+            self.assertIn("timestamp", p)
+            self.assertEqual(p["frame1"][:3], b"\xff\xd8\xff")
+            self.assertEqual(p["frame2"][:3], b"\xff\xd8\xff")
+
+
 if __name__ == "__main__":
     unittest.main()

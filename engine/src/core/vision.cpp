@@ -372,6 +372,8 @@ void Vision::collect_staged_bindings() {
     auto bind_merger = [&](Merger& m) { bind_norm(m.norm); bind_w(m.fc1); bind_w(m.fc2); };
     bind16(patch_w_);
     bind32(patch_b_);
+    bind_w(glimmer_patch0_);
+    bind_w(glimmer_patch1_);
     bind_norm(pre_ln_);
     for (Layer& l : layers_) {
         bind_norm(l.ln1);
@@ -384,6 +386,7 @@ void Vision::collect_staged_bindings() {
         bind32(l.ls2);
     }
     bind_merger(final_);
+    bind_w(glimmer_fc3_);
     for (Merger& m : deepstack_) bind_merger(m);
 }
 
@@ -944,12 +947,18 @@ bool Vision::read(const std::string& path, std::string& err) {
     try {
         glimmer_weights_.reset();
         glimmer_ = false;
+        glimmer_video_pool_ = 0;
+        glimmer_video_max_tokens_ = 0;
+        glimmer_rope_theta_ = 10000.f;
+        glimmer_patch0_ = {};
+        glimmer_patch1_ = {};
+        glimmer_fc3_ = {};
         g_ = std::make_unique<GgufFile>(path);
         const MetaValue* pt = g_->get("clip.vision.projector_type");
         if (pt != nullptr && pt->type == MetaType::STRING && pt->s == "muse-glimmer-1.5") {
-            if (!pool_) throw std::runtime_error("vision: muse-glimmer-1.5 currently requires open_cpu; GPU and staged-loan graphs are not implemented");
-            glimmer_weights_ = std::make_unique<glimmer::VisionWeights>(glimmer::read_vision_weights(*g_));
-            const glimmer::VisionSpec& spec = glimmer_weights_->spec;
+            const glimmer::VisionSpec spec = glimmer::read_vision_spec(*g_);
+            if (spec.head_dim() > 128 || spec.head_dim() % 4 != 0)
+                throw std::runtime_error("vision: Glimmer head size " + std::to_string(spec.head_dim()));
             C_ = spec.width;
             heads_ = spec.heads;
             hd_ = spec.head_dim();
@@ -959,9 +968,48 @@ bool Vision::read(const std::string& path, std::string& err) {
             out_dim_ = spec.text_width;
             grid_ = spec.pos_grid;
             eps_ = spec.norm_eps;
-            weight_bytes_ = g_->file_size() - g_->data_start();
+            glimmer_video_pool_ = spec.video_pool_factor;
+            glimmer_video_max_tokens_ = spec.video_max_frame_tokens;
+            glimmer_rope_theta_ = spec.rope_theta;
+            has_cls_ = false;
+            neox_rope_ = false;
+            gelu_erf_mlp_ = true;
+            align_corners_ = false;
             glimmer_ = true;
             i8_ = false;
+            if (pool_) {
+                glimmer_weights_ = std::make_unique<glimmer::VisionWeights>(glimmer::read_vision_weights(*g_, spec));
+                weight_bytes_ = g_->file_size() - g_->data_start();
+                return true;
+            }
+            const glimmer::TemporalPatchWeights tpatch = glimmer::read_temporal_patch_weights(*g_);
+            if (tpatch.output != C_ || tpatch.inner != 3 * patch_ * patch_)
+                throw std::runtime_error("vision: Glimmer patch weight shape mismatch");
+            glimmer_patch0_ = linear_from_f32(C_, tpatch.inner, tpatch.first.data, nullptr);
+            glimmer_patch1_ = linear_from_f32(C_, tpatch.inner, tpatch.second.data, nullptr);
+            const glimmer::F32TensorView pos_view = glimmer::read_f32_tensor(*g_, "v.position_embd.weight");
+            if (pos_view.shape != std::vector<int64_t>{C_, grid_ * grid_})
+                throw std::runtime_error("vision: Glimmer position table shape mismatch");
+            pos_.assign(pos_view.data, pos_view.data + (size_t) (grid_ * grid_ * C_));
+            pre_ln_ = norm("v.pre_ln");
+            layers_.clear();
+            layers_.reserve((size_t) spec.layers);
+            for (int64_t i = 0; i < spec.layers; ++i) {
+                const std::string p = "v.blk." + std::to_string(i) + ".";
+                Layer l;
+                l.ln1 = norm(p + "ln1");
+                l.ln2 = norm(p + "ln2");
+                l.qkv = linear_concat3(p + "attn_q", p + "attn_k", p + "attn_v");
+                l.o = linear(p + "attn_out");
+                l.up = linear(p + "ffn_up");
+                l.down = linear(p + "ffn_down");
+                layers_.push_back(std::move(l));
+            }
+            final_ = {norm("v.post_ln"), linear("mm.0"), linear("mm.1")};
+            glimmer_fc3_ = linear("mm.2");
+            if (final_.fc1.k != C_ * merge_ * merge_ || final_.fc1.n != final_.fc2.k ||
+                final_.fc2.n != glimmer_fc3_.k || glimmer_fc3_.n != out_dim_)
+                throw std::runtime_error("vision: Glimmer projector tensor shapes do not chain");
             return true;
         }
         const bool inkling2 = pt != nullptr && pt->type == MetaType::STRING && pt->s == "inkling2v";
@@ -1087,9 +1135,13 @@ bool Vision::read(const std::string& path, std::string& err) {
 
 uint64_t Vision::scratch_bytes(int64_t patches) const {
     const int64_t T = has_cls_ ? patches + 1 : patches, TP = image::qi_attn_rows(T), wide = std::max(3 * C_, ffn_);
-    return (uint64_t) T * ((uint64_t) C_ * 4 + (uint64_t) wide * 4 + (uint64_t) heads_ * 128 * 4 +
-                           (uint64_t) std::max({C_, ffn_, 3 * patch_ * patch_}) * 2 + (uint64_t) heads_ * 128 * 2 +
-                           (uint64_t) C_ * 2 + 8) +
+    const int64_t rows = std::max<int64_t>(1, T / std::max<int64_t>(1, merge_ * merge_));
+    const int64_t y_elems = std::max(T * wide, rows * std::max(out_dim_, glimmer_fc3_.n));
+    const int64_t big_elems = std::max(T * heads_ * 128, rows * std::max(final_.fc1.n, final_.fc2.n));
+    const int64_t h16_elems = std::max(T * std::max({C_, ffn_, 3 * patch_ * patch_}),
+                                       rows * std::max({final_.fc1.k, final_.fc1.n, final_.fc2.n}));
+    return (uint64_t) T * ((uint64_t) C_ * 4 + (uint64_t) heads_ * 128 * 2 + (uint64_t) C_ * 2 + 8) +
+           (uint64_t) h16_elems * 2 + (uint64_t) y_elems * 4 + (uint64_t) big_elems * 4 +
            (uint64_t) TP * (uint64_t) heads_ * 128 * 2 * 3;
 }
 
@@ -1099,10 +1151,15 @@ std::vector<uint64_t> Vision::staged_block_sizes(int64_t patches) const {
     for (const auto& c : staged_chunks_) out.push_back((uint64_t) c.size());
     const int64_t S = has_cls_ ? patches + 1 : patches;
     const int64_t TP = image::qi_attn_rows(S);
+    const int64_t rows = std::max<int64_t>(1, S / std::max<int64_t>(1, merge_ * merge_));
+    const int64_t y_elems = std::max(S * std::max(3 * C_, ffn_), rows * std::max(out_dim_, glimmer_fc3_.n));
+    const int64_t big_elems = std::max(S * heads_ * 128, rows * std::max(final_.fc1.n, final_.fc2.n));
+    const int64_t h16_elems = std::max(S * std::max({C_, ffn_, 3 * patch_ * patch_}),
+                                       rows * std::max({final_.fc1.k, final_.fc1.n, final_.fc2.n}));
     out.push_back((uint64_t) (S * C_) * sizeof(float));                                        // x_
-    out.push_back((uint64_t) (S * std::max(3 * C_, ffn_)) * sizeof(float));                    // y_
-    out.push_back((uint64_t) (S * heads_ * 128) * sizeof(float));                              // big_
-    out.push_back((uint64_t) (S * std::max({C_, ffn_, 3 * patch_ * patch_})) * sizeof(uint16_t));   // h16_
+    out.push_back((uint64_t) y_elems * sizeof(float));                                         // y_
+    out.push_back((uint64_t) big_elems * sizeof(float));                                       // big_
+    out.push_back((uint64_t) h16_elems * sizeof(uint16_t));                                    // h16_
     out.push_back((uint64_t) (TP * heads_ * 128) * sizeof(uint16_t));                          // q16_
     out.push_back((uint64_t) (TP * heads_ * 128) * sizeof(uint16_t));                          // k16_
     out.push_back((uint64_t) (TP * heads_ * 128) * sizeof(uint16_t));                          // v16_
@@ -1210,10 +1267,15 @@ void Vision::grow(int64_t patches) {
     if (patches <= cap_) return;
     drop_scratch();
     const int64_t T = patches, TP = image::qi_attn_rows(T);
+    const int64_t rows = std::max<int64_t>(1, T / std::max<int64_t>(1, merge_ * merge_));
+    const int64_t y_elems = std::max(T * std::max(3 * C_, ffn_), rows * std::max(out_dim_, glimmer_fc3_.n));
+    const int64_t big_elems = std::max(T * heads_ * 128, rows * std::max(final_.fc1.n, final_.fc2.n));
+    const int64_t h16_elems = std::max(T * std::max({C_, ffn_, 3 * patch_ * patch_}),
+                                       rows * std::max({final_.fc1.k, final_.fc1.n, final_.fc2.n}));
     x_ = image::alloc<float>(work_, T * C_, "vision");
-    y_ = image::alloc<float>(work_, T * std::max(3 * C_, ffn_), "vision");
-    big_ = image::alloc<float>(work_, T * heads_ * 128, "vision");
-    h16_ = image::alloc<uint16_t>(work_, T * std::max({C_, ffn_, 3 * patch_ * patch_}), "vision");
+    y_ = image::alloc<float>(work_, y_elems, "vision");
+    big_ = image::alloc<float>(work_, big_elems, "vision");
+    h16_ = image::alloc<uint16_t>(work_, h16_elems, "vision");
     q16_ = image::alloc<uint16_t>(work_, TP * heads_ * 128, "vision", true);   // the rows past T stay zero
     k16_ = image::alloc<uint16_t>(work_, TP * heads_ * 128, "vision", true);
     v16_ = image::alloc<uint16_t>(work_, TP * heads_ * 128, "vision", true);
@@ -1307,17 +1369,186 @@ void Vision::layout(const float* rgb, int64_t width, int64_t height, std::vector
 }
 
 int64_t Vision::video_pool_factor() const {
-    return glimmer_ ? glimmer_weights_->spec.video_pool_factor : 0;
+    return glimmer_ ? glimmer_video_pool_ : 0;
 }
 
 int64_t Vision::video_max_frame_tokens() const {
-    return glimmer_ ? glimmer_weights_->spec.video_max_frame_tokens : 0;
+    return glimmer_ ? glimmer_video_max_tokens_ : 0;
 }
 
 VisionOut Vision::encode_pair(const float* first_rgb, const float* second_rgb, int64_t width, int64_t height,
                               bool video) {
     if (!glimmer_) throw std::runtime_error("vision: temporal-pair encoding requires muse-glimmer-1.5");
-    return encode_glimmer_pair(first_rgb, second_rgb, width, height, video);
+    if (pool_) return encode_glimmer_pair(first_rgb, second_rgb, width, height, video);
+    return encode_glimmer_gpu(first_rgb, second_rgb, width, height, video);
+}
+
+VisionOut Vision::encode_glimmer_gpu(const float* first_rgb, const float* second_rgb, int64_t width, int64_t height,
+                                     bool video) {
+    if (first_rgb == nullptr || second_rgb == nullptr) throw std::runtime_error("vision: null Glimmer RGB input");
+    const int64_t pool_factor = video ? glimmer_video_pool_ : 1;
+    const int64_t divisor = patch_ * merge_ * pool_factor;
+    if (width <= 0 || height <= 0 || width % divisor != 0 || height % divisor != 0)
+        throw std::runtime_error("vision: Glimmer input sides must be divisible by patch * merge * pool");
+    const int64_t grid_w = width / patch_, grid_h = height / patch_, T = grid_w * grid_h, pk = 3 * patch_ * patch_;
+    if (staged_) {
+        if (!attached_ || T > cap_)
+            throw std::runtime_error("vision: dynamic encoder is not attached for " + std::to_string(T) + " patches");
+    } else {
+        grow(T);
+    }
+    const int64_t TP = image::qi_attn_rows(T);
+    if (TP > T) {
+        const size_t pad_off = (size_t) (T * heads_ * 128);
+        const size_t pad_bytes = (size_t) ((TP - T) * heads_ * 128) * sizeof(uint16_t);
+        if (!gpu::memset_async(q16_ + pad_off, 0, pad_bytes, s_) ||
+            !gpu::memset_async(k16_ + pad_off, 0, pad_bytes, s_) ||
+            !gpu::memset_async(v16_ + pad_off, 0, pad_bytes, s_))
+            throw std::runtime_error(std::string("vision: qkv tail zero: ") + gpu::last_error());
+    }
+
+    auto make_image = [&](const float* rgb) {
+        glimmer::PreprocessedImage out;
+        out.grid.pixel_w = width;
+        out.grid.pixel_h = height;
+        out.grid.patch_w = grid_w;
+        out.grid.patch_h = grid_h;
+        out.grid.output_w = width / divisor;
+        out.grid.output_h = height / divisor;
+        out.grid.max_output_tokens = out.grid.output_w * out.grid.output_h;
+        out.rgb.assign(rgb, rgb + (size_t) (3 * width * height));
+        return out;
+    };
+    const glimmer::HostInputs inputs = glimmer::make_host_inputs(grid_w, grid_h, glimmer::kWindowPatches, merge_, false);
+    const std::vector<float> x0_raster = glimmer::patchify_rgb(make_image(first_rgb), patch_);
+    const std::vector<float> x0_perm = glimmer::gather_rows(x0_raster.data(), T, pk, inputs.sp_perm);
+    std::vector<uint16_t> h0(x0_perm.size());
+    for (size_t i = 0; i < x0_perm.size(); ++i) h0[i] = kernels::f16_from_f32(x0_perm[i]);
+
+    const glimmer::F32TensorView pos_view{pos_.data(), {C_, grid_ * grid_}};
+    const std::vector<float> pos_raster = glimmer::resample_position_embeddings(pos_view, grid_, grid_w, grid_h);
+    const std::vector<float> pos_perm = glimmer::gather_rows(pos_raster.data(), T, C_, inputs.sp_perm);
+
+    put(yx_, inputs.rope_yx.data(), inputs.rope_yx.size() * sizeof(int32_t));
+    put(h16_, h0.data(), h0.size() * sizeof(uint16_t));
+    gemm_.f16(h16_, glimmer_patch0_.w, x_, T, C_, pk);
+    if (first_rgb == second_rgb) {
+        gemm_.f16(h16_, glimmer_patch1_.w, y_, T, C_, pk);
+    } else {
+        const std::vector<float> x1_raster = glimmer::patchify_rgb(make_image(second_rgb), patch_);
+        const std::vector<float> x1_perm = glimmer::gather_rows(x1_raster.data(), T, pk, inputs.sp_perm);
+        std::vector<uint16_t> h1(x1_perm.size());
+        for (size_t i = 0; i < x1_perm.size(); ++i) h1[i] = kernels::f16_from_f32(x1_perm[i]);
+        gpu::stream_sync(s_);
+        put(h16_, h1.data(), h1.size() * sizeof(uint16_t));
+        gemm_.f16(h16_, glimmer_patch1_.w, y_, T, C_, pk);
+    }
+    image::qi_axpy(x_, y_, 1.f, T * C_, s_);
+    gpu::stream_sync(s_);
+    put(y_, pos_perm.data(), pos_perm.size() * sizeof(float));
+    image::qi_axpy(x_, y_, 1.f, T * C_, s_);
+    image::qi_layer_norm_f32(x_, pre_ln_.w, pre_ln_.b, T, C_, eps_, x_, s_);
+
+    const float q_scale = std::sqrt(128.f / (float) hd_);
+    const char* i8_env = strata::env_get("IMAGE_ATTN_I8");
+    const bool allow_i8 = i8_env != nullptr && std::strcmp(i8_env, "1") == 0;
+    const glimmer::Dispatch wdispatch = glimmer::window_dispatch(inputs, false);
+    const int64_t row_stride = heads_ * 128;
+
+    auto run_window_fallback = [&](int64_t off_rows, int64_t len) {
+        const size_t off = (size_t) (off_rows * row_stride);
+        if (len % 128 == 0) {
+            image::qi_attention(q16_ + off, k16_ + off, v16_ + off, len, heads_, 128, 0, a16_ + off, s_, nullptr, 0,
+                                allow_i8);
+            return;
+        }
+        const int64_t wp = image::qi_attn_rows(len);
+        std::vector<void*> tmp;
+        struct FreeTmp {
+            std::vector<void*>& ptrs;
+            ~FreeTmp() { for (void* p : ptrs) gpu::free(p); }
+        } cleanup{tmp};
+        uint16_t* wq = image::alloc<uint16_t>(tmp, wp * row_stride, "vision-win", true);
+        uint16_t* wk = image::alloc<uint16_t>(tmp, wp * row_stride, "vision-win", true);
+        uint16_t* wv = image::alloc<uint16_t>(tmp, wp * row_stride, "vision-win", true);
+        uint16_t* wa = image::alloc<uint16_t>(tmp, len * row_stride, "vision-win");
+        const size_t copy_bytes = (size_t) (len * row_stride) * sizeof(uint16_t);
+        if (!gpu::copy_async(wq, q16_ + off, copy_bytes, s_) || !gpu::copy_async(wk, k16_ + off, copy_bytes, s_) ||
+            !gpu::copy_async(wv, v16_ + off, copy_bytes, s_))
+            throw std::runtime_error(std::string("vision: window copy in: ") + gpu::last_error());
+        image::qi_attention(wq, wk, wv, len, heads_, 128, 0, wa, s_, nullptr, 0, allow_i8);
+        if (!gpu::copy_async(a16_ + off, wa, copy_bytes, s_) || !gpu::stream_sync(s_))
+            throw std::runtime_error(std::string("vision: window copy out: ") + gpu::last_error());
+    };
+
+    const int64_t n_layers = (int64_t) layers_.size();
+    for (int64_t layer_index = 0; layer_index < n_layers; ++layer_index) {
+        const Layer& l = layers_[(size_t) layer_index];
+        image::qi_layer_norm16(x_, l.ln1.w, l.ln1.b, T, C_, eps_, h16_, s_);
+        product(h16_, l.qkv, y_, T);
+        image::qi_vit_qkv_rope16(y_, yx_, T, heads_, hd_, glimmer_rope_theta_, q_scale, q16_, k16_, v16_, s_, false);
+        if (glimmer::is_global_layer(layer_index, n_layers) || wdispatch == glimmer::Dispatch::global) {
+            image::qi_attention(q16_, k16_, v16_, T, heads_, 128, 0, a16_, s_, nullptr, 0, allow_i8);
+        } else {
+            bool done = false;
+            if (wdispatch == glimmer::Dispatch::batched) {
+                const int64_t wlen = inputs.windows.front().length;
+                const int64_t nwin = (int64_t) inputs.windows.size();
+                done = image::qi_sdpa(q16_, k16_, v16_, 0, wlen, wlen, heads_, 128, a16_, s_, false, nwin);
+            }
+            if (!done) {
+                for (const glimmer::Window& win : inputs.windows) {
+                    const size_t off = (size_t) (win.offset * row_stride);
+                    if (!image::qi_sdpa(q16_ + off, k16_ + off, v16_ + off, 0, win.length, win.length, heads_, 128,
+                                        a16_ + off, s_, false, 1))
+                        run_window_fallback(win.offset, win.length);
+                }
+            }
+        }
+        image::qi_unpad_heads16(a16_, T, heads_, hd_, o16_, s_);
+        product(o16_, l.o, y_, T);
+        image::qi_axpy(x_, y_, 1.f, T * C_, s_);
+        image::qi_layer_norm16(x_, l.ln2.w, l.ln2.b, T, C_, eps_, h16_, s_);
+        product(h16_, l.up, y_, T);
+        image::qi_gelu_erf16(y_, T * ffn_, h16_, s_);
+        product(h16_, l.down, y_, T);
+        image::qi_axpy(x_, y_, 1.f, T * C_, s_);
+    }
+
+    image::qi_layer_norm_f32(x_, final_.norm.w, final_.norm.b, T, C_, eps_, x_, s_);
+    std::vector<float> host_x((size_t) (T * C_));
+    gpu::stream_sync(s_);
+    if (!gpu::copy(host_x.data(), x_, host_x.size() * sizeof(float)))
+        throw std::runtime_error(std::string("vision: copy post_ln: ") + gpu::last_error());
+    std::vector<float> raster = glimmer::gather_rows(host_x.data(), T, C_, inputs.inv_perm);
+    int64_t pooled_w = grid_w, pooled_h = grid_h;
+    if (pool_factor > 1) {
+        raster = glimmer::average_pool_rows(raster.data(), grid_w, grid_h, C_, pool_factor);
+        pooled_w /= pool_factor;
+        pooled_h /= pool_factor;
+    }
+    const glimmer::HostInputs shuffle = glimmer::make_host_inputs(pooled_w, pooled_h, glimmer::kWindowPatches, merge_, false);
+    const std::vector<float> shuffled = glimmer::pixel_shuffle(raster.data(), C_, shuffle);
+    const int64_t out_w = pooled_w / merge_, out_h = pooled_h / merge_, rows = out_w * out_h;
+    std::vector<uint16_t> proj_in(shuffled.size());
+    for (size_t i = 0; i < shuffled.size(); ++i) proj_in[i] = kernels::f16_from_f32(shuffled[i]);
+    put(h16_, proj_in.data(), proj_in.size() * sizeof(uint16_t));
+    product(h16_, final_.fc1, big_, rows);
+    image::qi_gelu_erf16(big_, rows * final_.fc1.n, h16_, s_);
+    product(h16_, final_.fc2, big_, rows);
+    image::qi_gelu_erf16(big_, rows * final_.fc2.n, h16_, s_);
+    product(h16_, glimmer_fc3_, y_, rows);
+
+    VisionOut out;
+    out.rows = rows;
+    out.dim = out_dim_;
+    out.grid_w = out_w;
+    out.grid_h = out_h;
+    out.main.resize((size_t) (rows * out_dim_));
+    gpu::stream_sync(s_);
+    if (!gpu::copy(out.main.data(), y_, out.main.size() * sizeof(float)))
+        throw std::runtime_error(std::string("vision: copy glimmer out: ") + gpu::last_error());
+    return out;
 }
 
 VisionOut Vision::encode_glimmer_pair(const float* first_rgb, const float* second_rgb, int64_t width, int64_t height,
@@ -1357,7 +1588,7 @@ VisionOut Vision::encode_glimmer_pair(const float* first_rgb, const float* secon
 }
 
 VisionOut Vision::encode(const float* rgb, int64_t width, int64_t height) {
-    if (glimmer_) return encode_glimmer_pair(rgb, rgb, width, height, false);
+    if (glimmer_) return encode_pair(rgb, rgb, width, height, false);
     if (pool_) return encode_cpu(rgb, width, height);
     std::vector<float> pf;
     std::vector<int32_t> yx;
