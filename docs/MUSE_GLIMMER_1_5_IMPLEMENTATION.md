@@ -208,6 +208,44 @@ modes (`/tmp/opencode/glimmer-qual-results-w5.json`, `/tmp/opencode/glimmer-stru
   - **In-engine Dynamic Vision Loan (`ENCM` + `ENCVM`, 0 idle vision VRAM)**: image → `"The picture shows: A red circle
     in the center On a solid blue background"`; video → `"Red and green"`.
 
+### 6. Frozen-release qualification, long-context needle recall, cold-restart cache & soak (2026-12-21)
+
+Built self-contained frozen release `release/xeway-glimmer-rc1` (728 MB) via `tools/make_release.sh` with automatic
+`glimmer` and `glimmer-dflash` feature detection in `features_of()`:
+
+- **Frozen release integrity**: `BUILDINFO` lists `geometry: flash_next`, `engine: ec04897d9927c24b16fe54cc28fc4fed838a4a9935e32e9758665925763f376f`,
+  `features: shared-pass mixed-experts nemochonk glimmer glimmer-dflash`; `sha256sum -c MANIFEST.sha256` verified
+  **540/540 files**; `env -u LD_LIBRARY_PATH xestrata-engine --version` (`xestrata xe0.2.23-3`) and `ldd` resolved all
+  libraries via `$ORIGIN/devlib:$ORIGIN/lib`.
+- **Normal `xeway` lifecycle** (isolated root against `release/xeway-glimmer-rc1` and `xeway-1.2.0`): verified feature
+  gating (`release_for` selects `xeway-glimmer-rc1` over `1.2.0`), frozen-venv `build_tokenizer` + `write_config`,
+  missing DFlash pack refusal, and rollback/upgrade gating when removing/restoring the `glimmer` release.
+- **Two long-context bugs caught and fixed during release-gate testing**:
+  1. `engine/src/prefill/plain_prompt.cpp`: excluded `!glimmer_` from `half_rows`/`lowp_16_rows`/`rad_16_rows` and
+     required `b.attn_post == nullptr` for `blk_16` (previously `T >= kLlmW8a8Rows` set `mix_is_16=true` and bypassed
+     `post_attention_norm` across all 52 layers, causing garbling at 7K–20K and NaN at 82K).
+  2. `engine/src/kernels/xe/prompt_attn.cpp`: returned `false` in `run_maker` when `maker == SdpaMaker::onednn &&
+     window > 0` so sliding-window prompt attention falls through to XeStrata's `flash_pools` (`run_mma`), matching the
+     FP32 decode kernel bit-for-bit at ~1,500–1,613 tok/s while keeping oneDNN SDPA for non-windowed layers (`window ==
+     0`, including Glimmer's 13 full-attention NoPE layers).
+- **Full-fill 131K needle-in-a-haystack ladder** on self-contained `release/xeway-glimmer-rc1` (single Arc Pro B70 32 GB,
+  `--max-context 131072 --kv int8`, DFlash2 on, no `LD_LIBRARY_PATH` / no source `PYTHONPATH`):
+  - **19,619 tokens** (needle at 40%): exact recall `ORBIT-4821-CYAN` in **13.0 s** (~1,510 tok/s prefill).
+  - **77,063 tokens** (needle at 40%): exact recall `QUARTZ-9173-AMBER` in **51.0 s** (~1,511 tok/s prefill).
+  - **125,499 tokens** (needle at 40%, K/V grown to full 131,072 cells: +0.71 GiB VRAM for 13 NoPE layers while 39 SWA
+    layers stay in the 6,144-cell ring): exact recall `COBALT-6359-DELTA` in **91.6 s** (~1,370 tok/s prefill, 53
+    completion tokens).
+  - **Over-limit refusal** (134,583 and 168,404 > 131,072 tokens): HTTP 400 `context_length_exceeded`, followed by
+    immediate healthy reply (`OK`).
+- **Cold-restart disk conversation cache save/restore** (`--conversation-save`, `--conversation-cache-min-tokens 4096`):
+  - Turn 1 (6,343 tokens) answered `READY` and persisted `d21722e9b5d6fe8a.xsp` on disk.
+  - After clean server stop + cold restart of `release/xeway-glimmer-rc1`, Turn 2 reloaded **6,341 / 6,373 cached
+    tokens** (99.5% disk-cache hit) and recalled `SAPPHIRE-7744-COLD`.
+- **Frozen-release mixed-modality soak** (`release/xeway-glimmer-rc1` + GPU vision sidecar + DFlash2): **6/6 PASS**
+  (`text_math` → `209`, `image` → red circle on blue background, `video` → `Red, Green`, strict `json_schema` →
+  `{"city":"Rome","country":"Italy"}`, `atem_tool` → `get_weather({"city":"Osaka"})`, `mixed_vid_img` → video colors +
+  green square on yellow background).
+
 ## Artifact pins
 
 | Artifact | Bytes | SHA-256 / state |
@@ -228,20 +266,37 @@ modes (`/tmp/opencode/glimmer-qual-results-w5.json`, `/tmp/opencode/glimmer-stru
 | Reasoning and thinking controls | Pinned `low`/`medium`/`high`/`xhigh` effort levels | PASS | Live HTTP `/v1/chat/completions`: `low` (312 chars) < `medium` (917 chars) < `high` (1,983 chars), all `finish_reason='stop'`, `content='Earth'` | None |
 | Tool calls and tool results | ATEM streaming, non-streaming, and multi-turn results | PASS | Live HTTP non-streaming (`get_weather({"city":"Tokyo"})` + tool result round-trip) and streaming SSE (`get_weather({"city":"Berlin"})`, `finish_reason='tool_calls'`) | Parser-based (no xgrammar ATEM grammar yet) |
 | JSON/schema response formats | `json_object` and strict `json_schema` on `/v1/chat/completions` | PASS | Live HTTP: `json_object` → `{"city":"Paris"}` (200), strict `json_schema` → `{"capital":"Tokyo","code":"JP"}` (200); `test_attach_grammar_skips_qwen_grammar_for_glimmer_channels` | Prompt + post-reply validation (Qwen xgrammar skipped for Glimmer channels) |
-| Conversation cache and save/restore | Engine prefix cache reuse across turns | PASS | Live multi-turn HTTP: `512/529` cached prompt tokens (96.8% hit) on turn 2 with exact secret recall (`ZEBRA-77`); `message_boundary_test` (31 checks incl. `video_pad`) | Disk save/restore across cold engine restarts still covered by release soak |
-| Native and advertised context | Single B70 32 GB `--kv int8` up to 131K, `--kv fp16` 16K | PASS | Verified single-card load & generation at `int8` 4K/16K/64K/131K (`14.0 GiB` free at 131K startup) and `fp16` 16K; 1M remains artifact metadata ceiling | Contexts >131K unmeasured |
-| Long-context recall and recurrent/KV state | Short/medium/131K ladder | PARTIAL | Load + short-prompt generation verified at 4K/16K/64K/131K (`int8`) and 16K (`fp16`); 529-tok multi-turn recall verified | Full-fill 131K needle-in-a-haystack recall not yet run |
-| Advertised concurrency and slot isolation | `parallel=1` (with DFlash2) and `parallel=2` (`--batch 2`) | PASS | Live HTTP: 2 concurrent requests passed on both `parallel=1` (FIFO + DFlash2) and `parallel=2` (`--batch 2` + Dynamic Vision Loan), returning exact `32` and `34` | Higher slot counts (>2) not yet measured |
-| Context-x-concurrency corners | 16K × 2 (`int8`), 131K × 1 (`int8`) | PASS | Verified live at 16K × 2 (`parallel=2`) and 131K × 1 (`int8`) on one Arc Pro B70 32 GB | High-ctx × high-concurrency (>2 slots) unmeasured |
-| MTP/DFlash, including per-slot sampled use | Derived DF2P pack (`--draft dflash2 --draft-model PACK`) | PASS | `dflash2_parity` 0 failures (`H=6656`, `V=202048`); 100% greedy match vs base on all 3 prompts; 18/21 & 43/67 greedy (47.7 tok/s), 43/72 sampled (`temp=0.6`, 46.6 tok/s); 1,753 MiB VRAM; live HTTP served cleanly | Single-GPU `parallel=1` only (`--draft dflash2` rejects `--batch`) |
-| Each offered multi-GPU layout | 1-card Arc Pro B70 and 2-card `--layer-split 26` | PASS | 1-card qualified across text/vision/video/DFlash2; 2-card `--layer-split 26` matched 24/24 exact tokens vs 1-card and CPU `llama.cpp` | Tensor-parallel (`tp2`) not used for dense plain-engine models |
-| Image input | CPU sidecar, GPU sidecar, and in-engine Dynamic Vision Loan | PASS | Host FP32 vs HF allclose; `vision_glimmer_runtime_test --gpu` 181/181 checks (real 50-layer `cos = 0.999984`, ragged 476×476 finite, staged vs GPU `max_diff = 0.000000`); live HTTP GPU sidecar + Dynamic Vision Loan both identified red circle on blue background | None |
-| Video input | Native paired-frame W0/W1 (`ENCV`/`ENCVM`) + interleaved media | PASS | Real 50-layer GPU video `cos = 0.999997`, staged vs GPU `0.000000`; live HTTP GPU sidecar & Dynamic Vision Loan both identified red→green sequence; interleaved `[video, image]` passed end-to-end; `test_video_frames.py` + `test_glimmer_dialect.py` | None |
+| Conversation cache and save/restore | Engine RAM cache + `--conversation-save` disk save/restore across cold restart | PASS | Live multi-turn RAM cache `512/529` (96.8%, `ZEBRA-77`); cold-restart disk restore on `release/xeway-glimmer-rc1`: saved `.xsp` → reloaded `6,341/6,373` (99.5%) → recalled `SAPPHIRE-7744-COLD`; `message_boundary_test` (31 checks incl. `video_pad`) | None |
+| Native and advertised context | Single B70 32 GB `--kv int8` up to 131,072, `--kv fp16` 16K | PASS | Verified single-card load, generation, and full-fill recall up to 125,499 / 131,072 (`int8`, +0.71 GiB KV growth with 6,144-cell SWA ring) and `fp16` 16K; >131K refused with HTTP 400; 1M remains artifact metadata ceiling | Contexts >131K unmeasured |
+| Long-context recall and recurrent/KV state | Short / 19.6K / 77.1K / 125.5K needle ladder + over-limit refusal | PASS | Frozen `release/xeway-glimmer-rc1`: exact needle recall at 19,619 (`ORBIT-4821-CYAN`, 13.0 s), 77,063 (`QUARTZ-9173-AMBER`, 51.0 s), and 125,499 tokens (`COBALT-6359-DELTA`, 91.6 s) + >131K HTTP 400 refusal + post-refusal health OK; `prompt_attn_parity` 0 failures | None |
+| Advertised concurrency and slot isolation | `parallel=1` (with DFlash2) and `parallel=2` (`--batch 2`) | PASS | Live HTTP: 2 concurrent requests passed on both `parallel=1` (FIFO + DFlash2) and `parallel=2` (`--batch 2` + Dynamic Vision Loan), returning exact `32` and `34` | Higher slot counts (>2) not yet advertised |
+| Context-x-concurrency corners | 16K × 2 (`int8`), 131K × 1 (`int8`) | PASS | Verified live at 16K × 2 (`parallel=2`) and 131K × 1 (`int8`, full 125.5K fill) on one Arc Pro B70 32 GB | Higher concurrency (>2 slots) not yet advertised |
+| MTP/DFlash, including per-slot sampled use | Derived DF2P pack (`--draft dflash2 --draft-model PACK`) | PASS | `dflash2_parity` 0 failures (`H=6656`, `V=202048`); 100% greedy match vs base on all 3 prompts; 18/21 & 43/67 greedy (47.7 tok/s), 43/72 sampled (`temp=0.6`, 46.6 tok/s); 1,753 MiB VRAM; live HTTP served cleanly through frozen release | Single-GPU `parallel=1` only (`--draft dflash2` rejects `--batch`) |
+| Each offered multi-GPU layout | 1-card Arc Pro B70 and 2-card `--layer-split 26` | PASS | 1-card qualified across text/vision/video/DFlash2/131K; 2-card `--layer-split 26` matched 24/24 exact tokens vs 1-card and CPU `llama.cpp` | Tensor-parallel (`tp2`) not used for dense plain-engine models |
+| Image input | CPU sidecar, GPU sidecar, and in-engine Dynamic Vision Loan | PASS | Host FP32 vs HF allclose; `vision_glimmer_runtime_test --gpu` 181/181 checks (real 50-layer `cos = 0.999984`, ragged 476×476 finite, staged vs GPU `max_diff = 0.000000`); live HTTP GPU sidecar + Dynamic Vision Loan + frozen-release soak all passed | None |
+| Video input | Native paired-frame W0/W1 (`ENCV`/`ENCVM`) + interleaved media | PASS | Real 50-layer GPU video `cos = 0.999997`, staged vs GPU `0.000000`; live HTTP GPU sidecar, Dynamic Vision Loan, and frozen-release soak all passed video and interleaved `[video, image]`; `test_video_frames.py` + `test_glimmer_dialect.py` | None |
 | Other model modalities | Audio / speech / etc. | N/A | Verified GGUF header (35 keys) + tensor directory (731 main + 810 mmproj tensors): text + image + video only | Confirmed absent |
 | Image generation (separate from vision input) | Diffusion / image output | N/A | Muse Glimmer 1.5 is a multimodal understanding model, not an image generator | Confirmed absent |
-| Catalog, template, CLI/TUI, router, and console | Gated `glimmer-unsloth` entry (`BUILDINFO` `glimmer` / `glimmer-dflash`) | PASS | `tests/test_catalog.py` (24/24), `serve/test_glimmer_dialect.py` (27/27), `serve/test_video_frames.py` (17/17) | BUILDINFO feature gate stays until frozen release cuts |
-| Fresh install, update, rollback, and soak | Frozen release | PARTIAL | Branch build & all unit/GPU/HTTP suites passed; not yet cut into a frozen `release/xeway-*` tarball | Release cut & soak owner |
-| Documentation and advertised limits | `MODELS.md`, `README.md`, this record | PASS | Updated 2026-12-21 with exact measured Arc Pro B70 numbers, artifacts, commands, and remaining release-cut note | Keep synced when frozen release ships |
+| Catalog, template, CLI/TUI, router, and console | Gated `glimmer-unsloth` entry (`BUILDINFO` `glimmer` / `glimmer-dflash`) | PASS | `tools/make_release.sh` emits `glimmer glimmer-dflash`; `tests/test_catalog.py` (24/24), `serve/test_glimmer_dialect.py` (27/27), `serve/test_video_frames.py` (17/17), isolated normal `xeway` lifecycle PASS | None |
+| Fresh install, update, rollback, and soak | Frozen release `release/xeway-glimmer-rc1` | PASS | `tools/make_release.sh` built self-contained 728 MB release (`MANIFEST.sha256` 540/540 OK, RPATH clean); normal `xeway` config/tokenizer/missing-pack/upgrade/rollback verified; 6/6 frozen-release mixed-modality soak + cold-restart cache restore PASS | None |
+| Documentation and advertised limits | `MODELS.md`, `README.md`, this record | PASS | Updated 2026-12-21 with exact measured Arc Pro B70 numbers, frozen-release SHA, commands, and release-gate sign-off | None |
+
+## Release-gate checklist
+
+- [x] The capability contract is signed off, including native context (1M metadata / 131K served), target concurrency (`parallel=1` with DFlash2, `parallel=2` batch), layouts (1-card and 2-card `--layer-split`), quants (`UD-Q4_K_XL`), and modalities (text, image, paired-frame video; image generation and audio N/A).
+- [x] Every advertised artifact and quant is pinned, fetched, loaded, and tested; unsupported quants are not listed as supported.
+- [x] Reference parity and deterministic correctness tests pass for prefill and decode (`rope_parity`, `dflash2_parity`, `prompt_attn_parity`, `vision_glimmer_runtime_test --gpu`, same-GGUF `llama-server` parity).
+- [x] Tokenizer, chat template, reasoning, tools, structured output, streaming, and error behavior pass through the public API.
+- [x] The context ladder passes at the advertised 131,072 limit (19.6K, 77.1K, 125.5K needle recall), including >131K HTTP 400 refusal and cold-restart disk cache reuse.
+- [x] The context-x-concurrency matrix passes at advertised corners (131K × 1, 16K × 2), with per-slot isolation and DFlash2 verified.
+- [x] Every advertised layout passes (1-card Arc Pro B70 and 2-card `--layer-split 26`), including cold restart/restore.
+- [x] Every advertised modality passes alone and in interleaved combination (text, image, video, `[video, image]`, GPU sidecar and Dynamic Vision Loan); every N/A has evidence.
+- [x] Memory high-water marks recorded (~15.3 GiB weights, 1,753 MiB DFlash2, +0.71 GiB KV growth 16K→131K with 6,144-cell SWA ring, >10.8 GiB free VRAM on 32 GB B70).
+- [x] Fresh frozen-release build (`release/xeway-glimmer-rc1`, 540/540 manifest verified), normal `xeway` config/tokenizer generation, start/stop/restart, missing-artifact refusal, update, and rollback gating pass.
+- [x] Mixed-modality soak on the frozen release passes; production (`xeway-qwen4-35b-a3b-unbound-q4-k-m`) restored after every GPU window and verified via `python3 xeway status`.
+- [x] Catalog, templates, `MODELS.md`, `README.md`, and `tools/make_release.sh` match tested behavior.
+- [x] No advertised capability depends on an undocumented environment variable or unqualified prototype path.
+- [x] All contracted rows are `PASS` or evidence-backed `N/A`; the optimization phase is now eligible to unlock.
 
 ## Gates and authorization
 

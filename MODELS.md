@@ -41,7 +41,7 @@ machine). From the command line: `xeway families`, `xeway sizes FAMILY` and `xew
 | [Qwen3.8 Flash-Next](#qwen38-flash-next) | `engine/` | 1–2 | 48–64 GB | 71–94 tok/s (MTP) | 1,567–1,700 tok/s | images + video* | 256K |
 | [Hy4-Flash (Maya)](#hy4-flash-maya) | `engine/` | 2 | 64 GB+ | 41–44 tok/s | 644–669 tok/s | — | 1M |
 | [NemoChonk Nano](#nemochonk-nano) | `engine/` (1.2.0) | 2 | 16 GB+ | 79–93 tok/s (MTP) | 2,146–2,929 tok/s | — | 128K |
-| [Muse Glimmer 1.5](#muse-glimmer-15-experimental) (experimental) | `engine/` (BUILDINFO `glimmer`) | 1–2 | 32 GB+ | 31–35 tok/s base, 36–48 tok/s (DFlash2) | measured (short) | images + video (GPU/dynamic) | 128K tested (1M metadata) |
+| [Muse Glimmer 1.5](#muse-glimmer-15-experimental) (experimental) | `engine/` (BUILDINFO `glimmer`) | 1–2 | 32 GB+ | 31–35 tok/s base, 36–48 tok/s (DFlash2) | 1,370–1,510 tok/s (19K–125K) | images + video (GPU/dynamic) | 128K verified (1M metadata) |
 | [Inkling-2-Mini](#inkling-2-mini) | `engine/` | 1 | 16 GB+ | 26–29 tok/s | 150–171 tok/s | — | 32K |
 | [SenseNova-Loop-9B](#sensenova-loop-9b) | `engine/` | 1 | 16 GB+ | not measured | not measured | images | 512K |
 | [GLM-5.3-Flash](#glm-53-flash-experimental) (experimental) | `engine/` | 2 | 96 GB | 13 tok/s | 152 tok/s | — | — |
@@ -470,9 +470,11 @@ DFlash2 drafter). On the reference machine (Intel Arc Pro B70 32 GB, 2026-12-21 
 was qualified end to end through `/v1/chat/completions`:
 
 - **Text & layouts:** `UD-Q4_K_XL` (15.7 GB file, ~15.3 GiB in VRAM) fits on one 32 GB card with `--kv int8` up to
-  131,072 tokens (~14.0 GiB free at startup, ~27.6 KiB/tok on-demand KV) and `--kv fp16` at 16K; 2-card
-  `--layer-split 26` and 2-slot `--batch 2` concurrency also passed. Same-GGUF greedy parity matched vendored
-  `llama-server` (`plain_code` 24/24 exact, `plain_math` 11/11 exact through EOS).
+  131,072 tokens (+0.71 GiB KV growth from 16K to 131K with 6,144-cell SWA ring on 39/52 layers; exact needle recall
+  verified at 19.6K, 77.1K, and 125.5K tokens at 1,370–1,510 tok/s prefill, >131K HTTP 400 refusal) and `--kv fp16` at
+  16K; 2-card `--layer-split 26`, 2-slot `--batch 2`, and cold-restart `--conversation-save` disk cache restore also
+  passed. Same-GGUF greedy parity matched vendored `llama-server` (`plain_code` 24/24 exact, `plain_math` 11/11 exact
+  through EOS).
 - **Vision & video:** complete 50-layer encoder on CPU (`open_cpu`, FP32 HF parity allclose), GPU sidecar
   (`xestrata-vision --gpu`, real mmproj `cos = 0.999984` image / `0.999997` video), and in-engine Dynamic Vision Loan
   (`--vision dynamic`, bit-exact with direct GPU, 0 idle vision VRAM). Supports images, paired-frame video (`ENCV` /
@@ -490,9 +492,10 @@ was qualified end to end through `/v1/chat/completions`:
 | `mmproj-Muse-Glimmer-1.5-30B-BF16.gguf` | 3,852,786,720 | `96ae317bb6741636efe642451abe709c223b6d435977b0ba3134e0483ad2f057` |
 | `dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf` | 1,883,987,232 | `06617fd223cfaaa9ced6eb06d926a63e28b91f3ddfe9601de39933203f0e4be9` |
 
-The generated Q4_0/BF16-selector pack is 1,709,249,536 bytes (verified after conversion). Remains gated behind
-`BUILDINFO` `glimmer` / `glimmer-dflash` until cut into a frozen release; full evidence is in
-`docs/MUSE_GLIMMER_1_5_IMPLEMENTATION.md`.
+The generated Q4_0/BF16-selector pack is 1,709,249,536 bytes (verified after conversion). Frozen-release packaging
+(`tools/make_release.sh` with automatic `glimmer`/`glimmer-dflash` `BUILDINFO` detection, 540/540 `MANIFEST.sha256`),
+normal `xeway` lifecycle, 125.5K needle recall, cold-restart cache restore, and mixed-modality soak are all qualified;
+full evidence and signed-off release-gate checklist are in `docs/MUSE_GLIMMER_1_5_IMPLEMENTATION.md`.
 
 ## Inkling-2-Mini
 

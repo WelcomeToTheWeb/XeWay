@@ -142,11 +142,11 @@ Steps that don't apply to a model are skipped. Nothing is written until **Finish
 (resumable, checked against Hugging Face's SHA-256), prepares them for the engine, writes the config and starts the
 server. The first download takes a while; later starts take seconds to a few minutes.
 
-**Muse Glimmer 1.5 is gated behind `BUILDINFO` `glimmer` (and `glimmer-dflash` for DFlash2).** On the reference Arc
-Pro B70 32 GB machine, the full branch build is qualified end to end across text, GPU/staged-loan image and
-paired-frame video, interleaved media, ATEM tool calls, JSON/schema output, DFlash2 speculative decoding (36–48 tok/s),
-single-card 128K `--kv int8` / 16K `--kv fp16`, `parallel=2` batching, and 2-card `--layer-split 26`; it stays
-feature-gated until cut into a frozen release.
+**Muse Glimmer 1.5 is gated behind `BUILDINFO` `glimmer` (and `glimmer-dflash` for DFlash2), emitted automatically by
+`tools/make_release.sh`.** On the reference Arc Pro B70 32 GB machine, the frozen release is fully qualified end to end
+across text, 19.6K–125.5K needle recall (1,370–1,510 tok/s prefill), cold-restart disk cache restore, GPU/staged-loan
+image and paired-frame video, interleaved media, ATEM tool calls, JSON/schema output, DFlash2 speculative decoding
+(36–48 tok/s), `parallel=2` batching, and 2-card `--layer-split 26`.
 [MODELS.md](MODELS.md#muse-glimmer-15-experimental) lists the exact pinned artifacts, measured numbers, and generated-pack size.
 
 ### The terminal UI
