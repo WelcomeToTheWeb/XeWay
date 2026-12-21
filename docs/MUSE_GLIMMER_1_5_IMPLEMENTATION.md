@@ -103,9 +103,30 @@ All matrices Q6_K; all norms F32; zero bias tensors; untied `token_embd`/`output
 **Post-norm naming hazard RESOLVED**: the pinned artifact uses canonical naming — `post_attention_norm` is truly
 post-attention, `post_ffw_norm` is truly post-FFN, `ffn_norm` is pre-FFN. No legacy/canonical ambiguity.
 
-Not yet done: the engine's GPU and staged-loan Glimmer graphs remain unimplemented and refuse explicitly (blocked
-on an agreed GPU production window per AGENTS.md); full-weight text prefill/decode parity is UNKNOWN (blocked on
-model download + GPU compute window).
+### GPU window: text inference on Arc Pro B70 (2026-12-21)
+
+First full-weight GPU run. Model downloaded (15,686,273,120 bytes, SHA-256 verified), engine built from this
+branch (`/tmp/opencode/glimmer-full-build/xestrata-engine`), production stopped and restored via EXIT trap with
+`systemd-run --user --scope`. Log: `/tmp/opencode/glimmer-gpu-window-20261221-092153.log`.
+
+| Test | Result | Detail |
+|---|---|---|
+| Model load + 4-token generation | PASS | Load 11.6 s, prompt 50.9 tok/s, 3 generated at 31.09 tok/s. Output: `200007,200022,140680,328`. All weights in VRAM, 16,659 MiB free after. |
+| 32-token generation | PASS | Load 3.9 s (cached), prompt 76.7 tok/s, 31 generated at 34.70 tok/s. 23 windows, 12 drafts, 8 accepted (66.7%). |
+| Vision sidecar GPU probe | Expected refusal | "muse-glimmer-1.5 currently requires open_cpu; GPU and staged-loan graphs are not implemented" |
+| Production restore | PASS | Ready in 18 s via systemd-run --user --scope EXIT trap. `python3 xeyaw status` confirms ready, 0 in flight. |
+
+Engine constraints confirmed for muse-glimmer: all blocks on GPU (no CPU offload), K/V in FP16 or int8 only,
+sequential positions (no M-RoPE), no encoder mode. The engine recognized the architecture and passed its
+Glimmer-specific shape validation (n_embd%32, n_ff%32, head/KV-head divisibility, swa_window>0, rope_swa_only,
+post_norm_eps>0).
+
+**What this does NOT prove**: numerical parity against an HF reference (no logits/hidden-states comparison was
+performed), long-context behavior, concurrent requests, or production serving through the full server stack.
+The generation used raw token IDs as input, not a chat-formatted prompt.
+
+Not yet done: the vision encoder's GPU and staged-loan graphs remain unimplemented (confirmed by Test 3 refusal);
+numerical text parity against an HF reference oracle; end-to-end serving through the public API.
 
 ## Artifact pins
 
@@ -124,7 +145,7 @@ Real download, reinstall, update, corrupt-artifact, and frozen-release integrity
 |---|---|---|---|---|
 | Main artifacts and every offered quant | UD-Q4_K_XL plus pinned mmproj/DFlash | PARTIAL | Pins and fake-Hub/catalog tests; `tests/test_catalog.py` | Real fetch/reinstall/release verification; artifacts owner |
 | Tokenizer and chat template | Pinned GGUF tokenizer and ATEM template | PARTIAL | `engine/serve/test_glimmer_dialect.py`; pinned fixtures | Real-artifact tokenizer/template parity; server owner |
-| Text prefill and decode parity | Normal plain engine, greedy prefill/decode | UNKNOWN | Host compilation and model-spec tests only | Reference hidden states/logits and repeatability; engine owner |
+| Text prefill and decode parity | Normal plain engine, greedy prefill/decode | PARTIAL | GPU window 2026-12-21: engine loaded the full 15.7 GB model on Arc Pro B70, generated tokens at 31-35 tok/s (log: `/tmp/opencode/glimmer-gpu-window-20261221-092153.log`). Header + tensor directory verified via range requests | No numerical parity against HF reference (no logits/hidden-states comparison); no long-context or concurrency testing; engine owner |
 | Streaming, sampling, stop, and errors | Public streaming API, EOT default and explicit override | PARTIAL | Dialect/server/EOS policy host tests | Full-weight streaming/sampling/error matrix; server owner |
 | Reasoning and thinking controls | Pinned and upstream effort styles | PARTIAL | Template/dialect/mock-service tests | Real-model reasoning quality and controls; server owner |
 | Tool calls and tool results | ATEM streaming and history conversion | PARTIAL | Parser, parallel-call, forced-prefix, history tests | Parser-only; no constrained grammar or real-model tool qualification; server owner |
