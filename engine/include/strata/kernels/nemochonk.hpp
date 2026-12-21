@@ -103,5 +103,7 @@ void nc_mmq_quantize_scatter(int ggml_type, const float* x, const int32_t* slot,
 void nc_mmq_grouped(int ggml_type, const void* w, std::size_t expert_bytes, int64_t w_rows, int64_t w_cols, int n,
                     const void* xq, int64_t total_rows, const int32_t* bounds, int64_t max_rows, const int32_t* ids,
                     float* dst, void* stream);
+/// Warm and cache iq_mmq's Intel XMX sub-group vs work-group form choice for a NemoChonk shape.
+void nc_mmq_choose_forms(int ggml_type, int64_t w_rows, int64_t w_cols, int n, void* stream);
 
 }  // namespace strata::kernels

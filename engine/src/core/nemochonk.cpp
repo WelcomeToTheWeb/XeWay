@@ -31,8 +31,10 @@
 #include <cstring>
 #include <condition_variable>
 #include <mutex>
+#include <set>
 #include <stdexcept>
 #include <thread>
+#include <tuple>
 #include <type_traits>
 
 namespace strata::core {
@@ -1225,6 +1227,48 @@ struct NcStage {
                 return false;
         }
         if (!reset(err) || !fp16_copies(err)) return false;
+        // Warm and cache iq_mmq's Xe2 sub-group vs work-group form choice once per unique prompt shape (cached on disk
+        // after the first start; NC_MMQ_TUNE=0 disables, =2 tunes MoE experts only).  MoE times with n=16 (~27 MB).
+        static const int mmq_tune = [] {
+            const char* v = std::getenv("NC_MMQ_TUNE");
+            if (v == nullptr || v[0] == '\0') return 1;
+            if (v[0] == '0') return 0;
+            return v[0] == '2' ? 2 : 1;
+        }();
+        if (mmq_tune != 0 && std::getenv("NC_PROMPT_MMVQ") == nullptr) {
+            std::set<std::tuple<int, int64_t, int64_t, int>> seen;
+            auto tune = [&](int ty, int64_t r, int64_t c, int n) {
+                if (r > 0 && c > 0 && r % 128 == 0 && c % 32 == 0 && k::nc_mmq_type_ok(ty) &&
+                    seen.emplace(ty, r, c, n).second)
+                    k::nc_mmq_choose_forms(ty, r, c, n, cs);
+            };
+            auto tune_mat = [&](const Mat& mat) {
+                if (mmq_tune == 1 && mat.data != nullptr && mat.f32 == nullptr && (mat.f16 == nullptr || xh == nullptr))
+                    tune(mat.type, mat.n_out, mat.n_in, 1);
+            };
+            for (const Layer& b : layers) {
+                tune_mat(b.q);
+                tune_mat(b.k);
+                tune_mat(b.v);
+                tune_mat(b.o);
+                if (b.rec) {
+                    tune_mat(b.gate);
+                } else {
+                    tune_mat(b.iqb);
+                }
+                if (b.ffn) {
+                    tune_mat(b.up);
+                    tune_mat(b.down);
+                    if (b.routes) {
+                        tune_mat(b.lat_down);
+                        tune_mat(b.lat_up);
+                        tune(b.up_type, b.Fe, L, 16);
+                        tune(b.dn_type, L, b.Fe, 16);
+                    }
+                }
+            }
+            if (le == s.n_layer) tune_mat(out);
+        }
         return adopt_cow_slots(err);
     }
 

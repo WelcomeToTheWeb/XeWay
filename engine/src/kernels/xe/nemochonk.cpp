@@ -1059,4 +1059,8 @@ void nc_mmq_grouped(int ggml_type, const void* w, size_t expert_bytes, int64_t w
     done(stream, e, "nc_mmq_grouped");
 }
 
+void nc_mmq_choose_forms(int ggml_type, int64_t w_rows, int64_t w_cols, int n, void* stream) {
+    iq_mmq_choose_forms(queue_for(stream), ggml_type, w_rows, w_cols, n);
+}
+
 }  // namespace strata::kernels
