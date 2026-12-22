@@ -3,8 +3,10 @@ input side, app.py, does).  Layout: a header line, a sidebar of sections on the 
 while the setup is open), the section on the right, a status line and a footer of the keys that work here."""
 import time
 
-from .canvas import bar, clip, fmt_bytes, fmt_dur, spark, tail, wrap
+from .canvas import bar, clip, fmt_bytes, fmt_dur, spark, tail, width, wrap
 from . import model as M
+
+model_name = M.model_name
 
 MIN_W, MIN_H = 80, 24
 SECTIONS = [("running", "Running"), ("presets", "Presets"), ("models", "Models"), ("installed", "Installed"),
@@ -60,18 +62,45 @@ def header(app, cv) -> None:
     if lv["error"]:
         bits.append((f"{g.warn} status: {clip(lv['error'], 40)}", "warn"))
     elif not lv["loaded"]:
-        bits.append((f"{g.spin[int(time.time() * 8) % len(g.spin)]} reading the cards", "mute"))
+        bits.append((f"{g.spin[int(time.time() * 8) % len(g.spin)]} loading", "mute"))
     else:
         ready = sum(1 for s in snaps if s["ready"])
-        bits.append((f"{g.on} {len(snaps)} running" if snaps else f"{g.off} nothing running",
-                     "ok" if snaps and ready == len(snaps) else "warn" if snaps else "mute"))
-        for c in lv["cards"]:
+        status_bit = (f"{g.on} {len(snaps)} running" if snaps else f"{g.off} idle",
+                      "ok" if snaps and ready == len(snaps) else "warn" if snaps else "mute")
+        bits.append(status_bit)
+        cards = lv["cards"]
+        avail = cv.w - x - 3
+        full = []
+        for c in cards:
             t, p = c.get("temp"), c.get("power")
             hot = isinstance(t, (int, float)) and t >= 90
-            bits.append((f"xe{c.get('idx', '?')} {t:.0f}{g.deg}C {p:.0f} W" if isinstance(t, (int, float)) and
-                         isinstance(p, (int, float)) else f"xe{c.get('idx', '?')}", "warn" if hot else "mute"))
+            txt = (f"xe{c.get('idx', '?')} {t:.0f}{g.deg}C {p:.0f} W"
+                   if isinstance(t, (int, float)) and isinstance(p, (int, float)) else f"xe{c.get('idx', '?')}")
+            full.append((txt, "warn" if hot else "mute"))
+        if width("  ".join(b for b, _ in bits + full)) <= avail:
+            bits += full
+        else:
+            short = []
+            for c in cards:
+                t = c.get("temp")
+                hot = isinstance(t, (int, float)) and t >= 90
+                txt = (f"xe{c.get('idx', '?')} {t:.0f}{g.deg}C"
+                       if isinstance(t, (int, float)) else f"xe{c.get('idx', '?')}")
+                short.append((txt, "warn" if hot else "mute"))
+            if cards and width("  ".join(b for b, _ in bits + short)) <= avail:
+                bits += short
+            elif cards:
+                temps = [c["temp"] for c in cards if isinstance(c.get("temp"), (int, float))]
+                powers = [c["power"] for c in cards if isinstance(c.get("power"), (int, float))]
+                hot = any(t >= 90 for t in temps)
+                parts = [f"{len(cards)} GPUs"]
+                if temps:
+                    parts.append(f"{max(temps):.0f}{g.deg}C")
+                if powers:
+                    parts.append(f"{sum(powers):.0f} W")
+                bits.append((" ".join(parts), "warn" if hot else "mute"))
     text = "  ".join(b for b, _ in bits)
-    x = max(x + 2, cv.w - len(text) - 1)
+    x = max(x + 2, cv.w - width(text) - 1)
     for b, st in bits:
         x = cv.put(0, x, b, st) + 2
     cv.hline(1, 0, cv.w)
@@ -194,6 +223,20 @@ def gauge(app, cv, y, x, w, frac, style=None) -> int:
 
 
 # ------------------------------------------------------------------------------------------------------ Running
+def cards_short(X, card_pcis: list) -> str:
+    """Compact GPU list for server rows: xe0, xe1 for up to 3 cards; xe0-xe3 or '4 cards' for 4+."""
+    names = [X.card_name(c) for c in card_pcis]
+    if not names:
+        return "?"
+    if len(names) <= 3:
+        return ", ".join(names)
+    if all(nm.startswith("xe") and nm[2:].isdigit() for nm in names):
+        nums = [int(nm[2:]) for nm in names]
+        if nums == list(range(nums[0], nums[0] + len(nums))):
+            return f"xe{nums[0]}-xe{nums[-1]}"
+    return f"{len(names)} cards"
+
+
 def server_rows(app, snaps, mets) -> list:
     g, rows = app.g, []
     for sn in snaps:
@@ -209,7 +252,7 @@ def server_rows(app, snaps, mets) -> list:
             mark, st, word = g.on, "ok", (f"{state} {live.get('tok_s'):.0f} tok/s" if busy and
                                           isinstance(live.get("tok_s"), (int, float)) else state)
         where = "network" if r["host"] not in ("127.0.0.1", "localhost", "::1") else "local"
-        cards = ", ".join(app.X.card_name(c) for c in r["cards"]) or "?"
+        cards = cards_short(app.X, r["cards"])
         par = live.get("parallel")
         slots = f"  {live.get('running', 0)}/{par} busy" if par else ""
         name = [(label_of(app, app.model_by_id(r["id"]), r["id"])[0], "text")]     # its cards follow
@@ -241,7 +284,7 @@ def running(app, cv, top, bottom, x0, cw) -> None:
     focused = app.focus == "main"
     y = top
     if not lv["loaded"]:
-        cv.put(y + 1, x0, f"{g.spin[int(time.time() * 8) % len(g.spin)]} reading servers and cards", "mute")
+        cv.put(y + 1, x0, f"{g.spin[int(time.time() * 8) % len(g.spin)]} loading...", "mute")
         return
     heading(cv, y, x0, cw, "Servers", f"{len(snaps)}" if snaps else "")
     y += 1
@@ -351,10 +394,10 @@ def xpu_panel(app, cv, y, x0, cw, bottom) -> None:
     cards = lv["cards"]
     if y > bottom:
         return
-    heading(cv, y, x0, cw, "XPUs", f"from {lv['source']}" if lv["source"] else "")
+    heading(cv, y, x0, cw, "XPUs", f"{len(cards)}" if cards else "")
     y += 1
     if not cards:
-        cv.put(y, x0, f"{g.warn} No Intel card found (xpumd, sysfs and xpu-smi gave nothing).", "warn")
+        cv.put(y, x0, f"{g.warn} No Intel GPU detected.", "warn")
         return
     by = {}
     for sn in lv["snaps"]:
@@ -363,10 +406,47 @@ def xpu_panel(app, cv, y, x0, cw, bottom) -> None:
             by.setdefault(c, []).append(label_of(app, app.model_by_id(rid), rid)[0])
     bw = max(8, min(20, cw // 6))
     sw = max(8, min(30, cw - bw - 40))
-    if bottom - y + 1 < len(cards) * 5 + 1:          # short screen: two lines a card
+    ram = app.ram()
+    room = bottom - y + 1
+    ram_rows = 1 if ram else 0
+
+    def draw_ram(row_y):
+        if ram and row_y <= bottom:
+            used, total = ram
+            cv.put(row_y, x0, "RAM", "accent")
+            gauge(app, cv, row_y, x0 + 8, bw, used / total if total else None)
+            cv.put(row_y, x0 + 9 + bw, f"{used:.0f} / {total:.0f} GiB", "text")
+
+    if room < len(cards) * 2 + ram_rows:             # many cards / short screen: one line per card
+        card_rows = max(0, room - ram_rows)
+        overflow = len(cards) > card_rows
+        show = max(0, card_rows - (1 if overflow else 0))
+        for c in cards[:show]:
+            pci = c.get("pci", "?")
+            busy, mt, mu = c.get("busy"), c.get("mem_total"), c.get("mem_used")
+            p, t = c.get("power"), c.get("temp")
+            x = cv.put(y, x0, f"xe{c.get('idx', '?'):<2}", "accent")
+            x = cv.put(y, x + 1, f"{busy:3.0f}%" if isinstance(busy, (int, float)) else "  ?", "text")
+            vram_s = (f"{mu / 2 ** 30:4.1f}/{mt / 2 ** 30:.0f} GiB"
+                      if isinstance(mu, (int, float)) and mt else "?")
+            x = cv.put(y, x + 2, vram_s, "text")
+            if isinstance(p, (int, float)):
+                x = cv.put(y, x + 2, f"{p:3.0f} W", "mute")
+            if isinstance(t, (int, float)):
+                x = cv.put(y, x + 2, f"{t:2.0f}{g.deg}C", "warn" if t >= 90 else "mute")
+            owner = ", ".join(by.get(pci, [])) or "free"
+            if x + 2 < x0 + cw:
+                cv.put(y, x + 2, owner, "text" if by.get(pci) else "mute", x0 + cw - x - 2)
+            y += 1
+        if overflow and y <= bottom - ram_rows:
+            cv.put(y, x0, f"{g.more} {len(cards) - show} more cards", "mute", cw)
+            y += 1
+        draw_ram(y)
+        return
+    if room < len(cards) * 5 + ram_rows:             # medium screen: two lines per card
         for c in cards:
-            if y + 1 > bottom:
-                return
+            if y + 1 > bottom - ram_rows:
+                break
             pci = c.get("pci", "?")
             cv.segs(y, x0, [(f"xe{c.get('idx', '?')}", "accent"), (f"  {c.get('name', '')}", "text"),
                             (f"  {c.get('link_short', '')}", "warn" if c.get("link_below") else "mute"),
@@ -384,18 +464,15 @@ def xpu_panel(app, cv, y, x0, cw, bottom) -> None:
                    (f"{t:.0f}{g.deg}C" if isinstance(t, (int, float)) else ""),
                    "warn" if isinstance(t, (int, float)) and t >= 90 else "mute")
             y += 2
-        ram = app.ram()
-        if ram and y <= bottom:
-            cv.put(y, x0, "RAM", "accent")
-            gauge(app, cv, y, x0 + 8, bw, ram[1] and ram[0] / ram[1])
-            cv.put(y, x0 + 9 + bw, f"{ram[0]:.0f} / {ram[1]:.0f} GiB", "text")
+        draw_ram(y)
         return
     for c in cards:
         if y > bottom:
             return
         pci = c.get("pci", "?")
         cv.segs(y, x0, [(f"xe{c.get('idx', '?')}", "accent"), (f"  {c.get('name', '')}", "text"),
-                        (f"  {pci}", "mute"), (f"  {c.get('link_short', '')}", "warn" if c.get("link_below") else "mute"),
+                        (f"  {pci}", "mute"),
+                        (f"  {c.get('link_short', '')}", "warn" if c.get("link_below") else "mute"),
                         (f"  {', '.join(by.get(pci, [])) or 'free'}", "text" if by.get(pci) else "mute")], cw)
         y += 1
         rows = []
@@ -408,7 +485,7 @@ def xpu_panel(app, cv, y, x0, cw, bottom) -> None:
                      f"{mu / 2 ** 30:.1f} / {mt / 2 ** 30:.1f} GiB" if isinstance(mu, (int, float)) and mt else "?",
                      ""))
         p = c.get("power")
-        lim = 275.0
+        lim = c.get("power_cap") or c.get("power_limit") or 275.0
         rows.append(("Power", p / lim if isinstance(p, (int, float)) else None,
                      f"{p:5.0f} W" if isinstance(p, (int, float)) else "    ?",
                      spark(app.live.series("power", pci), sw, g, lim)))
@@ -417,33 +494,35 @@ def xpu_panel(app, cv, y, x0, cw, bottom) -> None:
                 return
             cv.put(y, x0 + 2, label, "mute")
             gauge(app, cv, y, x0 + 8, bw, frac)
-            x = cv.put(y, x0 + 9 + bw, val, "text")
+            end_x = cv.put(y, x0 + 9 + bw, val, "text")
             if sp:
-                cv.put(y, max(x + 2, x0 + 9 + bw + 18), sp, "accent")
+                sx = max(end_x + 2, x0 + 9 + bw + 18)
+                end_x = cv.put(y, sx, sp, "accent")
             if label == "Load":
                 t, mtp = c.get("temp"), c.get("mem_temp")
                 hot = isinstance(t, (int, float)) and t >= 90
                 tx = (f"{t:.0f}{g.deg}C" if isinstance(t, (int, float)) else "?") + \
                      (f" (memory {mtp:.0f}{g.deg}C)" if isinstance(mtp, (int, float)) else "")
-                cv.put(y, x0 + cw - len(tx) - 6, ("! " if hot else "") + tx, "warn" if hot else "mute")
+                full_tx = ("! " if hot else "") + tx
+                rx = x0 + cw - width(full_tx) - 1
+                if rx > end_x + 1:
+                    cv.put(y, rx, full_tx, "warn" if hot else "mute")
             if label == "VRAM":
                 f, fm = c.get("freq"), c.get("freq_max")
                 if isinstance(f, (int, float)):
                     tx = f"{f:.0f}" + (f" / {fm:.0f} MHz" if isinstance(fm, (int, float)) else " MHz")
-                    cv.put(y, x0 + cw - len(tx) - 6, tx, "mute")
+                    rx = x0 + cw - width(tx) - 1
+                    if rx > end_x + 1:
+                        cv.put(y, rx, tx, "mute")
             if label == "Power":
                 eng = [n for n in ("compute", "copy", "media", "render") if isinstance(c.get(n), (int, float))]
                 tx = "  ".join(f"{n} {c[n]:.0f}%" for n in eng[:2])
-                if tx and x0 + 9 + bw + 18 + sw + 2 + len(tx) < x0 + cw:
-                    cv.put(y, x0 + cw - len(tx) - 6, tx, "mute")
+                rx = x0 + cw - width(tx) - 1
+                if tx and rx > end_x + 1:
+                    cv.put(y, rx, tx, "mute")
             y += 1
         y += 1
-    ram = app.ram()
-    if ram and y <= bottom:
-        used, total = ram
-        cv.put(y, x0, "RAM", "accent")
-        gauge(app, cv, y, x0 + 8, bw, used / total if total else None)
-        cv.put(y, x0 + 9 + bw, f"{used:.0f} / {total:.0f} GiB", "text")
+    draw_ram(y)
 
 
 # ------------------------------------------------------------------------------------------------------ Presets
@@ -510,10 +589,10 @@ def presets(app, cv, top, bottom, x0, cw) -> None:
 def models(app, cv, top, bottom, x0, cw) -> None:
     g, X, cat = app.g, app.X, app.cat
     groups = cat.groups()
-    detail_h = 8
+    detail_h = 6
     ch = bottom - top - detail_h - 1
-    w1 = max(14, min(24, cw // 4))
-    w2 = max(18, min(34, cw // 3))
+    w1 = max(16, min(22, cw // 4))
+    w2 = max(16, min(26, cw // 4))
     w3 = cw - w1 - w2 - 4
     xs = [x0, x0 + w1 + 2, x0 + w1 + w2 + 4]
     ws = [w1, w2, w3]
@@ -542,10 +621,10 @@ def models(app, cv, top, bottom, x0, cw) -> None:
     sizes = (q or {}).get("sizes") or []
     if e is not None and q is not None:
         if q["state"] == "loading" and not sizes:
-            cv.put(top + 1, xs[2], f"{g.spin[int(time.time() * 8) % len(g.spin)]} asking Hugging Face", "mute", ws[2])
+            cv.put(top + 1, xs[2], f"{g.spin[int(time.time() * 8) % len(g.spin)]} loading quants", "mute", ws[2])
         elif q["state"] == "error" and not sizes:
             cv.put(top + 1, xs[2], f"{g.no} {q['err']}", "bad", ws[2])
-            cv.segs(top + 2, xs[2], [("r", "key"), (" tries again", "mute")], ws[2])
+            cv.segs(top + 2, xs[2], [("r", "key"), (" retry", "mute")], ws[2])
         else:
             rows = []
             for t in sizes:
@@ -566,34 +645,6 @@ def models(app, cv, top, bottom, x0, cw) -> None:
                  sizes[app.ti] if sizes and app.mcol == 2 and app.ti < len(sizes) else None)
 
 
-def model_name(v: dict, group_title: str = "") -> str:
-    """A model's short name in the catalog: what distinguishes this build from others in the same
-    family (the maker, fine-tune or quantizer).  The family name is stripped, since it is already
-    shown in the family column and the header; a parenthetical keeps only its first part."""
-    t = v["title"]
-    if group_title:
-        for prefix in (group_title, group_title.replace("-", " "), group_title.replace(" ", "-"),
-                       group_title.replace(".", " ").replace("-", " ")):
-            if t.startswith(prefix):
-                t = t[len(prefix):].strip(" -")
-                break
-        else:
-            t = t.replace(group_title, " ").strip()
-    t = " ".join(t.split()).strip(" -,")
-    if not t:
-        return v["title"]
-    if "(" in t and t.endswith(")"):
-        paren_at = t.index("(")
-        before = t[:paren_at].strip()
-        inside = t[paren_at + 1:-1].split(",")[0].strip()
-        if before:
-            return f"{before} ({inside})" if inside else before
-        return inside
-    if t.startswith("(") and t.endswith(")"):
-        return t[1:-1].split(",")[0].strip()
-    return t
-
-
 def feature_parts(app, e) -> list:
     g, out = app.g, []
     for name, yes in M.features(app.X, e):
@@ -607,33 +658,35 @@ def model_detail(app, cv, y, bottom, x0, cw, grp, e, t) -> None:
     g, X = app.g, app.X
     if app.mcol == 0 or e is None:
         cv.put(y, x0, grp[1], "head")
-        for i, line in enumerate(wrap(grp[2][0].upper() + grp[2][1:] + ".", cw)[:3]):
+        desc = grp[2].rstrip(".") + "." if grp[2] else ""
+        if desc:
+            desc = desc[0].upper() + desc[1:]
+        for i, line in enumerate(wrap(desc, cw)[:2]):
             cv.put(y + 1 + i, x0, line, "text")
         n = len(app.cat.models(grp[0]))
-        cv.put(y + 5, x0, f"{n} model{'s' if n != 1 else ''} in this family", "mute")
+        cv.put(y + 4, x0, f"{n} model{'s' if n != 1 else ''}", "mute")
         return
     if t is None:
-        cv.segs(y, x0, [(e["title"], "head"), (f"   {e.get('by', '')}", "mute")], cw)
-        lines = wrap(e.get("about", ""), cw)[:3]
+        cv.segs(y, x0, [(model_name(e, grp[1]), "head"), (f"   {grp[1]}", "mute")], cw)
+        lines = wrap(e.get("about", ""), cw)[:2]
         for i, line in enumerate(lines):
             cv.put(y + 1 + i, x0, line, "text")
-        cv.segs(y + 5, x0, feature_parts(app, e), cw)
-        cv.put(y + 6, x0, f"huggingface.co/{e['repo']}   max context {X.fmt_ctx(e.get('max_ctx', 1048576))}", "mute")
+        cv.segs(y + 4, x0, feature_parts(app, e), cw)
+        cv.put(y + 5, x0, f"huggingface.co/{e['repo']}   max context {X.fmt_ctx(e.get('max_ctx', 1048576))}", "mute")
         return
     ft = app.fit_of(e, t)
     state, sst = M.installed_state(t)
-    cv.segs(y, x0, [(t["label"], "head"), (f"   {model_name(e, grp[1])}", "text"), (f"   {t.get('about', '')}", "mute")], cw)
+    about = t.get("about", "")
+    cv.segs(y, x0, [(t["label"], "head"), (f"   {model_name(e, grp[1])}", "text"),
+                    (f"   {about}" if about else "", "mute")], cw)
     cv.segs(y + 1, x0, [("Download ", "mute"), (f"{t['download'] / 1e9:.1f} GB", "text"),
                         ("   in memory ", "mute"), (fmt_bytes(t.get("resident")), "text"),
                         ("   ", "mute"), (f"{g.on if t.get('config') else g.off} {state}", sst)], cw)
-    cv.segs(y + 2, x0, [(f"{sym(g, ft['sym'])} ", ft["style"]), (ft["words"], ft["style"] if ft["style"] != "ok"
-                                                                  else "text")], cw)
-    cv.put(y + 3, x0, app.host_line(), "mute", cw)
-    cv.segs(y + 5, x0, feature_parts(app, e), cw)
+    cv.segs(y + 2, x0, [(f"{sym(g, ft['sym'])} ", ft["style"]),
+                        (ft["words"], ft["style"] if ft["style"] != "ok" else "text")], cw)
+    cv.segs(y + 4, x0, feature_parts(app, e), cw)
     if t.get("config"):
-        cv.put(y + 6, x0, f"configs/{t['config']}.json", "mute", cw)
-    elif not t.get("known"):
-        cv.put(y + 6, x0, f"{g.warn} not in the engine's tested list: it may need settings of its own", "warn", cw)
+        cv.put(y + 5, x0, f"configs/{t['config']}.json", "mute", cw)
 
 
 # ------------------------------------------------------------------------------------------------------ Installed
@@ -700,14 +753,13 @@ def installed(app, cv, top, bottom, x0, cw) -> None:
         mine = next((s for s in ku.get("sizes") or [] if s.get("config") in gr["ids"] | {m["id"]}), None)
         ago = f" {X.fmt_dur(time.time() - ku['checked'])} ago" if ku.get("checked") else ""
         if u:
-            line = [(f"{g.warn} newer files on the Hub: ", "warn"), (X.update_words(u).split(": ", 1)[-1], "text"),
-                    ("  ", "mute"), ("u", "key"), (" updates", "mute")]
+            line = [(f"{g.warn} update available: ", "warn"), (X.update_words(u).split(": ", 1)[-1], "text"),
+                    ("  ", "mute"), ("u", "key"), (" update", "mute")]
         elif mine and mine.get("state") == "current":
-            line = [(f"{g.ok} the same files as the Hub's (checked{ago})  ", "ok"), ("c", "key"),
-                    (" checks again", "mute")]
+            line = [(f"{g.ok} up to date (checked{ago})  ", "ok"), ("c", "key"), (" check", "mute")]
         else:
-            line = [("not checked" if not ku else "cannot tell", "mute"), ("  ", "mute"), ("c", "key"),
-                    (" checks the Hub", "mute")]
+            line = [("not checked" if not ku else "unknown", "mute"), ("  ", "mute"), ("c", "key"),
+                    (" check Hub", "mute")]
         kv(cv, y + 5, x0, cw, "Hub", line)
 
 
@@ -752,7 +804,7 @@ def bench(app, cv, top, bottom, x0, cw) -> None:
     focused = app.focus == "main"
     on = {sn["running"]["id"] for sn in app.live_view["snaps"]}
     tg = app.bench_toggle()
-    heading(cv, top, x0, cw, "Benchmark", "how fast a model runs here; compare one setting")
+    heading(cv, top, x0, cw, "Benchmark", "compare settings on this machine")
     test_key, test_title, test_about = B.TESTS[b["test"]]
     cells = [
         [(label_of(app, m, m["id"])[0], "text"), ("  running" if m["id"] in on else "  not running: started for it",
@@ -798,8 +850,7 @@ def bench(app, cv, top, bottom, x0, cw) -> None:
     cv.hline(y, x0, cw)
     js = app.bench_jobs()
     if not js:
-        cv.put(y + 1, x0 + 2, "No results yet: pick a test and Start. Results are kept in "
-               "~/.local/state/xeway/bench.", "mute", cw - 4)
+        cv.put(y + 1, x0 + 2, "No results yet. Pick a test and Start.", "mute", cw - 4)
         return
     rows = []
     for j in js:
@@ -931,13 +982,13 @@ def wiz_rows(app, wz) -> list[dict]:
     step = wz.name
     rows: list[dict] = []
     cont = {"key": "next", "label": f"Continue {g.right}", "value": "", "style": "accent", "kind": "action",
-            "help": "On to the next step (Esc goes back)."}
+            "help": "Next step (Esc goes back)."}
     if step == "family":
         inst = app.installed_by_group()
         for i, (gk, t, note) in enumerate(app.cat.groups()):
-            rows.append({"key": ("group", i), "label": t, "value": note + (f"  {g.on} {inst[gk]} here" if inst.get(gk)
-                                                                            else ""),
-                         "style": "mute", "kind": "choice", "help": "Enter takes this family and lists its models."})
+            rows.append({"key": ("group", i), "label": t,
+                         "value": note + (f"  {g.on} {inst[gk]} installed" if inst.get(gk) else ""),
+                         "style": "mute", "kind": "choice", "help": "Enter selects this family."})
     elif step == "model":
         gkey, gtitle, _ = app.cat.groups()[wz.gi]
         for i, v in enumerate(app.cat.models(gkey)):
@@ -948,88 +999,80 @@ def wiz_rows(app, wz) -> list[dict]:
         q = app.cat.quants(wz.e)
         sizes = q.get("sizes") or []
         if q["state"] == "loading" and not sizes:
-            rows.append({"key": "wait", "label": f"{g.spin[int(time.time() * 8) % len(g.spin)]} asking Hugging Face",
+            rows.append({"key": "wait", "label": f"{g.spin[int(time.time() * 8) % len(g.spin)]} loading quants",
                          "value": "", "style": "mute", "kind": "info", "help": ""})
         elif q["state"] == "error" and not sizes:
-            rows.append({"key": "retry", "label": f"{g.no} {q['err']}", "value": "Enter tries again", "style": "bad",
-                         "kind": "action", "help": "The Hub could not be reached."})
+            rows.append({"key": "retry", "label": f"{g.no} {q['err']}", "value": "Enter retries", "style": "bad",
+                         "kind": "action", "help": "Could not reach Hugging Face."})
         for t in sizes:
             ft = app.fit_of(wz.e, t)
             state, sst = M.installed_state(t)
+            about = t.get("about") or ""
             rows.append({"key": ("size", t["label"]), "label": f"{sym(g, ft['sym'])} {t['label']}",
                          "value": f"{t['download'] / 1e9:6.1f} GB  {ft['short']:<14} {state}", "style": ft["style"],
                          "kind": "choice", "t": t,
-                         "help": ft["words"] + ". " + (t.get("about") or "") +
-                         (" It is downloaded at the end of the setup." if not t.get("installed") else "")})
+                         "help": ft["words"] + (f". {about}" if about else "")})
     elif step == "cards":
         for opt in wz.card_options():
             on = opt["gpus"] == f["gpus"] and (opt["gpus"] != 1 or opt["card"] == f["card"]) and \
                 (opt["gpus"] == 1 or (opt.get("layout", "split") == f["layout"] and
                                       (not f.get("cards") or opt.get("cards") == f["cards"])))
-            rows.append({"key": ("card", opt["card"], opt["gpus"], opt.get("layout")), "label": f"{g.on if on else g.off} {opt['label']}",
+            rows.append({"key": ("card", opt["card"], opt["gpus"], opt.get("layout")),
+                         "label": f"{g.on if on else g.off} {opt['label']}",
                          "value": opt["note"], "style": opt["style"], "kind": "choice", "opt": opt,
-                         "help": {"replicas": "A full copy of the model on each card behind one server: twice "
-                                              "the chats at once, each copy with its own memory.",
-                                  "split": "One engine whose layers are split between the cards: for a model too big "
-                                           "for one, or more context. The split point is set on Parameters.",
-                                  "helper": "The model on the first card; the second keeps more of its experts (a "
-                                            "helper cache, size on Parameters) and is free for image jobs.",
-                                  "tensor": "Both cards run every layer, each half of it: up to four chats decode "
-                                            "faster than on the split, prompts read slower, no image generation; from "
-                                            "six chats the split is faster. On four cards or more, a pair on each two "
-                                            "behind one server, each pair its own chats (not yet run on four cards). "
-                                            "A card pair that cannot run it goes back to the split."}
-                         .get(opt.get("layout"), "One card leaves the others free for another model.")})
+                         "help": {"replicas": "Full copy on each card behind one server; scales concurrent chats "
+                                              "with card count.",
+                                  "split": "Splits layers across cards for larger models or more context. "
+                                           "Set split points on Parameters.",
+                                  "helper": "Runs on one card with a second card caching extra experts.",
+                                  "tensor": "Splits every layer across each pair of cards for faster decode; "
+                                            "no image generation. Multiple pairs run as replicas."}
+                         .get(opt.get("layout"), "Runs on a single card, leaving other cards free.")})
     elif step == "params":
         rc, rp = wz.recommend_now()
         rows += [
             {"key": "ctx", "label": "Context", "value": f"{g.left} {X.fmt_ctx(f['ctx'])} {g.right}", "style": "text",
-             "kind": "cycle", "help": "The most tokens one chat may hold (prompt + answer). More context, more KV memory."},
+             "kind": "cycle", "help": "Maximum tokens per chat (prompt + reply). Higher context uses more KV VRAM."},
             {"key": "par", "label": "Chats at once", "value": f"{g.left} {f['par']} {g.right}" +
              (f"  on each card, {f['par'] * f['gpus']} in all" if f["layout"] == "replicas" else
               f"  on each pair, {f['par'] * (f['gpus'] // 2)} in all" if f["layout"] == "tensor" and f["gpus"] > 2
               else ""),
              "style": "text", "kind": "cycle",
-             "help": "How many requests are answered together; each gets its own context."},
+             "help": "Concurrent chats; each has its own context."},
             {"key": "kv", "label": "KV cache", "value": f"{g.left} {f['kv'] or 'as configured'} {g.right}" +
              (f"   {X.KV_LABEL[f['kv']]}" if f["kv"] in getattr(X, "KV_LABEL", {}) else "")
              if len(wz.kv_choices()) > 1 else "set by this family",
              "style": ("warn" if getattr(X, "KV_ACCURACY", {}).get(f["kv"]) == "lossy" and f["kv"] != "int8" else
                        "text") if len(wz.kv_choices()) > 1 else "mute",
              "kind": "cycle" if len(wz.kv_choices()) > 1 else "info",
-             "help": ("How the attention cache is stored. " + f"{f['kv']}: {X.KV_WORDS[f['kv']]}."
+             "help": ("KV cache precision. " + f"{f['kv']}: {X.KV_WORDS[f['kv']]}."
                       if f["kv"] in getattr(X, "KV_WORDS", {}) else
-                      "How the attention cache is stored: int8 halves fp16's memory at almost no cost; q4_0 and k8v4 "
-                      "hold even more context.")},
+                      "KV cache precision: int8 halves fp16 VRAM; q4_0 and k8v4 save more.")},
             *([{"key": "ple", "label": "N-gram table",
-                "value": f"{g.left} {getattr(X, 'PLE_WORDS', {}).get(f['ple'] or 'disk', f['ple'] or 'disk')} {g.right}", "style": "text",
-                "kind": "cycle",
-                "help": "Held in RAM, prompts start a little sooner (about 2-9%; decode the same). It takes the "
-                        "table's size in RAM (about 11 GiB for Qwen4, 27 for Flash-Next), locked there when the "
-                        "system allows it (ulimit -l unlimited)."}] if wz.ple_choices() else []),
+                "value": (f"{g.left} {getattr(X, 'PLE_WORDS', {}).get(f['ple'] or 'disk', f['ple'] or 'disk')} "
+                          f"{g.right}"),
+                "style": "text", "kind": "cycle",
+                "help": "Keeping the n-gram table in RAM speeds up prompt start, at the cost of extra RAM."}]
+              if wz.ple_choices() else []),
             {"key": "extra", "label": "Custom flags", "value": f["extra"] or "(none)", "style": "text" if f["extra"]
-             else "mute", "kind": "text", "help": "Extra engine flags, e.g. --prefill 2048. Enter types them; a flag "
-                                                 "given here replaces the config's own."},
+             else "mute", "kind": "text", "help": "Extra engine flags (e.g. --prefill 2048). Enter to edit."},
             *([{"key": "split_at", "label": "Split at layer" if f["gpus"] <= 2 else "Split points",
                 "value": split_words(g, f, wz.layers()), "style": "text",
                 "kind": "cycle" if f["gpus"] <= 2 else "text",
-                "help": ("Where the layers move to the second card. Lower puts more on the second card (more room "
-                         "for context on the first)." if f["gpus"] <= 2 else
-                         f"The first layer of each later card, {f['gpus'] - 1} rising numbers such as 16,32 (Enter "
-                         "types them; empty shares the layers evenly).")}]
+                "help": ("Layer where the split starts. Lower puts more layers on the second card."
+                         if f["gpus"] <= 2 else
+                         f"{f['gpus'] - 1} comma-separated layer numbers (Enter to edit; empty splits evenly).")}]
               if f["layout"] == "split" and f["gpus"] > 1 else []),
-            *([{"key": "shared", "label": "Shared pass", "value": f"{g.left} {'on' if f['shared'] else 'off'} {g.right}",
+            *([{"key": "shared", "label": "Shared pass",
+                "value": f"{g.left} {'on' if f['shared'] else 'off'} {g.right}",
                 "style": "text", "kind": "cycle",
-                "help": "With several chats, a long prompt is read while the others keep answering (their work "
-                        "rides in the prompt's passes): about 25% more tokens and half the wait for the first one "
-                        "when prompts keep arriving."}]
+                "help": "Reads incoming prompts while other chats continue decoding."}]
               if f["layout"] == "split" and f["gpus"] > 1 and wz.shared_ok() else []),
             *([{"key": "helper_mib", "label": "Helper cache", "value": f"{g.left} {f['helper_mib']} MiB {g.right}",
-                "style": "text", "kind": "cycle", "help": "How much of the second card holds extra experts."}]
+                "style": "text", "kind": "cycle", "help": "VRAM on the helper card reserved for extra experts."}]
               if f["layout"] == "helper" else []),
             {"key": "rec", "label": "Use recommended", "value": f"{X.fmt_ctx(rc)} x {rp}", "style": "accent",
-             "kind": "action", "help": "The most chats whose KV stays a modest share of VRAM at 128K or more, then "
-                                       "the largest context that fits."},
+             "kind": "action", "help": "Pick the recommended context and concurrency for this machine."},
             cont]
     elif step == "options":
         tone = {"exact": "ok", "bits": "text", "lossy": "warn"}
@@ -1066,50 +1109,52 @@ def wiz_rows(app, wz) -> list[dict]:
         rows += [
             {"key": "images", "label": "Image generation", "value": f"{g.left} {on or 'off'} {g.right}",
              "style": "text", "kind": "cycle",
-             "help": "Qwen-Image-2.1-Turbo beside the chat model on the same card: POST /v1/images/generations. "
-                     "It keeps 5.5 GiB of VRAM for itself. Q8_0 is the best quality (about 20 GB download)."},
+             "help": "Adds POST /v1/images/generations beside chat (reserves ~5.5 GiB VRAM)."},
             {"key": "uncensored", "label": "Uncensored build", "value": "yes" if f["uncensored"] else "no",
-             "style": "text" if on else "mute", "kind": "toggle", "help": "The uncensored fine-tune of the image "
-                                                                         "model, or the original."},
+             "style": "text" if on else "mute", "kind": "toggle", "help": "Uncensored fine-tune or original build."},
             cont]
     elif step == "access":
         rows += [
-            {"key": "network", "label": "Who can connect", "value": f"{g.left} {'local network' if f['network'] else 'this machine only'} {g.right}",
+            {"key": "network", "label": "Who can connect",
+             "value": f"{g.left} {'local network' if f['network'] else 'this machine only'} {g.right}",
              "style": "warn" if f["network"] and not f["api_key"] else "text", "kind": "toggle",
-             "help": "This machine only: 127.0.0.1. Local network: every interface (0.0.0.0) - other computers can "
-                     "use it, so an API key is wise."},
+             "help": "This machine only (127.0.0.1) or local network (0.0.0.0)."},
             {"key": "port", "label": "Port", "value": f["port"], "style": "text", "kind": "text",
-             "help": "The port clients connect to (1024-65535)."},
+             "help": "Port clients connect to (1024-65535)."},
             {"key": "api_key", "label": "API key", "value": f"{g.ok} required" if f["api_key"] else f"{g.dash} off",
              "style": "ok" if f["api_key"] else "mute", "kind": "toggle",
-             "help": "When on, every request must send the key: Authorization: Bearer KEY (or x-api-key)."}]
+             "help": "Require Authorization: Bearer KEY (or x-api-key) on requests."}]
         if f["api_key"]:
             rows.append({"key": "keyshow", "label": "  key", "value": f["key"], "style": "accent", "kind": "action",
-                         "help": "Enter makes a new key. Copy it now: clients need it; it is kept in the config."})
+                         "help": "Enter generates a new key."})
         rows += [{"key": "aliases", "label": "Other names", "value": f["aliases"] or "(none)",
                   "style": "text" if f["aliases"] else "mute", "kind": "text",
-                  "help": "Model names clients may ask for besides its own, comma-separated."}, cont]
+                  "help": "Extra model names for clients, comma-separated."}, cont]
     elif step == "review":
         # All settings in one panel; the ones that trade speed against quality are marked.
         trade_keys = {t["key"] for t in wz.tradeoffs()}
         trade_lean = {t["key"]: t["lean"] for t in wz.tradeoffs()}
         group_titles = {gk: t for gk, t, _ in app.cat.groups()}
+        fast_mark = g.fast + " " * max(1, 3 - width(g.fast))
+        trade_mark = g.trade + " " * max(1, 3 - width(g.trade))
 
         def row(key, label, value, step, style="text", help=""):
             lean = trade_lean.get(key)
-            mark = f"{g.trade} " if key in trade_keys else "  "
+            mark = trade_mark if key in trade_keys else "   "
             if lean == "speed":
                 style = "warn"
-                mark = f"{g.fast} "
+                mark = fast_mark
             elif lean == "quality":
                 style = "accent"
             elif lean == "memory":
                 style = "warn"
             return {"key": ("goto", step), "label": mark + label, "value": value, "style": style,
-                    "kind": "action", "help": help or f"Enter goes to {M.STEP_TITLE[step]} to change it."}
+                    "kind": "action", "help": help or f"Enter jumps to {M.STEP_TITLE[step]}."}
 
         if wz.e is not None:
             gtitle = group_titles.get(wz.e.get("group", ""), "")
+            if gtitle:
+                rows.append(row("family", "Family", gtitle, "family"))
             rows.append(row("model", "Model", model_name(wz.e, gtitle), "model"))
         if wz.t is not None:
             rows.append(row("quant", "Quant", wz.t["label"], "quant"))
@@ -1121,7 +1166,8 @@ def wiz_rows(app, wz) -> list[dict]:
         if len(wz.kv_choices()) > 1:
             rows.append(row("kv", "KV cache", f["kv"] or "as configured", "params"))
         if wz.ple_choices():
-            rows.append(row("ple", "N-gram table", getattr(X, "PLE_WORDS", {}).get(f["ple"] or "disk", f["ple"] or "disk"), "params"))
+            ple_w = getattr(X, "PLE_WORDS", {}).get(f["ple"] or "disk", f["ple"] or "disk")
+            rows.append(row("ple", "N-gram table", ple_w, "params"))
         opts = wz.options()
         if opts:
             changed = sum(1 for o in opts if f["options"].get(o["key"], o["current"]) != o["current"])
@@ -1136,16 +1182,16 @@ def wiz_rows(app, wz) -> list[dict]:
         rows += [
             {"key": "save", "label": "Save as a preset", "value": f"{g.ok} yes" if f["save"] else f"{g.dash} no",
              "style": "ok" if f["save"] else "mute", "kind": "toggle",
-             "help": "A preset starts this model with these settings later, from Presets."}]
+             "help": "Save these settings as a reusable preset."}]
         if f["save"]:
             rows.append({"key": "name", "label": "  name", "value": f["name"] or "(type a name)",
                          "style": "text" if f["name"] else "warn", "kind": "text",
                          "help": "Letters, digits, . _ - (48 at most)."})
         rows += [
             {"key": "start", "label": "Start it now", "value": f"{g.ok} yes" if f["start"] else f"{g.dash} no",
-             "style": "ok" if f["start"] else "mute", "kind": "toggle", "help": "Start the model when it is ready."},
+             "style": "ok" if f["start"] else "mute", "kind": "toggle", "help": "Start the model when ready."},
             {"key": "do", "label": f"{finish_word(wz)} {g.right}", "value": "", "style": "accent", "kind": "action",
-             "help": "Does the steps above, in order. A download can take a while; it resumes if it is stopped."}]
+             "help": "Runs the plan above. Downloads resume if interrupted."}]
     return rows
 
 
@@ -1176,35 +1222,38 @@ def wizard_body(app, cv, top, bottom, x0, cw) -> None:
         wz.idx = sel[0]
     n_steps = len([s for s in M.STEPS if not wz.skipped(s)])
     pos = len([s for s in M.STEPS[:wz.step + 1] if not wz.skipped(s)])
-    # The breadcrumb: clean model name (family prefix stripped) and quant label.
     crumb_bits = []
     if wz.e is not None:
         gtitle = next((t for gk, t, _ in app.cat.groups() if gk == wz.e.get("group")), "")
+        if gtitle:
+            crumb_bits.append(gtitle)
         crumb_bits.append(model_name(wz.e, gtitle))
     if wz.t is not None:
         crumb_bits.append(wz.t["label"])
     elif wz.m is not None:
         crumb_bits.append(wz.quant_label())
-    where = " > ".join(b for b in crumb_bits if b)
+    where = f" {g.right} ".join(b for b in crumb_bits if b)
     cv.segs(top, x0, [(f"Step {pos} of {n_steps}  ", "mute"), (M.STEP_TITLE[wz.name], "head"),
-                      (f"   {where}", "mute")], cw)
+                      (f"   {where}" if where else "", "mute")], cw)
     intro = {
-        "family": "Pick a model family: the architecture the engine runs.",
-        "model": "Pick a model: the same family from different makers, quantizers and fine-tuners.",
-        "quant": "Pick a quant: smaller downloads fit more easily, larger ones answer better.",
-        "cards": "Pick where it runs.",
-        "params": "How much it holds and how many chats it answers at once.",
-        "options": "The engine's own switches. Each says what it costs: same answers, same quality, or less accurate.",
-        "vision": "Whether chats may include pictures and video.",
-        "images": "Add an image generator beside the chat model.",
-        "access": "Who may connect, on which port, and whether they need a key.",
-        "review": "Every setting in one panel. ↔ marks a speed/quality trade-off: ⚡ leans faster, blue leans better. Enter on a row jumps to its step.",
-        "finish": "Check the plan, then go."}[wz.name]
+        "family": "Choose a model family.",
+        "model": "Choose a publisher or build.",
+        "quant": "Choose a quantization.",
+        "cards": "Choose GPU placement.",
+        "params": "Context length and concurrent chats.",
+        "options": "Engine switches and their accuracy impact.",
+        "vision": "Image and video input.",
+        "images": "Image generation beside chat.",
+        "access": "Network access, port, and API key.",
+        "review": f"{g.trade} trade-off ({g.fast} faster, blue higher quality). Enter edits a row.",
+        "finish": "Review the plan and confirm."}[wz.name]
     cv.put(top + 1, x0, intro, "mute", cw)
     y = top + 3
-    lw = max(16, min(max((len(r["label"]) for r in rows if r["value"]), default=0) + 3, cw // 2))
+    lw = max(16, min(max((width(r["label"]) for r in rows if r["value"]), default=0) + 3, cw // 2))
     help_h = 4
     room = bottom - y - help_h - (4 if wz.name in ("params", "finish") else 0)
+    if len(rows) > room and room > 1:
+        room -= 1                                         # keep a row above the divider for "… N more"
     off = app.scroll.get("wiz", 0)
     if wz.idx < off:
         off = wz.idx
@@ -1357,7 +1406,7 @@ def help_overlay(app, cv) -> None:
         cv.put(y + 2 + i, x + 3, row, "brand")
     if top:
         cv.segs(y + 2, x + 10, [("XeWay ", "head"), (app.version, "mute")], w - 13)
-        cv.put(y + 3, x + 10, "Large open-weight AI models on your own Intel Arc GPUs", "text", w - 13)
+        cv.put(y + 3, x + 10, "Local LLM inference on Intel Arc GPUs", "text", w - 13)
     room = h - 4 - top
     ov = app.overlay or {}
     off = ov["top"] = max(0, min(ov.get("top", 0), rows - room))

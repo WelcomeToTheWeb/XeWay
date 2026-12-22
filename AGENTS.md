@@ -4,6 +4,22 @@ SPDX-License-Identifier: MIT
 -->
 # XeWay: notes for coding agents
 
+## Design for all hardware sizes (scale up and down)
+
+Do not scope XeWay, its features, or its models to this machine (`LOCAL.md`). Users run XeWay on both smaller setups
+(single card, smaller VRAM such as 12–24 GB, less system RAM) and larger setups (more cards, more VRAM, more RAM).
+
+- **Never cap, drop, or omit a feature because this machine cannot run it.** This machine is a development and
+  reference rig, not the ceiling or floor of what XeWay supports.
+- **Build every feature and model to scale** across card counts (1 card, 2 cards, 3+ / 4 / 6 / 8 cards), VRAM sizes,
+  system RAM sizes, context lengths, concurrency/slot counts, and memory/offload tiers.
+- **Do not hard-code local machine limits** (such as fixed 2-card assumptions, fixed 32 GB card sizes, fixed slot
+  caps, or catalog limits derived only from what fits here) into engine code, catalog metadata, templates, fit logic,
+  or UI choices. Compute limits dynamically from the user's actual hardware and the model's/engine's real capability.
+- **Separate local testability from product capability.** When a larger or smaller hardware shape cannot be tested on
+  this machine, still build the general, scalable path, cover it with unit/headless/mock tests where possible, and
+  record clearly which shapes were measured on hardware vs. verified only by code and unit tests.
+
 ## Which documents to trust for numbers
 
 A measured number belongs to one machine, one quant, one context and one release. Before you quote or reuse one,

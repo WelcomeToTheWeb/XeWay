@@ -24,6 +24,11 @@ claim about the currently running production server.
 5. **No half-state releases.**  A model may be developed internally while incomplete, but it is not advertised as
    supported, made the default, or used as the basis for an optimization program until its capability matrix is
    complete.
+6. **Design for scale, not just this machine.**  A model's implementation, layouts, context, concurrency, memory/offload
+   tiering, and catalog/UI wiring must scale to machines with both less hardware (fewer cards, smaller VRAM/RAM) and
+   more hardware (more cards, larger VRAM/RAM) than the local reference rig.  Never omit a capability or hard-code a
+   ceiling merely because this machine cannot fit or run it at full scale; distinguish between *implemented/scalable
+   capability*, *per-machine runtime fit*, and *locally measured qualification*.
 
 ## 2. Start with a capability contract
 
@@ -113,10 +118,12 @@ The fit calculation must include more than weights and a single KV cache:
 - prompt buffers, rollback/checkpoint state, and conversation cache;
 - per-card reserves, fragmentation, host RAM, and any disk/offload tier.
 
-`max_ctx` and `max_par` must come from the model's native limit, the implemented engine limit, and the measured
-context-x-concurrency matrix.  They must not be copied from another family or raised because one single-chat test
-passed.  If the hardware cannot hold the desired combination, publish the actual limitation rather than hiding it in a
-default config.
+`max_ctx` and `max_par` must distinguish between the model's native limit, the implemented engine limit, the user's
+per-machine fit limit, and the measured context-x-concurrency matrix on the reference rig.  They must not be copied
+from another family, raised because one single-chat test passed, or hard-capped in the catalog merely because the
+local reference rig runs out of VRAM or cards.  Calculate runtime limits from the user's actual hardware, and when the
+reference machine cannot hold a larger (or smaller) combination, record the local measurement boundary explicitly
+while keeping the scalable implementation and fit logic intact.
 
 ## 5. Release-gate checklist
 

@@ -71,11 +71,6 @@ class App:
                 *([f"{h['vram'] / 2 ** 30:.0f} GiB VRAM"] if h["vram"] else []),      # (0: nothing here reads it)
                 f"{h['ram'] / 2 ** 30:.0f} GiB RAM"]
 
-    def host_line(self) -> str:
-        h = self.host()
-        return (f"This machine: {h['cards']} card{'s' if h['cards'] != 1 else ''}, "
-                f"{h['card_vram'] / 2 ** 30:.0f} GiB VRAM each, {h['ram'] / 2 ** 30:.0f} GiB RAM")
-
     def ram(self):
         for sn in self.live_view["snaps"]:
             st = sn["st"] if isinstance(sn["st"], dict) else {}
@@ -294,7 +289,7 @@ class App:
                 self.jobs.say(f"! {self.name_of(sv['id'])} is not an XeWay config: restart it where it was started")
                 return
             self.confirm(f"Restart {self.name_of(sv['id'])}?",
-                         ["It stops, then loads again with the settings in its config (this takes a few minutes)."],
+                         ["Stops and reloads with its current config."],
                          [("go", "Restart", "warn")], lambda: self.do_start(m, [sv["pid"]]))
         elif ch == "e" and m is not None:
             self.open_wizard(model=m)
@@ -445,8 +440,10 @@ class App:
             if getattr(self, attr) != old:
                 if self.mcol == 0:
                     self.vi = self.ti = 0
+                    self.scroll["m1"] = self.scroll["m2"] = 0
                 elif self.mcol == 1:
                     self.ti = 0
+                    self.scroll["m2"] = 0
             return
         if ch == "r" and e is not None:
             self.cat.quants(e, refresh=True)
@@ -1017,7 +1014,7 @@ class App:
         if plan.get("error"):
             self.jobs.say(f"! not started: {plan['error']}")
             return
-        lines = [self.X.plan_words(plan), "Loading takes a few minutes; the status line follows it."]
+        lines = [self.X.plan_words(plan)]
         if plan["stop"]:
             self.confirm(f"Start {self.name_of(m['id'])}?", lines, [("go", "Stop them and start", "warn")],
                          lambda: self.do_start(m, [sv["pid"] for sv in plan["stop"]]))
@@ -1089,10 +1086,11 @@ class App:
             free = 0
         ft = self.fit_of(e, t)
         gtitle = next((g[1] for g in self.cat.groups() if g[0] == e.get("group")), "")
-        lines = [f"{t['download'] / 1e9:.1f} GB from huggingface.co/{e['repo']}, every file checked against the Hub, "
-                 f"then packed for the engine and given a config. {free:.0f} GB free on that disk.",
-                 f"{self.g.ok if ft['style'] == 'ok' else self.g.warn} {ft['words']}.",
-                 f"License: {e.get('license') or 'see the repository'}. Nothing starts afterwards."]
+        author = model_label(e, gtitle)
+        title = f"{gtitle} ({author}) {t['label']}" if gtitle else f"{author} {t['label']}"
+        lines = [f"{t['download'] / 1e9:.1f} GB from huggingface.co/{e['repo']} ({free:.0f} GB free).",
+                 f"{V.sym(self.g, ft['sym'])} {ft['words']}.",
+                 f"License: {e.get('license') or 'see repository'}."]
 
         def job(say, progress):
             return X.fetch(e, t, say=say, progress=progress)
@@ -1103,7 +1101,7 @@ class App:
                 self.jobs.note(f"{t['label']} installed as configs/{mid}.json", "ok")
             else:
                 self.jobs.say(f"! {t['label']} was not installed: see the Log (installing again resumes)")
-        self.confirm(f"Install {model_label(e, gtitle)} {t['label']}?", lines, [("go", "Download and install", "ok")],
+        self.confirm(f"Install {title}?", lines, [("go", "Download and install", "ok")],
                      lambda: self.run_job(f"installing {t['label']}", job, then))
 
     def ask_remove(self, m, layouts=()) -> None:

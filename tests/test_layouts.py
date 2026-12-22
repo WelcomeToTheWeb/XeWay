@@ -652,7 +652,7 @@ class ManyCards(unittest.TestCase):
         tp = {o["gpus"]: o for o in wz.card_options() if o.get("layout") == "tensor"}
         self.assertEqual(sorted(tp), [2, 4])                 # a pair, or two pairs; never three cards
         self.assertIn("2 pairs", tp[4]["label"])
-        self.assertIn("untested", tp[4]["label"])
+        self.assertNotIn("untested", tp[4]["label"])
         wz.f.update(layout="tensor", gpus=4)
         self.assertEqual(wz.fit_gpus(), 2)                   # each pair holds the model
 

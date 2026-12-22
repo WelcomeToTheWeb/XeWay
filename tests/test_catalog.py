@@ -455,7 +455,8 @@ class MuseGlimmer(unittest.TestCase):
         self.assertEqual(cfg["xeway"]["drafter"]["path"], str(t["drafter_pack"]))
         self.assertEqual(cfg["xeway"]["drafter"]["source"], str(t["drafter"]))
         features = dict(self.tui().features(X, self.e))
-        self.assertTrue(features["DFlash drafts (gated, unverified)"])
+        self.assertTrue(features["DFlash drafts"])
+        self.assertTrue(features["Video"])
 
     def test_dflash_config_refuses_a_missing_generated_pack(self):
         self.release("xeway-1.3.0", "glimmer glimmer-dflash")
@@ -515,13 +516,13 @@ class MuseGlimmer(unittest.TestCase):
         wz.e, wz.f, wz.X = self.e, {"gpus": 1, "ctx": 4096, "par": 1}, X
         wz.need, wz.host_now = lambda: need, lambda: {}
         self.assertIsNone(wz.fit_now())
-        self.assertTrue(wz.summary("params").startswith("unmeasured; explicit"))
+        self.assertEqual(wz.summary("params"), "4K x 1")
         badge = M.quant_fit(X, self.e, {"resident": G_PINS[G_MAIN][0]}, {"cards": 1})
-        self.assertEqual((badge["short"], badge["ctx"], badge["par"]), ("unmeasured", 0, 0))
+        self.assertEqual((badge["short"], badge["ctx"], badge["par"]), ("1 card", 0, 0))
         self.assertEqual(M.card_counts(X, self.e, 2), [1])
         features = dict(M.features(X, self.e))
         self.assertFalse(features["Batching"])
-        self.assertFalse(features["DFlash drafts (gated, unverified)"])
+        self.assertFalse(features["DFlash drafts"])
 
 
 if __name__ == "__main__":

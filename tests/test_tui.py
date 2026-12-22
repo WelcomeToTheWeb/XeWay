@@ -714,5 +714,119 @@ class Jobs(unittest.TestCase):
         self.assertFalse(j.run("b", lambda s, p: None))
 
 
+class TuiCleanup(Fixture):
+    """Families=model names, Models=authors only, 4+ cards, no untested/fluff messages."""
+
+    def test_real_catalog_families_and_authors(self):
+        import importlib.machinery
+        import importlib.util
+        root = Path(__file__).resolve().parents[1]
+        loader = importlib.machinery.SourceFileLoader("xeway_tui_catalog_check", str(root / "xeway"))
+        spec = importlib.util.spec_from_loader("xeway_tui_catalog_check", loader)
+        real_x = importlib.util.module_from_spec(spec)
+        loader.exec_module(real_x)
+
+        group_titles = {gk: gt for gk, gt, _ in real_x.GROUPS}
+        self.assertEqual(group_titles["qwen38"], "Qwen3.8-Flash-Next")
+        self.assertEqual(group_titles["hy4"], "Hy4-Flash")
+        self.assertEqual(group_titles["nemochonk"], "NemoChonk")
+        self.assertEqual(group_titles["glimmer"], "Glimmer 1.5")
+        self.assertEqual(group_titles["qwen4"], "Qwen4-35B-A3B")
+
+        banned_model_words = ("qwen", "hy4", "nemochonk", "glimmer", "inkling", "sensenova")
+        banned_fluff = ("untested", "unmeasured", "unverified", "experimental", "bring-up",
+                        "two 32 gb", "one 32 gb", "64 gb pc", "tested size", "what is proven")
+        for gk, gt, desc in real_x.GROUPS:
+            for bad in banned_fluff:
+                self.assertNotIn(bad, desc.lower(), (gk, desc))
+        for e in real_x.CATALOG:
+            gtitle = group_titles[e["group"]]
+            author = M.model_name(e, gtitle)
+            self.assertTrue(e.get("author"), e["family"])
+            for mw in banned_model_words:
+                self.assertNotIn(mw, author.lower(), (e["family"], author))
+            for bad in banned_fluff:
+                self.assertNotIn(bad, (e.get("about") or "").lower(), (e["family"], e.get("about")))
+                for qtier, qdesc in (e.get("quants") or {}).items():
+                    self.assertNotIn(bad, qdesc.lower(), (e["family"], qtier, qdesc))
+
+    def test_unknown_quant_shows_fit_without_untested_warning(self):
+        e = self.X.variants("qwen4")[0]
+        orig = self.X.hf_sizes
+        self.X.hf_sizes = lambda fam, refresh=False: [{**t, "known": False} for t in orig(fam, refresh)]
+        self.keys("3", "RIGHT")
+        for _ in range(50):
+            if (self.app.cat.peek(e) or {}).get("state") == "ok":
+                break
+            time.sleep(0.01)
+        self.keys("RIGHT", "DOWN")
+        out = self.screen(120, 32)
+        self.assertNotIn("tested", out.lower())
+        self.assertIn("runs on 1 card", out)
+
+    def test_zero_cards_quant_fit(self):
+        e = self.X.variants("qwen4")[0]
+        t = self.X.hf_sizes(e)[0]
+        self.assertEqual(M.card_counts(self.X, e, 0), [])
+        ft = M.quant_fit(self.X, e, t, {"cards": 0, "vram": 0, "ram": 32 * GiB, "card_vram": 0,
+                                        "vram_use": 0, "ram_use": 24 * GiB})
+        self.assertEqual((ft["sym"], ft["short"]), ("no", "no cards"))
+
+    def test_four_and_eight_cards_draw_cleanly(self):
+        for n in (4, 8):
+            pcis = [(f"0000:0{i + 1}:00.0", f"/sys/{i}") for i in range(n)]
+            self.X._intel_cards = lambda pcis=pcis: list(pcis)
+            self.X.card_name = lambda p, pcis=pcis: f"xe{[c for c, _ in pcis].index(p)}"
+            xcards = [{"pci": pcis[i][0], "idx": i, "name": "Arc Pro B70", "busy": 10.0 + i * 5,
+                       "mem_total": 34e9, "mem_used": 8e9, "power": 60.0, "temp": 55.0 + i,
+                       "link_short": "Gen4 x16"} for i in range(n)]
+            self.X.xpus = lambda stages=None, xcards=xcards: ("xpumd", [dict(c) for c in xcards])
+            self.X.host_memory = lambda cards=None, n=n: {"cards": n, "vram": n * 32 * GiB, "ram": 256 * GiB,
+                                                          "card_vram": 32 * GiB, "vram_use": n * 30.5 * GiB,
+                                                          "ram_use": 240 * GiB}
+            sn = self.X.snapshots()[0]
+            sn["running"]["cards"] = [c for c, _ in pcis]
+            self.X.snapshots = lambda sn=sn: [sn]
+            self.app._cards_cache = None
+            self.app.live.poll()
+            self.app.tick()
+            self.keys("1")
+            for w, h in ((80, 24), (120, 32)):
+                out = self.screen(w, h)
+                self.assertTrue(all(len(line) <= w for line in out.split("\n")), (n, w, h))
+                self.assertIn("RAM", out, (n, w, h))
+                self.assertIn(f"xe{n - 1}", out, (n, w, h))
+            self.assertIn(f"xe0-xe{n - 1}", self.screen(120, 32))
+            if n == 8:
+                self.assertIn("8 GPUs", self.screen(80, 24))
+
+    def test_review_ascii_mode_and_family_row(self):
+        self.X.ple_mode = lambda cfg: "ram"
+        self.X.PLE_MODES = ("disk", "ram")
+        self.X.PLE_WORDS = {"disk": "read from disk", "ram": "held in RAM"}
+        self.app.open_wizard(model=self.X.installed[0])
+        self.app.wizard.f["ple"] = "ram"
+        self.app.wizard.goto("review")
+        utf8_out = self.screen(120, 30)
+        self.assertIn("Family", utf8_out)
+        self.assertIn("Unsloth UD", utf8_out)
+        self.app.g = Glyphs(False)
+        ascii_out = self.screen(100, 30)
+        self.assertTrue(all(ord(c) < 128 for c in ascii_out))
+
+    def test_wizard_cards_scroll_indicator_visible_on_4_cards(self):
+        pcis = [(f"0000:0{i + 1}:00.0", f"/sys/{i}") for i in range(4)]
+        self.X._intel_cards = lambda: list(pcis)
+        self.X.card_name = lambda p: f"xe{[c for c, _ in pcis].index(p)}" if p in [c for c, _ in pcis] else p
+        self.X.LAYOUTS = ("one", "split", "tensor", "replicas", "helper")
+        self.X.LAYOUT_WORDS = {"one": "one card", "split": "layer split", "tensor": "tensor parallel",
+                               "replicas": "a copy per card", "helper": "helper card"}
+        self.app._cards_cache = None
+        self.app.open_wizard(model=self.X.installed[0])
+        out = self.screen(120, 24)
+        self.assertIn("more", out)
+        self.assertNotIn("untested", out.lower())
+
+
 if __name__ == "__main__":
     unittest.main()
