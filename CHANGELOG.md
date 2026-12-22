@@ -84,6 +84,33 @@ Notable changes to XeWay by release. Measured numbers apply to the setup named o
   capability contract and release gate, linked from `AGENTS.md`), updated `README.md` for the 11-step setup and Bench
   tab, and regenerated all README screenshots (with Review capture and headless Chrome support).
 
+### NemoChonk Phase 4 qualification fixes (2026-12-22, frozen-release `xeway-1.3.0-nemochonk-five-rc5`)
+
+- **Vision input works live (F1):** the engine's `--vision` arch allowlist omitted `nemochonk`, silently disabling
+  vision at startup; `nemochonk` is now allowlisted and `tools/make_release.sh` probes the compiled gate string.
+  Verified live on rc5: CPU-reader path 6/6 (solo, multi-image, concurrent image+text parity, in slot mode) and
+  GPU Dynamic Vision Loan 6/6 on the 1-card `NC_SPILL` layout. Constraint found (F9, owner decision pending): on
+  the all-VRAM 2-card layout the GPU loan is refused (ENC gate in slot mode; VRAM borrow `no_room` single-slot) —
+  all-VRAM layouts serve vision via the CPU-reader path.
+- **Penalties accepted (F2):** `penalty_last_n` at empty generated history clamped to 0 instead of throwing;
+  verified live (HTTP 200 at empty history; penalties change output with history).
+- **Structured output with thinking on (F3):** root cause was that xgrammar empties GGUF control tokens
+  (Mistral 5's `[THINK]`/`[/THINK]`), so no engine grammar could close a thinking tag and every thinking-on
+  `response_format` request exhausted its budget. Fix: for mistral5+thinking the schema rides the template's
+  native `json_schema` kwarg into `[MODEL_SETTINGS]` (validated server-side). Verified live on rc5: conc-1
+  jsonprobe 8/8, slot-mode solo + 2-concurrent json/json_schema all 200 finish=stop with valid JSON.
+- **Spill prefill watchdog stall fixed (F6):** `NemoChonk::forward` and the pipelined stage threads now emit
+  progress beats per chunk; the exact failure case (1-card `NC_SPILL`, default 60 s watchdog, MTP on, 24k-token
+  needle) now passes, and restart/restore via `--conversation-save` is verified.
+- **CLI fixes (F7/F8):** `xeway rm` also removes the `<id>.totals.json` sidecar (verified live in the rc5
+  get-lifecycle re-run); `xeway get` warns when the generated config id is a running server's id.
+- **Re-qualification on rc5** (engine SHA-256 `85fa170e…`, same engine as rc4 + the F3v2 serve fix): full
+  window evidence in [`docs/NEMOCHONK_IMPLEMENTATION.md`](docs/NEMOCHONK_IMPLEMENTATION.md) — W1d 22P/1F,
+  W3 vision 6/6 (CPU) + loan probes, W2c 8/8, W8 slot-json 5/5, W4 layouts 6/6, W2 corners + greedy4 8/8,
+  8-min soak 528/528 ok, get-lifecycle PASS; production restored rc=0 after every window. Open findings
+  awaiting owner decision: F4 (no prefix reuse on follow-up turns), F9 (GPU loan layout constraint), F10
+  (greedy solo/concurrent parity can flip at near-ties under MTP+thinking; sampled parity holds).
+
 ---
 
 ## 1.2.0 — 2026-12-18
