@@ -26,12 +26,13 @@
     "ONEAPI_DEVICE_SELECTOR": "level_zero:0,1"
   },
   "sampling": {
-    "temperature": 0.7,
-    "top_p": 0.95
+    "temperature": 1.0,
+    "top_p": 1.0,
+    "min_p": 0.005
   },
   "layer_split": "21",
   "xeway": {
-    "description": "built-in template: NemoChonk Nano, two 32 GB cards (layer split 21), MTP head, one chat at a time",
+    "description": "built-in template: NemoChonk Nano (Mistral 5), scalable 1..N cards & --batch slots, Pixtral vision, MTP head",
     "port": 32123,
     "network": false
   },

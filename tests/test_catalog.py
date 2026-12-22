@@ -131,14 +131,31 @@ class Qwen4Variants(unittest.TestCase):
 
 
 NEMO = "{0}/NemoChonk-Nano-95B-A7B-Preview-{0}-0000{1}-of-00002.gguf"
+NEMO_AC = "NemoChonk-Nano-95B-A7B-Preview-Uncensored-{0}/NemoChonk-Nano-95B-A7B-Preview-Uncensored-{0}"
 NEMO_HUB = {
-    "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF":
-        [rec(NEMO.format("UD-Q4_K_XL", 1), 49524185280), rec(NEMO.format("UD-Q4_K_XL", 2), 3858659584),
-         rec(NEMO.format("UD-Q8_K_XL", 1), 49963182176), rec(NEMO.format("UD-Q8_K_XL", 2), 8061577568),
-         rec("mmproj-F16.gguf", 3), rec("mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf", 4)],
-    "AtomicChat/NemoChonk-Nano-95B-A7B-GGUF": [
-        rec("NemoChonk-Nano-95B-A7B-Preview-IQ2_M/NemoChonk-Nano-95B-A7B-Preview-IQ2_M.gguf", 34709497440)],
-    "ox-ox/NemoChonk-Nano-95B-A7B-Preview-GGUF": [rec("mtp-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf", 5)],
+    "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF": [
+        rec("NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf", 26760020512),
+        rec("NemoChonk-Nano-95B-A7B-Preview-UD-Q2_K_XL.gguf", 38325811744),
+        rec("NemoChonk-Nano-95B-A7B-Preview-UD-IQ3_XXS.gguf", 41400149536),
+        rec("NemoChonk-Nano-95B-A7B-Preview-UD-Q3_K_XL.gguf", 49906151968),
+        rec(NEMO.format("UD-Q4_K_XL", 1), 49524185280), rec(NEMO.format("UD-Q4_K_XL", 2), 3858659584),
+        rec(NEMO.format("UD-Q8_K_XL", 1), 49963182176), rec(NEMO.format("UD-Q8_K_XL", 2), 8061577568),
+        rec("mmproj-BF16.gguf", 3375479264), rec("mmproj-F16.gguf", 3339516384),
+        rec("mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf", 3530492736),
+    ],
+    "AtomicChat/NemoChonk-Nano-95B-A7B-Uncensored-GGUF": [
+        rec(NEMO_AC.format("IQ1_S") + ".gguf", 23510710784),
+        rec(NEMO_AC.format("IQ2_S") + ".gguf", 28788947456),
+        rec(NEMO_AC.format("IQ2_XXS") + ".gguf", 28946523744),
+        rec(NEMO_AC.format("IQ2_M") + ".gguf", 34709497440),
+        rec(NEMO_AC.format("Q3_K_M") + ".gguf", 47567111936),
+        rec(NEMO_AC.format("MXFP4_MOE") + "-00001-of-00002.gguf", 31282506496),
+        rec(NEMO_AC.format("MXFP4_MOE") + "-00002-of-00002.gguf", 22100037408),
+        rec(NEMO_AC.format("Q4_K_M") + "-00001-of-00002.gguf", 32013086016),
+        rec(NEMO_AC.format("Q4_K_M") + "-00002-of-00002.gguf", 27039804640),
+        rec("mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf", 3375478720),
+    ],
+    "ox-ox/NemoChonk-Nano-95B-A7B-Preview-GGUF": [rec("mtp-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf", 5113057216)],
 }
 
 
@@ -170,12 +187,42 @@ class NemoChonk(unittest.TestCase):
     def need(self, e: dict, resident: float) -> dict:
         return {"family": e, "resident": resident, "conv_cache": 2 * X.GiB}
 
-    def test_only_the_size_that_has_run_is_offered(self):
+    def test_full_quant_sets_and_mmproj_extras_are_offered(self):
         ts = X.hf_sizes(self.e)
-        self.assertEqual([t["tier"] for t in ts], ["UD-Q4_K_XL"])
-        self.assertEqual(ts[0]["id"], "xeway-nemochonk-unsloth-ud-q4-k-xl")
-        self.assertEqual([x["path"] for x in X.extra_files(self.e, ts[0])],
-                         ["mtp-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf"])
+        self.assertEqual([t["tier"] for t in ts],
+                         ["UD-IQ2_XXS", "UD-Q2_K_XL", "UD-IQ3_XXS", "UD-Q3_K_XL", "UD-Q4_K_XL", "UD-Q8_K_XL"])
+        self.assertTrue(all(t["known"] for t in ts))
+        q4 = next(t for t in ts if t["tier"] == "UD-Q4_K_XL")
+        self.assertEqual(q4["id"], "xeway-nemochonk-unsloth-ud-q4-k-xl")
+        self.assertEqual([x["path"] for x in X.extra_files(self.e, q4)],
+                         ["mmproj-BF16.gguf", "mtp-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf"])
+
+        ac = X.hf_sizes(self.atomic)
+        self.assertEqual([t["tier"] for t in ac],
+                         ["IQ1_S", "IQ2_S", "IQ2_XXS", "IQ2_M", "Q3_K_M", "MXFP4_MOE", "Q4_K_M"])
+        self.assertTrue(all(t["known"] for t in ac))
+        iq2m = next(t for t in ac if t["tier"] == "IQ2_M")
+        self.assertEqual([x["path"] for x in X.extra_files(self.atomic, iq2m)],
+                         ["mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf",
+                          "mtp-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf"])
+
+    def test_vision_modes_gated_by_nemochonk_vision_feature(self):
+        old = self.release("xeway-1.2.0", "shared-pass nemochonk")
+        new = self.release("xeway-1.3.0-nc", "shared-pass nemochonk nemochonk-vision")
+        (new / "engine/xestrata-vision").touch()
+        mm = self.root / "models/unsloth-NemoChonk-Nano-95B-A7B-UD-Q4_K_XL/mmproj-BF16.gguf"
+        mm.parent.mkdir(parents=True)
+        mm.touch()
+        cfg_old = {"exe": str(old / "engine/strata"),
+                   "args": ["--native", str(mm.parent / "model.gguf")],
+                   "vision": {"mmproj": str(mm), "gpu": False},
+                   "xeway": {"family": "nemochonk-unsloth"}}
+        modes_old, why_old = X.vision_modes(cfg_old)
+        self.assertEqual(modes_old, ["off"])
+        self.assertIn("nemochonk-vision", why_old)
+        cfg_new = {**cfg_old, "exe": str(new / "engine/strata")}
+        modes_new, _ = X.vision_modes(cfg_new)
+        self.assertEqual(modes_new, ["off", "images"])
 
     def test_its_release_is_one_with_the_runner(self):
         self.release("xeway-1.1.4", "shared-pass mixed-experts")
@@ -218,7 +265,7 @@ class NemoChonk(unittest.TestCase):
     def test_atomicchat_config_uses_the_validated_context(self):
         old = self.release("xeway-1.1.4", "shared-pass")
         new = self.release("xeway-1.2.0", "shared-pass nemochonk")
-        t = X.hf_sizes(self.atomic)[0]
+        t = next(x for x in X.hf_sizes(self.atomic) if x["tier"] == "IQ2_M")
         self.assertEqual(t["tier"], "IQ2_M")
         t["dir"].mkdir()
         t["drafter"].touch()

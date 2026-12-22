@@ -23,17 +23,26 @@ optimization backlog locked.
     `25d0e9572ce7fec24a70273d1b1e745f5f052290`; shard byte sizes match `230bd636`, local SHA-256 verification pending).
   - MTP head: `ox-ox/NemoChonk-Nano-95B-A7B-Preview-GGUF` rev `1fd59fdbdeaf2ce69d2b8f5305eae3b13aa32770` (Unsloth also
     ships `mtp/mtp-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf` and `mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf`).
-  - AtomicChat GGUF: `AtomicChat/NemoChonk-Nano-95B-A7B-GGUF` rev `33135485d074dfb14ae97e65f0c42b35b320fa89` (local
-    download present; Hugging Face API returned HTTP 404 on 2026-12-21 — verify upstream availability before listing
-    fresh fetch as supported).
+  - AtomicChat Uncensored GGUF & mmproj: `AtomicChat/NemoChonk-Nano-95B-A7B-Uncensored-GGUF` rev
+    `2d97c7fa3125be8cd9be881d815518bfcdbe8d71` (full 7-quant set: `IQ1_S`, `IQ2_S`, `IQ2_XXS`, `IQ2_M`, `Q3_K_M`,
+    `MXFP4_MOE`, `Q4_K_M` + `mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf`).
 - **License:** `mistral-5-ecosystem-open-weight-license` (`LICENSE.md`, verified in base and Unsloth cards and
   GGUF metadata).
 - **Reference oracles:**
   - Text/engine parity: `engine/src/reference/nc_host.cpp` and `llama.cpp` `nemochonk` (`80ca635`).
   - Vision parity: `llama.cpp` `mtmd` commit `80ca635` (CPU raw-input parity harness in
     `/tmp/opencode/nemochonk-vision/parity/`) and Hugging Face Pixtral / Mistral3 vision encoder reference.
-- **Offered quants:** Unsloth `UD-Q4_K_XL` (MXFP4 experts, 2 shards, 53.38 GB); AtomicChat `IQ2_M` (34.71 GB, pending
-  Hub reachability check and fresh qualification).
+- **Offered quants:**
+  - `nemochonk-unsloth` (`unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF`, 6 quants + `mmproj-BF16.gguf`):
+    `UD-IQ2_XXS` (24.92 GiB), `UD-Q2_K_XL` (35.69 GiB), `UD-IQ3_XXS` (38.56 GiB), `UD-Q3_K_XL` (46.48 GiB),
+    `UD-Q4_K_XL` (49.72 GiB), `UD-Q8_K_XL` (54.04 GiB).
+  - `nemochonk-atomicchat` (`AtomicChat/NemoChonk-Nano-95B-A7B-Uncensored-GGUF`, 7 quants +
+    `mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf`): `IQ1_S` (21.90 GiB), `IQ2_S` (26.81 GiB),
+    `IQ2_XXS` (26.96 GiB), `IQ2_M` (32.33 GiB), `Q3_K_M` (44.30 GiB), `MXFP4_MOE` (49.72 GiB), `Q4_K_M` (54.99 GiB).
+  - All 13 quants' routed-expert tensor types (`IQ1_S`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `Q2_K`,
+    `Q3_K`, `Q4_K`, `Q6_K`, `MXFP4`) and dense tensor types (`F16`, `BF16`, `F32`, `IQ2_XS`, `IQ3_S`, `IQ4_XS`,
+    `Q3_K`..`Q8_0`) were audited via HTTP range requests on 2026-12-21; `Q2_K` (`iq_mmq_type_dup`) and single-side
+    mixed `MXFP4` expert loaders were added to `engine/src/kernels/xe/nemochonk.cpp` and `engine/src/core/nemochonk.cpp`.
 - **Target machine vs. scalable design (Rule 6):**
   - Local reference rig: 2× Intel Arc Pro B70 32 GB, 91.7 GiB system RAM (`LOCAL.md`).
   - Implementation target: scalable across 1..N GPUs and smaller/larger VRAM/RAM hosts via dynamic layer splitting,
@@ -79,12 +88,16 @@ optimization backlog locked.
 
 | Artifact | Source repo & revision | Bytes | SHA-256 / verification state |
 |---|---|---:|---|
+| `NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf` | `unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF` (`230bd636`) | 26,760,020,512 | Hub LFS: `72a642e0b534291b...` (header audited; not downloaded) |
+| `NemoChonk-Nano-95B-A7B-Preview-UD-Q2_K_XL.gguf` | `unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF` (`230bd636`) | 38,325,811,744 | Hub LFS: `fd09188dc98e3e33...` (header audited; not downloaded) |
+| `NemoChonk-Nano-95B-A7B-Preview-UD-IQ3_XXS.gguf` | `unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF` (`230bd636`) | 41,400,149,536 | Hub LFS: `188ff74867fc4e46...` (header audited; not downloaded) |
+| `NemoChonk-Nano-95B-A7B-Preview-UD-Q3_K_XL.gguf` | `unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF` (`230bd636`) | 49,906,151,968 | Hub LFS: `47fc2bff47fa9bfa...` (header audited; not downloaded) |
 | `NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf` | `unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF` (`230bd636`) | 49,524,185,280 | **Verified local & Hub:** `acaa1922b5c5ec587179a7781ae1d144a985b7929406e9a21c4d59dc0a594c8d` |
 | `NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00002-of-00002.gguf` | `unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF` (`230bd636`) | 3,858,659,584 | **Verified local & Hub:** `c874ab8b2eac25887ac94889ef1bf966f91945e35f107f020d1f1b84b94ff5c4` |
+| `NemoChonk-Nano-95B-A7B-Preview-UD-Q8_K_XL-00001/00002.gguf` | `unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF` (`230bd636`) | 58,024,759,744 | Hub LFS: `6ec65a7884ab65aa...` + `9186494fce5b6b12...` (header audited; not downloaded) |
 | `mmproj-BF16.gguf` | `unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF` (`230bd636`) | 3,375,479,264 | **Verified local & Hub:** `6bbdcc3e5c69bc909d19fbd9f7eaaf35096018354398ec723198d932b0b1087b` |
-| `mmproj-F16.gguf` (optional alt) | `unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF` (`230bd636`) | 3,339,516,384 | Hub LFS: `35d858593cc3a0e5a235e830a02a1aa01956e7f9ffc515475902eef2ae8776c0` (not downloaded) |
 | `mtp-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf` | `ox-ox/NemoChonk-Nano-95B-A7B-Preview-GGUF` (`1fd59fdb`) | 5,113,057,216 | **Verified local & Hub:** `8ac64ac87a2836c355194b049c6fd6ca1151acab45318385743f5adf7cea3c74` |
-| `NemoChonk-Nano-95B-A7B-Preview-IQ2_M.gguf` | `AtomicChat/NemoChonk-Nano-95B-A7B-GGUF` (`33135485`) | 34,709,497,440 | Local `.sha256`/`.metadata`: `c2dd934ffc6a39a110ba631eacce42eba028d86d7238b731d33153f4380ebd02` (Hub returned 404 on 2026-12-21) |
+| `AtomicChat/NemoChonk-Nano-95B-A7B-Uncensored-GGUF` (7 quants) | `AtomicChat/NemoChonk-Nano-95B-A7B-Uncensored-GGUF` (`2d97c7fa`) | 23.5–59.1 GB | All 7 quant headers audited (`IQ1_S`..`Q4_K_M`, `MXFP4_MOE`); `mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf` `3,375,478,720 B` (`89b57b7d5c2a9b00...`) |
 
 ## Phase 1 reference oracles, tokenizer parity, and memory model (2026-12-21)
 
@@ -241,7 +254,7 @@ optimization backlog locked.
 | Video input | Video frames / temporal encoder | N/A | Official Mistral model card (`mistralai/NemoChonk-Nano-95B-A7B-Preview` rev `8b1fcd46`): "Text and image input, text output" (`pipeline_tag: image-text-to-text`); `mmproj-BF16.gguf` is 2D Pixtral with no video tensors | Confirmed absent from model and mmproj |
 | Other model modalities | Audio / speech / etc. | N/A | Official Mistral model card (`mistralai/NemoChonk-Nano-95B-A7B-Preview` rev `8b1fcd46`): text and image input, text output only | Confirmed absent from model |
 | Image generation (separate from vision input) | Diffusion / image output | N/A | Official Mistral model card (`mistralai/NemoChonk-Nano-95B-A7B-Preview` rev `8b1fcd46`): text output only | Confirmed absent from model |
-| Catalog, template, CLI/TUI, router, and console | `xeway` catalog (`mmproj`, scalable limits), `templates/nemochonk.json`, TUI setup/review/status, router, read-only console | PARTIAL | `tests/test_catalog.py` & `tests/test_layouts.py` pass (234 root tests); catalog still has `vision: False`, no `mmproj`, hard-coded 2-card/split-21/2-slot ceilings | Update after Phase 3b/3c pass; verify TUI, router, and console on frozen release. Owner: Phase 3d/4 |
+| Catalog, template, CLI/TUI, router, and console | Full 6-quant `nemochonk-unsloth` + 7-quant `nemochonk-atomicchat` Uncensored catalog (`mmproj`, `vision: True`, `nemochonk-vision` release gate), `templates/nemochonk.json`, TUI, router, console | PARTIAL | All 13 quant patterns + `mmproj` + `nemochonk-vision` release gate + `Q2_K`/mixed-`MXFP4` engine support built and verified in `tests/test_catalog.py` & `tests/test_layouts.py`; `tools/make_release.sh` emits `nemochonk-vision` | Verify on frozen release (`xeway` lifecycle, TUI, router, console). Owner: Phase 4 |
 | Fresh install, update, rollback, and soak | Frozen release (`tools/make_release.sh`), normal `xeway` setup/start/stop/restart/rollback, soak & failure injection | UNKNOWN | No frozen release built from synced branch yet; local config still points to `release/xeway-1.2.0-nemochonk-topk` | Build frozen release, verify `MANIFEST.sha256`/RPATH, fresh lifecycle, missing/corrupt auxiliary file refusal, soak, and GPU-window restoration. Owner: Phase 4 |
 | Documentation and advertised limits | `MODELS.md`, `README.md`, `CHANGELOG.md`, this record | PARTIAL | `MODELS.md`/`README.md` describe text-only 1.3.0 state; must be updated in lockstep with frozen-release qualification results | Update in same step as Phase 4 sign-off. Owner: Phase 3d/4 |
 

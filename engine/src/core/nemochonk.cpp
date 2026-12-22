@@ -622,6 +622,40 @@ struct NcStage {
     }
 
     // a routed layer's MXFP4 experts as kNativeMxfp4, straight into native_expert_grouped's blobs (to_native's
+    // Regroup one MXFP4 routed-expert tensor (when only up or only down is MXFP4 in a mixed-quant file).
+    bool mx4_one(const std::string& name, int64_t cols, int64_t rows, const void*& out_ptr, int& out_type,
+                 size_t& out_bytes, std::string& err) {
+        size_t sh = 0;
+        const TensorInfo* t = find(name, sh);
+        if (t == nullptr || t->elements() != (uint64_t) (cols * rows * E) || cols % 256 != 0) {
+            err = "nemochonk: " + name + ": MXFP4 experts of an unexpected shape";
+            return false;
+        }
+        const size_t eb = k::nc_mmq_row_bytes(k::kNativeMxfp4, cols) * (size_t) rows;
+        auto* blob = walloc<uint8_t>(E * (int64_t) eb, err);
+        if (blob == nullptr) return false;
+        using Block = k::mxfp4::BlockX8;
+        const uint8_t* src = m->shard(sh).tensor_data(*t);
+        constexpr int64_t kBatch = 16;
+        std::vector<uint8_t> host((size_t) kBatch * eb);
+        for (int64_t e0 = 0; e0 < E; e0 += kBatch) {
+            const int64_t n = std::min(kBatch, E - e0);
+            std::vector<std::thread> th;
+            for (int64_t i = 0; i < n; ++i)
+                th.emplace_back([&, i] {
+                    k::mxfp4::regroup_x8(src + (size_t) (e0 + i) * eb,
+                                         reinterpret_cast<Block*>(host.data() + (size_t) i * eb),
+                                         (int64_t) (eb / sizeof(Block)));
+                });
+            for (auto& x : th) x.join();
+            if (!put(blob + (size_t) e0 * eb, host.data(), (size_t) n * eb, err)) return false;
+        }
+        out_ptr = blob;
+        out_type = k::kNativeMxfp4;
+        out_bytes = eb;
+        return true;
+    }
+
     // layout, with no second copy on the device): the same values, regrouped on the host
     bool mx4_experts(Layer& b, const std::string& up, const std::string& dn, std::string& err) {
         size_t su = 0, sd = 0;
@@ -1106,24 +1140,41 @@ struct NcStage {
                     if (!mx4_experts(b, p + "ffn_up_exps.weight", p + "ffn_down_exps.weight", err)) return false;
                     return true;
                 }
-                if (!(b.up_exps = raw(p + "ffn_up_exps.weight", tu, err, spill)) ||
-                    !(b.dn_exps = raw(p + "ffn_down_exps.weight", td, err, spill)))
-                    return false;
-                if (tu->shape.size() < 3 || (int64_t) tu->shape[0] != L || (int64_t) tu->shape[1] != b.Fe ||
-                    (int64_t) tu->shape[2] != E || td->shape.size() < 3 || (int64_t) td->shape[0] != b.Fe ||
-                    (int64_t) td->shape[1] != L || (int64_t) td->shape[2] != E) {
-                    err = "nemochonk: block " + std::to_string(l) + "'s experts have unexpected shapes";
-                    return false;
+                if (tu != nullptr && tu->type == GGML_TYPE_MXFP4) {
+                    if (!mx4_one(p + "ffn_up_exps.weight", L, b.Fe, b.up_exps, b.up_type, b.up_bytes, err)) return false;
+                } else {
+                    if (!(b.up_exps = raw(p + "ffn_up_exps.weight", tu, err, spill))) return false;
+                    if (tu->shape.size() < 3 || (int64_t) tu->shape[0] != L || (int64_t) tu->shape[1] != b.Fe ||
+                        (int64_t) tu->shape[2] != E) {
+                        err = "nemochonk: block " + std::to_string(l) + "'s up experts have unexpected shapes";
+                        return false;
+                    }
+                    b.up_type = (int) tu->type;
+                    if (!k::nc_mmq_type_ok(b.up_type) || b.Fe % 128 != 0 || L % 128 != 0) {
+                        err = "nemochonk: block " + std::to_string(l) + "'s up experts (" + tu->type_name() +
+                              ") are not a type or shape the grouped products take";
+                        return false;
+                    }
+                    b.up_bytes = k::nc_mmq_row_bytes(b.up_type, L) * (size_t) b.Fe;
                 }
-                b.up_type = (int) tu->type;
-                b.dn_type = (int) td->type;
-                if (!k::nc_mmq_type_ok(b.up_type) || !k::nc_mmq_type_ok(b.dn_type) || b.Fe % 128 != 0 || L % 128 != 0) {
-                    err = "nemochonk: block " + std::to_string(l) + "'s experts (" + tu->type_name() + ", " +
-                          td->type_name() + ") are not a type or shape the grouped products take";
-                    return false;
+                if (td != nullptr && td->type == GGML_TYPE_MXFP4) {
+                    if (!mx4_one(p + "ffn_down_exps.weight", b.Fe, L, b.dn_exps, b.dn_type, b.dn_bytes, err))
+                        return false;
+                } else {
+                    if (!(b.dn_exps = raw(p + "ffn_down_exps.weight", td, err, spill))) return false;
+                    if (td->shape.size() < 3 || (int64_t) td->shape[0] != b.Fe || (int64_t) td->shape[1] != L ||
+                        (int64_t) td->shape[2] != E) {
+                        err = "nemochonk: block " + std::to_string(l) + "'s down experts have unexpected shapes";
+                        return false;
+                    }
+                    b.dn_type = (int) td->type;
+                    if (!k::nc_mmq_type_ok(b.dn_type) || b.Fe % 128 != 0 || L % 128 != 0) {
+                        err = "nemochonk: block " + std::to_string(l) + "'s down experts (" + td->type_name() +
+                              ") are not a type or shape the grouped products take";
+                        return false;
+                    }
+                    b.dn_bytes = k::nc_mmq_row_bytes(b.dn_type, b.Fe) * (size_t) L;
                 }
-                b.up_bytes = k::nc_mmq_row_bytes(b.up_type, L) * (size_t) b.Fe;
-                b.dn_bytes = k::nc_mmq_row_bytes(b.dn_type, b.Fe) * (size_t) L;
                 if (!to_native(b, err)) return false;
             } else {
                 b.F = s.ff_dense[(size_t) l];
@@ -1213,8 +1264,16 @@ struct NcStage {
             return false;
         if (f16_dense && !(xh = dalloc<uint16_t>(T * maxin, err))) return false;
         if (FeMax > 0) {
-            const size_t act = std::max({k::nc_mmq_act_bytes(T * K, L), k::nc_mmq_act_bytes(T * K, FeMax),
-                                         k::nc_mmq_act_bytes(T, maxin)});
+            bool has_q2k = false;
+            for (const Layer& bl : layers)
+                if (bl.up_type == GGML_TYPE_Q2_K || bl.dn_type == GGML_TYPE_Q2_K ||
+                    bl.q.type == GGML_TYPE_Q2_K || bl.k.type == GGML_TYPE_Q2_K || bl.v.type == GGML_TYPE_Q2_K ||
+                    bl.o.type == GGML_TYPE_Q2_K || bl.up.type == GGML_TYPE_Q2_K || bl.down.type == GGML_TYPE_Q2_K)
+                    has_q2k = true;
+            const int64_t act_mul = has_q2k ? 2 : 1;
+            const size_t act = std::max({k::nc_mmq_act_bytes(T * K, L * act_mul),
+                                         k::nc_mmq_act_bytes(T * K, FeMax * act_mul),
+                                         k::nc_mmq_act_bytes(T, maxin * act_mul)});
             if (!(logits = dalloc<float>(T * E, err)) || !(wt = dalloc<float>(T * K, err)) || !(wgrp = dalloc<float>(T * K, err)) ||
                 !(lat = dalloc<float>(T * L, err)) || !(eh = dalloc<float>(T * K * FeMax, err)) ||
                 !(ey = dalloc<float>(T * K * L, err)) || !(lsum = dalloc<float>(T * L, err)) ||

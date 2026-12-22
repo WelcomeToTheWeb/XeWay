@@ -53,8 +53,15 @@ features_of() {   # what xeway may offer for an engine folder (xeway release_has
     grep -q STRATA_SHARE_PIECE "$d/xestrata-engine" && f="$f shared-pass"
     # layers whose gate and up experts differ in type: the engine reads their packs (xs3) and the packer writes them
     grep -qa "XeStrata's xs1-xs3" "$d/xestrata-engine" && grep -q '"xs3[:"]' "$E/tools/iq_pack.py" && f="$f mixed-experts"
-    # NemoChonk's runner with MXFP4 experts (the catalog's "needs")
-    grep -rqa "nemochonk: the MXFP4 experts' layout" "$d/xestrata-engine" && f="$f nemochonk"
+    # NemoChonk's runner with MXFP4 experts (the catalog's "needs"), plus Pixtral vision when built in
+    if grep -rqa "nemochonk: the MXFP4 experts' layout" "$d/xestrata-engine"; then
+        f="$f nemochonk"
+        if grep -qa "the model has no \[IMG\] token" "$d/xestrata-engine" && \
+           [ -x "$d/xestrata-vision" ] && grep -qa "Pixtral image sides" "$d/xestrata-vision" && \
+           [ -f "$E/serve/mistral5.py" ] && grep -q "def expand_image_ids" "$E/serve/mistral5.py"; then
+            f="$f nemochonk-vision"
+        fi
+    fi
     # Muse Glimmer 1.5 multimodal runner (text + GPU/staged/CPU vision + paired-frame video + ATEM server dialect)
     if grep -qa "muse-glimmer" "$d/xestrata-engine" && \
        [ -x "$d/xestrata-vision" ] && grep -qa "ENCV requires a muse-glimmer-1.5" "$d/xestrata-vision" && \

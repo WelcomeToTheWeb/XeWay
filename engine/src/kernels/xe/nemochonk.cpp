@@ -997,12 +997,13 @@ void nc_iota(int32_t* x, int64_t n, void* stream) {
 
 size_t nc_mmq_act_bytes(int64_t rows, int64_t cols) { return iq_mmq_act_bytes(rows, cols); }
 size_t nc_mmq_row_bytes(int ggml_type, int64_t cols) { return iq_mmq_row_bytes(ggml_type, cols); }
-bool nc_mmq_type_ok(int ggml_type) { return iq_mmq_type_ok(ggml_type) && !iq_mmq_type_dup(ggml_type); }
+bool nc_mmq_type_ok(int ggml_type) { return iq_mmq_type_ok(ggml_type); }
 
 void nc_mmq_quantize(int ggml_type, const float* x, const int32_t* ids, void* xq, int64_t cols, int64_t rows,
                      void* stream) {
     if (rows <= 0) return;
-    const sycl::event e = iq_mmq_quantize(queue_for(stream), x, ids, xq, cols, cols, rows, iq_mmq_type_sums(ggml_type));
+    const sycl::event e = iq_mmq_quantize(queue_for(stream), x, ids, xq, cols, cols, rows,
+                                          iq_mmq_type_sums(ggml_type), iq_mmq_type_dup(ggml_type));
     done(stream, e, "nc_mmq_quantize");
 }
 
@@ -1010,7 +1011,7 @@ void nc_mmq_quantize_scatter(int ggml_type, const float* x, const int32_t* slot,
                              int64_t tokens, int k_used, void* stream) {
     if (tokens <= 0 || k_used <= 0) return;
     const sycl::event e = iq_mmq_quantize_scatter(queue_for(stream), x, slot, xq, cols, cols, tokens, k_used,
-                                                  iq_mmq_type_sums(ggml_type));
+                                                  iq_mmq_type_sums(ggml_type), iq_mmq_type_dup(ggml_type));
     done(stream, e, "nc_mmq_quantize_scatter");
 }
 
@@ -1033,18 +1034,20 @@ struct Relu2Rows {
 void nc_mmq_quantize_relu2(int ggml_type, const float* x, void* xq, int64_t cols, int64_t rows, float c, void* stream) {
     if (rows <= 0) return;
     need(x && xq && cols % 32 == 0, "nc_mmq_quantize_relu2: null pointer or cols not of 32s");
+    const int rep = iq_mmq_type_dup(ggml_type) ? 2 : 1;
+    const int64_t oc = cols * rep;
     auto* x8 = static_cast<int8_t*>(xq);
-    auto* xs = reinterpret_cast<float*>(x8 + rows * cols);
-    float* xu = xs + rows * (cols / 32);
+    auto* xs = reinterpret_cast<float*>(x8 + rows * oc);
+    float* xu = xs + rows * (oc / 32);
     const int64_t nb = cols / 32;
     const Relu2Rows src{x, cols, c};
     sycl::queue& q = queue_for(stream);
     sycl::event e;
     if (iq_mmq_type_sums(ggml_type)) {
-        q8act::Rows<true> out{x8, xs, xu, cols, cols / 32, 1};
+        q8act::Rows<true> out{x8, xs, xu, oc, oc / 32, rep};
         e = q8act::quantize<8, q8act::Mul>(q, rows * nb, nb, src, out);
     } else {
-        q8act::Rows<false> out{x8, xs, xu, cols, cols / 32, 1};
+        q8act::Rows<false> out{x8, xs, xu, oc, oc / 32, rep};
         e = q8act::quantize<8, q8act::Mul>(q, rows * nb, nb, src, out);
     }
     done(stream, e, "nc_mmq_quantize_relu2");
