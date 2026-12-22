@@ -5,6 +5,8 @@
 #include "strata/core/nemochonk.hpp"
 
 #include "strata/core/gpu.hpp"
+#include "strata/core/progress.hpp"   // the serve watchdog's beats: nemochonk never beat, so a long prefill
+                                      // (1-card NC_SPILL especially) tripped the 60 s heartbeat with no progress
 #include "nemochonk_snapshot.hpp"
 #include "strata/core/on_device.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
@@ -2260,6 +2262,7 @@ bool NemoChonk::Impl::forward_pipelined(const int32_t* tokens, int64_t T, int32_
                 failed = true;
             } else {
                 done[i] = c + 1;
+                progress_beat();   // the serve watchdog: a pipelined chunk is still moving
             }
             cv.notify_all();
             if (!ok) return;
@@ -2348,6 +2351,8 @@ bool NemoChonk::forward(const int32_t* tokens, int64_t T, bool all_rows, int32_t
                                           i + 1 < ns ? p_->xfer.data() : nullptr, n,
                                           i + 1 == ns && end && want ? (all_rows ? n : 1) : 0, picks, logits, err))
                     return false;
+            progress_at("nemochonk chunk", -1, at + n);   // the serve watchdog: a chunk is still moving
+            progress_beat();
         }
         if (snap)
             for (auto& st : p_->stages) st->snap_valid = true;
