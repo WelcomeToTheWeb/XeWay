@@ -766,13 +766,14 @@ struct NcStage {
         return true;
     }
 
-    // a vector of n values (F32 or F16 in the file) as F32 on the device
+    // a vector of n values (F32, F16, or BF16 in the file) as F32 on the device
     const float* vec(const std::string& name, int64_t n, std::string& err) {
         size_t sh = 0;
         const TensorInfo* t = find(name, sh);
         if (t == nullptr) { err = "nemochonk: no tensor " + name; return nullptr; }
-        if ((int64_t) t->elements() != n || (t->type != GGML_TYPE_F32 && t->type != GGML_TYPE_F16)) {
-            err = "nemochonk: " + name + " is not " + std::to_string(n) + " F32 or F16 values";
+        if ((int64_t) t->elements() != n ||
+            (t->type != GGML_TYPE_F32 && t->type != GGML_TYPE_F16 && t->type != GGML_TYPE_BF16)) {
+            err = "nemochonk: " + name + " is not " + std::to_string(n) + " F32, F16, or BF16 values";
             return nullptr;
         }
         std::vector<float> host((size_t) n);
@@ -960,6 +961,9 @@ struct NcStage {
         auto* d = host ? walloc<uint8_t>(nrows * (int64_t) out_row, err)
                        : dalloc<uint8_t>(nrows * (int64_t) out_row, err);
         if (d == nullptr) return nullptr;
+        if (t->type == GGML_TYPE_Q8_0) {
+            return put(d, src, (size_t) nrows * out_row, err) ? d : nullptr;
+        }
         const int nth = (int) std::clamp<unsigned>(std::thread::hardware_concurrency(), 1, 16);
         const int64_t batch = std::max<int64_t>(1, (int64_t) (kStaging / out_row));
         std::vector<uint8_t> qb((size_t) std::min(batch, nrows) * out_row);

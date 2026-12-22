@@ -155,6 +155,18 @@ NEMO_HUB = {
         rec(NEMO_AC.format("Q4_K_M") + "-00002-of-00002.gguf", 27039804640),
         rec("mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf", 3375478720),
     ],
+    "nokeepai/Mistral-5-Nano-95B-A7B-Unbound-GGUF": [
+        rec("Mistral-5-Nano-95B-A7B-Unbound-IQ2_XXS.gguf", 29286363040),
+        rec("Mistral-5-Nano-95B-A7B-Unbound-IQ2_M.gguf", 35238080416),
+        rec("Mistral-5-Nano-95B-A7B-Unbound-Q2_K.gguf", 44222279584),
+        rec("Q3_K_M/Mistral-5-Nano-95B-A7B-Unbound-Q3_K_M-00001-of-00002.gguf", 44848706528),
+        rec("Q3_K_M/Mistral-5-Nano-95B-A7B-Unbound-Q3_K_M-00002-of-00002.gguf", 5363039360),
+        rec("MXFP4_MOE/Mistral-5-Nano-95B-A7B-Unbound-MXFP4_MOE-00001-of-00002.gguf", 44928393152),
+        rec("MXFP4_MOE/Mistral-5-Nano-95B-A7B-Unbound-MXFP4_MOE-00002-of-00002.gguf", 8454246304),
+        rec("MTP/mtp-Mistral-5-Nano-95B-A7B-Unbound-MXFP4.gguf", 3530461664),
+        rec("mmproj-BF16.gguf", 3375477984),
+        rec("mmproj-Q8_0.gguf", 1827189984),
+    ],
     "ox-ox/NemoChonk-Nano-95B-A7B-Preview-GGUF": [rec("mtp-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf", 5113057216)],
 }
 
@@ -175,6 +187,7 @@ class NemoChonk(unittest.TestCase):
             self.addCleanup(p.stop)
         self.e = X.variant("nemochonk-unsloth")
         self.atomic = X.variant("nemochonk-atomicchat")
+        self.unbound = X.variant("nemochonk-unbound")
         self.host = {"cards": 2, "vram_use": 2 * (31.9 - 1.5) * X.GiB, "ram_use": 84 * X.GiB}
 
     def release(self, name: str, features: str) -> Path:
@@ -205,6 +218,16 @@ class NemoChonk(unittest.TestCase):
         self.assertEqual([x["path"] for x in X.extra_files(self.atomic, iq2m)],
                          ["mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf",
                           "mtp-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf"])
+
+        ub = X.hf_sizes(self.unbound)
+        self.assertEqual([t["tier"] for t in ub],
+                         ["IQ2_XXS", "IQ2_M", "Q2_K", "Q3_K_M", "MXFP4_MOE"])
+        self.assertTrue(all(t["known"] for t in ub))
+        mx4 = next(t for t in ub if t["tier"] == "MXFP4_MOE")
+        self.assertEqual(mx4["id"], "xeway-nemochonk-unbound-mxfp4-moe")
+        self.assertEqual(len(mx4["files"]), 2)
+        self.assertEqual([x["path"] for x in X.extra_files(self.unbound, mx4)],
+                         ["mmproj-BF16.gguf", "MTP/mtp-Mistral-5-Nano-95B-A7B-Unbound-MXFP4.gguf"])
 
     def test_vision_modes_gated_by_nemochonk_vision_feature(self):
         old = self.release("xeway-1.2.0", "shared-pass nemochonk")

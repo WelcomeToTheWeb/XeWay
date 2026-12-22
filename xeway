@@ -1840,6 +1840,31 @@ CATALOG = [
          "Q3_K_M": "3-bit K-quant",
          "MXFP4_MOE": "MXFP4 experts + Q8_0 dense",
          "Q4_K_M": "4-bit K-quant"}},
+    {"family": "nemochonk-unbound", "group": "nemochonk", "author": "nokeep labs (Unbound)",
+     "title": "NemoChonk Nano 95B-A7B Unbound (nokeep labs)",
+     "arch": "nemochonk", "kind": "gguf", "by": "Mistral AI; Unbound abliteration, GGUFs & MTP by nokeep labs",
+     "engine": "(XeWay: nemochonk runner)",
+     "about": "95B (7B active) uncensored MoE; native MXFP4/imatrix, Pixtral vision, MXFP4 MTP, 1..N cards, up to 16 slots",
+     "repo": "nokeepai/Mistral-5-Nano-95B-A7B-Unbound-GGUF",
+     "pattern": r"^(?:(?P<dir>[A-Za-z0-9_]+)/)?Mistral-5-Nano-95B-A7B-Unbound-(?P<tier>IQ2_XXS|IQ2_M|Q2_K|Q3_K_M|MXFP4_MOE)"
+                r"(?:-(?P<i>\d{5})-of-(?P<n>\d{5}))?\.gguf$",
+     "dir": "nokeepai-Mistral-5-Nano-95B-A7B-Unbound-{tier}", "pack": None, "pack_args": [],
+     "id": "xeway-nemochonk-unbound-{tl}", "ple": 0, "kv_token": 11520, "scores_token": 2048, "seq_gib": 0.118,
+     "fixed_gib": 5.8, "layers": 40, "spill_dense_gib": 5.3, "needs": "nemochonk", "split_at": 21,
+     "vision": True, "mmproj": {"repo": "nokeepai/Mistral-5-Nano-95B-A7B-Unbound-GGUF",
+                                "path": "mmproj-BF16.gguf", "size": 3375477984},
+     "vision_cfg": {"gpu": False, "max_tokens": 2116, "min_tokens": 0},
+     "match": "Mistral-5-Nano-95B-A7B-Unbound",
+     "drafter": "mtp-Mistral-5-Nano-95B-A7B-Unbound-MXFP4.gguf",
+     "drafter_repo": "nokeepai/Mistral-5-Nano-95B-A7B-Unbound-GGUF",
+     "drafter_path": "MTP/mtp-Mistral-5-Nano-95B-A7B-Unbound-MXFP4.gguf",
+     "license": "mistral-5-ecosystem-open-weight-license",
+     "quants": {
+         "IQ2_XXS": "2-bit imatrix i-quant",
+         "IQ2_M": "IQ2_S / IQ3_S imatrix",
+         "Q2_K": "hybrid Q2_K / MXFP4 imatrix",
+         "Q3_K_M": "3-bit imatrix K-quant",
+         "MXFP4_MOE": "native MXFP4 experts + Q8_0 dense"}},
     # ---- Muse Glimmer 1.5: the plain GGUF path, gated until a release actually lists its runner.  The 1M context is
     #      the model metadata's ceiling, not a measured production limit.  No KV, per-request or fixed-overhead figures
     #      have been measured, so this family deliberately has none of kv_token/seq_gib/fixed_gib/max_par.  The DFlash

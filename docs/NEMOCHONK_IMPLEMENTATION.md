@@ -39,6 +39,11 @@ optimization backlog locked.
   - `nemochonk-atomicchat` (`AtomicChat/NemoChonk-Nano-95B-A7B-Uncensored-GGUF`, 7 quants +
     `mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf`): `IQ1_S` (21.90 GiB), `IQ2_S` (26.81 GiB),
     `IQ2_XXS` (26.96 GiB), `IQ2_M` (32.33 GiB), `Q3_K_M` (44.30 GiB), `MXFP4_MOE` (49.72 GiB), `Q4_K_M` (54.99 GiB).
+  - `nemochonk-unbound` (`nokeepai/Mistral-5-Nano-95B-A7B-Unbound-GGUF` rev `b4157265`, 5 quants + `mmproj-BF16.gguf` +
+    `MTP/mtp-Mistral-5-Nano-95B-A7B-Unbound-MXFP4.gguf`): `IQ2_XXS` (27.28 GiB), `IQ2_M` (32.82 GiB), `Q2_K`
+    (41.19 GiB, hybrid `Q2_K`/`MXFP4`), `Q3_K_M` (46.76 GiB), `MXFP4_MOE` (49.72 GiB). All 5 quants + MXFP4 MTP +
+    BF16 mmproj headers audited via HTTP range requests; `BF16` hyper-connection (`hc_attn_mix`/`hc_ffn_mix`) support
+    added to `NcStage::vec()` and lossless `Q8_0` pass-through added to `NcStage::q8_rows()` in `nemochonk.cpp`.
   - All 13 quants' routed-expert tensor types (`IQ1_S`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `Q2_K`,
     `Q3_K`, `Q4_K`, `Q6_K`, `MXFP4`) and dense tensor types (`F16`, `BF16`, `F32`, `IQ2_XS`, `IQ3_S`, `IQ4_XS`,
     `Q3_K`..`Q8_0`) were audited via HTTP range requests on 2026-12-21; `Q2_K` (`iq_mmq_type_dup`) and single-side
