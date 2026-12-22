@@ -284,12 +284,15 @@ bool PlainModel::load_nemochonk(std::string& err) {
 // (NemoChonk::Options::usage), so the rows are read back and laid out as generate.cpp's FREQ histogram does.  The
 // MTP layer's row stays zero: the console's heat is the trunk's routed experts.
 bool PlainModel::nc_usage(const std::string& path, std::string& err) const {
-    const int64_t L = n_moe_, E = spec_.n_expert;
+    // the rows are NemoChonk's own, its trunk's routed layers: load_nemochonk leaves n_moe_ at 0 (it counts the tier's)
+    const int64_t E = spec_.n_expert;
     std::vector<double> heat;
     if (nc_ == nullptr || !nc_->nc.usage_counts(heat, err)) return false;
-    std::vector<double> rows((size_t) (L * E), 0.0);
-    std::copy(heat.begin(), heat.begin() + std::min(heat.size(), rows.size()), rows.begin());
-    return write_expert_usage(path, L, E, rows, err);
+    if (E <= 0 || heat.empty() || (int64_t) heat.size() % E != 0) {
+        err = "nemochonk: the routing histogram does not divide by the expert count";
+        return false;
+    }
+    return write_expert_usage(path, (int64_t) (heat.size() / (size_t) E), E, heat, err);
 }
 
 bool PlainModel::nc_reset(std::string& err) {
