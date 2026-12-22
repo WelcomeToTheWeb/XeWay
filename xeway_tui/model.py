@@ -675,7 +675,7 @@ class Wizard:
                 need = None
         else:
             need = need_of(self.e, self.t) if self.e and self.t else None
-        if need is not None and self.f.get("images"):
+        if need is not None and self.f.get("images") and (self.e or {}).get("arch", "qwen") == "qwen":
             res = (getattr(self.X, "IMAGE_RESERVE_MIB", 5632) - 512) * 2 ** 20
             need = {**need, "reserve": max(need.get("reserve", 0), res)}
         return need

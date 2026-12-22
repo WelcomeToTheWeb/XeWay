@@ -5638,13 +5638,11 @@ IMAGE_QUANTS = ("Q4_K_M", "Q6_K", "Q8_0")
 
 
 def images_supported(cfg: dict | None = None, e: dict | None = None) -> str:
-    """Why image generation cannot be added ("" when it can): the Qwen3.8 Flash-Next and Qwen4-35B-A3B families, on a
-    release
-    with the image engine."""
+    """Why image generation cannot be added ("" when it can): xestrata-image is its own engine, so any model on a
+    release that ships xestrata-image can enable it (Qwen families reserve VRAM for gpu_policy=keep; other families
+    use gpu_policy=auto)."""
     e = e or family_of({"cfg": cfg or {}})
-    if e is None or e.get("arch") != "qwen":
-        return "image generation runs beside Qwen3.8 Flash-Next and Qwen4-35B-A3B models"
-    rel = release_of(cfg) if cfg else (release_for(e) or default_release())
+    rel = release_of(cfg) if cfg else ((release_for(e) if e else None) or default_release())
     if rel is None or not (rel / "engine/xestrata-image").is_file():
         return "the release has no image engine (xestrata-image): run ./install.sh"
     return ""
@@ -5653,7 +5651,8 @@ def images_supported(cfg: dict | None = None, e: dict | None = None) -> str:
 def images_on(m: dict, quant: str = "Q8_0", uncensored: bool = True, say=print, progress=None) -> bool:
     """Add image generation to model `m`: the engine's installer (engine/tools/image/install.py) downloads and checks
     Qwen-Image-2.1-Turbo (about 20 GB at Q8_0) and writes the config's "images" section; then the image engine is the
-    release's, and VRAM is kept for it on the card."""
+    release's.  Qwen expert-cache models keep VRAM reserved on the card (gpu_policy=keep); other architectures use
+    gpu_policy=auto (separate unused GPU, free VRAM, or unload/reload around the image job)."""
     why = images_supported(m["cfg"])
     if why:
         say(f"! {why}")
@@ -5662,11 +5661,12 @@ def images_on(m: dict, quant: str = "Q8_0", uncensored: bool = True, say=print, 
         say(f"! the image model's size is one of {', '.join(IMAGE_QUANTS)}")
         return False
     rel = release_of(m["cfg"])
+    keep_beside = (family_of(m) or {}).get("arch") == "qwen"
     py = rel / ".venv/bin/python"
     cmd = [str(py if py.exists() else sys.executable), str(HERE / "engine/tools/image/install.py"),
            "--config", str(m["path"]), "--model", "qwen-image-turbo" + ("-uncensored" if uncensored else ""),
-           "--quant", quant, "--gpu", "same", "--gpu-policy", "keep", "--ssd-offload", "on", "--tools", "no",
-           "--sam3-license", "no", "--yes"]
+           "--quant", quant, "--gpu", "same", "--gpu-policy", "keep" if keep_beside else "auto",
+           "--ssd-offload", "on", "--tools", "no", "--sam3-license", "no", "--yes"]
     if progress:
         progress("downloading the image model (Qwen-Image-2.1-Turbo)")
     pr = subprocess.Popen(cmd, cwd=str(HERE / "engine"), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
@@ -5687,11 +5687,14 @@ def images_on(m: dict, quant: str = "Q8_0", uncensored: bool = True, say=print, 
     if not isinstance(im, dict):
         say("! the image installer wrote no \"images\" section")
         return False
-    im.update({"exe": str(rel / "engine/xestrata-image"), "ssd_offload": False, "gpu_policy": "keep"})
-    res = arg_of(cfg, "--vram-reserve-mib")
-    if not (res and res.isdigit() and int(res) >= IMAGE_RESERVE_MIB):
-        set_arg(cfg, "--vram-reserve-mib", str(IMAGE_RESERVE_MIB))
-    cfg["vram_elastic"] = False
+    if keep_beside:
+        im.update({"exe": str(rel / "engine/xestrata-image"), "ssd_offload": False, "gpu_policy": "keep"})
+        res = arg_of(cfg, "--vram-reserve-mib")
+        if not (res and res.isdigit() and int(res) >= IMAGE_RESERVE_MIB):
+            set_arg(cfg, "--vram-reserve-mib", str(IMAGE_RESERVE_MIB))
+        cfg["vram_elastic"] = False
+    else:
+        im.update({"exe": str(rel / "engine/xestrata-image"), "ssd_offload": True, "gpu_policy": "auto"})
     path.write_text(json.dumps(cfg, indent=2))
     m["cfg"] = cfg
     say(f"image generation added to {m['id']} ({im.get('model_name', 'qwen-image')}, {quant})")

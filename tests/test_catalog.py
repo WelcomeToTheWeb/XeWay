@@ -243,6 +243,12 @@ class NemoChonk(unittest.TestCase):
         modes_old, why_old = X.vision_modes(cfg_old)
         self.assertEqual(modes_old, ["off"])
         self.assertIn("nemochonk-vision", why_old)
+        # Image generation is a separate engine (xestrata-image), available for NemoChonk whenever the release ships it.
+        self.assertIn("xestrata-image", X.images_supported(cfg_old, self.e))
+        (new / "engine/xestrata-image").touch()
+        cfg_new = {**cfg_old, "exe": str(new / "engine/strata")}
+        self.assertEqual(X.images_supported(cfg_new, self.e), "")
+        self.assertEqual(X.images_supported(None, self.e), "")
         cfg_new = {**cfg_old, "exe": str(new / "engine/strata")}
         modes_new, _ = X.vision_modes(cfg_new)
         self.assertEqual(modes_new, ["off", "images"])
