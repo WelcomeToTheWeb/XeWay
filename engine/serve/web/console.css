@@ -95,8 +95,8 @@ main{flex:1;min-width:0;display:flex;flex-direction:column}
 .die .expert-groups{grid-auto-flow:column;grid-auto-columns:minmax(0,1fr)}
 .die .expert{display:block;aspect-ratio:1;min-width:5px;border:1px solid var(--line);border-radius:2px;background:var(--vram)}
 .die .expert-group{aspect-ratio:auto;width:100%;height:14px;min-width:0;opacity:var(--heat,1)}
-.die .expert-group.in-use{position:relative;z-index:1;animation:expert-use .9s ease-out}
-@keyframes expert-use{0%{opacity:1;filter:brightness(1.6);box-shadow:0 0 0 2px var(--pin-b),0 0 12px var(--pin-b)}100%{opacity:var(--heat);filter:brightness(1);box-shadow:0 0 0 0 transparent,0 0 0 0 transparent}}
+.die .expert-group.in-use{position:relative;z-index:1;animation:expert-use calc(.55s + .55s * var(--flash,1)) ease-out}
+@keyframes expert-use{0%{opacity:1;filter:brightness(calc(1.2 + .6 * var(--flash,1)));box-shadow:0 0 0 2px var(--pin-b),0 0 calc(5px + 9px * var(--flash,1)) var(--pin-b)}100%{opacity:var(--heat);filter:brightness(1);box-shadow:0 0 0 0 transparent,0 0 0 0 transparent}}
 .die .expert:hover{outline:2px solid var(--ink);outline-offset:1px}
 .die .layer-grid{grid-auto-flow:column;grid-auto-columns:minmax(8px,1fr);grid-template-rows:repeat(5,14px)}
 .die .layer{aspect-ratio:auto;width:100%;height:14px;min-width:0}
@@ -235,5 +235,5 @@ footer{position:sticky;bottom:0;display:flex;gap:24px;justify-content:space-betw
   .host{gap:8px 20px}.host .note{margin-left:0}#sum{display:none}
 }
 @keyframes run-down{to{background-position:0 24px}}
-@media (prefers-reduced-motion:reduce){.trace.on i{animation:none;background:var(--pin-b)}.die .expert-group.in-use{animation:none;opacity:1;filter:brightness(1.4);box-shadow:0 0 0 2px var(--pin-b)}}
+@media (prefers-reduced-motion:reduce){.trace.on i{animation:none;background:var(--pin-b)}.die .expert-group.in-use{animation:none;opacity:1;filter:brightness(calc(1.15 + .5 * var(--flash,1)));box-shadow:0 0 0 2px var(--pin-b),0 0 calc(4px + 8px * var(--flash,1)) var(--pin-b)}}
 @media (forced-colors:active){.die i,.host i,.bar i,.bars i,.split i,.trace i,.link i{forced-color-adjust:none}}

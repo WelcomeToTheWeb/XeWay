@@ -13,7 +13,7 @@ const OLD = {monitor: "overview", "monitor/requests": "requests", "monitor/xpus"
 const POINTS = 120;                // the speed charts: two minutes, a point a second
 const LOG_KEEP = 2000;
 const READ_MIN = 256;              // a prompt speed from fewer newly read tokens says little
-const S = {tab: "overview", metrics: null, requests: null, xpu: null, experts: null, expertFlashes: new Set(), about: null, health: null, names: [],
+const S = {tab: "overview", metrics: null, requests: null, xpu: null, experts: null, expertFlashes: new Map(), about: null, health: null, names: [],
            dec: [], pre: [], logAt: null, logLines: 0, logBad: 0, logTail: [], shown: null};
 
 // ---------------------------------------------------------------- small helpers
@@ -170,18 +170,21 @@ const groupUnits = (units, target = 160) => { const size = Math.max(1, Math.ceil
 // every grid is five rows: more cells become columns, fewer leave the grid's last rows out
 const groupRows = () => 5;
 const expertKey = (u) => `${u[0]}:${u[1]}`;
-// Only new use flashes: the first sample, an idle group and a counter reset leave the cumulative heat alone.
-const expertUsageChanges = (before, after) => {
-  const changed = new Set(), previous = new Map();
-  if (!before || before.usage !== "counts" || after?.usage !== "counts") return changed;
+// Only new use flashes, and only a group's busiest cells: the counter rise since the last sample, a group's own
+// share of it.  The first sample, an idle group and a counter reset leave the cumulative heat alone.
+const expertUsageDeltas = (before, after) => {
+  const deltas = new Map(), previous = new Map();
+  if (!before || before.usage !== "counts" || after?.usage !== "counts") return deltas;
   for (const u of before.units || []) if (Number.isFinite(u[4])) previous.set(expertKey(u), u[4]);
   for (const u of after.units || []) {
     const key = expertKey(u), was = previous.get(key);
-    if (Number.isFinite(u[4]) && was != null && u[4] > was) changed.add(key);
+    if (Number.isFinite(u[4]) && was != null && u[4] > was) deltas.set(key, u[4] - was);
   }
-  return changed;
+  return deltas;
 };
-const groupInUse = (group, changed) => group.some((u) => changed.has(expertKey(u)));
+const groupUse = (group, deltas) => group.reduce((sum, u) => sum + (deltas.get(expertKey(u)) || 0), 0);
+// a group flashes when its new use reaches half the busiest group's on the card, and at least two experts' worth
+const groupFlash = (use, hot) => hot > 0 && use >= Math.max(2, Math.ceil(hot * 0.5)) ? Math.min(1, use / hot) : 0;
 const linkOf = (c) => (c.link_gen ? `Gen${c.link_gen} x${c.link_width}` : null);
 const bar = (v) => el("div", {class: "bar"}, el("i", {style: {width: Math.max(0, Math.min(100, (v || 0) * 100)) + "%"}}));
 const gauge = (name, v, words) => el("div", {class: "gauge"}, el("span", null, name), bar(v), el("span", null, words));
@@ -222,6 +225,8 @@ function die(i) {
   const counts = x.usage === "counts", groups = groupUnits(units), rows = groupRows(groups);
   const totals = groups.map((group) => group.reduce((sum, u) => sum + (u[4] || 0), 0));
   const peak = Math.max(1, ...totals.map((uses, k) => uses / groups[k].length));
+  const newUse = counts ? groups.map((group) => groupUse(group, S.expertFlashes)) : null;
+  const hot = counts ? Math.max(0, ...newUse) : 0;
   return el("div", {class: "expert-grid expert-groups", role: "list", tabindex: "0",
       style: {gridTemplateRows: `repeat(${rows}, 14px)`},
       "aria-label": tr("c.expertHeatAria", "{n} experts in VRAM. Brighter cells are used more.", {n: fmt(units.length)})},
@@ -235,9 +240,9 @@ function die(i) {
         : `${tr("c.expertsOf", "{n} of {of} experts", {n: fmt(group.length), of: fmt(x.total)})}\n${use}\nVRAM`;
       const opacity = counts ? expertHeat(uses / group.length, peak, k, groups.length)
         : group.length === 1 ? expertHeat(null, 1, first[3], x.units.length) : expertHeat(null, 1, k, groups.length);
-      const active = counts && groupInUse(group, S.expertFlashes);
-      return el("i", {class: "expert expert-group" + (active ? " in-use" : ""), role: "listitem", "aria-label": label, tip: label,
-        style: {"--heat": String(opacity)}});
+      const flash = counts ? groupFlash(newUse[k], hot) : 0;
+      return el("i", {class: "expert expert-group" + (flash > 0 ? " in-use" : ""), role: "listitem", "aria-label": label, tip: label,
+        style: {"--heat": String(opacity), "--flash": String(flash)}});
     }));
 }
 
@@ -533,8 +538,8 @@ every(1000, async () => {
   const before = S.experts;
   document.querySelectorAll(".expert-group.in-use").forEach((n) => n.classList.remove("in-use"));
   S.experts = await get("api/experts");
-  S.expertFlashes = expertUsageChanges(before, S.experts);
-  try { renderBoard(); } finally { S.expertFlashes = new Set(); }
+  S.expertFlashes = expertUsageDeltas(before, S.experts);
+  try { renderBoard(); } finally { S.expertFlashes = new Map(); }
 });
 every(30000, async () => {
   S.health = await get("health"); S.about = await get("api/xeway");

@@ -69,8 +69,10 @@ Notable changes to XeWay by release. Measured numbers apply to the setup named o
   and per-layer heat grids for whole-layer models such as NemoChonk.
 - **Whole-layer models show their experts too:** NemoChonk counts every routed (layer, expert) on the device
   (`--expert-usage PATH`, a FREQ histogram rewritten at most once a second), and each card's routed experts are drawn
-  as the same grouped heat grid, flashing the groups a request used. Every expert and layer grid is exactly five rows;
-  more cells become columns.
+  as the same grouped heat grid, flashing the groups a request used. A flash follows the busiest groups first: a group
+  lights only when its new use reaches half the card's hottest group (and at least two experts' worth), and its
+  brightness and duration grow with that share. Every expert and layer grid is exactly five rows; more cells become
+  columns.
 - **Error display fix:** refused requests show their error message instead of `[object Object]` and no longer inherit the
   next request's metrics.
 
