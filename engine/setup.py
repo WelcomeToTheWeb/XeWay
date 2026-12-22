@@ -1711,7 +1711,7 @@ FAMILIES: dict[str, dict[str, Any]] = {
                        "forms": {"UD-IQ4_XS": {"shards": 3, "file": "Qwen3.8-Flash-Next-{q}-0000{i}-of-00003.gguf"}},
                        "file": "Qwen3.8-Flash-Next-{q}-0000{i}-of-00004.gguf", "shards": 4, "tag": "huihui-unsloth-",
                        "mmproj_hf": hf(HUIHUI), "mmproj": "mmproj-Qwen3.8-Flash-Next-BF16.gguf",
-                       "name": "qwen3.8-flash-next-abliterated", "vision": False, "pack_args": ["--compat-bf16"],
+                       "name": "qwen3.8-flash-next-abliterated", "vision": True, "pack_args": ["--compat-bf16"],
                        "sha256": HUIHUI_FILES, "abliterated": True,
                        "license": "Qwen Community License 1.0 (Qwen3.8-Flash-Next's; huihui-ai's abliterated copy): "
                                   + HUIHUI_URL},

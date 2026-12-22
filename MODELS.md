@@ -47,7 +47,8 @@ machine). From the command line: `xeway families`, `xeway sizes FAMILY` and `xew
 | [GLM-5.3-Flash](#glm-53-flash-experimental) (experimental) | `engine/` | 2 | 96 GB | 13 tok/s | 152 tok/s | — | — |
 
 \* Vision on Flash-Next needs a variation that ships a vision encoder (Swift 1.5, ISTA-DASLab, DavidAU, huihui Swift,
-Unsloth UD — its repository now ships `mmproj-BF16.gguf`).
+Unsloth UD — its repository now ships `mmproj-BF16.gguf` — and huihui-ai's copies, whose repository ships
+`mmproj-Qwen3.8-Flash-Next-BF16.gguf` and `mmproj-Swift-Qwen3.8-Flash-Next-BF16.gguf`).
 
 "Cards" means 32 GB Intel Arc cards. Smaller Arc cards (B580 12 GB, B60 24 GB, A770 16 GB) also work: more of the
 model then sits in RAM and it runs slower. Use `xeway sizes` to see what fits.
@@ -335,7 +336,8 @@ The original model, the four GSQ-RCO sizes; reads pictures.
 
 1 to 4 bits (UD-IQ1_M to UD-Q4_K_XL) and 5 to 8 bits; with too little RAM part of the experts is read from the SSD.
 Pictures and video through the repository's own vision encoder (`mmproj-BF16.gguf`, added by Unsloth after this
-family was first catalogued) — capability in place, not yet run with these quants.
+family was first catalogued); qualified on UD-IQ4_XS on release 1.3.0 (2026-12-22): one and two images, a 3-frame
+video, and an image beside a text chat.
 
 ✓ Vision · ✓ Video · ✓ Image gen · ✓ MTP drafts · ✓ Batching
 
@@ -361,7 +363,10 @@ family was first catalogued) — capability in place, not yet run with these qua
 
 Refusals removed (abliteration): far fewer refusals and reduced safety filtering, so check what it writes. Unsloth's 4- and 8-bit files.
 
-– Vision · – Video · ✓ Image gen · ✓ MTP drafts · ✓ Batching
+Its repository also ships `mmproj-Qwen3.8-Flash-Next-BF16.gguf` and `mmproj-Swift-Qwen3.8-Flash-Next-BF16.gguf`, so the
+vision encoder is in place; it has not been run with these quants.
+
+✓ Vision (encoder ships; not yet run) · ✓ Video · ✓ Image gen · ✓ MTP drafts · ✓ Batching
 
 | Quant | Download | In memory | 1 card | 2 cards | Notes |
 | --- | ---: | ---: | --- | --- | --- |
@@ -399,6 +404,10 @@ for the experts, depending on context and the number of chats. Fast NVMe storage
 
 A follow-up message in a long chat reuses the conversation cache: on a 124K-token chat it read 248 new tokens in
 0.63 s. Image generation beside it (Qwen-Image-2.1-Turbo, below) did not measurably slow decoding.
+
+Quality and tools in the table above: the Unsloth 22/24 is in the 2026-12-12 top-10 study; the other quality scores
+and the 39/40 tool figure have no retained artifact and are unverified until a probe is rerun (2026-12-22
+qualification record, F8).
 
 **Two cards: where the layers split matters.** Let the engine choose it (`xeway set ID layout split:auto`, the
 default for new configs since 1.1.4): it measures each card's speed, free memory and link at start. With the second

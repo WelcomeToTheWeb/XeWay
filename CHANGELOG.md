@@ -131,6 +131,29 @@ Notable changes to XeWay by release. Measured numbers apply to the setup named o
 
 ---
 
+### Qwen3.8-Flash-Next qualification record (2026-12-22, release `xeway-1.3.0`)
+
+- **Living record:** [`docs/QWEN38_FLASH_NEXT_IMPLEMENTATION.md`](docs/QWEN38_FLASH_NEXT_IMPLEMENTATION.md) now carries
+  the contract, artifact pins for all 30 offered quant groups (first-shard GGUF headers audited: `qwen4exp`,
+  262,144 context, 48 layers, 512 experts), and the first release-1.3.0 runs for this family.
+- **Core (Unsloth `UD-IQ4_XS`, 2 cards, `--max-context 131072`, `--batch 4`):** 20/20 checks pass — streaming, tools,
+  strict JSON schema, `reasoning_effort` on/off, Anthropic `/v1/messages`, exact needle recall at 7,917 / 31,437 /
+  117,677 prompt tokens, HTTP 400 over-limit refusal, 117,687-token prefix reuse (96.19 s → 0.51 s), two 94K chats and
+  four 24K chats at once, cancel-then-serve.
+- **Images and video:** 6/6 checks pass — one image, two images in order, an image beside a text chat, and a 3-frame
+  `video_url` clip through the CPU picture reader.
+- **One card (Swift 1.5 `IQ3_XXS`, xe0 only, 131072):** 13/14 — the API surface (streaming, tools, JSON schema,
+  reasoning, Anthropic) and exact recall at 117,677 tokens pass (19.08 GiB VRAM high-water). The one failure is prefix
+  reuse: the 60K follow-up reports `cached_tokens: 0` and reads the prompt again (138.15 s → 132.14 s), while the
+  2-card config reuses 117,687 tokens in 0.51 s (finding F13, reproduced on a fresh server with the corrected harness).
+  The soak passes 100/100 (C4 and C5).
+- **Finding F10 (open):** `--expert-cache auto` leaves no room for the prompt path's device buffers when 4 slots at
+  131,072 are requested, so the advertised 128K × 4 corner only starts with an explicit `--expert-cache` count. The
+  engine's own log prints `+0 MiB for the prompt path's buffers`.
+- **Catalog fix:** `huihui-unsloth` is no longer advertised as text-only; its repository ships
+  `mmproj-Qwen3.8-Flash-Next-BF16.gguf`. `MODELS.md` now records the qualified Unsloth vision/video run and marks the
+  unbacked quality/tools figures.
+
 ## 1.2.0 — 2026-12-18
 
 - **NemoChonk Nano 95B A7B (Mistral 5 Nano):** AtomicChat and Unsloth GGUFs with MTP drafts, MXFP4 experts, tool calls,

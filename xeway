@@ -1662,7 +1662,7 @@ CATALOG = [
               "BF16": "BF16"},
      "dir": "huihui-ai-{dir}", "pack": "huihui-unsloth-{tl}", "pack_args": ["--compat-bf16"],
      "id": "xeway-huihui-{tl}", "ple": 26.8, "kv_token": 13.7e3, "seq_gib": 0.15, "max_ctx": 262144,
-     "vision": False, "match": "Huihui",
+     "vision": True, "match": "Huihui",
      "quants": {"UD-IQ4_XS": "~4-bit i-quant", "UD-Q4_K_XL": "4-bit",
                 "Q8_0": "8-bit", "BF16": "unquantized"},
      "mmproj": {"repo": "huihui-ai/Huihui-Qwen3.8-Flash-Next-abliterated-GGUF",
