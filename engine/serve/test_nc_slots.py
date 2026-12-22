@@ -137,13 +137,19 @@ while True:
         head = f[0]
         slot = int(f[1]) if head.startswith("BGEN") else None
         max_new = int(f[2] if slot is not None else f[1])
-        keys, ids_tok = [], None
-        for t in f[3 if slot is not None else 2:]:
-            if "=" not in t:
-                ids_tok = t
-                break
-            keys.append(t)
-        if ids_tok is None:
+        keys, emb_tok, ids_tok = [], None, None
+        rest = f[3 if slot is not None else 2:]
+        i = 0
+        while i < len(rest) and "=" in rest[i]:
+            keys.append(rest[i])
+            i += 1
+        if head in ("GENI", "BGENI"):
+            if i < len(rest):
+                emb_tok = rest[i]
+                i += 1
+        if i < len(rest):
+            ids_tok = rest[i]
+        if ids_tok is None or (head in ("GENI", "BGENI") and not emb_tok):
             print("ERR bad request: the ids", flush=True)
             continue
         ids = ids_tok.split(",")
@@ -153,14 +159,11 @@ while True:
                 print("ERR GEN: NemoChonk slots take BGEN with ckpt=0, not the live-session GEN path", flush=True)
                 continue
         else:
-            if head == "BGENI" and nc:
-                print("ERR BGEN: images are not supported by NemoChonk slots", flush=True)
-                continue
             if slot < 0 or slot >= slots or slot in active:
                 print(f"ERR BGEN: no such free slot (--batch {slots}) or a bad max_new", flush=True)
                 continue
             if nc:
-                # nc_admit's contract: basic sampling keys and ckpt=0 only, and ckpt=0 present
+                # nc_admit's contract: basic sampling keys and ckpt=0 only (plus img_keys on BGENI), and ckpt=0 present
                 ckpt_seen = ckpt_zero = False
                 bad = None
                 for kv in keys:
@@ -171,6 +174,8 @@ while True:
                         if v != "mtp":
                             bad = "only draft=mtp is supported by NemoChonk slots"
                             break
+                    elif k == "img_keys" and head == "BGENI":
+                        pass
                     elif k not in BASIC:
                         bad = f"key {k} is not supported by NemoChonk slots (basic sampling and ckpt=0 only)"
                         break

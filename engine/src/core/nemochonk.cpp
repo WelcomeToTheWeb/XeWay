@@ -130,6 +130,7 @@ struct NcStage {
     uint32_t embd_type = 0;
     const uint8_t* embd_dev = nullptr;   // the first stage's Q8_0 table on its GPU (NC_EMBED_HOST=1: none)
     int32_t* d_tok = nullptr;            // a chunk's tokens there
+    const std::vector<const float*>* emb_rows = nullptr;   // --vision: per-position FP32 overrides (host)
     size_t embd_row = 0;
     const float *head_read = nullptr, *out_norm = nullptr;
     Mat out;
@@ -1640,12 +1641,18 @@ struct NcStage {
                      rw[(size_t) wu], ey_.first, (long long) wy, ey_.second);
     }
 
-    // n tokens' embeddings (host rows of token_embd) into dst on the device
-    bool embed_rows(const int32_t* tokens, int64_t n, float* dst, std::string& err) {
+    // n tokens' embeddings (from emb_rows overrides at [pos0, pos0 + n) where present, else token_embd) into dst
+    bool embed_rows(const int32_t* tokens, int64_t pos0, int64_t n, float* dst, std::string& err) {
         auto* hx = reinterpret_cast<float*>(staging);
-        for (int64_t t = 0; t < n; ++t)
+        bool has_override = false;
+        const size_t ov_n = emb_rows != nullptr ? emb_rows->size() : 0;
+        for (int64_t t = 0; t < n; ++t) {
             if (tokens[t] < 0 || tokens[t] >= n_vocab) { err = "nemochonk: a token is out of the vocabulary"; return false; }
-        if (embd_dev != nullptr && n <= opt.chunk) {
+            if (emb_rows != nullptr && pos0 >= 0 && (size_t) (pos0 + t) < ov_n &&
+                (*emb_rows)[(size_t) (pos0 + t)] != nullptr)
+                has_override = true;
+        }
+        if (!has_override && embd_dev != nullptr && n <= opt.chunk) {
             std::memcpy(staging, tokens, (size_t) n * 4);
             if (!gpu::copy_async(d_tok, staging, (size_t) n * 4, cs, "nemochonk tokens") || !gpu::stream_sync(cs)) {
                 err = std::string("nemochonk: tokens copy: ") + gpu::last_error();
@@ -1657,7 +1664,13 @@ struct NcStage {
         // a prompt chunk's rows on several threads (one thread: 32 ms for 256 rows)
         const int nth = n >= 32 ? (int) std::clamp<unsigned>(std::thread::hardware_concurrency(), 1, 8) : 1;
         auto rows_of = [&](int64_t a, int64_t e) {
-            for (int64_t t = a; t < e; ++t) to_float(embd_type, embd + (size_t) tokens[t] * embd_row, hx + t * N, N);
+            for (int64_t t = a; t < e; ++t) {
+                const float* ov = (emb_rows != nullptr && pos0 >= 0 && (size_t) (pos0 + t) < ov_n)
+                                      ? (*emb_rows)[(size_t) (pos0 + t)]
+                                      : nullptr;
+                if (ov != nullptr) std::memcpy(hx + t * N, ov, (size_t) N * 4);
+                else to_float(embd_type, embd + (size_t) tokens[t] * embd_row, hx + t * N, N);
+            }
         };
         if (nth <= 1) {
             rows_of(0, n);
@@ -1703,13 +1716,13 @@ struct NcStage {
         return true;
     }
 
-    // the MTP head over R rows: h rows mg (device), the next tokens toks (host), cells [c0, c0 + R); the head's
-    // normed rows in mout; with pick, the last row's greedy token
+    // the MTP head over R rows: h rows mg (device), the next tokens toks (host, at prompt positions tok_pos0.. when
+    // >= 0), cells [c0, c0 + R); the head's normed rows in mout; with pick, the last row's greedy token
     bool mtp_rows(const int32_t* toks, int64_t R, int64_t c0, int32_t* pick, std::string& err,
-                  bool reuse_sel = false) {
+                  bool reuse_sel = false, int64_t tok_pos0 = -1) {
         MtpProfileScope profile_scope(*this);
         if (c0 + R > opt.cells) { err = "nemochonk: the MTP head's cells are full"; return false; }
-        if (!embed_rows(toks, R, x, err)) return false;
+        if (!embed_rows(toks, tok_pos0, R, x, err)) return false;
         k::native_qsa_rms_norm_weighted(x, enorm, aux, (int) N, (int) R, eps, cs);
         k::native_qsa_rms_norm_weighted(mg, hnorm, tmp, (int) N, (int) R, eps, cs);
         gpu::copy2d_async(st, (size_t) (2 * N) * 4, aux, (size_t) N * 4, (size_t) N * 4, (size_t) R, cs);
@@ -1751,7 +1764,7 @@ struct NcStage {
             }
             if (R > at)
                 gpu::copy_async(mg + at * N, hn + (c + at - p0) * N, (size_t) ((R - at) * N) * 4, cs, "nemochonk mtp rows");
-            if (!mtp_rows(tokens + (c + 1 - p0), R, c, nullptr, err)) return false;
+            if (!mtp_rows(tokens + (c + 1 - p0), R, c, nullptr, err, false, c + 1)) return false;
             static const bool check = std::getenv("NC_MTP_CHECK") != nullptr;
             if (check) {   // (debug) the head's guess for each cell's token after next, against the chunk's own
                 k::SamplerParams sp;
@@ -1807,7 +1820,7 @@ struct NcStage {
         ChunkProfileScope prof_scope(*this);
         tick(-1);
         if (lb == 0) {
-            if (!embed_rows(tokens, T, x, err)) return false;
+            if (!embed_rows(tokens, p0, T, x, err)) return false;
             k::nc_hc_init(x, st, T * N, cs);
         } else {
             bool ahead = false;
@@ -2789,6 +2802,10 @@ bool NemoChonk::embed(int32_t tok, float* dst) const {
     if (tok < 0 || tok >= F.n_vocab) return false;
     to_float(F.embd_type, F.embd + (size_t) tok * F.embd_row, dst, F.N);
     return true;
+}
+
+void NemoChonk::set_embeddings(const std::vector<const float*>* rows) {
+    for (auto& st : p_->stages) st->emb_rows = rows;
 }
 
 bool NemoChonk::reset(std::string& err) {

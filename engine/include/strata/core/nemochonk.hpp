@@ -106,6 +106,10 @@ public:
     size_t state_bytes(int64_t tokens) const;
     /// A token's embedding row (n_embd floats, host)
     bool embed(int32_t tok, float* dst) const;
+    /// Optional per-position FP32 embedding overrides (host `[pos] -> float[n_embd]`; null disables).
+    /// Used by --vision (GENI / BGENI) to substitute image embeddings in place of [IMG] placeholders during prompt
+    /// reads and MTP prompt feeding.  The pointed-to vector and rows must outlive the forward calls while set.
+    void set_embeddings(const std::vector<const float*>* rows);
     /// Forget the sequence (states, conv histories, the cache's positions) on the selected slot.
     bool reset(std::string& err);
     /// Time-sliced slots (Options::slots): forward/save/restore/rollback/reset/draft and the sampler setters

@@ -1376,6 +1376,9 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
         } else if (arch == "muse-glimmer") {
             image_pad = token_id(opt.gguf, "<|patch|>");
             video_pad = token_id(opt.gguf, "<|video|>");
+        } else if (arch == "nemochonk") {
+            image_pad = token_id(opt.gguf, "[IMG]");
+            if (image_pad < 0) image_pad = 10;
         } else {
             image_pad = token_id(opt.gguf, "<|image_pad|>");
             if (image_pad < 0 && arch == "qwen35") image_pad = 248056;
@@ -2104,15 +2107,17 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
         }
     }
     if (!probe_running) announce();
-    // NemoChonk's BGEN admission reads straight into the selected slot.  The generic GEN path below keeps its live
+    // NemoChonk's BGEN/BGENI admission reads straight into the selected slot.  The generic GEN path below keeps its live
     // session and copy_session contract for dense batch models; this path has no live session or checkpoint reuse.
-    auto nc_admit = [&](int b, long long max_new, char* endp) -> bool {
+    auto nc_admit = [&](int b, long long max_new, char* endp, bool bimg) -> bool {
         auto refuse = [&](const std::string& why) {
             std::printf("ERR BGEN: %s\n", why.c_str());
             std::fflush(stdout);
             return true;
         };
         if (endp == nullptr || max_new < 1) return refuse("a bad max_new or request");
+        if (bimg && (!opt.vision || image_pad < 0))
+            return refuse(opt.vision ? "the model has no [IMG] token" : "this engine was started without --vision");
         static const std::vector<std::string> basic{"temperature", "top_p", "top_k", "min_p", "seed"};
         bool ckpt_seen = false, ckpt_zero = true;
         for (const char* q = endp; *q != '\0';) {
@@ -2129,6 +2134,8 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                 if (val != "0") ckpt_zero = false;
             } else if (key == "draft") {
                 if (val != "mtp") return refuse("only draft=mtp is supported by NemoChonk slots");
+            } else if (bimg && key == "img_keys") {
+                // accepted on BGENI (the server tags picture hashes for prompt-cache parity)
             } else if (std::find(basic.begin(), basic.end(), key) == basic.end()) {
                 return refuse("key " + key + " is not supported by NemoChonk slots (basic sampling and ckpt=0 only)");
             }
@@ -2140,6 +2147,8 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
         sp.top_p = 1.0f;
         bool req_ckpt = true;
         std::string req_draft;
+        std::string emb_path;
+        std::vector<uint64_t> img_keys;
         strata::program::GenKeyFields kf;
         kf.temperature = &sp.temperature;
         kf.top_p = &sp.top_p;
@@ -2148,10 +2157,12 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
         kf.seed = &sp.seed;
         kf.ckpt_bool = &req_ckpt;
         kf.draft = &req_draft;
-        strata::program::parse_gen_keys(endp, kf);
+        kf.img_keys = &img_keys;
+        strata::program::parse_gen_keys(endp, kf, bimg, &emb_path);
         if (req_ckpt || (!req_draft.empty() && req_draft != "mtp"))
             return refuse("NemoChonk slots require ckpt=0 and draft=mtp");
         if (model.window_drafts() <= 0) return refuse("NemoChonk slots require the MTP head");
+        if (bimg && emb_path.empty()) return refuse("bad request: missing embeddings file");
         sp.greedy = sp.temperature <= 0.0f;
         std::vector<int32_t> ids;
         if (!parse_ids(endp, ids) || ids.empty()) return refuse("bad request: the ids");
@@ -2161,6 +2172,29 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                           std::to_string(max_new) + ") exceeds the context (" + std::to_string((long long) ctx) + ")");
         if (std::any_of(ids.begin(), ids.end(), [&](int32_t t) { return t < 0 || t >= V; }))
             return refuse("a token id is outside the vocabulary");
+        std::vector<strata::program::MediaBlock> slot_media;
+        std::vector<const float*> slot_rows;
+        if (bimg) {
+            std::string ve;
+            (void) strata::program::read_geni_media_file(emb_path, N, media_cache, slot_media, ve);
+            slot_rows.assign((size_t) n, nullptr);
+            int64_t i = 0;
+            size_t k = 0;
+            while (ve.empty() && i < n) {
+                if (ids[(size_t) i] != image_pad) { ++i; continue; }
+                if (k >= slot_media.size()) { ve = "the prompt has more pictures than the embeddings file"; break; }
+                const strata::program::MediaBlock& im = slot_media[k++];
+                for (int64_t j = 0; j < im.n_rows && ve.empty(); ++j)
+                    if (i + j >= n || ids[(size_t) (i + j)] != image_pad)
+                        ve = "picture " + std::to_string(k) + " has " + std::to_string((long long) im.n_rows) +
+                             " rows but fewer [IMG] tokens";
+                for (int64_t j = 0; j < im.n_rows && ve.empty(); ++j)
+                    slot_rows[(size_t) (i + j)] = im.rows->data() + (size_t) j * (size_t) N;
+                i += im.n_rows;
+            }
+            if (ve.empty() && k != slot_media.size()) ve = "the embeddings file has more pictures than the prompt";
+            if (!ve.empty()) return refuse(ve);
+        }
         std::string aerr;
         if (!model.nc_select_slot(b, aerr) || !model.reset(aerr)) return refuse(aerr);
         bs[(size_t) b] = BSlot{};
@@ -2180,8 +2214,10 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
             strata::core::progress_beat();
         });
         model.set_prompt_stop(&stop_req);
+        if (bimg) model.set_embeddings(&slot_rows);
         int32_t first = -1;
         const bool ok = model.prompt(ids.data(), n, 0, &first, nullptr, aerr);
+        if (bimg) model.set_embeddings(nullptr);
         model.set_prompt_stop(nullptr);
         model.set_prompt_progress(nullptr);
         const int64_t stopped = model.prompt_stopped();
@@ -2302,12 +2338,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                 continue;
             }
             if (nc_batch) {
-                if (bimg) {
-                    std::printf("ERR BGEN: images are not supported by NemoChonk slots\n");
-                    std::fflush(stdout);
-                    continue;
-                }
-                if (!nc_admit((int) b, mn, e2)) return 1;
+                if (!nc_admit((int) b, mn, e2, bimg)) return 1;
                 continue;
             }
             admit_slot = (int) b;

@@ -155,10 +155,25 @@ optimization backlog locked.
         `4.245e-04`, `[IMG_BREAK]` cosine `1.000000` (MAE `0.0`).
       - Color (`XESTRATA_VISION_CPU_I8=1`, default W8A8): **mean cosine `0.999747`**, min `0.999495`, mean MAE
         `1.450e-03`, `[IMG_BREAK]` cosine `1.000000` (MAE `0.0`).
-  - **Remaining vision gaps:** GPU + Dynamic Vision Loan (`open_staged` / `vision_loan_cmd.hpp`) support for Pixtral,
-    embedding override injection in `NemoChonk::forward`/`embed_rows`/`PlainModel::nc_prompt`/`set_positions`,
-    `plain_generate.cpp` `[IMG]` (token 10) `GENI` and `BGENI` support, Mistral 5 `[IMG]`/`[IMG_END]` handling in
-    `engine/serve/server.py` & `frontend.py`, and `xeway` catalog/`vision_modes()` wiring.
+  - **Phase 3c vision stack wired (host/integration tests passing; GPU + frozen-release qualification pending):**
+    - **Pixtral GPU + Dynamic Vision Loan:** Added `qi_rms_norm16`, `qi_rms_norm_f32`, `qi_swiglu16`,
+      `qi_pixtral_merge16`, and `width_freq_scale` in `qk_norm_rope.hpp`/`vision_rows.cpp`, `Vision::encode_pixtral_gpu`
+      (`open` + `open_staged`), and Pixtral sizing/preprocessing in `vision_loan_cmd.hpp` (shared across CPU, GPU
+      sidecar, and Dynamic Vision Loan). Both `xestrata-vision` and `xestrata-engine` compile and link cleanly.
+    - **NemoChonk engine embedding injection (`GENI` + `BGENI`):** Added `NemoChonk::set_embeddings` (per-position FP32
+      overrides in `NcStage::embed_rows` and `mtp_feed`/`mtp_rows`, zero overhead when unset), wired
+      `PlainModel::set_embeddings` and `PlainModel::set_positions` (`if (nc_) return true;`), resolved `[IMG]` (token
+      10) in `plain_generate.cpp`, and enabled `BGENI` (with `img_keys`) in `nc_admit` so images work during concurrent
+      chats.
+    - **Mistral 5 server & prompt wiring:** Added `mistral5.expand_image_ids` (`[IMG] * n_rows + [IMG_END]`),
+      `VISION_TAGS` literal escaping for `[IMG]`/`[IMG_BREAK]`/`[IMG_END]` in `frontend.py`, and Mistral 5 image
+      expansion + `debug_prompt` support in `server.py`. `serve.test_nemochonk_vision` (**8/8 OK**, covering single,
+      multi-image, Unsloth trailing-image-first, literal `[IMG]` escaping, tool-result images, solo `GENI`, and
+      concurrent `BGENI`+`BGEN` on `nc_slots=2`), `serve.test_nc_slots` + `serve.test_parallel` (**41/41 OK**),
+      `test_pixtral.py` (**4/4 OK**), and `vision_glimmer_test` (**157/157 OK**) all pass.
+  - **Remaining vision items (Phase 3d / 4):** GPU parity check of `encode_pixtral_gpu` vs `encode_pixtral_cpu`/`mtmd`,
+    `xeway` catalog (`mmproj`, `vision: True`) & `vision_modes()` wiring (Phase 3d), and live 95B GPU multimodal QA +
+    concurrent image+text qualification on the frozen release (Phase 4).
 - **Concurrency WIP (`NC_SLOTS=1|2`, committed in `08e7240` + `1febe66` + `77de5a2`):**
   - Integration-build HTTP two-request parity tests at 131K (`http-default-131k`, `http-fallback-131k`,
     `http-spill-131k`) and 204,800-token fit loads passed (`/tmp/opencode/nc-spill-concurrency-results/RESULT.md`).
@@ -198,7 +213,7 @@ optimization backlog locked.
 | Capability | Target configuration | Status | Test / evidence | Limitation / owner |
 |---|---|---|---|---|
 | Main artifacts and every offered quant | Unsloth `UD-Q4_K_XL` (+ `mmproj-BF16.gguf`, MTP head); AtomicChat `IQ2_M` | PARTIAL | All 4 Unsloth + `ox-ox` local SHA-256 pins verified byte-for-byte against Hub LFS; AtomicChat Hub repo returned 404 on 2026-12-21 | Decide AtomicChat catalog status (Hub 404) & verify fresh fetch/reinstall on frozen release. Owner: Phase 3d/4 |
-| Tokenizer and chat template | Pinned GGUF `n4-v6` (`tekken-num3`, 262,144 vocab) + Mistral 5 v15 template | PARTIAL | `strata_tokenizer.py` matched `llama-tokenize` (`80ca635`) 7/7 exact (incl. `[IMG][IMG_BREAK][IMG_END]`, Tekken digits, tools, UTF-8); server `[IMG]`/`[IMG_END]` placeholder expansion not yet wired | Wire `[IMG]`/`[IMG_END]` template + server expansion. Owner: Phase 3c |
+| Tokenizer and chat template | Pinned GGUF `n4-v6` (`tekken-num3`, 262,144 vocab) + Mistral 5 v15 template | PARTIAL | `strata_tokenizer.py` matched `llama-tokenize` (`80ca635`) 7/7 exact; Mistral 5 `[IMG]`/`[IMG_END]` expansion & literal escaping verified in `serve.test_nemochonk_vision` (8/8 OK) | Qualify end-to-end on frozen release. Owner: Phase 4 |
 | Text prefill and decode parity | Native `nemochonk` engine vs `nc_host.cpp` / `llama.cpp`, greedy & sampled | PARTIAL | Integration `nc_gpu` prompt/decode/32K parity passed on candidate build (`/tmp/opencode/nc-spill-concurrency-results/RESULT.md`); not yet qualified on frozen release | Requalify on frozen release for all offered quants. Owner: Phase 3a/4 |
 | Streaming, sampling, stop, and errors | Public OpenAI/Anthropic API, SSE streaming, penalties, bias, logprobs, HTTP 400 errors | PARTIAL | Solo streaming/sampling works; multi-slot refuses penalties/bias/logprobs/grammar and returns HTTP 503 on `ERR BGEN:` instead of 400 | Lift multi-slot sampling limits and fix 400 vs 503 mapping; reconcile template sampling defaults. Owner: Phase 3a/3b |
 | Reasoning and thinking controls | Mistral 5 `[MODEL_SETTINGS]` `reasoning_effort` (`low`/`high`/`max`) + `[THINK]` parsing | UNKNOWN | `serve/mistral5.py` implemented; no frozen-release live HTTP qualification across `low`/`high`/`max` yet | Qualify all three effort levels + invalid-effort HTTP 400 on frozen release. Owner: Phase 3a/4 |
@@ -211,7 +226,7 @@ optimization backlog locked.
 | Context-x-concurrency corners | 131K × 1, 131K × 2, and shorter-context × >2 slots (plus mixed short/long prompts) | PARTIAL | Integration 131K × 2 short-prompt pair passed (~31.5/30.0 GiB on 2× B70); mixed long/short prompts and >2-slot short-context corner not tested | Qualify all corners on frozen release with mixed workloads and recorded VRAM/RAM high-water marks. Owner: Phase 3b/4 |
 | MTP/drafter, including per-slot sampled use | `ox-ox` BF16 MTP head (`--spec 3`), sampled & greedy per slot, plus MTP-off fallback | PARTIAL | Per-slot MTP tested in `NC_SLOTS=2` (`plain_generate.cpp:2150` refuses multi-slot if MTP absent); not qualified on frozen release | Support graceful MTP-off fallback in multi-slot mode and qualify MTP on/off (sampled + greedy) on frozen release. Owner: Phase 3b/4 |
 | Each offered multi-GPU layout | Scalable 1-card (VRAM or `NC_SPILL` offload), 2-card split, and N-card split | PARTIAL | 2-card split-21 and `NC_SPILL` integration tests passed; `xeway:2378–2423` hard-blocks 1-card, 3+-card, and non-21 splits | Generalize layout/split/offload logic in `xeway` & engine; qualify 2-card split + offload + restart/restore on frozen release. Owner: Phase 3b/3d/4 |
-| Image input | Pixtral `mmproj-BF16.gguf` via CPU (`open_cpu`) + GPU / Dynamic Vision Loan (`open_staged`), solo & concurrent (`GENI` + `BGENI`) | PARTIAL | CPU Pixtral encoder matches `mtmd` (`80ca635`) on real 30-layer `mmproj-BF16.gguf` (color BF16 mean cos `0.999994`, gray `0.999983`, W8A8 `0.999747`, `[IMG_BREAK]` `1.000000`); `test_pixtral.py` 4/4 OK; `vision_glimmer_test` 157/157 OK | Wire GPU/Dynamic Vision Loan, engine embedding injection (`GENI` + `BGENI`), server `[IMG]`/`[IMG_END]`, and `xeway` catalog/CLI; qualify solo + multi-image + concurrent text+image. Owner: Phase 3c/4 |
+| Image input | Pixtral `mmproj-BF16.gguf` via CPU (`open_cpu`) + GPU / Dynamic Vision Loan (`open_staged`), solo & concurrent (`GENI` + `BGENI`) | PARTIAL | CPU Pixtral matches `mtmd` (`80ca635`) on 30-layer `mmproj-BF16.gguf` (BF16 mean cos `0.999994`, W8A8 `0.999747`, `[IMG_BREAK]` `1.000000`); GPU + Dynamic Vision Loan, `NemoChonk::set_embeddings`, `GENI`+`BGENI` (`[IMG]`=10), and Mistral 5 `[IMG]`/`[IMG_END]` server wiring built & tested (`test_pixtral.py` 4/4, `serve.test_nemochonk_vision` 8/8, `vision_glimmer_test` 157/157) | Verify GPU Pixtral parity vs CPU/`mtmd`, wire `xeway` catalog/`vision_modes()` (Phase 3d), and qualify live 95B solo/multi-image/concurrent image+text on frozen release (Phase 4). Owner: Phase 3d/4 |
 | Video input | Video frames / temporal encoder | N/A | Official Mistral model card (`mistralai/NemoChonk-Nano-95B-A7B-Preview` rev `8b1fcd46`): "Text and image input, text output" (`pipeline_tag: image-text-to-text`); `mmproj-BF16.gguf` is 2D Pixtral with no video tensors | Confirmed absent from model and mmproj |
 | Other model modalities | Audio / speech / etc. | N/A | Official Mistral model card (`mistralai/NemoChonk-Nano-95B-A7B-Preview` rev `8b1fcd46`): text and image input, text output only | Confirmed absent from model |
 | Image generation (separate from vision input) | Diffusion / image output | N/A | Official Mistral model card (`mistralai/NemoChonk-Nano-95B-A7B-Preview` rev `8b1fcd46`): text output only | Confirmed absent from model |

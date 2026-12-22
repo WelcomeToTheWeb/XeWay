@@ -786,6 +786,9 @@ PlainModel::NcStateBytes PlainModel::nc_state_bytes_by_category(int64_t tokens) 
 
 size_t PlainModel::nc_state_bytes(int64_t tokens) const { return nc_state_bytes_by_category(tokens).total; }
 bool PlainModel::nc_embed_token(int32_t tok, float* dst) const { return nc_->nc.embed(tok, dst); }
+void PlainModel::nc_set_embeddings(const std::vector<const float*>* rows) {
+    if (nc_ != nullptr) nc_->nc.set_embeddings(rows);
+}
 void PlainModel::nc_set_sampler(const strata::kernels::SamplerParams& sp) {
     nc_->nc.set_sampler(sp);
     if (!nc_->slot_save.empty()) nc_->slot_save[(size_t) nc_->cur_slot].sampler = sp;

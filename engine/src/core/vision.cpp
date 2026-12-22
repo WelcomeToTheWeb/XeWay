@@ -1032,10 +1032,9 @@ bool Vision::read(const std::string& path, std::string& err) {
         const MetaValue* pt_root = g_->get("clip.projector_type");
         pixtral_ = (pt_root != nullptr && pt_root->type == MetaType::STRING && pt_root->s == "pixtral") ||
                    (pt != nullptr && pt->type == MetaType::STRING && pt->s == "pixtral");
-        if (pixtral_ && !pool_) throw std::runtime_error("vision: Pixtral currently requires open_cpu");
         const bool inkling2 = pt != nullptr && pt->type == MetaType::STRING && pt->s == "inkling2v";
         has_cls_ = inkling2;
-        neox_rope_ = !inkling2;
+        neox_rope_ = !inkling2 && !pixtral_;
         gelu_erf_mlp_ = inkling2;
         align_corners_ = !inkling2;
         auto num = [&](const std::string& key, double def) {
@@ -1196,10 +1195,11 @@ bool Vision::read(const std::string& path, std::string& err) {
 uint64_t Vision::scratch_bytes(int64_t patches) const {
     const int64_t T = has_cls_ ? patches + 1 : patches, TP = image::qi_attn_rows(T), wide = std::max(3 * C_, ffn_);
     const int64_t rows = std::max<int64_t>(1, T / std::max<int64_t>(1, merge_ * merge_));
-    const int64_t y_elems = std::max(T * wide, rows * std::max(out_dim_, glimmer_fc3_.n));
-    const int64_t big_elems = std::max(T * heads_ * 128, rows * std::max(final_.fc1.n, final_.fc2.n));
+    const int64_t y_elems = std::max(T * wide, rows * std::max({out_dim_, glimmer_fc3_.n, patch_merger_.n}));
+    const int64_t big_elems = std::max({T * heads_ * 128, pixtral_ ? T * ffn_ : 0,
+                                        rows * std::max(final_.fc1.n, final_.fc2.n)});
     const int64_t h16_elems = std::max(T * std::max({C_, ffn_, 3 * patch_ * patch_}),
-                                       rows * std::max({final_.fc1.k, final_.fc1.n, final_.fc2.n}));
+                                       rows * std::max({final_.fc1.k, final_.fc1.n, final_.fc2.n, patch_merger_.k}));
     return (uint64_t) T * ((uint64_t) C_ * 4 + (uint64_t) heads_ * 128 * 2 + (uint64_t) C_ * 2 + 8) +
            (uint64_t) h16_elems * 2 + (uint64_t) y_elems * 4 + (uint64_t) big_elems * 4 +
            (uint64_t) TP * (uint64_t) heads_ * 128 * 2 * 3;
@@ -1212,10 +1212,12 @@ std::vector<uint64_t> Vision::staged_block_sizes(int64_t patches) const {
     const int64_t S = has_cls_ ? patches + 1 : patches;
     const int64_t TP = image::qi_attn_rows(S);
     const int64_t rows = std::max<int64_t>(1, S / std::max<int64_t>(1, merge_ * merge_));
-    const int64_t y_elems = std::max(S * std::max(3 * C_, ffn_), rows * std::max(out_dim_, glimmer_fc3_.n));
-    const int64_t big_elems = std::max(S * heads_ * 128, rows * std::max(final_.fc1.n, final_.fc2.n));
+    const int64_t y_elems = std::max(S * std::max(3 * C_, ffn_),
+                                     rows * std::max({out_dim_, glimmer_fc3_.n, patch_merger_.n}));
+    const int64_t big_elems = std::max({S * heads_ * 128, pixtral_ ? S * ffn_ : 0,
+                                        rows * std::max(final_.fc1.n, final_.fc2.n)});
     const int64_t h16_elems = std::max(S * std::max({C_, ffn_, 3 * patch_ * patch_}),
-                                       rows * std::max({final_.fc1.k, final_.fc1.n, final_.fc2.n}));
+                                       rows * std::max({final_.fc1.k, final_.fc1.n, final_.fc2.n, patch_merger_.k}));
     out.push_back((uint64_t) (S * C_) * sizeof(float));                                        // x_
     out.push_back((uint64_t) y_elems * sizeof(float));                                         // y_
     out.push_back((uint64_t) big_elems * sizeof(float));                                       // big_
@@ -1328,10 +1330,12 @@ void Vision::grow(int64_t patches) {
     drop_scratch();
     const int64_t T = patches, TP = image::qi_attn_rows(T);
     const int64_t rows = std::max<int64_t>(1, T / std::max<int64_t>(1, merge_ * merge_));
-    const int64_t y_elems = std::max(T * std::max(3 * C_, ffn_), rows * std::max(out_dim_, glimmer_fc3_.n));
-    const int64_t big_elems = std::max(T * heads_ * 128, rows * std::max(final_.fc1.n, final_.fc2.n));
+    const int64_t y_elems = std::max(T * std::max(3 * C_, ffn_),
+                                     rows * std::max({out_dim_, glimmer_fc3_.n, patch_merger_.n}));
+    const int64_t big_elems = std::max({T * heads_ * 128, pixtral_ ? T * ffn_ : 0,
+                                        rows * std::max(final_.fc1.n, final_.fc2.n)});
     const int64_t h16_elems = std::max(T * std::max({C_, ffn_, 3 * patch_ * patch_}),
-                                       rows * std::max({final_.fc1.k, final_.fc1.n, final_.fc2.n}));
+                                       rows * std::max({final_.fc1.k, final_.fc1.n, final_.fc2.n, patch_merger_.k}));
     x_ = image::alloc<float>(work_, T * C_, "vision");
     y_ = image::alloc<float>(work_, y_elems, "vision");
     big_ = image::alloc<float>(work_, big_elems, "vision");
@@ -1669,10 +1673,91 @@ void Vision::pixtral_layout(const float* rgb, int64_t width, int64_t height, std
         }
 }
 
+VisionOut Vision::encode_pixtral_gpu(const float* rgb, int64_t width, int64_t height) {
+    std::vector<float> pf;
+    std::vector<int32_t> yx;
+    pixtral_layout(rgb, width, height, pf, yx);
+    const int64_t ph = height / patch_, pw = width / patch_, T = ph * pw, S = T, pk = 3 * patch_ * patch_;
+    if (staged_) {
+        if (!attached_ || S > cap_)
+            throw std::runtime_error("vision: dynamic encoder is not attached for " + std::to_string(S) + " patches");
+    } else {
+        grow(S);
+    }
+    const int64_t TP = image::qi_attn_rows(S);
+    if (TP > S) {
+        const size_t pad_off = (size_t) (S * heads_ * 128);
+        const size_t pad_bytes = (size_t) ((TP - S) * heads_ * 128) * sizeof(uint16_t);
+        if (!gpu::memset_async(q16_ + pad_off, 0, pad_bytes, s_) ||
+            !gpu::memset_async(k16_ + pad_off, 0, pad_bytes, s_) ||
+            !gpu::memset_async(v16_ + pad_off, 0, pad_bytes, s_))
+            throw std::runtime_error(std::string("vision: qkv tail zero: ") + gpu::last_error());
+    }
+    std::vector<uint16_t> patches(pf.size());
+    for (size_t i = 0; i < pf.size(); ++i) patches[i] = kernels::f16_from_f32(pf[i]);
+    put(h16_, patches.data(), patches.size() * 2);
+    put(yx_, yx.data(), yx.size() * 4);
+    gemm_.f16(h16_, patch_w_, x_, T, C_, pk);
+    image::qi_rms_norm_f32(x_, pre_ln_.w, S, C_, eps_, x_, s_);
+
+    const float q_scale = std::sqrt(128.f / (float) hd_);
+    const float width_freq_scale = std::pow(rope_theta_, -2.0f / (float) hd_);
+    const char* i8_env = strata::env_get("IMAGE_ATTN_I8");
+    const bool allow_i8 = !staged_ || (i8_env != nullptr && std::strcmp(i8_env, "1") == 0);
+    for (const Layer& l : layers_) {
+        image::qi_rms_norm16(x_, l.ln1.w, S, C_, eps_, h16_, s_);
+        product(h16_, l.qkv, y_, S);
+        image::qi_vit_qkv_rope16(y_, yx_, S, heads_, hd_, rope_theta_, q_scale, q16_, k16_, v16_, s_, false,
+                                 width_freq_scale);
+        image::qi_attention(q16_, k16_, v16_, S, heads_, 128, 0, a16_, s_, nullptr, 0, allow_i8);
+        image::qi_unpad_heads16(a16_, S, heads_, hd_, o16_, s_);
+        product(o16_, l.o, y_, S);
+        image::qi_axpy(x_, y_, 1.f, S * C_, s_);
+        image::qi_rms_norm16(x_, l.ln2.w, S, C_, eps_, h16_, s_);
+        product(h16_, l.gate, big_, S);
+        product(h16_, l.up, y_, S);
+        image::qi_swiglu16(big_, y_, S * ffn_, h16_, s_);
+        product(h16_, l.down, y_, S);
+        image::qi_axpy(x_, y_, 1.f, S * C_, s_);
+    }
+
+    const int64_t gh = ph / merge_, gw = pw / merge_, rows = gh * gw;
+    image::qi_rms_norm_f32(x_, final_.norm.w, S, C_, eps_, x_, s_);
+    image::qi_pixtral_merge16(x_, gh, gw, merge_, C_, h16_, s_);
+    product(h16_, patch_merger_, y_, rows);
+    image::qi_f32_to_f16(y_, rows * C_, h16_, s_);
+    product(h16_, final_.fc1, big_, rows);
+    image::qi_gelu16(big_, rows * final_.fc1.n, h16_, s_);
+    product(h16_, final_.fc2, y_, rows);
+    std::vector<float> merged((size_t) (rows * out_dim_));
+    if (!gpu::stream_sync(s_) || !gpu::copy(merged.data(), y_, merged.size() * 4))
+        throw std::runtime_error(std::string("vision: copy: ") + gpu::last_error());
+
+    VisionOut out;
+    out.dim = out_dim_;
+    out.image_grid_h = gh;
+    out.image_grid_w = gw;
+    out.rows = rows + gh - 1;
+    out.grid_h = 1;
+    out.grid_w = out.rows;
+    out.main.resize((size_t) (out.rows * out_dim_));
+    int64_t o = 0;
+    for (int64_t y = 0; y < gh; ++y) {
+        for (int64_t x = 0; x < gw; ++x, ++o)
+            std::memcpy(out.main.data() + (size_t) o * out_dim_, merged.data() + (size_t) (y * gw + x) * out_dim_,
+                        (size_t) out_dim_ * 4);
+        if (y + 1 < gh) {
+            std::memcpy(out.main.data() + (size_t) o * out_dim_, img_break_.data(), (size_t) out_dim_ * 4);
+            ++o;
+        }
+    }
+    return out;
+}
+
 VisionOut Vision::encode(const float* rgb, int64_t width, int64_t height) {
     if (glimmer_) return encode_pair(rgb, rgb, width, height, false);
     if (pool_) return encode_cpu(rgb, width, height);
-    if (pixtral_) throw std::runtime_error("vision: Pixtral currently requires open_cpu");
+    if (pixtral_) return encode_pixtral_gpu(rgb, width, height);
     std::vector<float> pf;
     std::vector<int32_t> yx;
     std::vector<float> pos;

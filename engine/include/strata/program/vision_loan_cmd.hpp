@@ -154,6 +154,32 @@ inline void handle_enc_command(const std::string& line, strata::core::Vision& vi
                 }
                 continue;
             }
+            if (vision_dyn.pixtral()) {
+                try {
+                    const int64_t max_tok = eff_max > 0 ? eff_max
+                        : strata::core::vision_prep::pixtral_max_tokens(patch, vision_dyn.merge(),
+                                                                        vision_dyn.image_longest_edge());
+                    const strata::core::vision_prep::Size sz = strata::core::vision_prep::pixtral_size(
+                        w, h, patch, vision_dyn.merge(), vision_dyn.image_longest_edge(), eff_min, max_tok);
+                    const int64_t n_tok = (sz.w / align) * (sz.h / align);
+                    if (eff_max > 0 && n_tok > eff_max + eff_max / 8) {
+                        fail = "the picture became " + std::to_string((long long) n_tok) +
+                               " image tokens, over the limit of " + std::to_string((long long) eff_max) +
+                               " (vision.max_tokens)";
+                        break;
+                    }
+                    const int64_t patches = (sz.w / patch) * (sz.h / patch);
+                    max_patches = std::max(max_patches, patches);
+                    prepped.push_back({out_path, sz,
+                                       strata::core::vision_prep::pixtral_picture_planes(
+                                           rgba, w, h, sz, vision_dyn.image_mean(), vision_dyn.image_std()),
+                                       {}, false, t0});
+                } catch (const std::exception& ex) {
+                    fail = ex.what();
+                    break;
+                }
+                continue;
+            }
             const strata::core::vision_prep::Size sz =
                 strata::core::vision_prep::reader_size(w, h, align, eff_min, eff_max);
             const int64_t n_tok = (sz.w / align) * (sz.h / align);

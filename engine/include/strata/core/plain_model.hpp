@@ -1029,6 +1029,7 @@ private:
     NcStateBytes nc_state_bytes_by_category(int64_t tokens) const;
     size_t nc_state_bytes(int64_t tokens) const;
     bool nc_embed_token(int32_t tok, float* dst) const;
+    void nc_set_embeddings(const std::vector<const float*>* rows);
     void nc_set_sampler(const strata::kernels::SamplerParams& sp);
     bool nc_set_logit_bias(const std::vector<float>& bias, std::string& err);
     bool nc_set_allowed_rows(const uint32_t* rows, int T, std::string& err);

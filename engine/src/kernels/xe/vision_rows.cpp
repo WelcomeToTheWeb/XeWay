@@ -107,6 +107,62 @@ void qi_layer_norm_f32(const float* x, const float* w, const float* b, int64_t T
     finish(stream, e, "qi_layer_norm_f32");
 }
 
+void qi_rms_norm16(const float* x, const float* w, int64_t T, int64_t C, float eps, uint16_t* y16, void* stream) {
+    if (T <= 0) return;
+    constexpr size_t L = 256;
+    const auto e = queue_for(stream).parallel_for(
+        sycl::nd_range<1>(sycl::range<1>((size_t) T * L), sycl::range<1>(L)), [=](sycl::nd_item<1> it) {
+            const auto t = static_cast<int64_t>(it.get_group_linear_id());
+            const auto l = static_cast<int64_t>(it.get_local_linear_id());
+            const float* r = x + t * C;
+            const auto st = kernels::row_stats::calculate<kernels::row_stats::Kind::rms>(
+                l, (int64_t) L, C, eps, [=](int64_t c) { return r[c]; },
+                [&](float v) { return sycl::reduce_over_group(it.get_group(), v, sycl::plus<float>()); });
+            for (int64_t c = l; c < C; c += (int64_t) L) y16[t * C + c] = f16_from_f32(r[c] * st.inv * w[c]);
+        });
+    finish(stream, e, "qi_rms_norm16");
+}
+
+void qi_rms_norm_f32(const float* x, const float* w, int64_t T, int64_t C, float eps, float* y, void* stream) {
+    if (T <= 0) return;
+    constexpr size_t L = 256;
+    const auto e = queue_for(stream).parallel_for(
+        sycl::nd_range<1>(sycl::range<1>((size_t) T * L), sycl::range<1>(L)), [=](sycl::nd_item<1> it) {
+            const auto t = static_cast<int64_t>(it.get_group_linear_id());
+            const auto l = static_cast<int64_t>(it.get_local_linear_id());
+            const float* r = x + t * C;
+            const auto st = kernels::row_stats::calculate<kernels::row_stats::Kind::rms>(
+                l, (int64_t) L, C, eps, [=](int64_t c) { return r[c]; },
+                [&](float v) { return sycl::reduce_over_group(it.get_group(), v, sycl::plus<float>()); });
+            sycl::group_barrier(it.get_group());
+            for (int64_t c = l; c < C; c += (int64_t) L) y[t * C + c] = r[c] * st.inv * w[c];
+        });
+    finish(stream, e, "qi_rms_norm_f32");
+}
+
+void qi_swiglu16(const float* gate, const float* up, int64_t n, uint16_t* y16, void* stream) {
+    if (n <= 0) return;
+    const auto e = queue_for(stream).parallel_for(sycl::range<1>((size_t) n), [=](sycl::id<1> i) {
+        const float g = gate[i];
+        y16[i] = f16_from_f32(g / (1.0f + sycl::exp(-g)) * up[i]);
+    });
+    finish(stream, e, "qi_swiglu16");
+}
+
+void qi_pixtral_merge16(const float* x, int64_t gh, int64_t gw, int64_t merge, int64_t C, uint16_t* y16, void* stream) {
+    const int64_t mm = merge * merge, row_w = C * mm, total = gh * gw * row_w, pw = gw * merge;
+    if (total <= 0) return;
+    const auto e = queue_for(stream).parallel_for(sycl::range<1>((size_t) total), [=](sycl::id<1> id) {
+        const auto i = static_cast<int64_t>(id[0]);
+        const int64_t r = i / row_w, col = i % row_w;
+        const int64_t gy = r / gw, gx = r % gw;
+        const int64_t c = col / mm, k = col % mm, dy = k / merge, dx = k % merge;
+        const int64_t src = (gy * merge + dy) * pw + gx * merge + dx;
+        y16[i] = f16_from_f32(x[src * C + c]);
+    });
+    finish(stream, e, "qi_pixtral_merge16");
+}
+
 void qi_gelu_erf16(const float* x, int64_t n, uint16_t* y16, void* stream) {
     if (n <= 0) return;
     const auto e = queue_for(stream).parallel_for(sycl::range<1>((size_t) n), [=](sycl::id<1> i) {
@@ -126,7 +182,8 @@ void qi_quick_gelu16(const float* x, int64_t n, uint16_t* y16, void* stream) {
 }
 
 void qi_vit_qkv_rope16(const float* qkv, const int32_t* yx, int64_t T, int64_t heads, int64_t hd, float theta,
-                       float q_scale, uint16_t* q16, uint16_t* k16, uint16_t* v16, void* stream, bool neox) {
+                       float q_scale, uint16_t* q16, uint16_t* k16, uint16_t* v16, void* stream, bool neox,
+                       float width_freq_scale) {
     if (T <= 0) return;
     constexpr int64_t D = 128;
     const int64_t C = heads * hd;
@@ -158,6 +215,7 @@ void qi_vit_qkv_rope16(const float* qkv, const int32_t* yx, int64_t T, int64_t h
     kernels::qk::Theta ang{theta, 0.5f * (float) hd};
     ang.yx = yx;
     ang.quarter = hd / 4;
+    ang.width_freq_scale = width_freq_scale;
     finish(stream, kernels::qk::qk_norm_rope(queue_for(stream), sh, Rows{qkv, C, hd}, ang,
                                              Padded{q16, k16, v16, heads, hd, q_scale}),
            "qi_vit_qkv_rope16");

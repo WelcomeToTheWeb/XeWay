@@ -24,10 +24,38 @@ from serve.frontend import OutputParser
 
 THINK, THINK_END = "[THINK]", "[/THINK]"
 CALLS, ARGS = "[TOOL_CALLS]", "[ARGS]"
+IMG, IMG_BREAK, IMG_END = "[IMG]", "[IMG_BREAK]", "[IMG_END]"
 MARKERS = (THINK, THINK_END, CALLS, ARGS)
 EFFORTS = ("low", "high", "max")
 _NAME_MAX = 200          # a call's name longer than this is text, not a name
 _ARGS_MAX = 1 << 20      # arguments that never close are text after this many characters
+
+
+def expand_image_ids(ids: list[int], encoded: list, img_id: int, img_end_id: int) -> list[int]:
+    """Expand each template-emitted `[IMG]` token into `n_rows` `[IMG]` placeholders followed by `[IMG_END]`.
+
+    Matches Pixtral / Mistral 5 (`llama.cpp` `mtmd.cpp:1210-1213, 2243-2244`): the SVE1 block already carries internal
+    `v.token_embd.img_break` rows after each merged grid row except the last, and `[IMG_END]` closes the image.
+    Literal `[IMG]` strings inside user/tool text are escaped before Jinja rendering via `VISION_TAGS` so they never
+    appear as `img_id`.
+    """
+    out: list[int] = []
+    k = 0
+    for t in ids:
+        if t == img_id:
+            if k == len(encoded):
+                raise ValueError("the prompt and its images do not match")
+            n_rows = int(encoded[k][1])
+            if n_rows < 1:
+                raise ValueError("encoded image has no rows")
+            out.extend([img_id] * n_rows)
+            out.append(img_end_id)
+            k += 1
+        else:
+            out.append(t)
+    if k != len(encoded):
+        raise ValueError("the prompt and its images do not match")
+    return out
 
 
 def effort(value) -> str:

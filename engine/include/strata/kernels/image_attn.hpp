@@ -108,6 +108,19 @@ void qi_layer_norm16(const float* x, const float* w, const float* b, int64_t T, 
 void qi_layer_norm_f32(const float* x, const float* w, const float* b, int64_t T, int64_t C, float eps, float* y,
                        void* stream);
 
+/// y16 = RMSNorm(x) * w per row of C (eps), FP16 out (Pixtral ViT).
+void qi_rms_norm16(const float* x, const float* w, int64_t T, int64_t C, float eps, uint16_t* y16, void* stream);
+
+/// y = RMSNorm(x) * w per row of C (eps), FP32 out (may alias x for in-place).
+void qi_rms_norm_f32(const float* x, const float* w, int64_t T, int64_t C, float eps, float* y, void* stream);
+
+/// y16 = FP16(silu(gate) * up), n elements (Pixtral SwiGLU MLP).
+void qi_swiglu16(const float* gate, const float* up, int64_t n, uint16_t* y16, void* stream);
+
+/// Pixtral patch-merger gather: x [gh * merge, gw * merge, C] -> y16 [gh * gw, C * merge * merge] in
+/// channel-outermost [c][dy][dx] order (matching ggml_im2col / F.unfold).
+void qi_pixtral_merge16(const float* x, int64_t gh, int64_t gw, int64_t merge, int64_t C, uint16_t* y16, void* stream);
+
 /// y16 = GELU(x), the exact (erf) form, n elements.
 void qi_gelu_erf16(const float* x, int64_t n, uint16_t* y16, void* stream);
 
@@ -116,9 +129,11 @@ void qi_quick_gelu16(const float* x, int64_t n, uint16_t* y16, void* stream);
 
 /// qkv [T][3 * heads * hd] (biased) -> q16, k16, v16 [rows][heads][128]: each head's hd channels, the rest zero (the
 /// attention takes 128); q and k rotated in 2D (`neox`: channel j paired with j + hd / 2; else interleaved 2j, 2j + 1;
-/// the first hd / 4 pairs by yx[2t], the next by yx[2t + 1], each at theta^(-4j / hd)); q times q_scale.
+/// the first hd / 4 pairs by yx[2t], the next by yx[2t + 1], each at theta^(-4j / hd), column half scaled by
+/// `width_freq_scale`); q times q_scale.
 void qi_vit_qkv_rope16(const float* qkv, const int32_t* yx, int64_t T, int64_t heads, int64_t hd, float theta,
-                       float q_scale, uint16_t* q16, uint16_t* k16, uint16_t* v16, void* stream, bool neox = true);
+                       float q_scale, uint16_t* q16, uint16_t* k16, uint16_t* v16, void* stream, bool neox = true,
+                       float width_freq_scale = 1.0f);
 
 /// out16 [T][heads * hd] = the first hd channels of each head of in16 [T][heads][128].
 void qi_unpad_heads16(const uint16_t* in16, int64_t T, int64_t heads, int64_t hd, uint16_t* out16, void* stream);

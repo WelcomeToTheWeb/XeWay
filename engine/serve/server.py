@@ -6438,6 +6438,7 @@ class Service:
         self._cc_tok_lock = threading.Lock()
         self.inkling = bool(getattr(template, "inkling", False))
         self.glimmer = bool(getattr(template, "glimmer", False))
+        self.mistral5 = getattr(template, "call_form", None) == "mistral5"
         if self.inkling and engine is not None:
             setattr(engine, "inkling_engine", True)
         self.reasoning_budget_tokens = 0                 # #123: the config's default thinking budget (0: none)
@@ -7419,7 +7420,8 @@ class Service:
         if rec is None:
             return
         try:
-            pad = self.tok.encode(IMAGE_PAD, parse_special=True)[0]
+            pad_tok = "[IMG]" if getattr(self, "mistral5", False) else IMAGE_PAD
+            pad = self.tok.encode(pad_tok, parse_special=True)[0]
             parts: list[str] = []
             run: list[int] = []
             k = 0
@@ -7431,7 +7433,7 @@ class Service:
                         j += 1
                     parts.append(self.tok.decode(run))
                     key = keys[k] if keys and k < len(keys) else "?"
-                    parts.append(f"<|image_pad|>x{j - i} [picture {key}]")
+                    parts.append(f"{pad_tok}x{j - i} [picture {key}]")
                     run, k, i = [], k + 1, j
                 else:
                     run.append(ids[i])
@@ -8139,8 +8141,16 @@ class Service:
                     raise ValueError("images are unavailable: " + self.vision_error)
                 raise ValueError("this server was started without the vision encoder (run setup again and choose "
                                  "'vision'), so it cannot read images")
-            pad = start = None
-            if not getattr(self, "glimmer", False):
+            pad = start = img_end = None
+            is_mistral5 = getattr(self, "mistral5", False)
+            if is_mistral5:
+                from serve import mistral5
+                img_ids = self.tok.encode(mistral5.IMG, parse_special=True)
+                end_ids = self.tok.encode(mistral5.IMG_END, parse_special=True)
+                if len(img_ids) != 1 or len(end_ids) != 1:
+                    raise ValueError("this tokenizer is missing Mistral 5's [IMG] / [IMG_END] control tokens")
+                pad, img_end = img_ids[0], end_ids[0]
+            elif not getattr(self, "glimmer", False):
                 pad = self.tok.encode(IMAGE_PAD, parse_special=True)[0]
                 start = self.tok.encode(VISION_START, parse_special=True)[0]
 
@@ -8251,6 +8261,10 @@ class Service:
             if not images:
                 flat_video = [item for grp in video_encoded_by_video for item in grp]
                 return messages, ids, encoded_ids, flat_video
+            if is_mistral5:
+                from serve import mistral5
+                ids = mistral5.expand_image_ids(ids, encoded, pad, img_end)
+                return messages, ids, encoded_ids, encoded
             # one <|image_pad|> per image -> one per image token.  Only the markers the template writes for an image
             # (right after <|vision_start|>) are images: the same text inside a message (an agent reading these docs,
             # #150) is kept as plain text, or it took an image's place and the counts no longer matched.

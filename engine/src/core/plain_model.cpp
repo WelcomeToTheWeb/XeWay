@@ -6936,6 +6936,7 @@ bool PlainModel::set_positions(const int32_t* pos3, int64_t n, std::string& err)
     if (n < 0 || n > opt_.max_cells) { err = "plain model: positions past the context"; return false; }
     if (ernie_) return true;
     if (loop_) return true;   // Inkling2Loop uses 1D relative positions, not 3D M-RoPE
+    if (nc_) return true;     // NemoChonk uses 1D positions / NoPE MQA, not 3D M-RoPE
     if (glimmer_) {           // NORM RoPE: the cell index is the position; there is no M-RoPE table
         if (n > 0 && pos3 == nullptr) { err = "plain model: missing sequential positions"; return false; }
         for (int64_t c = 0; c < n; ++c)
@@ -7115,6 +7116,7 @@ bool PlainModel::load_embedding(std::string& err) {
 }
 
 void PlainModel::set_embeddings(const std::vector<const float*>* rows) {
+    if (nc_) nc_set_embeddings(rows);
     for (PlainModel* st : chain()) st->emb_rows_ = rows;
 }
 

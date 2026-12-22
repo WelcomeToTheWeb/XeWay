@@ -95,7 +95,7 @@ public:
     /// Both inputs are normalized planar RGB with identical dimensions.  The output is raw fc3, normalized once by
     /// the engine, just like encode()'s Glimmer result.
     VisionOut encode_pair(const float* first_rgb, const float* second_rgb, int64_t width, int64_t height, bool video);
-    /// Pixtral/Mistral3 encoding is currently available through open_cpu; existing encoders are unchanged.
+    /// Pixtral/Mistral3 encoding works on CPU (open_cpu), GPU (open), and Dynamic Vision Loan (open_staged).
     bool pixtral() const { return pixtral_; }
     int64_t image_longest_edge() const { return image_longest_edge_; }
     const std::array<float, 3>& image_mean() const { return image_mean_; }
@@ -155,6 +155,7 @@ private:
     VisionOut encode_glimmer_gpu(const float* first_rgb, const float* second_rgb, int64_t width, int64_t height,
                                  bool video);
     VisionOut encode_pixtral_cpu(const float* rgb, int64_t width, int64_t height);
+    VisionOut encode_pixtral_gpu(const float* rgb, int64_t width, int64_t height);
     void product(const uint16_t* x16, const W& w, float* y, int64_t T);
     void product_cpu(const float* x, const W& w, float* y, int64_t T);
     void grow(int64_t patches);
