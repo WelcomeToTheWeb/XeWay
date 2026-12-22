@@ -2038,28 +2038,31 @@ class StrataEngine:
         else:
             head = "ENCM" if register else "ENC"
         pairs = " ".join(f"{img} {out}" for img, out in jobs)
-        proc.stdin.write(f"{head} {pairs}\n")
-        proc.stdin.flush()
-        deadline = time.time() + max(10.0, float(timeout or 60.0)) * max(1, len(jobs))
-        replies: list[str] = []
-        while len(replies) < len(jobs):
-            try:
-                line = self.lines.get(timeout=max(0.1, deadline - time.time()))
-            except queue.Empty:
-                raise EngineDied("the engine did not answer the ENC command") from None
-            if line is None:
-                raise EngineDied("the engine ended")
-            line = line.strip()
-            if line.startswith("ENC ERR "):
-                raise ValueError(line[8:].strip() or "the engine refused ENC")
-            if line.startswith("ERR "):
-                raise ValueError(line[4:].strip() or "the engine refused ENC")
-            if line.startswith("ENC OK "):
-                replies.append(line[4:])
-                continue
-            if time.time() > deadline:
-                raise EngineDied("the engine did not answer the ENC command")
-        return replies
+        ctl = getattr(self, "ctl", None)
+        with (ctl if ctl is not None else contextlib.nullcontext()):
+            if not self.alive() or self.proc is None or self.proc.stdin is None:
+                raise EngineDied("the engine is not running")
+            self._send(f"{head} {pairs}")
+            deadline = time.time() + max(10.0, float(timeout or 60.0)) * max(1, len(jobs))
+            replies: list[str] = []
+            while len(replies) < len(jobs):
+                try:
+                    line = self.lines.get(timeout=max(0.1, deadline - time.time()))
+                except queue.Empty:
+                    raise EngineDied("the engine did not answer the ENC command") from None
+                if line is None:
+                    raise EngineDied("the engine ended")
+                line = line.strip()
+                if line.startswith("ENC ERR "):
+                    raise ValueError(line[8:].strip() or "the engine refused ENC")
+                if line.startswith("ERR "):
+                    raise ValueError(line[4:].strip() or "the engine refused ENC")
+                if line.startswith("ENC OK "):
+                    replies.append(line[4:])
+                    continue
+                if time.time() > deadline:
+                    raise EngineDied("the engine did not answer the ENC command")
+            return replies
 
     def encode_video_pairs(self, jobs: list[tuple[Path, Path, Path]], *, register: bool = False,
                            timeout: float | None = VISION_ENCODE_S) -> list[str]:
@@ -2076,28 +2079,31 @@ class StrataEngine:
             raise EngineDied("the engine is not running")
         head = "ENCVM" if register else "ENCV"
         triples = " ".join(f"{f1} {f2} {out}" for f1, f2, out in jobs)
-        proc.stdin.write(f"{head} {triples}\n")
-        proc.stdin.flush()
-        deadline = time.time() + max(10.0, float(timeout or 60.0)) * max(1, len(jobs))
-        replies: list[str] = []
-        while len(replies) < len(jobs):
-            try:
-                line = self.lines.get(timeout=max(0.1, deadline - time.time()))
-            except queue.Empty:
-                raise EngineDied("the engine did not answer the ENCV command") from None
-            if line is None:
-                raise EngineDied("the engine ended")
-            line = line.strip()
-            if line.startswith("ENC ERR "):
-                raise ValueError(line[8:].strip() or "the engine refused ENCV")
-            if line.startswith("ERR "):
-                raise ValueError(line[4:].strip() or "the engine refused ENCV")
-            if line.startswith("ENC OK "):
-                replies.append(line[4:])
-                continue
-            if time.time() > deadline:
-                raise EngineDied("the engine did not answer the ENCV command")
-        return replies
+        ctl = getattr(self, "ctl", None)
+        with (ctl if ctl is not None else contextlib.nullcontext()):
+            if not self.alive() or self.proc is None or self.proc.stdin is None:
+                raise EngineDied("the engine is not running")
+            self._send(f"{head} {triples}")
+            deadline = time.time() + max(10.0, float(timeout or 60.0)) * max(1, len(jobs))
+            replies: list[str] = []
+            while len(replies) < len(jobs):
+                try:
+                    line = self.lines.get(timeout=max(0.1, deadline - time.time()))
+                except queue.Empty:
+                    raise EngineDied("the engine did not answer the ENCV command") from None
+                if line is None:
+                    raise EngineDied("the engine ended")
+                line = line.strip()
+                if line.startswith("ENC ERR "):
+                    raise ValueError(line[8:].strip() or "the engine refused ENCV")
+                if line.startswith("ERR "):
+                    raise ValueError(line[4:].strip() or "the engine refused ENCV")
+                if line.startswith("ENC OK "):
+                    replies.append(line[4:])
+                    continue
+                if time.time() > deadline:
+                    raise EngineDied("the engine did not answer the ENCV command")
+            return replies
 
     RESTART_RETRY_S = 15.0   # between the tries of restart(): a dying engine's VRAM may take a while to come back
 
@@ -2365,6 +2371,9 @@ class StrataEngine:
                     self._send("STOP")
                     stopped = True
                 yield False                              # a token is pending (not a heartbeat)
+            elif line.startswith("RESUME "):
+                with contextlib.suppress(IndexError, ValueError):
+                    self.reused = int(line.split()[1])
             elif line.startswith("PP "):
                 f = line.split()
                 if len(f) >= 3 and f[1].isdigit() and f[2].isdigit():
@@ -2462,9 +2471,7 @@ class StrataEngine:
             releasing = self.slot_releasing
             if not already_releasing:
                 releasing.add(slot)
-            # nc time-sliced mode: ckpt=0 requests record no engine conversation checkpoint, so there is nothing
-            # to mirror in the background wait (the slot_held bookkeeping above stays)
-            checkpoints = None if self.nc_time_sliced else getattr(self, "conv_checkpoints", None)
+            checkpoints = getattr(self, "conv_checkpoints", None)
         try:
             self._send(f"BSTOP {slot}")
         except EngineDied:
@@ -2821,11 +2828,6 @@ class StrataEngine:
         self.progress, self.progress_ms, self.reused = None, 0, 0
         born = self.gen                                 # the engine process this request is sent to
         keys = self.sampling_keys(sampling or {})
-        if self.nc_time_sliced and " ckpt=0" not in keys:
-            # NemoChonk's BGEN slots re-read the full prompt and keep no engine checkpoints; their admission contract
-            # requires ckpt=0 even when the HTTP client did not know to ask for it. Other engines keep the explicit
-            # sampling_keys contract above, and this mode never takes the solo GEN path below.
-            keys += " ckpt=0"
         cache_key = (sampling or {}).get("prompt_cache_key") or (sampling or {}).get("session_id")
         cache_key = cache_key if isinstance(cache_key, str) and cache_key else None
         first_user = (sampling or {}).get("xestrata_first_user")
@@ -3080,10 +3082,11 @@ class StrataEngine:
                     self.slot_held[slot] = []               # the admission overwrites what the slot held
                     if hasattr(self, "conv_checkpoints"):
                         self.conv_checkpoints.clear_slot(slot)
-                    if not (" ckpt=0" in keys and self.inkling_keep_chats()
+                    if not (" ckpt=0" in keys and (self.inkling_keep_chats() or self.nc_time_sliced)
                             and self.slot_prompt[slot]
                             and prompt[:len(self.slot_prompt[slot])] == self.slot_prompt[slot]):
-                        self.slot_prompt[slot] = list(prompt)  # Inkling: valid once BDONE sets slot_held again (#7226)
+                        # Inkling/NemoChonk: valid once BDONE sets slot_held again (#7226)
+                        self.slot_prompt[slot] = list(prompt)
                     admission_pending, admission_before = True, self.last
                     phase = "admit"
                     self._ctl_mode, self._ctl_result, self._yielded = "batch", None, None
@@ -3154,6 +3157,12 @@ class StrataEngine:
                 self.ctl.release()
                 holding = False
                 if not cont:
+                    if self.nc_time_sliced and not cancel.is_set() and out:
+                        self.slot_held[slot] = list(prompt)
+                        if hasattr(self, "conv_checkpoints"):
+                            self.conv_checkpoints.record_slot(
+                                slot, self.slot_held[slot], turn_id=self.TURN_ID, prompt_len=len(prompt)
+                            )
                     return
                 live.update(state="decoding", first_token=time.time(), generated=len(out))
                 gen0 = len(out) - 1                         # the admission's own token: the slot feeds it first
@@ -3196,8 +3205,7 @@ class StrataEngine:
                             if hasattr(self, "conv_checkpoints"):
                                 self.conv_checkpoints.clear_slot(slot)
                             raise EngineNonFinite("the engine's logits became non-finite (upstream Strata #879)")
-                        if (hasattr(self, "conv_checkpoints") and self.slot_held[slot]
-                                and not self.nc_time_sliced):   # nc slots: ckpt=0, no engine checkpoint to mirror
+                        if hasattr(self, "conv_checkpoints") and self.slot_held[slot]:
                             self.conv_checkpoints.record_slot(
                                 slot, self.slot_held[slot], turn_id=self.TURN_ID, prompt_len=len(prompt)
                             )
@@ -3295,11 +3303,11 @@ class StrataEngine:
                     stream = list(prompt) + out[gen0:] if gen0 is not None and len(out) > gen0 else None
                     self.slot_held[slot] = stream[:-1] if stream else []     # as the BDONE wait leaves it
                     if hasattr(self, "conv_checkpoints"):
-                        if self.slot_held[slot] and not self.nc_time_sliced:
+                        if self.slot_held[slot]:
                             self.conv_checkpoints.record_slot(
                                 slot, self.slot_held[slot], turn_id=self.TURN_ID, prompt_len=len(prompt)
                             )
-                        elif not self.slot_held[slot]:
+                        else:
                             self.conv_checkpoints.clear_slot(slot)
                     if slot_lease is not None:
                         slot_lease.release()
@@ -3363,7 +3371,7 @@ class StrataEngine:
         if not h:
             return 0
         ck = self.slot_prompt[b] if b < len(getattr(self, "slot_prompt", ())) else []
-        inkling = bool(getattr(self, "inkling_engine", False))
+        inkling = bool(getattr(self, "inkling_engine", False) or getattr(self, "nc_time_sliced", False))
         idx = getattr(self, "conv_checkpoints", None)
         if idx is not None:
             m = idx.match_slot(
@@ -3382,7 +3390,9 @@ class StrataEngine:
         prompt_cache_key) took last - what it holds is that session's own, which this prompt supersedes - else an
         empty one, else the one used longest ago - so the conversations other slots hold stay for their next turns.
         None: every slot is busy."""
-        if patience_until is not None and getattr(self, "inkling_engine", False) and time.monotonic() < patience_until:
+        if (patience_until is not None
+                and (getattr(self, "inkling_engine", False) or getattr(self, "nc_time_sliced", False))
+                and time.monotonic() < patience_until):
             for b in range(self.batch):
                 sp = self.slot_prompt[b] if b < len(getattr(self, "slot_prompt", ())) else []
                 if self.slot_busy[b] and sp and len(prompt) > len(sp) and prompt[:len(sp)] == sp:

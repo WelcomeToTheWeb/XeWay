@@ -74,12 +74,28 @@ public:
     };
     /// The selected slot's sequence state (pos() must be `tokens`): its parts (typesize: 4 F32, 2 F16, 0 bytes).
     /// New saves use the slotted v2 header and include sampler/history/bias/allowed.  Restore accepts that format or
-    /// the legacy 24-byte-header format, and must select the slot that was selected for save.
+    /// the legacy 24-byte-header format; allow_any_slot permits restoring a parked snapshot into another slot.
     bool save(int64_t tokens, std::vector<std::vector<uint8_t>>& parts, std::vector<uint8_t>& typesize,
               std::string& err);
     /// trailing_parts is the opaque host-part count used by PlainModel; direct device restores leave it zero.
     bool restore(int64_t tokens, const std::vector<std::vector<uint8_t>>& parts, std::string& err,
-                 size_t trailing_parts = 0);
+                 size_t trailing_parts = 0, bool allow_any_slot = false);
+    /// Lightweight recurrent-only checkpoint (~30 MiB regardless of context): saves/restores only the GDP recurrent
+    /// states, conv histories, and MTP pending row while relying on the slot's append-only K/V/indexer caches holding
+    /// cells [0, tokens).
+    bool save_recurrent(int64_t tokens, std::vector<std::vector<uint8_t>>& parts, std::vector<uint8_t>& typesize,
+                        std::string& err);
+    bool restore_recurrent(int64_t tokens, const std::vector<std::vector<uint8_t>>& parts, std::string& err,
+                           size_t trailing_parts = 0);
+    /// Clamp MTP's fed position back to pos()-1 before a fresh prompt continuation reads at pos() > 0, so a prior
+    /// turn's draft() for a different pending token never leaves stale K/V in MTP cell pos()-1.
+    void prepare_prompt_resume();
+    /// Dynamic Vision Loan: borrow stage-0 VRAM (free VRAM fast path, or temporary host-backed eviction of native
+    /// routed-expert blobs on all-VRAM layouts) and restore them on vision_return().
+    bool vision_borrow(const std::vector<uint64_t>& block_sizes,
+                       std::vector<std::pair<uint8_t*, uint64_t>>& out_spans, void*& out_stream,
+                       std::string& err);
+    bool vision_return(std::string& err);
     /// Opt-in device copy-on-write checkpoints (NC_COW=1 before load).  Capture shares each stage's whole slot
     /// allocation set and copies metadata by value; the first later mutation clones shared sets.
     /// Restore is same-slot and model-scoped.  The handle owns no host-serialized parts and changes no default path.

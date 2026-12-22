@@ -495,6 +495,7 @@ public:
     int nc_slot_count() const;
     int nc_slot() const;
     bool nc_select_slot(int slot, std::string& err);
+    bool nc_restore_state_any_slot(const Snapshot& snap, std::string& err);
     /// NC_COW=1 must be set before load.  Save/restore include the same host pending/draft/gate validation as v2.
     bool nc_save_cow(int64_t tokens, NcCowSnapshot& snap, std::string& err);
     bool nc_restore_cow(const NcCowSnapshot& snap, std::string& err);
@@ -1024,7 +1025,13 @@ private:
     int nc_verify_rows() const;
     void nc_set_wide_exact(int width);
     bool nc_save_state(int64_t tokens, Snapshot& snap, std::string& err);
-    bool nc_restore_state(const Snapshot& snap, std::string& err);
+    bool nc_restore_state(const Snapshot& snap, std::string& err, bool allow_any_slot = false);
+    bool nc_save_recurrent(int64_t tokens, Snapshot& snap, std::string& err);
+    bool nc_restore_recurrent(const Snapshot& snap, std::string& err);
+    bool nc_vision_borrow(const std::vector<uint64_t>& block_sizes,
+                          std::vector<std::pair<uint8_t*, uint64_t>>& out_spans, void*& out_stream,
+                          std::string& err);
+    bool nc_vision_return(std::string& err);
     using NcStateBytes = NemoChonk::StateBytes;
     NcStateBytes nc_state_bytes_by_category(int64_t tokens) const;
     size_t nc_state_bytes(int64_t tokens) const;

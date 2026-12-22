@@ -183,6 +183,17 @@ int main() {
     auto bad_meta_bool = encoded_meta;
     bad_meta_bool[68] = 2;
     check(!read_meta_part(bad_meta_bool, decoded_meta), "invalid metadata boolean rejected");
+    {
+        Meta rec = m;
+        rec.recurrent_only = true;
+        const std::vector<uint8_t> rec_bytes = meta_part(rec);
+        Meta rec_dec;
+        check(rec_bytes.size() == kMetaBytes && read_meta_part(rec_bytes, rec_dec) && rec_dec.recurrent_only,
+              "recurrent_only metadata round trip");
+        auto bad_rec = rec_bytes;
+        bad_rec[69] = 2;
+        check(!read_meta_part(bad_rec, rec_dec), "invalid recurrent_only boolean rejected");
+    }
 
     const HostState h = host();
     const std::vector<uint8_t> encoded_host = host_part(h);

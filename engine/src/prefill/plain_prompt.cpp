@@ -348,6 +348,7 @@ bool PlainModel::prompt_return(std::string& err) {
 bool PlainModel::vision_borrow(const std::vector<uint64_t>& block_sizes,
                                std::vector<std::pair<uint8_t*, uint64_t>>& out_spans, void*& out_stream,
                                std::string& err) {
+    if (nc_) return nc_vision_borrow(block_sizes, out_spans, out_stream, err);
     out_spans.clear();
     out_stream = nullptr;
     if (vision_borrow_first_ >= 0 || vision_temp_buf_ != nullptr) {
@@ -426,6 +427,7 @@ bool PlainModel::vision_borrow(const std::vector<uint64_t>& block_sizes,
 }
 
 bool PlainModel::vision_return(std::string& err) {
+    if (nc_) return nc_vision_return(err);
     const strata::core::OnDevice on(dev_);
     if (vision_temp_buf_ != nullptr) {
         (void) strata::gpu::stream_sync(cs_);

@@ -7957,7 +7957,7 @@ bool PlainModel::save_recurrent(int64_t tokens, Snapshot& snap, std::string& err
     if (nemotron_) { err = "plain model: nemotron_h does not support state snapshots"; return false; }
     if (ernie_) return ernie_save_state(tokens, snap, err);
     if (suzume_) return suzume_save_state(tokens, snap, err);
-    if (nc_) return nc_save_state(tokens, snap, err);
+    if (nc_) return nc_save_recurrent(tokens, snap, err);
     if (loop_) return loop_save_state(tokens, snap, err);
     if (remote_ != nullptr) {   // XeMaya
         std::vector<uint8_t> ticket = !snap.parts.empty() ? std::move(snap.parts.back()) : std::vector<uint8_t>();
@@ -7979,7 +7979,7 @@ bool PlainModel::restore_recurrent(const Snapshot& snap, std::string& err) {
     if (nemotron_) { err = "plain model: nemotron_h does not support state snapshots"; return false; }
     if (ernie_) return ernie_restore_state(snap, err);
     if (suzume_) return suzume_restore_state(snap, err);
-    if (nc_) return nc_restore_state(snap, err);
+    if (nc_) return nc_restore_recurrent(snap, err);
     if (loop_) return loop_restore_state(snap, err);
     if (remote_ != nullptr) {   // XeMaya
         if (!remote_->connected() && !remote_->reconnect(err)) return false;

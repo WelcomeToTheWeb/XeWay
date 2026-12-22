@@ -395,7 +395,7 @@ class Mistral5ConcurrentBgeniWireTest(unittest.TestCase):
         bgen = [line for line in sent if line.startswith("BGEN ")]
         self.assertEqual(len(bgeni), 1, sent)
         self.assertEqual(len(bgen), 1, sent)
-        self.assertIn("ckpt=0", bgeni[0])
+        self.assertNotIn("ckpt=0", bgeni[0])
         self.assertIn("img_keys=", bgeni[0])
         self.assertIn("10,10,10,10,10,13", bgeni[0])
         self.assertFalse(any(line.startswith(("GEN ", "GENI ")) for line in sent), sent)

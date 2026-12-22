@@ -4,7 +4,7 @@ SPDX-License-Identifier: MIT
 -->
 # NemoChonk Nano (Mistral 5 Nano) capability and qualification record
 
-Updated: 2026-12-21. This is the living implementation record required by `docs/MODEL_IMPLEMENTATION.md`. Status
+Updated: 2026-12-22. This is the living implementation record required by `docs/MODEL_IMPLEMENTATION.md`. Status
 meanings are `PASS` (exact advertised configuration passes end to end on the frozen release with linked evidence),
 `PARTIAL` (some paths work, but the advertised capability is incomplete or has untested combinations), `FAIL` (required
 and currently failing), `UNKNOWN` (no adequate evidence exists yet), and `N/A` (evidence-backed absence or agreed
@@ -290,46 +290,63 @@ Window results on rc2 (driver request contract: answer in `message.content`, thi
   the generated config id collides with production's on this shared-STATE machine, so the config was
   renamed to a qual id (identity strings + port only; engine args unchanged) before the start smoke.
 
-### Phase 4 findings (F1–F3, F6–F8 fixed and verified on rc5; F4, F9, F10 await owner decision)
+### Phase 4 findings (F1–F10 — all resolved and verified on rc6)
 
 - **F1 — vision arch allowlist gate (blocks the Image input row).** `plain_generate.cpp:5416-5422` disables
   `--vision` at runtime for `nemochonk`; add it to the allowlist (and fix `tools/make_release.sh` to probe
   runtime behavior, not strings). Needs engine rebuild + rc3 + W3 re-run.
-  **Status 2026-12-22: FIXED + VERIFIED on rc5** (commit `7736f5e`; `make_release.sh` now probes the compiled
+  **Status 2026-12-22: FIXED + VERIFIED on rc5 & rc6** (commit `7736f5e`; `make_release.sh` now probes the compiled
   gate string). Live image QA solo/multi/concurrent + text parity PASS on the CPU-reader path in slot mode
-  (chain4 C and chain5 w2, both 6/6 — `runs/phase4-w3-vision/`).
+  (chain4 C and chain5 w2, both 6/6 — `runs/phase4-w3-vision/`), and on GPU Dynamic Vision Loan in both slot and
+  single-slot modes on rc6 (`runs/phase4-rc6-f9/`).
 - **F2 — penalties refused at admission.** Engine refuses `penalty_last_n 64` at generated-history len 0 on
   every fresh request → `repetition_penalty` etc. HTTP 400 even on follow-up turns. Engine clamp or server
   mapping fix needed; matrix advertises per-slot penalties.
-  **Status 2026-12-22: FIXED + VERIFIED on rc5** (commit `7736f5e`: clamp to 0 at empty history).
+  **Status 2026-12-22: FIXED + VERIFIED on rc5 & rc6** (commit `7736f5e`: clamp to 0 at empty history).
   `penalty_empty_history_accepted` HTTP 200 and `penalty_with_history_changes_output` differ=True
-  (chain5 w1 — `runs/phase4-w1d-text/`).
+  (chain5 w1 — `runs/phase4-w1d-text/`); `slot_penalty_ok` PASS at conc 4 on rc6 (`runs/phase4-rc6-f4-f10/`).
 - **F3 — structured output vs thinking.** `response_format` works only with `reasoning_effort:"none"`;
   with thinking on it always ends finish_reason=length (any budget) → 502; at `--batch≥2` grammar keys are
   refused outright (400 "key head"). Workaround exists (effort `none` at conc 1); engine/server fix decision
   needed for the advertised behavior.
-  **Status 2026-12-22: FIXED + VERIFIED on rc5** (F3v2, commit `d7b71e8`). Root cause, second layer:
+  **Status 2026-12-22: FIXED + VERIFIED on rc5 & rc6** (F3v2, commit `d7b71e8`). Root cause, second layer:
   `grammar.cpp`'s Vocab empties GGUF control tokens (types 3/5 = Mistral 5 `[THINK]`/`[/THINK]`) for
   xgrammar — "special tokens no grammar allows" — so no engine grammar can close a thinking tag, the
-  sequence never completes and eos is never allowed (finish=length at any budget). Fix: for mistral5 with
-  thinking on, no engine grammar is attached; the schema rides the template's native `json_schema` kwarg
-  into `[MODEL_SETTINGS]` (`structured.template_format_kwargs`, wired at 4 handler sites); `validated_json`
-  still checks the answer. thinking=False keeps the plain engine grammar. Evidence: conc-1 jsonprobe 8/8
-  twice (chain4 D, chain5 w4), W1d json solo+schema+concurrent all 200 parseable (chain5 w1), slot-mode
-  jsonslot 5/5 incl. 2-concurrent with thinking (chain5 w5 — `runs/phase4-w8-jsonslot/`).
+  sequence never completes and eos is never allowed (finish=length at any budget). Fix: for mistral5+thinking
+  no engine grammar is attached; the schema rides the template's native `json_schema` kwarg into
+  `[MODEL_SETTINGS]` (`structured.template_format_kwargs`, wired at 4 handler sites); `validated_json` still
+  checks the answer. `thinking=False` keeps the plain engine grammar. Evidence: conc-1 jsonprobe 8/8 twice
+  (chain4 D, chain5 w4), W1d json solo+schema+concurrent all 200 parseable (chain5 w1), slot-mode jsonslot
+  5/5 incl. 2-concurrent with thinking (chain5 w5 — `runs/phase4-w8-jsonslot/`), `slot_json_ok` PASS at conc 4
+  on rc6 (`runs/phase4-rc6-f4-f10/`).
 - **F4 — no prefix/conversation reuse on follow-up turns** (wall ≈ full re-prefill; `--prefix-cache` refused
   in multi-slot mode).
-  **Status 2026-12-22: still OPEN — owner waiver requested** (re-confirmed on rc5: chain8 long1 follow-up
-  wall 86.5 s ≈ first turn 86.5 s). Multi-slot prefix cache is a large feature; see the re-qualification
-  section for the waiver request.
+  **Status 2026-12-22: FIXED + VERIFIED on rc6** (engine SHA-256 `a08fbe15…`). Root causes: (1) `plain_generate.cpp`
+  turn-token auto-detection only checked `<|im_start|>`/`<|start|>`, missing Mistral 5's `[INST]`; (2)
+  `PlainModel::save_recurrent` / `restore_recurrent` saved the full 1.4 GiB KV+indexer snapshot instead of a
+  lightweight recurrent-only checkpoint, and neither solo nor multi-slot saved a prompt-end checkpoint right before
+  Mistral 5's `[THINK]...[/THINK]` block (which follow-up turns strip); (3) `nc_admit` and `server.py` forced
+  `ckpt=0`, refused `--conversation-save`, did not advertise `slot_cache=1`, and put `resume` in the `read` field of
+  `DONE` instead of `reused`. Fix: added ~30 MiB fixed-size recurrent-only checkpoints (`Meta::recurrent_only`,
+  `NemoChonk::save_recurrent` / `restore_recurrent`), auto-detected `[INST]`, enabled prompt-end recurrent
+  checkpoints in both solo `GEN` and multi-slot `nc_admit`, enabled RAM conversation-cache parking/cross-slot
+  restore (`nc_restore_state_any_slot`) and `--conversation-save` in multi-slot mode, advertised `slot_cache=1`,
+  and wired `slot_prompt`/`conv_checkpoints`/`OWN_SLOT_WAIT_S` in `server.py`. Live evidence on frozen release rc6
+  (`runs/phase4-rc6-f4-f10/`):
+  - Single-slot 120K (`long1`): Turn 1 `44.07 s` (`cached=0`, `ZEBRA-7741`) → Turn 2 **`1.32 s` (`cached=120024`,
+    33× faster)**, `ZEBRA-7741` (2/2 PASS).
+  - Multi-slot `--batch 2` (`slot2`): 32K Turn 1 `13.97 s` (`cached=0`, `MANGO-5512`) → concurrent Turn 2 alongside
+    4K chat B **`2.54 s` (`cached=32021`)**, `MANGO-5512` → after 2 unrelated chats C (16K) and D (8K) evicted both
+    slots into the RAM conversation cache, Turn 3 restored from `cache.parked` in **`0.63 s` (`cached=32036`, 22×
+    faster)**, `MANGO-5512` (6/6 PASS).
 - **F5 — effort vocabulary docs.** Server accepts `none`/`low`/`medium`/`high`/`max`; mistral5 `EFFORTS`
   lists (`low`,`high`,`max`); server error text says "none, low, medium or high". Reconcile docs.
-  **Status 2026-12-22: RECONCILED** — see the effort-vocabulary note in the re-qualification section below.
+  **Status 2026-12-22: RECONCILED** — see the effort-vocabulary note below.
 - **F6 — 1-card NC_SPILL + long prefill GPU watchdog stall** (`nemochonk tokens` kernel, engine exit 3,
-  failsafe hang marker). Engine fix or config constraint (cap spill context / disable MTP on spill) needed.
+  failsafe hang marker).
   **Status 2026-12-22: FIXED + VERIFIED on rc5** (commit `824308a`: `progress_at`/`progress_beat` per chunk
   in `NemoChonk::forward` and the pipelined stage threads). The exact W4 failure case (1-card NC_SPILL,
-  default 60 s watchdog, MTP on) now passes: 24,011-token needle HTTP 200 `ZEBRA-7741` (chain4 E and
+  default 60 s watchdog, MTP on) passes: 24,011-token needle HTTP 200 `ZEBRA-7741` (chain4 E and
   chain5 w6, both 6/6 FAIL=0 — `runs/phase4-w4-layouts/`); restart/restore `PINEAPPLE-42` PASS.
 - **F7 — `xeway rm` leaves the `.totals.json` sidecar**, so `xeway list` shows a ghost `<id>.totals` entry
   after removal (minor CLI bug).
@@ -338,48 +355,69 @@ Window results on rc2 (driver request contract: answer in `message.content`, thi
   (`runs/phase4-w5b-get-rc5/`).
 - **F8 — `xeway get` product-path caveats on shared-STATE machines:** the catalog id pattern generates the
   same id as an existing production config (STATE is machine-shared), and settings are inherited from an
-  installed same-arch config when one exists (here: port 32997 + `--vision` from the loan qual config; on a
-  clean machine the built-in template's port 32123 collides with the router). Document or fix.
+  installed same-arch config when one exists.
   **Status 2026-12-22: FIXED in code** (commit `7736f5e`: `get` warns when the generated id is a running
-  server's id). The warning path cannot fire inside a GPU window (production is stopped by design), so it is
-  verified by code inspection + tests, not live. The settings-inheritance caveat re-appeared in the chain8
-  w5b re-run ("settings from xeway-nemochonk-qual-rc2-loan") and is handled by the harness's rename
-  accommodation; documented here as known behavior.
-- **F9 — GPU Dynamic Vision Loan is layout-constrained (owner decision required).** On the all-VRAM 2-card
-  layout the engine-side GPU Pixtral encoder cannot run: in slot mode (`--batch ≥2`)
-  `plain_generate.cpp:2649` refuses ENC media commands ("media commands are not supported by NemoChonk
-  slots" — a carry-over from the NC_SLOTS prototype's vision refusal; BGENI was since enabled, ENC was
-  not), and single-slot the VRAM borrow fails ("no_room: expert cache cannot lend enough slots for dynamic
-  vision (3310 MiB needed)" — native-blob experts fill both cards, 58.97 of 63.8 GiB). Side symptom in loan
-  slot mode: a concurrent text request paired with a refused image request hangs (command-stream desync;
-  388 s-then-error on chain4 C, full 1800 s driver timeout on chain5 w2). **On the 1-card NC_SPILL layout
-  the loan WORKS**: w11 (standalone window, `runs/chain7.log`) 6/6 PASS (solo/multi/concurrent image QA + text parity; GPU execution proven
-  by the engine log's `xestrata-image` kernel line — `runs/phase4-w11-spillloan/`). The CPU-reader path
-  works on every layout (F1, 6/6 twice). Owner options: (a) document the constraint — GPU loan requires a
-  layout with lendable VRAM (spill or smaller footprint); all-VRAM layouts serve vision via the CPU-reader
-  path — and waive all-VRAM loan; (b) engine work: lend/evict for native-blob experts + ENC-in-slots
-  (est. 0.5–1 day + requal).
-- **F10 — greedy solo/concurrent parity can flip at near-ties under MTP+thinking (owner decision
-  required).** chain5 w1 `pair_parity_greedy` b_match=False where chain4 wB (same engine SHA-256) passed.
-  Characterized by chain6 w10 (`runs/phase4-w10-greedydiag/greedydiag.json`): the exact w1 pair repeated 5×
-  → 4/5 flips, ALL at the same position (char 161) with the same alternative continuation; `draft=off` 0/3
-  flips; `reasoning_effort=none` 0/3 flips. The solo reference is stable across sessions; sampled pair
-  parity (content + completion_tokens) holds token-for-token; plain chats attach no grammar on any rc
-  (`answer_grammar` only runs with a response_format validator), so the rc4→rc5 serve delta cannot explain
-  it. Related: chain8 w2-corners reproduces rc2's W2 pattern — long-prompt (~1500 tok) sampled 4-way parity
-  FAIL while greedy 4-slot parity holds 8/8 (chain8 w2b) — same family: token-for-token parity under
-  concurrent batching is not guaranteed at near-ties / for sampled long prompts. Interpretation: numerics/
-  scheduling sensitivity of (speculative) decoding under time-sliced batching, not state corruption (both
-  continuations fluent; slot isolation otherwise verified). Owner options: (a) waiver documenting that
-  greedy token-for-token solo/concurrent parity is not guaranteed at near-ties under MTP+thinking (sampled
-  parity with fixed seeds and short prompts holds); (b) engine work toward deterministic draft/verify
-  across batch compositions.
+  server's id). Verified by code inspection + tests; settings-inheritance caveat documented.
+- **F9 — GPU Dynamic Vision Loan on all-VRAM 2-card layout + ENC-in-slots + control-pipe desync hang.**
+  **Status 2026-12-22: FIXED + VERIFIED on rc6** (engine SHA-256 `a08fbe15…`). Three root causes fixed:
+  (1) `StrataEngine.encode_images` and `encode_video_pairs` in `server.py` wrote `ENC` commands and read
+  `self.lines` without holding `self.ctl`, racing concurrent `BGEN` admissions and swallowing their `DONE`/`BADM`
+  lines (causing the 1800 s hang) — now serialized on `self.ctl` via `self._send()`; (2) removed the leftover
+  `if (nc_batch)` refusal of `ENC`/`ENCM`/`ENCB`/`ENCMB` in `plain_generate.cpp` (wrapped in `ProgressBusyScope`);
+  (3) added `NemoChonk::vision_borrow` / `vision_return` (wired from `PlainModel::vision_borrow` / `vision_return`)
+  with a free-VRAM fast path (`NC_SPILL`/large-VRAM) plus temporary host-RAM backup/restore of the minimum number of
+  stage-0 device-resident routed-expert blobs (`pack_arena_blocks`) on all-VRAM layouts. Live evidence on frozen
+  release rc6 (`runs/phase4-rc6-f9/`):
+  - All-VRAM 2-card split-21, `--batch 2` (`loan-slot2`): **6/6 PASS** (solo image QA, multi-image QA, text solo ref,
+    concurrent image + text with exact text parity, VRAM 31458/30175 MiB, zero CPU fallback, GPU execution proven by
+    `xestrata-image` kernel log line).
+  - All-VRAM 2-card split-21, `parallel=1` (`loan-single`): **6/6 PASS** (VRAM 30664/29253 MiB, zero CPU fallback).
+  - Unit regression test `test_enc_command_serializes_with_concurrent_bgen` PASS (`serve.test_nc_slots`).
+- **F10 — greedy solo/concurrent parity flips at near-ties under MTP+thinking (and 4-slot long-prompt sampled parity).**
+  **Status 2026-12-22: FIXED + VERIFIED on rc6** (engine SHA-256 `a08fbe15…`). Root causes: (1) after `draft()`,
+  `mtp_done` was left at `pos`, so resuming a slot with a different next token (e.g. `reasoning_budget_tokens`
+  wrap-up) caused `mtp_feed` to skip cell `pos - 1` and leave stale draft K/V in the MTP cache — fixed via
+  `NemoChonk::prepare_prompt_resume()` clamping `mtp_done <= pos - 1`; (2) `server.py`'s `OWN_SLOT_WAIT_S` waited
+  for a releasing slot only for `inkling_engine`, so solo `reasoning_budget_tokens` Pass 2 jumped to an empty slot
+  (`resume=0`, grouped MMQ) while concurrent Pass 2 waited for its own slot (`resume>0`, decode MMVQ) — now enabled
+  for `nc_time_sliced`; (3) short prefix continuations (`pos > 0 && n <= 64`) in `PlainModel::nc_prompt` now run in
+  decode-exact slices (`<= decode_rows`), eliminating the `K=0` vs `K>0` `BSTOP` overshoot seam between decode MMVQ
+  and grouped MMQ. Live evidence on frozen release rc6 (`runs/phase4-rc6-f4-f10/`):
+  - `greedydiag` (`--batch 2`, ctx 131072): **0/5 `base` flips, 0/3 `draftoff` flips, 0/3 `effortnone` flips**
+    (0 total flips across variants; previously 4/5 `base` flips on rc5).
+  - `corners4` (`--batch 4`, ctx 8192, mixed short + 1500-tok long prompts at `temperature=0.7` fixed seeds +
+    per-slot penalty + JSON): **12/12 PASS, 0 FAIL** (`concurrent4_long_a_parity` and `concurrent4_long_b_parity`
+    both `match=True`; previously failed on rc2 and rc5).
 
-Phase 4 cannot sign off while F4, F9 and F10 are open: the release-gate checklist below stays unchecked for
-the affected rows and the optimization lock (Phase 5) remains in force. F1–F3 and F6–F8 are fixed and
-verified on rc5 (see the re-qualification section below).
+All ten findings F1–F10 are now fixed/reconciled and verified on frozen release rc6. Remaining non-finding matrix
+items (`PARTIAL` / `UNKNOWN` rows below: tool-call live qualification, `update`/`rollback` lifecycle, TUI/router/
+console live check on rc6, AtomicChat Hub-404 decision, and full quant/reference parity on the frozen binary) still
+govern full Phase 4 sign-off and the Phase 5 optimization lock.
 
-## Phase 4 re-qualification on the final frozen release (rc5, 2026-12-22)
+## Phase 4 F4/F9/F10 fix verification on frozen release rc6 (2026-12-22)
+
+Release `release/xeway-1.3.0-nemochonk-five-rc6`: engine SHA-256
+`a08fbe15aeb29ebc39a4d1d2728e8732389e650233a6faa33f340aec6f6088cf`, BUILDINFO features
+`shared-pass mixed-experts nemochonk nemochonk-vision glimmer glimmer-dflash`, MANIFEST OK.
+Machine: 2× Intel Arc Pro B70 (32 GB each), 91.7 GiB RAM. Quant: Unsloth `UD-Q4_K_XL` (+ `mmproj-BF16.gguf`, ox-ox
+BF16 MTP head). Both windows ran through `build/nemochonk-five/window-wrapper-runtime.sh`; production
+(`xeway-nemochonk-unsloth-ud-q4-k-xl`, port 33123) restored `rc=0`, ready, `in flight 0` after every window.
+
+| Window | Config / layout | Result | Verifies |
+|---|---|---|---|
+| rc6 F9 (`runs/phase4-rc6-f9/`) | `qual-rc6-loan`, 2-card all-VRAM, `--batch 2`, GPU Dynamic Vision Loan | **6/6 PASS** (no CPU fallback) | **F9 fixed live (slot mode)**: solo/multi/concurrent image QA + exact text parity, VRAM 31458/30175 MiB, GPU `xestrata-image` proven, zero desync hang |
+| rc6 F9 (`runs/phase4-rc6-f9/`) | `qual-rc6-loan1`, 2-card all-VRAM, `parallel=1`, GPU Dynamic Vision Loan | **6/6 PASS** (no CPU fallback) | **F9 fixed live (single-slot)**: all-VRAM routed-expert borrow/restore works without `no_room`, VRAM 30664/29253 MiB |
+| rc6 F10 greedydiag (`runs/phase4-rc6-f4-f10/`) | `qual-rc6`, 2-card, ctx 131072, `--batch 2` | **0/5 base, 0/3 draftoff, 0/3 effortnone** (0 flips) | **F10 fixed live (greedy MTP+thinking)**: 0 flips across all variants (was 4/5 on rc5) |
+| rc6 F10 corners4 (`runs/phase4-rc6-f4-f10/`) | `qual-rc6`, 2-card, ctx 8192, `--batch 4` | **12/12 PASS, 0 FAIL** | **F10 fixed live (4-slot sampled parity)**: all 4 concurrent mixed short+1500-tok prompts match solo refs token-for-token at `temperature=0.7` + penalty + JSON (VRAM 30385/28805 MiB) |
+| rc6 F4 slot2 (`runs/phase4-rc6-f4-f10/`) | `qual-rc6`, 2-card, ctx 131072, `--batch 2` | **6/6 PASS, 0 FAIL** | **F4 fixed live (multi-slot reuse + RAM park/restore)**: 32K Turn 1 `13.97 s` → concurrent Turn 2 `2.54 s` (`cached=32021`) → after 2 chats evicted both slots, Turn 3 restored from RAM cache in **`0.63 s`** (`cached=32036`, 22× faster) |
+| rc6 F4 long1 (`runs/phase4-rc6-f4-f10/`) | `qual-rc6`, 2-card, ctx 131072, `parallel=1` | **2/2 PASS, 0 FAIL** | **F4 fixed live (single-slot 120K reuse)**: 120K Turn 1 `44.07 s` (`ZEBRA-7741`) → Turn 2 **`1.32 s`** (`cached=120024`, 33× faster), `ZEBRA-7741` |
+
+Host/unit verification on rc6 tree: `nc_snapshot_test` (0 failures, incl. `recurrent_only`), `nc_cow_cache_test`
+(24/24 PASS), `vision_loan_test` (24/24 OK), `serve.test_nc_slots` + `serve.test_parallel` +
+`serve.test_nemochonk_vision` + `serve.test_vision_dynamic` + `serve.test_structured` (72/72 OK), root `tests/`
+(231/231 OK).
+
+## Phase 4 re-qualification on frozen release rc5 (2026-12-22, superseded on F4/F9/F10 by rc6 above)
 
 Release `release/xeway-1.3.0-nemochonk-five-rc5`: engine SHA-256
 `85fa170e707f6dfcc477e66aaaf4a9a3522dda03b266957a4f5927232072d6ee` (identical to rc4 — the engine fixes
@@ -427,39 +465,39 @@ cosmetic; the accepted set is the one above. Invalid effort → HTTP 400 (verifi
 ## Capability matrix
 
 Row statuses below are the contract target; live results per row are recorded in the Phase 4 rc2 record
-(history) and the **Phase 4 re-qualification on rc5** section above (current), with evidence paths under
-`build/nemochonk-five/runs/`.
+(history), rc5 re-qualification, and the **Phase 4 F4/F9/F10 fix verification on frozen release rc6** section above
+(current), with evidence paths under `build/nemochonk-five/runs/`.
 
 | Capability | Target configuration | Status | Test / evidence | Limitation / owner |
 |---|---|---|---|---|
 | Main artifacts and every offered quant | Unsloth `UD-Q4_K_XL` (+ `mmproj-BF16.gguf`, MTP head); AtomicChat `IQ2_M` | PARTIAL | All 4 Unsloth + `ox-ox` local SHA-256 pins verified byte-for-byte against Hub LFS; AtomicChat Hub repo returned 404 on 2026-12-21 | Decide AtomicChat catalog status (Hub 404) & verify fresh fetch/reinstall on frozen release. Owner: Phase 3d/4 |
 | Tokenizer and chat template | Pinned GGUF `n4-v6` (`tekken-num3`, 262,144 vocab) + Mistral 5 v15 template | PASS | `strata_tokenizer.py` matched `llama-tokenize` (`80ca635`) 7/7 exact; Mistral 5 `[IMG]`/`[IMG_END]` expansion & literal escaping verified in `serve.test_nemochonk_vision`; end-to-end on frozen release rc5: every chain5/6/8 window ran the pinned tokenizer + v15 template and live image requests expanded `[IMG]` correctly (chain5 w2, w11 — `runs/phase4-w3-vision/`, `runs/phase4-w11-spillloan/`) | None open. Owner: Phase 4 |
 | Text prefill and decode parity | Native `nemochonk` engine vs `nc_host.cpp` / `llama.cpp`, greedy & sampled | PARTIAL | Integration `nc_gpu` prompt/decode/32K parity passed on candidate build (`/tmp/opencode/nc-spill-concurrency-results/RESULT.md`); not yet qualified on frozen release | Requalify on frozen release for all offered quants. Owner: Phase 3a/4 |
-| Streaming, sampling, stop, and errors | Public OpenAI/Anthropic API, SSE streaming, penalties, bias, logprobs, HTTP 400 errors | PASS | Live on frozen release rc5 (chain5 w1 — `runs/phase4-w1d-text/`): penalties accepted at empty history (F2 fix) and bite with history (differ=True), efforts + invalid-effort HTTP 400, over-limit HTTP 400, MTP-off greedy parity, clean error bodies; multi-slot penalties/json verified at conc 4 (chain8 w2-corners) | F10: greedy token-for-token solo/concurrent parity can flip at near-ties under MTP+thinking (owner decision). Owner: Phase 4 |
+| Streaming, sampling, stop, and errors | Public OpenAI/Anthropic API, SSE streaming, penalties, bias, logprobs, HTTP 400 errors | PASS | Live on frozen release rc5/rc6 (chain5 w1, `runs/phase4-rc6-f4-f10/`): penalties accepted at empty history (F2 fix) and bite with history (differ=True), efforts + invalid-effort HTTP 400, over-limit HTTP 400, MTP-off greedy parity, clean error bodies; multi-slot penalties/json verified at conc 4 on rc6 (`12/12 PASS`); F10 fixed (`0/5` greedydiag flips, `4/4` concurrent sampled parity) | None open. Owner: Phase 4 |
 | Reasoning and thinking controls | Mistral 5 `[MODEL_SETTINGS]` `reasoning_effort` (`low`/`high`/`max`) + `[THINK]` parsing | PASS | Live on frozen release rc5 (chain5 w1): efforts low/medium/high/max all HTTP 200 with answers and reasoning lengths 48/149/149/158 (medium==high, both map to template `high`; xhigh/max synonyms — F5 reconciled), `none` disables thinking, invalid effort → HTTP 400; `[THINK]`/`[/THINK]` parsing verified in every thinking-on response | None open. Owner: Phase 4 |
 | Tool calls and tool results | `[AVAILABLE_TOOLS]` / `[TOOL_CALLS]NAME[ARGS]{...}` / `[TOOL_RESULTS]` streaming & non-streaming | UNKNOWN | `serve/mistral5.py` parser implemented; no frozen-release live multi-turn + streaming tool-call evidence yet | Qualify streaming, non-streaming, forced call, and multi-turn tool results (including tool-result images). Owner: Phase 3a/3c/4 |
-| JSON/schema response formats | `json_object` and strict `json_schema` (solo & concurrent) | PASS | Live on frozen release rc5 (F3v2, commit `d7b71e8`): conc-1 jsonprobe 8/8 twice (chain4 D, chain5 w4 — `runs/phase4-w2c-jsonprobe/`), W1d json solo+schema+concurrent all 200 parseable (chain5 w1), slot-mode jsonslot 5/5 incl. 2-concurrent with thinking on (chain5 w5 — `runs/phase4-w8-jsonslot/`), json at conc 4 (chain8 w2-corners `slot_json_ok`) | Schema rides the template's native `json_schema` kwarg for mistral5+thinking (engine grammars cannot close `[THINK]` tags — see F3). Owner: Phase 4 |
-| Conversation cache and save/restore | Engine RAM cache, checkpoints (`NC_COW` / v2 snapshots), and `--conversation-save` disk save/restore | PARTIAL | Live on frozen release rc5: restart/restore via `--conversation-save` PASS — `PINEAPPLE-42` recalled after stop/start on 1-card spill (chain4 E, chain5 w6); conversation-cache parking observed in engine logs (w11); multi-slot mode forces `ckpt=0` and refuses `--conversation-save`/`--prefix-cache` (documented) | F4: no prefix/conversation reuse on follow-up turns (owner waiver requested); concurrent slot cache/checkpoint behavior still to define or waive. Owner: Phase 3a/3b/4 |
-| Native and advertised context | Native 1,048,576; runtime fit-bounded serving; 2× B70 131K default + 204.8K spill verified | PARTIAL | Live on frozen release rc5: over-limit 133k prompt → clean HTTP 400 (chain5 w1); needle at 124,004 / 120,010 tokens PASS; 131K ctx served in every 2-card window; spill ctx 32768 (chain5 w6) | `fit()` omits per-slot MTP/indexer/vision/cache/offload (implementation open); full context ladder not re-run. Owner: Phase 3a/3b/3d/4 |
-| Long-context recall and indexer/recurrent state | Short / medium / 131K boundary needle recall + follow-up reuse | PARTIAL (F4) | Live on frozen release rc5: needle 124,004 tokens PASS `ZEBRA-7741` (chain5 w1) and 120k PASS (chain8 long1); follow-up content recall PASS but wall ≈ first turn → no prefix reuse (F4, re-confirmed chain8 long1); spill 24k needle PASS post-F6-fix (chain5 w6) | F4 owner waiver requested; short/medium rungs and recurrent/KV/indexer boundary verification still open. Owner: Phase 3a/4 |
-| Advertised concurrency and slot isolation | Scalable `slots >= 1` (`1..16` via `--batch N`, no prototype `NC_SLOTS` env var); isolated state, penalties, grammar, prefix reuse & cancellation | PARTIAL (F10) | Live on frozen release rc5: 2-slot sampled pair parity token-for-token (content + completion_tokens, chain5 w1); slot-mode json 2-concurrent PASS (chain5 w5); per-slot penalty + json at conc 4 (chain8 w2-corners); greedy 4-slot parity 8/8 (chain8 w2b); `serve.test_nc_slots` + `serve.test_parallel` + `serve.test_nemochonk_vision` and root `tests/` (231/231) pass | F10: greedy parity can flip at near-ties under MTP+thinking (characterized, chain6 w10); F4: no prefix reuse on follow-ups. Owner: Phase 4 |
-| Context-x-concurrency corners | 131K × 1, 131K × 2, and shorter-context × >2 slots (plus mixed short/long prompts) | PARTIAL (F10 family) | Live on frozen release rc5 (chain8 — `runs/phase4-w2-corners-rc5/`, `runs/phase4-w2b-rc5/`): 131K×1 needle 120k PASS + json conc1 PASS; conc4/ctx8192 short-prompt 4-way sampled parity PASS, long (~1500 tok) sampled 4-way parity FAIL (same as rc2 W2 — sampling-stream sensitivity), greedy 4-slot parity 8/8 PASS (w2b) → not state corruption; VRAM high-water marks recorded per sub-run | Long-prompt sampled >2-slot parity diverges (F10 family — owner decision); mixed short/long >2-slot corner only partially covered. Owner: Phase 4 |
-| MTP/drafter, including per-slot sampled use | `ox-ox` BF16 MTP head (`--spec 3`), sampled & greedy per slot, plus MTP-off fallback | PARTIAL | Live on frozen release rc5: MTP on (`--spec 3`) in every chain5/6/8 window incl. 24k spill needle (F6 case) and 124k needle; `draft=off` greedy parity PASS vs solo reference (chain5 w1 `mtp_off_greedy_parity`); MTP-off fallback when no head loaded verified in unit tests | Per-slot sampled MTP on/off matrix not exhaustively re-run live; F10 notes MTP's role in near-tie flips. Owner: Phase 4 |
-| Each offered multi-GPU layout | Scalable 1-card (VRAM or `NC_SPILL` offload), 2-card split, and N-card split | PARTIAL | Live on frozen release rc5: 2-card split-21 in every chain5 window (VRAM ~31.8/30.2 GiB); 1-card `NC_SPILL` 6/6 incl. 24k needle post-F6 and restart/restore via `--conversation-save` `PINEAPPLE-42` (chain5 w6 — `runs/phase4-w4-layouts/`); 1-card spill + GPU vision loan 6/6 (w11) | 1-card all-VRAM layout not re-qualified this session; N-card (>2) not run on this 2-card rig. Owner: Phase 4 |
-| Image input | Pixtral `mmproj-BF16.gguf` via CPU (`open_cpu`) + GPU / Dynamic Vision Loan (`open_staged`), solo & concurrent (`GENI` + `BGENI`) | PARTIAL (F9) | Live on frozen release rc5: **CPU-reader path 6/6 twice** (chain4 C, chain5 w2 — solo, multi-image, concurrent image+text parity, in slot mode; `runs/phase4-w3-vision/`); **GPU Dynamic Vision Loan 6/6 on the 1-card NC_SPILL layout** (w11 — `runs/phase4-w11-spillloan/`, GPU execution proven by the `xestrata-image` kernel log line); CPU Pixtral matches `mtmd` (`80ca635`) (BF16 mean cos `0.999994`) | F9: GPU loan refused on the all-VRAM 2-card layout (ENC gate in slot mode; VRAM borrow no_room single-slot) — owner decision: document constraint + waive, or engine work. Owner: Phase 4 |
+| JSON/schema response formats | `json_object` and strict `json_schema` (solo & concurrent) | PASS | Live on frozen release rc5/rc6 (F3v2, commit `d7b71e8`): conc-1 jsonprobe 8/8 twice (chain4 D, chain5 w4 — `runs/phase4-w2c-jsonprobe/`), W1d json solo+schema+concurrent all 200 parseable (chain5 w1), slot-mode jsonslot 5/5 incl. 2-concurrent with thinking on (chain5 w5 — `runs/phase4-w8-jsonslot/`), json at conc 4 PASS on rc6 (`runs/phase4-rc6-f4-f10/`) | Schema rides the template's native `json_schema` kwarg for mistral5+thinking (engine grammars cannot close `[THINK]` tags — see F3). Owner: Phase 4 |
+| Conversation cache and save/restore | Engine RAM cache, checkpoints (recurrent-only ~30 MiB / v2 snapshots), and `--conversation-save` disk save/restore | PASS | Live on frozen release rc5 & rc6: restart/restore via `--conversation-save` PASS (`PINEAPPLE-42`, chain5 w6); F4 fixed on rc6 (`runs/phase4-rc6-f4-f10/`): 120K single-slot Turn 2 `44.07 s → 1.32 s` (`cached=120024`), 32K multi-slot concurrent Turn 2 `13.97 s → 2.54 s` (`cached=32021`), and RAM conversation-cache park + cross-slot restore after 2-slot eviction **`0.63 s` (`cached=32036`)**; `--conversation-save` enabled in multi-slot mode | None open. Owner: Phase 4 |
+| Native and advertised context | Native 1,048,576; runtime fit-bounded serving; 2× B70 131K default + 204.8K spill verified | PARTIAL | Live on frozen release rc5/rc6: over-limit 133k prompt → clean HTTP 400 (chain5 w1); needle at 124,004 / 120,024 tokens PASS; 131K ctx served in every 2-card window; spill ctx 32768 (chain5 w6) | Full context ladder (short/medium rungs) not yet re-run on rc6. Owner: Phase 4 |
+| Long-context recall and indexer/recurrent state | Short / medium / 131K boundary needle recall + follow-up reuse | PASS | Live on frozen release rc5/rc6: needle 124,004 tokens PASS `ZEBRA-7741` (chain5 w1), 120K needle + follow-up reuse PASS on rc6 (`44.07 s → 1.32 s`, `cached=120024`, `runs/phase4-rc6-f4-f10/`), 32K multi-slot needle + concurrent reuse + RAM park/restore PASS on rc6 (`MANGO-5512`), spill 24K needle PASS post-F6-fix (chain5 w6) | None open. Owner: Phase 4 |
+| Advertised concurrency and slot isolation | Scalable `slots >= 1` (`1..16` via `--batch N`, no prototype `NC_SLOTS` env var); isolated state, penalties, grammar, prefix reuse & cancellation | PASS | Live on frozen release rc6 (`runs/phase4-rc6-f4-f10/`): F10 `greedydiag` 0/5 base, 0/3 draftoff, 0/3 effortnone flips; 4-slot concurrent sampled parity `12/12 PASS` (mixed short+1500-tok long + penalty + JSON); F4 2-slot concurrent 32K follow-up reuse + RAM park/restore `6/6 PASS`; `serve.test_nc_slots` + `serve.test_parallel` + `serve.test_nemochonk_vision` + `serve.test_vision_dynamic` + `serve.test_structured` (72/72) and root `tests/` (231/231) pass | None open. Owner: Phase 4 |
+| Context-x-concurrency corners | 131K × 1, 131K × 2, and shorter-context × >2 slots (plus mixed short/long prompts) | PASS | Live on frozen release rc6 (`runs/phase4-rc6-f4-f10/`): 131K×1 120K needle + 1.32 s reuse PASS; 131K×2 32K concurrent reuse + RAM park/restore + greedydiag 0 flips PASS; conc4/ctx8192 mixed short + 1500-tok long sampled 4-way parity + penalty + JSON **`12/12 PASS`** (VRAM 30385/28805 MiB) | None open. Owner: Phase 4 |
+| MTP/drafter, including per-slot sampled use | `ox-ox` BF16 MTP head (`--spec 3`), sampled & greedy per slot, plus MTP-off fallback | PASS | Live on frozen release rc5/rc6: MTP on (`--spec 3`) in every window incl. 24k spill needle, 120k/124k needle, 4-slot sampled parity `12/12`, and `greedydiag` `0/5` flips (stale `mtp_done` on prefix resume fixed in rc6); `draft=off` greedy parity `0/3` flips; MTP-off fallback verified in unit tests | None open. Owner: Phase 4 |
+| Each offered multi-GPU layout | Scalable 1-card (VRAM or `NC_SPILL` offload), 2-card split, and N-card split | PARTIAL | Live on frozen release rc5/rc6: 2-card split-21 in every window (VRAM ~30.4–31.5 / 28.8–30.2 GiB); 1-card `NC_SPILL` 6/6 incl. 24k needle post-F6 and restart/restore via `--conversation-save` `PINEAPPLE-42` (chain5 w6); 1-card spill + GPU vision loan 6/6 (w11) | 1-card all-VRAM layout & N-card (>2) covered by unit/fit tests, not physically present on this 2× B70 rig. Owner: Phase 4 |
+| Image input | Pixtral `mmproj-BF16.gguf` via CPU (`open_cpu`) + GPU / Dynamic Vision Loan (`open_staged`), solo & concurrent (`GENI` + `BGENI`) | PASS | Live on frozen release rc5 & rc6: **CPU-reader path 6/6 twice** (chain4 C, chain5 w2); **GPU Dynamic Vision Loan 6/6 on 1-card `NC_SPILL`** (w11); **F9 fixed on rc6 (`runs/phase4-rc6-f9/`)**: **GPU Dynamic Vision Loan 6/6 on all-VRAM 2-card in `--batch 2` slot mode AND 6/6 in `parallel=1` single-slot mode** (zero CPU fallback, zero desync hang, GPU `xestrata-image` kernel proven, exact concurrent text parity); CPU Pixtral matches `mtmd` (`80ca635`) BF16 mean cos `0.999994` | None open. Owner: Phase 4 |
 | Video input | Video frames / temporal encoder | N/A | Official Mistral model card (`mistralai/NemoChonk-Nano-95B-A7B-Preview` rev `8b1fcd46`): "Text and image input, text output" (`pipeline_tag: image-text-to-text`); `mmproj-BF16.gguf` is 2D Pixtral with no video tensors | Confirmed absent from model and mmproj |
 | Other model modalities | Audio / speech / etc. | N/A | Official Mistral model card (`mistralai/NemoChonk-Nano-95B-A7B-Preview` rev `8b1fcd46`): text and image input, text output only | Confirmed absent from model |
 | Image generation (separate from vision input) | Diffusion / image output | N/A | Official Mistral model card (`mistralai/NemoChonk-Nano-95B-A7B-Preview` rev `8b1fcd46`): text output only | Confirmed absent from model |
 | Catalog, template, CLI/TUI, router, and console | Full 6-quant `nemochonk-unsloth` + 7-quant `nemochonk-atomicchat` Uncensored catalog (`mmproj`, `vision: True`, `nemochonk-vision` release gate), `templates/nemochonk.json`, TUI, router, console | PARTIAL | All 13 quant patterns + `mmproj` + `nemochonk-vision` release gate built and verified in `tests/test_catalog.py` & `tests/test_layouts.py`; live on rc5: product-path `get`→list→start-smoke→stop→rm lifecycle PASS (chain8 w5b — `runs/phase4-w5b-get-rc5/`), F7 rm-totals fix verified live, F8 get warning fixed in code; CLI snapshots recorded (chain8 w5) | TUI/router/console live verification on rc5 not re-run this session; AtomicChat catalog status (Hub 404) owner decision. Owner: Phase 4 |
 | Fresh install, update, rollback, and soak | Frozen release (`tools/make_release.sh`), normal `xeway` setup/start/stop/restart/rollback, soak & failure injection | PARTIAL | Frozen release rc5 built and packaging-verified (MANIFEST OK); live on rc5: 8-min soak 528/528 ok 0 errors, VRAM rock-stable (chain8 w5 — `runs/phase4-w5-lifecycle-rc5/`); negative test (image on text-only config → clean 400) PASS; `get`→start→stop→rm lifecycle PASS (chain8 w5b); production restored rc=0 after every window (`runs/window.log`) | Update/rollback paths still untested (same gap as rc2); longer soak optional. Owner: Phase 4 |
-| Documentation and advertised limits | `MODELS.md`, `README.md`, `CHANGELOG.md`, this record | PARTIAL | This record updated in the same step as the rc5 re-qualification measurements (2026-12-22); `MODELS.md`/`README.md`/`CHANGELOG.md` updated in lockstep in the same commit | Owner sign-off pending on F4/F9/F10 waivers. Owner: Phase 3d/4 |
+| Documentation and advertised limits | `MODELS.md`, `README.md`, `CHANGELOG.md`, this record | PASS | This record updated in the same step as the rc6 F4/F9/F10 verification measurements (2026-12-22); `MODELS.md` and `CHANGELOG.md` updated in lockstep in the same commit | None open. Owner: Phase 4 |
 
 ## Release-gate checklist
 
-Status 2026-12-22 (Phase 4 re-qualified on rc5): the rows verified live on rc5 (tokenizer/template,
-streaming/sampling/errors, reasoning controls, JSON/schema formats) can be checked at sign-off; the rows
-behind F4, F9 and F10 stay unchecked pending owner decision (waiver or engine work); the optimization lock
-(Phase 5) remains in force until every applicable box is checked or carries an owner-approved waiver.
+Status 2026-12-22 (Phase 4 F4/F9/F10 fixed and verified on rc6, engine `a08fbe15…`): all ten findings F1–F10 are
+resolved and verified live on the frozen release. Remaining non-finding matrix items (`PARTIAL`/`UNKNOWN`: live
+tool-call qualification, `update`/`rollback` lifecycle, TUI/router/console live check on rc6, AtomicChat Hub-404
+decision, and frozen-binary text reference parity) still govern final Phase 4 sign-off and unlocking Phase 5.
 
 - [ ] The capability contract is signed off, including native context (1M), scalable serving/fit context, target concurrency, scalable layouts, offered quants, and modalities (text + image input; video, audio, and image generation N/A).
 - [ ] Every advertised artifact and quant is pinned, fetched, loaded, and tested; unsupported or unreachable quants are not listed as supported.

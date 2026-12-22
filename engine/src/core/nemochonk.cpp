@@ -4,11 +4,14 @@
 // follow src/reference/nc_host.cpp, which follows llama.cpp's src/models/nemochonk.cpp (80ca635e13fe).
 #include "strata/core/nemochonk.hpp"
 
+#include "strata/core/conversation_memory.hpp"
+#include "strata/core/device.hpp"
 #include "strata/core/gpu.hpp"
 #include "strata/core/progress.hpp"   // the serve watchdog's beats: nemochonk never beat, so a long prefill
                                       // (1-card NC_SPILL especially) tripped the 60 s heartbeat with no progress
 #include "nemochonk_snapshot.hpp"
 #include "strata/core/on_device.hpp"
+#include "strata/core/vision_loan.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/expert_act.hpp"
@@ -2060,6 +2063,14 @@ struct NcStage {
         if (mtp && !f(pend, (size_t) N * 4, 4)) return false;
         return true;
     }
+    // recurrent-only state parts (GDP states + conv histories + MTP pending row; ~30 MiB fixed regardless of context)
+    template <class F> bool each_recurrent_part(F&& f) {
+        const size_t sv = (size_t) (H * V * D) * 4, sh = (size_t) ((KC - 1) * C) * 4;
+        for (size_t i = 0; i < gdp_state.size(); ++i)
+            if (!f(gdp_state[i], sv, 4) || !f(gdp_hist[i], sh, 4)) return false;
+        if (mtp && !f(pend, (size_t) N * 4, 4)) return false;
+        return true;
+    }
     NemoChonk::StateBytes state_bytes_by_category(int64_t tokens) const {
         NemoChonk::StateBytes b;
         b.recurrent = gdp_state.size() * (size_t) (H * V * D) * 4;
@@ -2115,12 +2126,23 @@ struct NemoChonk::Impl {
         NcStage::SlotSave save;
         NcStage::SlotSave active;
     };
+    struct VisionBackup {
+        uint8_t* dev = nullptr;
+        std::vector<uint8_t> host;
+    };
+    void* vision_temp_buf = nullptr;
+    std::vector<VisionBackup> vision_backups;
     Impl() {
         static std::atomic<uint64_t> next_id{1};
         id = next_id.fetch_add(1, std::memory_order_relaxed);
     }
     ~Impl() {
         invalidate_cow();
+        if (vision_temp_buf != nullptr && !stages.empty()) {
+            set_current_device(stages.front()->dev);
+            gpu::free(vision_temp_buf);
+            vision_temp_buf = nullptr;
+        }
         for (float* p : pipe) gpu::free(p);
     }
     void invalidate_cow() {
@@ -2529,7 +2551,7 @@ bool NemoChonk::save(int64_t tokens, std::vector<std::vector<uint8_t>>& parts, s
 }
 
 bool NemoChonk::restore(int64_t tokens, const std::vector<std::vector<uint8_t>>& parts, std::string& err,
-                        size_t trailing_parts) {
+                        size_t trailing_parts, bool allow_any_slot) {
     if (parts.empty() || p_->stages.empty() || trailing_parts > 1) {
         err = "nemochonk: not a NemoChonk snapshot";
         return false;
@@ -2541,6 +2563,10 @@ bool NemoChonk::restore(int64_t tokens, const std::vector<std::vector<uint8_t>>&
     if (v2) {
         if (!nc_snapshot::read_meta_part(parts[0], meta)) {
             err = "nemochonk: bad v2 snapshot header";
+            return false;
+        }
+        if (meta.recurrent_only) {
+            err = "nemochonk: recurrent-only checkpoint cannot replace full KV state";
             return false;
         }
     } else if (!nc_snapshot::read_legacy_meta_part(parts[0], legacy) || trailing_parts != 0) {
@@ -2559,7 +2585,9 @@ bool NemoChonk::restore(int64_t tokens, const std::vector<std::vector<uint8_t>>&
         err = "nemochonk: the snapshot's MTP position is invalid";
         return false;
     }
-    if (v2 && (meta.slot != L.cur_slot || meta.slots != L.n_slots || meta.stages != (int32_t) p_->stages.size() ||
+    const bool slot_mismatch = allow_any_slot ? (meta.slot < 0 || meta.slot >= meta.slots)
+                                              : (meta.slot != L.cur_slot || meta.slots != L.n_slots);
+    if (v2 && (slot_mismatch || meta.stages != (int32_t) p_->stages.size() ||
                meta.vocab != (uint64_t) L.n_vocab || meta.max_t != (int32_t) L.opt.max_t || meta.mtp != L.mtp)) {
         err = "nemochonk: the snapshot's slot or model shape differs";
         return false;
@@ -2656,6 +2684,265 @@ bool NemoChonk::restore(int64_t tokens, const std::vector<std::vector<uint8_t>>&
             return false;
     }
     return true;
+}
+
+bool NemoChonk::save_recurrent(int64_t tokens, std::vector<std::vector<uint8_t>>& parts,
+                               std::vector<uint8_t>& typesize, std::string& err) {
+    if (p_->stages.empty()) { err = "nemochonk: not loaded"; return false; }
+    if (tokens != pos()) { err = "nemochonk: a recurrent checkpoint is of the sequence's current position only"; return false; }
+    parts.clear();
+    typesize.clear();
+    parts.emplace_back();
+    typesize.push_back(0);
+    for (auto& st : p_->stages) {
+        set_current_device(st->dev);
+        if (!gpu::stream_sync(st->cs)) { err = std::string("nemochonk: save_recurrent: ") + gpu::last_error(); return false; }
+        const bool ok = st->each_recurrent_part([&](void* d, size_t b, int ts) {
+            parts.emplace_back(b);
+            typesize.push_back((uint8_t) ts);
+            return b == 0 || gpu::copy(parts.back().data(), d, b);
+        });
+        if (!ok) { err = std::string("nemochonk: save_recurrent: ") + gpu::last_error(); return false; }
+    }
+    NcStage& L = p_->last();
+    nc_snapshot::Meta meta;
+    meta.tokens = tokens;
+    meta.mtp_done = L.pend_ok ? std::min<int64_t>(L.mtp_done, std::max<int64_t>(0, tokens - 1)) : 0;
+    meta.pend_ok = L.pend_ok ? 1 : 0;
+    meta.slot = L.cur_slot;
+    meta.slots = L.n_slots;
+    meta.stages = (int32_t) p_->stages.size();
+    meta.vocab = (uint64_t) L.n_vocab;
+    meta.max_t = (int32_t) L.opt.max_t;
+    meta.mtp = L.mtp;
+    meta.recurrent_only = true;
+    meta.history_bytes = 0;
+    meta.bias_bytes = 0;
+    meta.allowed_rows = 0;
+    meta.allowed_words = 0;
+    meta.device_parts = (int32_t) (parts.size() - 1);
+    parts[0] = nc_snapshot::meta_part(meta);
+    return true;
+}
+
+bool NemoChonk::restore_recurrent(int64_t tokens, const std::vector<std::vector<uint8_t>>& parts, std::string& err,
+                                  size_t trailing_parts) {
+    if (parts.empty() || p_->stages.empty() || trailing_parts > 1) {
+        err = "nemochonk: not a NemoChonk recurrent checkpoint";
+        return false;
+    }
+    NcStage& L = p_->last();
+    nc_snapshot::Meta meta;
+    if (parts[0].size() == nc_snapshot::kLegacyMetaBytes || !nc_snapshot::read_meta_part(parts[0], meta)) {
+        return restore(tokens, parts, err, trailing_parts, true);
+    }
+    if (!meta.recurrent_only) {
+        return restore(tokens, parts, err, trailing_parts, true);
+    }
+    if ((tokens >= 0 && meta.tokens != tokens) || meta.tokens < 0 || meta.tokens > L.opt.cells) {
+        err = "nemochonk: the recurrent checkpoint's length differs";
+        return false;
+    }
+    if (meta.tokens > pos()) {
+        err = "nemochonk: recurrent checkpoint length (" + std::to_string((long long) meta.tokens) +
+              ") exceeds live KV position (" + std::to_string((long long) pos()) + ")";
+        return false;
+    }
+    if (meta.pend_ok < 0 || meta.pend_ok > 1 || meta.mtp_done < 0 || meta.mtp_done > meta.tokens ||
+        (meta.pend_ok == 0 && meta.mtp_done != 0)) {
+        err = "nemochonk: the recurrent checkpoint's MTP position is invalid";
+        return false;
+    }
+    if (meta.stages != (int32_t) p_->stages.size() || meta.vocab != (uint64_t) L.n_vocab ||
+        meta.max_t != (int32_t) L.opt.max_t || meta.mtp != L.mtp) {
+        err = "nemochonk: the recurrent checkpoint's model shape differs";
+        return false;
+    }
+    size_t rec_parts = 0;
+    for (auto& st : p_->stages) {
+        const bool ok = st->each_recurrent_part([&](void*, size_t b, int) {
+            const size_t index = 1 + rec_parts;
+            if (index >= parts.size() || parts[index].size() != b) return false;
+            ++rec_parts;
+            return true;
+        });
+        if (!ok) {
+            err = "nemochonk: the recurrent checkpoint does not fit this model's state";
+            return false;
+        }
+    }
+    if (meta.device_parts != (int32_t) rec_parts || parts.size() != 1 + rec_parts + trailing_parts) {
+        err = "nemochonk: the recurrent checkpoint's part count differs";
+        return false;
+    }
+    if (!p_->cow_before_mutation(-1, err)) return false;
+    size_t at = 1;
+    for (auto& st : p_->stages) {
+        set_current_device(st->dev);
+        const bool ok = st->each_recurrent_part([&](void* d, size_t b, int) {
+            const bool r = b == 0 || gpu::copy(d, parts[at].data(), b);
+            ++at;
+            return r;
+        });
+        if (!ok) {
+            err = "nemochonk: restoring recurrent checkpoint failed";
+            return false;
+        }
+        st->pos = meta.tokens;
+        st->snap_valid = false;
+    }
+    L.pend_ok = meta.pend_ok != 0;
+    L.mtp_done = L.pend_ok ? std::min<int64_t>(meta.mtp_done, std::max<int64_t>(0, meta.tokens - 1)) : 0;
+    return true;
+}
+
+void NemoChonk::prepare_prompt_resume() {
+    if (p_->stages.empty()) return;
+    NcStage& L = p_->last();
+    if (L.mtp && L.pend_ok && L.pos > 0) {
+        L.mtp_done = std::min<int64_t>(L.mtp_done, L.pos - 1);
+    }
+}
+
+bool NemoChonk::vision_borrow(const std::vector<uint64_t>& block_sizes,
+                              std::vector<std::pair<uint8_t*, uint64_t>>& out_spans, void*& out_stream,
+                              std::string& err) {
+    out_spans.clear();
+    out_stream = nullptr;
+    if (p_->stages.empty()) {
+        err = "no_room: NemoChonk is not loaded";
+        return false;
+    }
+    if (p_->vision_temp_buf != nullptr || !p_->vision_backups.empty()) {
+        err = "nemochonk: vision loan already active";
+        return false;
+    }
+    uint64_t total_need = 0;
+    for (const uint64_t b : block_sizes) total_need += (b + 255u) & ~uint64_t(255u);
+    if (total_need == 0) {
+        err = "nemochonk: vision borrow empty block list";
+        return false;
+    }
+    NcStage& st0 = *p_->stages.front();
+    set_current_device(st0.dev);
+    if (!gpu::stream_sync(st0.cs) || (st0.ps != nullptr && !gpu::stream_sync(st0.ps))) {
+        err = std::string("nemochonk: vision borrow sync failed: ") + gpu::last_error();
+        return false;
+    }
+    // Fast path: use free VRAM on stage 0 when available (e.g., NC_SPILL or large-VRAM card).
+    size_t free_b = 0, total_b = 0;
+    if (gpu::mem_info(&free_b, &total_b)) {
+        const uint64_t reserve = 256ull << 20;
+        if (total_need <= max_alloc_bytes() && (uint64_t) free_b > reserve &&
+            total_need <= (uint64_t) free_b - reserve) {
+            void* tmp = nullptr;
+            if (gpu::alloc_device(&tmp, (size_t) total_need)) {
+                p_->vision_temp_buf = tmp;
+                out_spans.emplace_back(static_cast<uint8_t*>(tmp), total_need);
+                out_stream = st0.cs;
+                return true;
+            }
+        }
+    }
+    // All-VRAM lending path: temporarily back up the minimum set of stage-0 device-resident routed expert
+    // allocations to host RAM, lend their GPU spans for the vision pass, and restore them on vision_return().
+    std::vector<std::pair<uint8_t*, uint64_t>> candidates;
+    if (!st0.spill) {
+        for (const Layer& b : st0.layers) {
+            if (!b.routes || b.up_exps == nullptr) continue;
+            if (gpu::is_host_usm(b.up_exps)) continue;
+            const auto* up_ptr = static_cast<const uint8_t*>(b.up_exps);
+            const uint64_t up_total = (uint64_t) st0.E * (uint64_t) (b.native ? b.nl.bytes : b.up_bytes);
+            if (up_total > 0) candidates.emplace_back(const_cast<uint8_t*>(up_ptr), up_total);
+            if (!b.native && b.dn_exps != nullptr && !gpu::is_host_usm(b.dn_exps)) {
+                const auto* dn_ptr = static_cast<const uint8_t*>(b.dn_exps);
+                const bool inside_up = dn_ptr >= up_ptr && dn_ptr < up_ptr + up_total;
+                const uint64_t dn_total = (uint64_t) st0.E * (uint64_t) b.dn_bytes;
+                if (!inside_up && dn_total > 0) candidates.emplace_back(const_cast<uint8_t*>(dn_ptr), dn_total);
+            }
+        }
+    }
+    std::vector<std::pair<uint8_t*, uint64_t>> chosen;
+    std::vector<ArenaBlockPlacement> placed;
+    bool fits = false;
+    uint64_t chosen_bytes = 0;
+    for (const auto& cand : candidates) {
+        chosen.push_back(cand);
+        chosen_bytes += cand.second;
+        if (pack_arena_blocks(chosen, block_sizes, placed, 256)) {
+            fits = true;
+            break;
+        }
+    }
+    if (!fits) {
+        err = "no_room: NemoChonk stage 0 cannot lend enough VRAM for dynamic vision (" +
+              std::to_string((unsigned long long) ((total_need + (1ull << 20) - 1) >> 20)) + " MiB needed)";
+        return false;
+    }
+    const auto avail = available_host_bytes();
+    const uint64_t host_reserve = 512ull << 20;
+    if (!avail || *avail <= chosen_bytes + host_reserve) {
+        err = "no_room: host RAM too low to back up borrowed NemoChonk experts for dynamic vision (" +
+              std::to_string((unsigned long long) ((chosen_bytes + (1ull << 20) - 1) >> 20)) + " MiB needed)";
+        return false;
+    }
+    p_->vision_backups.reserve(chosen.size());
+    for (const auto& sp : chosen) {
+        Impl::VisionBackup bk;
+        bk.dev = sp.first;
+        try {
+            bk.host.resize((size_t) sp.second);
+        } catch (const std::bad_alloc&) {
+            p_->vision_backups.clear();
+            err = "no_room: failed to allocate host backup for NemoChonk dynamic vision loan";
+            return false;
+        }
+        for (uint64_t at = 0; at < sp.second; at += NcStage::kStaging) {
+            const size_t len = (size_t) std::min<uint64_t>(NcStage::kStaging, sp.second - at);
+            if (!gpu::copy_async(st0.staging, sp.first + at, len, st0.cs, "nemochonk vision backup") ||
+                !gpu::stream_sync(st0.cs)) {
+                p_->vision_backups.clear();
+                err = std::string("nemochonk: vision backup failed: ") + gpu::last_error();
+                return false;
+            }
+            std::memcpy(bk.host.data() + at, st0.staging, len);
+        }
+        p_->vision_backups.push_back(std::move(bk));
+        progress_beat();
+    }
+    out_spans = std::move(chosen);
+    out_stream = st0.cs;
+    return true;
+}
+
+bool NemoChonk::vision_return(std::string& err) {
+    if (p_->stages.empty()) return true;
+    NcStage& st0 = *p_->stages.front();
+    set_current_device(st0.dev);
+    if (p_->vision_temp_buf != nullptr) {
+        (void) gpu::stream_sync(st0.cs);
+        gpu::free(p_->vision_temp_buf);
+        p_->vision_temp_buf = nullptr;
+    }
+    if (p_->vision_backups.empty()) return true;
+    if (!gpu::stream_sync(st0.cs)) {
+        err = std::string("nemochonk: vision return sync failed: ") + gpu::last_error();
+        return false;
+    }
+    bool ok = true;
+    for (const auto& bk : p_->vision_backups) {
+        if (!st0.put(bk.dev, bk.host.data(), bk.host.size(), err)) {
+            ok = false;
+            break;
+        }
+        progress_beat();
+    }
+    p_->vision_backups.clear();
+    if (ok && !gpu::stream_sync(st0.cs)) {
+        err = std::string("nemochonk: vision return final sync failed: ") + gpu::last_error();
+        ok = false;
+    }
+    return ok;
 }
 
 bool NemoChonk::capture_checkpoint(CheckpointHandle& out, std::string& err) {

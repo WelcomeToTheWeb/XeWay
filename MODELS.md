@@ -436,21 +436,21 @@ Text only (no vision tower); its MTP drafter is the sub-variant's file; Strata o
 Mistral AI's 95B mixture-of-experts model (Mistral 5 Nano, 7B active): 32 gated delta-product layers, 8
 sparse-attention layers and 512 experts, with thinking and tool calls. By default XeWay's runner keeps every weight on
 the cards (two-card layer-21 split); opt-in `NC_SPILL=1` places routed experts in pinned host RAM for lower VRAM use
-(~7.1–7.2 GiB per card at 131K vs ~30–31.5 GiB default, at a ~29.6× prefill cost). Image input works via the
-CPU-reader path on every layout and via the GPU Dynamic Vision Loan on `NC_SPILL` layouts (on the all-VRAM
-two-card layout the GPU loan is refused — see `docs/NEMOCHONK_IMPLEMENTATION.md` finding F9); video and image
-generation are absent from the model. Up to 16 time-sliced concurrent chats (`--batch 1..16`, wired by `xeway` /
-TUI from the concurrency setting; `--conversation-save` and `--prefix-cache` are refused in multi-slot mode, and
-follow-up turns re-prefill rather than reuse a prefix — finding F4). Structured output (`json_object` /
-`json_schema`) works with thinking on via the template's native `json_schema` setting. Context is bounded by each
-machine's own fit check rather than a hard-coded catalog cap. Needs a release whose BUILDINFO features list
-`nemochonk` (1.2.0 on) and `nemochonk-vision` for image input.
+(~7.1–7.2 GiB per card at 131K vs ~30–31.5 GiB default, at a ~29.6× prefill cost). Image input works via both the
+CPU-reader path and GPU Dynamic Vision Loan on every layout (including all-VRAM two-card in both single-slot and
+multi-slot modes, temporarily lending stage-0 routed-expert blobs during encoding with 0 MiB idle vision VRAM);
+video and image generation are absent from the model. Up to 16 time-sliced concurrent chats (`--batch 1..16`, wired
+by `xeway` / TUI from the concurrency setting) with ~30 MiB recurrent-only prompt-end checkpoints, follow-up prefix
+reuse (120K follow-up 44.1 s → 1.3 s; 32K multi-slot RAM-cache restore 14.0 s → 0.6 s), and `--conversation-save`.
+Structured output (`json_object` / `json_schema`) works with thinking on via the template's native `json_schema`
+setting. Context is bounded by each machine's own fit check rather than a hard-coded catalog cap. Needs a release
+whose BUILDINFO features list `nemochonk` (1.2.0 on) and `nemochonk-vision` for image input.
 
 `nemochonk-unsloth` · GGUFs by Unsloth · [huggingface.co/unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF](https://huggingface.co/unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF)
 
 `nemochonk-atomicchat` · GGUFs by AtomicChat · [huggingface.co/AtomicChat/NemoChonk-Nano-95B-A7B-GGUF](https://huggingface.co/AtomicChat/NemoChonk-Nano-95B-A7B-GGUF)
 
-– Vision ✓ (CPU reader on all layouts; GPU Dynamic Vision Loan on `NC_SPILL` layouts) · – Video · – Image gen · ✓ MTP drafts (a 5.1 GB file by ox-ox, fetched with the model) · ✓ Batching (1–16 time-sliced slots via `--batch N`)
+– Vision ✓ (CPU reader and GPU Dynamic Vision Loan on all layouts, solo and concurrent) · – Video · – Image gen · ✓ MTP drafts (a 5.1 GB file by ox-ox, fetched with the model) · ✓ Batching (1–16 time-sliced slots via `--batch N`, with prefix reuse & RAM/disk conversation cache)
 
 | Quant | Download | VRAM at 128K | 2 cards | Notes |
 | --- | ---: | ---: | --- | --- |

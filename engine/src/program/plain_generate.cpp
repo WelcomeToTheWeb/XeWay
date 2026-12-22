@@ -1391,6 +1391,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
     if (cache.turn == -2) {
         cache.turn = token_id(opt.gguf, "<|im_start|>");
         if (cache.turn < 0) cache.turn = token_id(opt.gguf, "<|start|>");   // Harmony's (llm-jp-4.1)
+        if (cache.turn < 0) cache.turn = token_id(opt.gguf, "[INST]");      // Mistral 5 (NemoChonk)
     }
     // --batch (docs/BATCHING.md, Qwen3.8-Flash-Next's protocol): `BGEN <slot> <max_new> ...` reads the prompt and its
     // first token as a GEN 1 in the live session, whose state is then copied into the slot (BADM <slot> 1); the
@@ -1409,7 +1410,9 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
         strata::kernels::SamplerParams sp;
         int pen_n = 0;                 // its penalty window (0: none), so its rows get their own history
         int64_t reply0 = 0;            // where its reply began in `ids` (the penalty window's start)
+        int64_t prompt_len = 0;        // NemoChonk: prompt length of the turn held in this slot (for park vs next-turn)
         bool no_mtp = false;           // NemoChonk: draft=off, no MTP head, or active grammar
+        bool req_ckpt = true;          // NemoChonk: ckpt=1 allows parking & disk save; ckpt=0 stays transient on slot
         std::unique_ptr<strata::core::Grammar> grammar;
         std::vector<uint32_t> grammar_row;
         Clock::time_point t0;
@@ -1417,11 +1420,6 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
     };
     const int nc_slots = model.nc_slot_count();
     const bool nc_batch = nc_slots > 1;   // time-sliced NemoChonk requests, not dense batch rows
-    if (nc_batch && folder.on()) {
-        std::fprintf(stderr, "xestrata (%s): NemoChonk slots require conversation save off (ckpt=0 requests only)\n",
-                     arch.c_str());
-        return 1;
-    }
     std::vector<BSlot> bs((size_t) (nc_batch ? nc_slots : model.batch_slot_count()));
     bool nonfinite_batch = false;
     auto batch_on = [&] { return std::any_of(bs.begin(), bs.end(), [](const BSlot& b) { return b.active; }); };
@@ -1876,7 +1874,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                 .add("vram_elastic", model.vram_elastic() ? 1 : 0)
                 .add("batch_slots", bs.size())
                 .add("batch_groups", groups)
-                .add("slot_cache", nc_batch ? 0 : (bs.empty() ? 0 : 1))
+                .add("slot_cache", bs.empty() ? 0 : 1)
                 .add("experts_ram", model.experts_ram())
                 .add("igc_workaround", igc.empty() ? "none" : igc.c_str())
                 .add("svm_workaround", svm.empty() ? "none" : svm)
@@ -2143,9 +2141,10 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
         }
     }
     if (!probe_running) announce();
-    // NemoChonk's BGEN/BGENI admission reads straight into the selected slot (resuming from its held prefix when
-    // the incoming prompt strictly extends it).  Supports full sampling, penalties, logit_bias, grammar, MTP on/off,
-    // and Pixtral vision (BGENI) across any slot count 1..16.
+    // NemoChonk's BGEN/BGENI admission reads straight into the selected slot (resuming from its held prefix, a
+    // per-slot recurrent checkpoint, a parked RAM conversation, or --conversation-save when available).  Supports
+    // full sampling, penalties, logit_bias, grammar, MTP on/off, checkpoints, and Pixtral vision (BGENI) across any
+    // slot count 1..16.
     auto nc_admit = [&](int b, long long max_new, char* endp, bool bimg) -> bool {
         auto refuse = [&](const std::string& why) {
             std::printf("ERR BGEN: %s\n", why.c_str());
@@ -2159,11 +2158,8 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
             "temperature", "top_p", "top_k", "min_p", "seed",
             "penalty_repeat", "penalty_freq", "penalty_present", "penalty_last_n", "pen_from",
             "logit_bias", "grammar",
-            // head=N (the system-prompt KV head boundary): accepted and ignored here - a slot keeps its own
-            // prefix, so there is no shared LRU head to protect (parse_gen_keys skips it: no field)
-            "head",
+            "pin", "head",
         };
-        bool ckpt_bad = false;
         for (const char* q = endp; *q != '\0';) {
             while (*q == ' ') ++q;
             const char* start = q;
@@ -2174,7 +2170,8 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
             if (eq == std::string::npos) break;
             const std::string key = tok.substr(0, eq), val = tok.substr(eq + 1);
             if (key == "ckpt") {
-                if (val != "0") ckpt_bad = true;
+                if (val != "0" && val != "1")
+                    return refuse("ckpt must be 0 or 1");
             } else if (key == "draft") {
                 if (val != "mtp" && val != "off")
                     return refuse("only draft=mtp or draft=off is supported by NemoChonk slots");
@@ -2184,14 +2181,14 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                 return refuse("key " + key + " is not supported by NemoChonk slots");
             }
         }
-        if (ckpt_bad) return refuse("NemoChonk slots require ckpt=0 (no host-snapshot checkpoints)");
         strata::kernels::SamplerParams sp;
         sp.greedy = true;
         sp.temperature = 0.0f;
         sp.top_p = 1.0f;
-        bool req_ckpt = false;
+        bool req_ckpt = true;
         bool req_bias = false;
         int64_t req_pen_from = -1;
+        int64_t req_pin = 0;
         std::string req_draft, req_bias_text, req_grammar, emb_path;
         std::vector<uint64_t> img_keys;
         strata::program::GenKeyFields kf;
@@ -2206,6 +2203,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
         kf.penalty_last_n = &sp.penalty_last_n;
         kf.penalty_last_n_clamp0 = true;
         kf.pen_from = &req_pen_from;
+        kf.pin = &req_pin;
         kf.logit_bias = &req_bias_text;
         kf.logit_bias_present = &req_bias;
         kf.grammar = &req_grammar;
@@ -2213,8 +2211,8 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
         kf.draft = &req_draft;
         kf.img_keys = &img_keys;
         strata::program::parse_gen_keys(endp, kf, bimg, &emb_path);
-        if (req_ckpt || (!req_draft.empty() && req_draft != "mtp" && req_draft != "off"))
-            return refuse("NemoChonk slots require ckpt=0 and draft=mtp|off");
+        if (!req_draft.empty() && req_draft != "mtp" && req_draft != "off")
+            return refuse("NemoChonk slots require draft=mtp|off");
         if (bimg && emb_path.empty()) return refuse("bad request: missing embeddings file");
         sp.greedy = sp.temperature <= 0.0f;
         std::vector<int32_t> ids;
@@ -2270,15 +2268,209 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
         }
         std::string aerr;
         if (!model.nc_select_slot(b, aerr)) return refuse(aerr);
+        auto nc_takes_at = [&](const std::vector<int32_t>& have, const std::vector<Checkpoint>& cks, int& ck) -> int64_t {
+            size_t common = 0;
+            while (common < have.size() && common < (size_t) n && have[common] == keys[common]) ++common;
+            const int64_t r = std::min<int64_t>((int64_t) common, n - 1);
+            ck = -1;
+            if (r == (int64_t) have.size() && r > 0) return r;
+            int64_t best = 0;
+            for (size_t i = 0; i < cks.size(); ++i)
+                if (cks[i].len <= r && cks[i].len > best && (!cks[i].snap || cks[i].snap->usable())) {
+                    best = cks[i].len;
+                    ck = (int) i;
+                }
+            return best;
+        };
         BSlot& prev = bs[(size_t) b];
-        int64_t resume = 0;
-        if (prev.held && !prev.keys.empty() && prev.keys.size() < keys.size() &&
-            prev.p == (int64_t) prev.keys.size() &&
-            std::equal(prev.keys.begin(), prev.keys.end(), keys.begin())) {
-            resume = (int64_t) prev.keys.size();
-        } else if (!model.reset(aerr)) {
-            return refuse(aerr);
+        std::erase_if(prev.checks, [](const Checkpoint& c) { return c.snap && !c.snap->usable(); });
+        for (auto it = cache.parked.begin(); it != cache.parked.end();) {
+            std::erase_if(it->checks, [](const Checkpoint& c) { return c.snap && !c.snap->usable(); });
+            if (!it->snap.usable()) it = cache.erase_parked(it);
+            else ++it;
         }
+        const bool prev_req_ckpt = prev.req_ckpt;
+        const int64_t prev_prompt_len = prev.prompt_len;
+        int prev_ck = -1;
+        int64_t resume = (prev.held && !prev.keys.empty() && prev.p == (int64_t) prev.keys.size())
+                             ? nc_takes_at(prev.keys, prev.checks, prev_ck)
+                             : 0;
+        auto park_prev = [&](std::list<ConversationCache::Entry>::iterator keep) {
+            if (!prev.held || !prev.req_ckpt || prev.keys.empty() || prev.p != (int64_t) prev.keys.size() ||
+                (int64_t) prev.keys.size() < cache.min_tokens || cache.budget <= 0)
+                return;
+            // Do not park on the next turn of the same conversation (it shares the full prior prompt,
+            // only dropping the prior reply's thinking); DO park when a different conversation takes over
+            // even if it shares a short system-prompt prefix.
+            size_t common = 0;
+            while (common < prev.keys.size() && common < (size_t) n && prev.keys[common] == keys[common]) ++common;
+            if (prev_prompt_len > 0 && (int64_t) common >= prev_prompt_len && keep == cache.parked.end()) return;
+            int64_t need = (int64_t) model.state_bytes((int64_t) prev.keys.size());
+            for (const Checkpoint& c : prev.checks) need += (int64_t) c.snap->bytes();
+            auto avail = strata::core::available_host_bytes();
+            if ((!avail || (int64_t) *avail - need <= cache.min_free) && folder.queued_bytes() > 0) {
+                folder.flush();
+                strata::core::release_free_heap();
+                avail = strata::core::available_host_bytes();
+            }
+            if (need > cache.budget || !avail || (int64_t) *avail - need <= cache.min_free) {
+                if (folder.on()) {
+                    strata::core::PlainModel::Snapshot snap;
+                    std::string perr;
+                    if (model.freeze_state((int64_t) prev.keys.size(), false, snap, perr)) {
+                        std::vector<int32_t> fids = prev.keys;
+                        std::vector<Checkpoint> fcks = prev.checks;
+                        to_folder(std::move(fids), std::move(snap), std::move(fcks), "too large for the RAM cache");
+                    }
+                }
+                return;
+            }
+            bool dropped = false;
+            while (!cache.parked.empty() &&
+                   ((int) cache.parked.size() >= cache.slots || cache.used() + need > cache.budget)) {
+                if (std::prev(cache.parked.end()) == keep) break;
+                auto ev = cache.take_parked_back();
+                to_folder(std::move(ev.ids), std::move(ev.snap), std::move(ev.checks), "evicted");
+                ++cache.evictions;
+                dropped = true;
+            }
+            if (dropped) strata::core::release_free_heap();
+            if ((int) cache.parked.size() >= cache.slots || cache.used() + need > cache.budget) return;
+            const auto tpark = Clock::now();
+            ConversationCache::Entry e;
+            std::string perr;
+            if (!model.freeze_state((int64_t) prev.keys.size(), false, e.snap, perr)) return;
+            e.ids = prev.keys;
+            e.disk_origin = prev.disk_origin;
+            e.checks = prev.checks;
+            const size_t snap_bytes = static_cast<size_t>(ConversationCache::entry_bytes(e));
+            const size_t park_tokens = e.ids.size();
+            cache.push_parked(std::move(e));
+            std::fprintf(stderr, "xestrata (%s): conversation cache: parked %zu tokens (slot %d) in %.1f ms; "
+                                 "parked=%zu bytes=%lld evictions=%zu snapshot_bytes=%zu locked_bytes=%zu\n",
+                         arch.c_str(), park_tokens, b,
+                         std::chrono::duration<double, std::milli>(Clock::now() - tpark).count(),
+                         cache.parked.size(), (long long) cache.used(), cache.evictions, snap_bytes, cache.locked);
+        };
+        std::vector<Checkpoint> slot_checks;
+        std::shared_ptr<const strata::core::ConversationDiskOrigin> slot_origin;
+        bool state_ready = false;
+        if (cache.budget > 0) {
+            auto best = cache.parked.end();
+            int64_t best_r = resume;
+            int best_ck = -1;
+            for (auto it = cache.parked.begin(); it != cache.parked.end(); ++it) {
+                int ck = -1;
+                const int64_t r = nc_takes_at(it->ids, it->checks, ck);
+                if (r > best_r && (r == (int64_t) it->ids.size() || ck >= 0)) {
+                    best = it;
+                    best_r = r;
+                    best_ck = ck;
+                }
+            }
+            const auto avail = strata::core::available_host_bytes();
+            ConversationFolder::Match file_match;
+            if (folder.on()) {
+                file_match = folder.best_match(best_r, avail, cache.min_free, nc_takes_at);
+                if (file_match.tokens > best_r) {
+                    best_r = file_match.tokens;
+                    best = cache.parked.end();
+                    best_ck = -1;
+                } else {
+                    file_match = {};
+                }
+            }
+            if (file_match.tokens > 0) {
+                const auto f0 = Clock::now();
+                std::vector<int32_t> fids;
+                strata::core::PlainModel::Snapshot snap;
+                std::vector<Checkpoint> fchecks;
+                std::filesystem::path source;
+                bool from_queue = false;
+                std::string ferr;
+                if (folder.load_match(file_match, fids, snap, fchecks, source, from_queue, ferr) &&
+                    (file_match.ck < 0 || (size_t) file_match.ck < fchecks.size())) {
+                    park_prev(cache.parked.end());
+                    if (model.nc_restore_state_any_slot(snap, aerr) &&
+                        (file_match.ck < 0 || model.restore_recurrent(*fchecks[(size_t) file_match.ck].snap, aerr))) {
+                        if (!source.empty()) {
+                            std::error_code ec;
+                            const auto modified = std::filesystem::last_write_time(source, ec);
+                            if (!ec)
+                                slot_origin = std::make_shared<strata::core::ConversationDiskOrigin>(
+                                    strata::core::ConversationDiskOrigin{source, modified});
+                        }
+                        slot_checks = std::move(fchecks);
+                        for (Checkpoint& c : slot_checks) c.used = ++check_clock;
+                        resume = best_r;
+                        state_ready = true;
+                        std::fprintf(stderr, "xestrata (%s): conversation save (slot %d): %s %zu tokens (%zu MiB) in %.1f ms%s\n",
+                                     arch.c_str(), b, from_queue ? "reclaimed queued" : "read", fids.size(),
+                                     snap.bytes() >> 20,
+                                     std::chrono::duration<double, std::milli>(Clock::now() - f0).count(),
+                                     file_match.ck >= 0 ? ", from its checkpoint" : "");
+                    } else {
+                        std::fprintf(stderr, "xestrata (%s): slot %d disk snapshot rejected: %s\n",
+                                     arch.c_str(), b, aerr.c_str());
+                        aerr.clear();
+                    }
+                }
+            } else if (best != cache.parked.end()) {
+                park_prev(best);
+                if (model.nc_restore_state_any_slot(best->snap, aerr) &&
+                    (best_ck < 0 || model.restore_recurrent(*best->checks[(size_t) best_ck].snap, aerr))) {
+                    slot_origin = best->disk_origin;
+                    if (best_ck >= 0) {
+                        best->checks[(size_t) best_ck].used = ++check_clock;
+                        slot_checks = best->checks;
+                    } else {
+                        slot_checks = std::move(best->checks);
+                        cache.erase_parked(best);
+                    }
+                    resume = best_r;
+                    state_ready = true;
+                    std::fprintf(stderr, "xestrata (%s): slot %d resumed %lld tokens from parked conversation%s\n",
+                                 arch.c_str(), b, (long long) resume, best_ck >= 0 ? " checkpoint" : "");
+                } else {
+                    std::fprintf(stderr, "xestrata (%s): slot %d parked snapshot rejected: %s\n",
+                                 arch.c_str(), b, aerr.c_str());
+                    cache.erase_parked(best);
+                    aerr.clear();
+                }
+            }
+        }
+        if (!state_ready && resume > 0) {
+            if (prev_ck >= 0) {
+                // Rewinding past the previous turn's prompt end means a different conversation (sharing only an
+                // earlier prefix like the system prompt) is taking this slot: park the previous conversation first.
+                if (prev_prompt_len > 0 && resume < prev_prompt_len) park_prev(cache.parked.end());
+                if (model.restore_recurrent(*prev.checks[(size_t) prev_ck].snap, aerr)) {
+                    prev.checks[(size_t) prev_ck].used = ++check_clock;
+                    slot_checks = std::move(prev.checks);
+                    slot_origin = std::move(prev.disk_origin);
+                    state_ready = true;
+                    std::fprintf(stderr, "xestrata (%s): slot %d checkpoint at %lld of its %zu tokens\n",
+                                 arch.c_str(), b, (long long) resume, prev.keys.size());
+                } else {
+                    std::fprintf(stderr, "xestrata (%s): slot %d checkpoint rejected: %s; reading from token 0\n",
+                                 arch.c_str(), b, aerr.c_str());
+                    aerr.clear();
+                    resume = 0;
+                }
+            } else {
+                slot_checks = std::move(prev.checks);
+                slot_origin = std::move(prev.disk_origin);
+                state_ready = true;
+            }
+        }
+        if (!state_ready) {
+            park_prev(cache.parked.end());
+            resume = 0;
+            slot_checks.clear();
+            slot_origin.reset();
+            if (!model.reset(aerr)) return refuse(aerr);
+        }
+        std::erase_if(slot_checks, [&](const Checkpoint& c) { return c.len > resume; });
         bs[(size_t) b] = BSlot{};
         if (!model.set_logit_bias(bias, aerr) || !model.set_history(nullptr, 0, aerr))
             return refuse(aerr);
@@ -2302,29 +2494,135 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
         model.set_sampler(sp);
         stop_req.store(false);
         yield_req.store(false);
+        std::printf("RESUME %lld\n", (long long) resume);
+        std::fflush(stdout);
         const auto t0 = Clock::now();
-        model.set_prompt_progress([&](int64_t read, int64_t total) {
-            const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
-            std::printf("PP %lld %lld %.0f %.1f\n", (long long) (resume + read), (long long) (resume + total), ms,
-                        ms > 0.0 ? 1000.0 * (double) read / ms : 0.0);
-            std::fflush(stdout);
-            strata::core::progress_at("reading the prompt, done up to token", resume + read);
-            strata::core::progress_beat();
-        });
+        const bool keep_ckpt =
+            req_ckpt || (resume > 0 && prev_req_ckpt && prev_prompt_len > 0 && resume >= prev_prompt_len);
+        auto save_slot_check = [&](int64_t L, bool root, bool pin, bool tail) {
+            if (cache.checkpoints <= 0 || L <= 0) return;
+            auto snap = std::make_shared<strata::core::PlainModel::Snapshot>();
+            std::string scerr;
+            if (!model.freeze_state(L, true, *snap, scerr)) {
+                std::fprintf(stderr, "xestrata (%s): slot %d checkpoint at %lld skipped: %s\n",
+                             arch.c_str(), b, (long long) L, scerr.c_str());
+                return;
+            }
+            const auto avail = strata::core::available_host_bytes();
+            if (!avail || (int64_t) *avail <= cache.min_free) {
+                std::fprintf(stderr, "xestrata (%s): slot %d checkpoint at %lld skipped: the RAM is short\n",
+                             arch.c_str(), b, (long long) L);
+                return;
+            }
+            if (pin)
+                for (Checkpoint& c : slot_checks) c.pinned = false;
+            std::erase_if(slot_checks, [&](const Checkpoint& c) { return c.len == L; });
+            slot_checks.push_back({L, std::move(snap), ++check_clock, root, pin, tail, false});
+            const int cap = keep_ckpt ? cache.checkpoints : 1;
+            while ((int) slot_checks.size() > cap) {
+                const size_t count = slot_checks.size();
+                std::vector<size_t> order(count);
+                for (size_t i = 0; i < count; ++i) order[i] = i;
+                std::stable_sort(order.begin(), order.end(), [&](size_t x, size_t y) {
+                    return slot_checks[x].root != slot_checks[y].root ? slot_checks[x].root
+                                                                      : slot_checks[x].len < slot_checks[y].len;
+                });
+                std::vector<int64_t> lens(count);
+                std::vector<uint64_t> stamps(count);
+                auto tail_f = std::make_unique<bool[]>(count);
+                auto pin_f = std::make_unique<bool[]>(count);
+                for (size_t i = 0; i < count; ++i) {
+                    const auto& c = slot_checks[order[i]];
+                    lens[i] = c.len;
+                    stamps[i] = c.used;
+                    tail_f[i] = c.tail;
+                    pin_f[i] = c.pinned || c.root;
+                }
+                const size_t victim = cache.spread
+                    ? strata::program::conv_cache::spread_victim(lens.data(), stamps.data(), count, cap,
+                                                                 tail_f.get(), pin_f.get())
+                    : strata::program::conv_cache::eviction_victim(stamps.data(), count, cap,
+                                                                   tail_f.get(), pin_f.get());
+                slot_checks.erase(slot_checks.begin() + (std::ptrdiff_t) order[victim]);
+            }
+        };
+        struct NcCut { int64_t to; bool root, pin, tail; };
+        auto build_nc_cuts = [&](int64_t from) {
+            std::vector<NcCut> cuts;
+            if (cache.checkpoints > 0 && req_ckpt) {
+                const int64_t turn_at = strata::program::last_turn_boundary(ids, from, cache.turn, cache.tail_role);
+                const int64_t root_at = from == 0
+                    ? strata::program::root_turn_boundary(ids, turn_at, cache.turn, cache.root) : -1;
+                const int64_t pin_at = (req_pin > from && req_pin < n - 1 && cache.checkpoints >= 3) ? req_pin : -1;
+                const int64_t chunk = std::max<int64_t>(1, model.prompt_chunk());
+                const int64_t every = cache.every > 0 ? (cache.every + chunk - 1) / chunk * chunk : 0;
+                for (int64_t p = from + every; every > 0 && p < (turn_at > 0 ? turn_at : n - 1); p += every)
+                    cuts.push_back({p, false, false, false});
+                for (const int64_t p : {root_at, pin_at, turn_at})
+                    if (p > from && p < n) cuts.push_back({p, p == root_at, p == pin_at, false});
+                if (!cuts.empty()) {
+                    std::sort(cuts.begin(), cuts.end(), [](const NcCut& x, const NcCut& y) { return x.to < y.to; });
+                    for (size_t i = 1; i < cuts.size(); ++i)
+                        if (cuts[i].to == cuts[i - 1].to) {
+                            cuts[i].root = cuts[i].root || cuts[i - 1].root;
+                            cuts[i].pin = cuts[i].pin || cuts[i - 1].pin;
+                            cuts[i - 1].to = -1;
+                        }
+                    cuts.erase(std::remove_if(cuts.begin(), cuts.end(), [](const NcCut& c) { return c.to < 0; }),
+                               cuts.end());
+                }
+            }
+            cuts.push_back({n, false, false, false});
+            return cuts;
+        };
         model.set_prompt_stop(&stop_req);
         if (bimg) model.set_embeddings(&slot_rows);
         int32_t first = -1;
-        bool ok = model.prompt(ids.data() + resume, n - resume, resume, &first, nullptr, aerr);
-        if (!ok && resume > 0) {
+        int64_t read_to = resume;
+        int64_t stopped = -1;
+        bool ok = true;
+        auto run_cuts = [&]() -> bool {
+            const std::vector<NcCut> cuts = build_nc_cuts(read_to);
+            for (const NcCut& c : cuts) {
+                if (c.to <= read_to) continue;
+                const int64_t seg_from = read_to;
+                model.set_prompt_progress([&](int64_t read, int64_t) {
+                    const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+                    const int64_t reached = seg_from + read;
+                    std::printf("PP %lld %lld %.0f %.1f\n", (long long) reached, (long long) n, ms,
+                                ms > 0.0 ? 1000.0 * (double) (reached - resume) / ms : 0.0);
+                    std::fflush(stdout);
+                    strata::core::progress_at("reading the prompt, done up to token", reached);
+                    strata::core::progress_beat();
+                });
+                const bool seg_ok = model.prompt(ids.data() + seg_from, c.to - seg_from, seg_from,
+                                                 c.to == n ? &first : nullptr, nullptr, aerr);
+                if (!seg_ok) return false;
+                stopped = model.prompt_stopped();
+                if (stop_req.load() || stopped >= 0) {
+                    read_to = stopped >= 0 ? seg_from + stopped : seg_from;
+                    return true;
+                }
+                read_to = c.to;
+                if (c.to < n && cache.checkpoints > 0 && req_ckpt)
+                    save_slot_check(c.to, c.root, c.pin, c.tail);
+            }
+            return true;
+        };
+        ok = run_cuts();
+        if (!ok && resume > 0 && read_to == resume) {
             // Fallback cleanly to full reset if slot state position did not match the cached prefix.
             resume = 0;
+            read_to = 0;
+            stopped = -1;
+            slot_checks.clear();
+            slot_origin.reset();
             aerr.clear();
-            ok = model.reset(aerr) && model.prompt(ids.data(), n, 0, &first, nullptr, aerr);
+            ok = model.reset(aerr) && run_cuts();
         }
         if (bimg) model.set_embeddings(nullptr);
         model.set_prompt_stop(nullptr);
         model.set_prompt_progress(nullptr);
-        const int64_t stopped = model.prompt_stopped();
         if (!ok) {
             const std::string why = aerr.empty() ? "the prompt failed" : aerr;
             std::string rerr;
@@ -2336,12 +2634,16 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
         if (stop_req.load() || stopped >= 0) {
             std::string rerr;
             (void) model.reset(rerr);
-            strata::program::print_done({0, n, prompt_ms, 0.0, "cancel", 0, 0, 0, 0, 0, 0, 0, 0.0,
-                                         stopped >= 0 ? resume + stopped : resume, 0, {}});
+            strata::program::print_done({0, n, prompt_ms, 0.0, "cancel", 0, 0, resume, 0, 0, 0, 0, 0.0,
+                                         std::max<int64_t>(0, read_to - resume), 0, {}});
             std::printf("BADM %d 0\n", b);
             std::fflush(stdout);
             return true;
         }
+        // Save a lightweight (~30 MiB) prompt-end recurrent checkpoint so follow-up turns (whose Mistral 5 template
+        // strips the prior turn's [THINK]...[/THINK] block) and multi-pass thinking wrap-ups reuse 100% of the prompt.
+        if (cache.checkpoints > 0 && n > resume)
+            save_slot_check(n, false, false, true);
         if (slot_grammar && slot_grammar->active() && !slot_grammar->commit(&first, 1))
             slot_grammar->stop();
         const bool no_mtp = req_draft == "off" || (slot_grammar && slot_grammar->active()) ||
@@ -2364,7 +2666,8 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
             (void) model.reset(rerr);
         }
         const char* finish = eos_first ? "stop" : canceled ? "cancel" : "length";
-        strata::program::print_done({1, n, prompt_ms, decode_ms, finish, 0, 0, 0, 0, 0, 0, 0, 0.0, resume, 0, {}});
+        strata::program::print_done({1, n, prompt_ms, decode_ms, finish, 0, 0, resume, 0, 0, 0, 0, 0.0,
+                                     n - resume, 0, {}});
         const bool cont = !done_after_first && !canceled;
         if (!canceled) {
             BSlot& sl = bs[(size_t) b];
@@ -2377,9 +2680,13 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
             sl.sp = sp;
             sl.pen_n = pen_n;
             sl.reply0 = reply0;
+            sl.prompt_len = (!req_ckpt && keep_ckpt) ? prev_prompt_len : n;
             sl.no_mtp = no_mtp;
+            sl.req_ckpt = keep_ckpt;
             sl.ids = std::move(ids);
             sl.keys = std::move(keys);
+            sl.checks = std::move(slot_checks);
+            sl.disk_origin = std::move(slot_origin);
             if (cont && slot_grammar && slot_grammar->active()) {
                 sl.grammar = std::move(slot_grammar);
                 sl.grammar_row = std::move(slot_grammar_row);
@@ -2647,11 +2954,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
             continue;
         }
         if (strata::program::is_enc_command(line)) {
-            if (nc_batch) {
-                std::printf("ERR media commands are not supported by NemoChonk slots\n");
-                std::fflush(stdout);
-                continue;
-            }
+            strata::core::ProgressBusyScope busy_scope;
             strata::program::handle_enc_command(
                 line, vision_dyn, vision_dyn_ready, opt.vision_max_tokens, opt.vision_min_tokens, N, media_cache,
                 [&](const std::vector<uint64_t>& block_sizes,
@@ -3730,6 +4033,9 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                 if (to == c.to) {
                     if (to < n_end && cache.checkpoints > 0 && (c.root || c.pin || c.tail || !c.head))
                         checkpoint_at(to, c.root, c.pin, c.tail);
+                    if (to == n_end && n_end == n && model.is_nemochonk() && cache.checkpoints > 0 &&
+                        req_ckpt && n > resume)
+                        checkpoint_at(n, false, false, true);
                     if (c.head) save_head_at(to);
                 }
                 if (bs.empty() || to == n_end || stop_req.load()) continue;
@@ -4659,8 +4965,17 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
         for (size_t b = 0; b < bs.size(); ++b) {   // the slots' conversations as well
             strata::core::PlainModel::Snapshot snap;
             std::string serr;
-            if (!nc_batch && (bs[b].held || bs[b].active) &&
-                model.save_slot((int) b, (int64_t) bs[b].ids.size(), snap, serr)) {
+            if (nc_batch) {
+                if (bs[b].held && bs[b].req_ckpt && !bs[b].keys.empty() &&
+                    bs[b].p == (int64_t) bs[b].keys.size() &&
+                    model.nc_select_slot((int) b, serr) &&
+                    model.freeze_state((int64_t) bs[b].keys.size(), false, snap, serr)) {
+                    std::vector<int32_t> fids = bs[b].keys;
+                    std::vector<Checkpoint> fcks = bs[b].checks;
+                    to_folder(std::move(fids), std::move(snap), std::move(fcks), "at the end", /*flush_if_full=*/true);
+                }
+            } else if ((bs[b].held || bs[b].active) &&
+                       model.save_slot((int) b, (int64_t) bs[b].ids.size(), snap, serr)) {
                 std::vector<int32_t> fids = bs[b].ids;
                 std::vector<Checkpoint> fcks = bs[b].checks;
                 to_folder(std::move(fids), std::move(snap), std::move(fcks), "at the end", /*flush_if_full=*/true);

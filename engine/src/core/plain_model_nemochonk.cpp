@@ -354,11 +354,36 @@ bool PlainModel::nc_forward(const int32_t* tokens, int T, int64_t pos, int32_t* 
 
 bool PlainModel::nc_prompt(const int32_t* tokens, int64_t n, int64_t pos, int32_t* out, float* logits,
                            std::string& err) {
-    NemoChonk& nc = nc_->nc;
+    NcState& S = *nc_;
+    NemoChonk& nc = S.nc;
     if (!nc_seek(nc, pos, err)) return false;
+    S.pending_tok = -1;
+    S.pending_pos = 0;
+    S.drafts.clear();
+    S.draft_gate.reset_streak();
+    if (pos > 0) nc.prepare_prompt_resume();
     // The multi-slot server stops an admission between whole chunks.  The default one-slot path keeps its old walk.
     const bool stoppable = prompt_stop_ != nullptr && nc.slot_count() > 1;
     if (stoppable) prompt_stopped_ = -1;
+    // Short continuations from a held prefix or prompt-end checkpoint (e.g. reasoning_budget_tokens wrap-up) use
+    // decode-exact slices (<= row_exact_rows()) so solo and concurrent runs stay bit-identical regardless of how many
+    // tokens a BSTOP overshot before rewinding to the checkpoint.
+    static constexpr int64_t kDecodeExactTailMax = 64;
+    if (pos > 0 && n > 0 && n <= kDecodeExactTailMax) {
+        const int64_t w = std::max<int64_t>(1, std::min<int64_t>(opt_.max_t, strata::kernels::kVerifyNarrowT));
+        for (int64_t at = 0; at < n; at += w) {
+            if (stoppable && prompt_stop_->load()) {
+                prompt_stopped_ = at;
+                return true;
+            }
+            const int64_t m = std::min(w, n - at);
+            const bool last = at + m == n;
+            if (!nc.forward(tokens + at, m, false, last ? out : nullptr, last ? logits : nullptr, false, err))
+                return false;
+            if (prompt_progress_) prompt_progress_(at + m, n);
+        }
+        return true;
+    }
     // the progress line's pieces (the runner chunks inside): 16 chunks, so the stages' pipeline seldom drains
     const int64_t step = stoppable ? nc_->chunk : 16 * nc_->chunk;
     for (int64_t at = 0; at < n; at += step) {
@@ -620,7 +645,7 @@ bool PlainModel::nc_save_state(int64_t tokens, Snapshot& snap, std::string& err)
     return true;
 }
 
-bool PlainModel::nc_restore_state(const Snapshot& snap, std::string& err) {
+bool PlainModel::nc_restore_state(const Snapshot& snap, std::string& err, bool allow_any_slot) {
     if (nc_ == nullptr || snap.parts.empty()) {
         err = "plain model: empty NemoChonk snapshot";
         return false;
@@ -631,7 +656,7 @@ bool PlainModel::nc_restore_state(const Snapshot& snap, std::string& err) {
     }
     NcState& S = *nc_;
     if (snap.parts[0].size() == nc_snapshot::kLegacyMetaBytes) {
-        if (!S.nc.restore(snap.tokens, snap.parts, err)) return false;
+        if (!S.nc.restore(snap.tokens, snap.parts, err, 0, allow_any_slot)) return false;
         S.pending_tok = -1;
         S.drafts.clear();
         S.draft_gate.reset_streak();
@@ -643,7 +668,7 @@ bool PlainModel::nc_restore_state(const Snapshot& snap, std::string& err) {
         err = "plain model: invalid NemoChonk host snapshot part";
         return false;
     }
-    if (host.slot != S.cur_slot) {
+    if (!allow_any_slot && host.slot != S.cur_slot) {
         err = "plain model: NemoChonk snapshot slot does not match the selected slot";
         return false;
     }
@@ -667,11 +692,79 @@ bool PlainModel::nc_restore_state(const Snapshot& snap, std::string& err) {
         err = "plain model: NemoChonk host and device sampler state differ in the snapshot";
         return false;
     }
-    if (!S.nc.restore(snap.tokens, snap.parts, err, 1)) return false;
+    if (!S.nc.restore(snap.tokens, snap.parts, err, 1, allow_any_slot)) return false;
     sampler_ = host.sampler;
     S.nc.set_sampler(sampler_);
+    host.slot = S.cur_slot;
     S.commit_host_snapshot(host, sampler_);
     return true;
+}
+
+bool PlainModel::nc_restore_state_any_slot(const Snapshot& snap, std::string& err) {
+    if (nc_ == nullptr) {
+        err = "plain model: NemoChonk is not loaded";
+        return false;
+    }
+    return nc_restore_state(snap, err, true);
+}
+
+bool PlainModel::nc_save_recurrent(int64_t tokens, Snapshot& snap, std::string& err) {
+    if (nc_ == nullptr) {
+        err = "plain model: NemoChonk is not loaded";
+        return false;
+    }
+    if (phase_sampling_.active() || base_sampler_.edt) {
+        err = "plain model: NemoChonk checkpoints do not include phase sampling or EDT state";
+        return false;
+    }
+    snap = Snapshot{};
+    snap.tokens = tokens;
+    return nc_->nc.save_recurrent(tokens, snap.parts, snap.typesize, err);
+}
+
+bool PlainModel::nc_restore_recurrent(const Snapshot& snap, std::string& err) {
+    if (nc_ == nullptr || snap.parts.empty()) {
+        err = "plain model: empty NemoChonk recurrent checkpoint";
+        return false;
+    }
+    if (phase_sampling_.active() || base_sampler_.edt) {
+        err = "plain model: NemoChonk checkpoints do not include phase sampling or EDT state";
+        return false;
+    }
+    NcState& S = *nc_;
+    nc_snapshot::Meta meta;
+    if (snap.parts[0].size() != nc_snapshot::kLegacyMetaBytes &&
+        nc_snapshot::read_meta_part(snap.parts[0], meta) && meta.recurrent_only) {
+        if (!S.nc.restore_recurrent(snap.tokens, snap.parts, err, 0)) return false;
+        S.pending_tok = -1;
+        S.pending_pos = 0;
+        S.drafts.clear();
+        S.draft_gate.reset_streak();
+        if (!S.slot_save.empty()) {
+            NcState::SlotState& saved = S.slot_save[(size_t) S.cur_slot];
+            saved.pending_tok = -1;
+            saved.pending_pos = 0;
+            saved.drafts.clear();
+            saved.draft_gate = S.draft_gate;
+        }
+        return true;
+    }
+    return nc_restore_state(snap, err, true);
+}
+
+bool PlainModel::nc_vision_borrow(const std::vector<uint64_t>& block_sizes,
+                                  std::vector<std::pair<uint8_t*, uint64_t>>& out_spans, void*& out_stream,
+                                  std::string& err) {
+    if (nc_ == nullptr) {
+        err = "no_room: NemoChonk is not loaded";
+        return false;
+    }
+    return nc_->nc.vision_borrow(block_sizes, out_spans, out_stream, err);
+}
+
+bool PlainModel::nc_vision_return(std::string& err) {
+    if (nc_ == nullptr) return true;
+    return nc_->nc.vision_return(err);
 }
 
 bool PlainModel::nc_save_cow(int64_t tokens, NcCowSnapshot& snap, std::string& err) {

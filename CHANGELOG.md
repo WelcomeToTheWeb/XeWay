@@ -84,32 +84,43 @@ Notable changes to XeWay by release. Measured numbers apply to the setup named o
   capability contract and release gate, linked from `AGENTS.md`), updated `README.md` for the 11-step setup and Bench
   tab, and regenerated all README screenshots (with Review capture and headless Chrome support).
 
-### NemoChonk Phase 4 qualification fixes (2026-12-22, frozen-release `xeway-1.3.0-nemochonk-five-rc5`)
+### NemoChonk Phase 4 qualification fixes (2026-12-22, frozen-release `xeway-1.3.0-nemochonk-five-rc6`)
 
-- **Vision input works live (F1):** the engine's `--vision` arch allowlist omitted `nemochonk`, silently disabling
-  vision at startup; `nemochonk` is now allowlisted and `tools/make_release.sh` probes the compiled gate string.
-  Verified live on rc5: CPU-reader path 6/6 (solo, multi-image, concurrent image+text parity, in slot mode) and
-  GPU Dynamic Vision Loan 6/6 on the 1-card `NC_SPILL` layout. Constraint found (F9, owner decision pending): on
-  the all-VRAM 2-card layout the GPU loan is refused (ENC gate in slot mode; VRAM borrow `no_room` single-slot) —
-  all-VRAM layouts serve vision via the CPU-reader path.
+- **Vision input + all-VRAM GPU Dynamic Vision Loan (F1, F9):** allowlisted `nemochonk` in `--vision` and
+  updated `tools/make_release.sh` to probe the compiled gate string. Added `NemoChonk::vision_borrow` /
+  `vision_return` (free-VRAM fast path plus temporary host-backed lending of stage-0 routed-expert blobs on
+  all-VRAM layouts), enabled `ENC`/`ENCM`/`ENCB`/`ENCMB` in NemoChonk slot mode (`--batch >= 2`), and serialized
+  `encode_images`/`encode_video_pairs` on `self.ctl` in `server.py` to prevent control-pipe desync hangs. Verified
+  live on rc6 (engine SHA-256 `a08fbe15…`): GPU Dynamic Vision Loan **6/6 PASS** on all-VRAM 2-card in both
+  `--batch 2` slot mode (VRAM 31458/30175 MiB, zero CPU fallback, exact concurrent text parity) and `parallel=1`
+  single-slot mode (VRAM 30664/29253 MiB), plus CPU-reader 6/6 and 1-card `NC_SPILL` loan 6/6.
+- **Prefix & conversation reuse across single-slot and multi-slot turns (F4):** implemented fixed ~30 MiB
+  recurrent-only checkpoints (`Meta::recurrent_only`, `NemoChonk::save_recurrent` / `restore_recurrent`),
+  auto-detected Mistral 5's `[INST]` turn token, saved prompt-end recurrent checkpoints in both solo `GEN` and
+  multi-slot `nc_admit`, enabled RAM conversation-cache parking/cross-slot restore (`nc_restore_state_any_slot`)
+  and `--conversation-save` in multi-slot mode, advertised `slot_cache=1`, and wired `slot_prompt` +
+  `conv_checkpoints` in `server.py`. Verified live on rc6: 120K single-slot Turn 2 **`44.07 s → 1.32 s`**
+  (`cached=120024`, 33× faster), 32K multi-slot concurrent Turn 2 **`13.97 s → 2.54 s`** (`cached=32021`), and
+  RAM conversation-cache park + cross-slot restore after 2-slot eviction **`0.63 s`** (`cached=32036`, 22× faster).
+- **Deterministic greedy & 4-slot sampled parity under MTP + thinking (F10):** clamped `mtp_done <= pos - 1`
+  via `NemoChonk::prepare_prompt_resume()` so prior `draft()` tokens never linger in MTP cell `pos - 1`, enabled
+  `OWN_SLOT_WAIT_S` in `server.py` for `nc_time_sliced`, and ran short prefix continuations (`pos > 0 && n <= 64`)
+  through decode-exact slices (`<= decode_rows`). Verified live on rc6: `greedydiag` **0/5 base, 0/3 draftoff,
+  0/3 effortnone flips** (was 4/5 on rc5) and 4-slot `corners4` mixed short+1500-tok sampled parity **12/12 PASS**
+  (previously failed on rc2/rc5).
 - **Penalties accepted (F2):** `penalty_last_n` at empty generated history clamped to 0 instead of throwing;
-  verified live (HTTP 200 at empty history; penalties change output with history).
-- **Structured output with thinking on (F3):** root cause was that xgrammar empties GGUF control tokens
-  (Mistral 5's `[THINK]`/`[/THINK]`), so no engine grammar could close a thinking tag and every thinking-on
-  `response_format` request exhausted its budget. Fix: for mistral5+thinking the schema rides the template's
-  native `json_schema` kwarg into `[MODEL_SETTINGS]` (validated server-side). Verified live on rc5: conc-1
-  jsonprobe 8/8, slot-mode solo + 2-concurrent json/json_schema all 200 finish=stop with valid JSON.
-- **Spill prefill watchdog stall fixed (F6):** `NemoChonk::forward` and the pipelined stage threads now emit
-  progress beats per chunk; the exact failure case (1-card `NC_SPILL`, default 60 s watchdog, MTP on, 24k-token
-  needle) now passes, and restart/restore via `--conversation-save` is verified.
-- **CLI fixes (F7/F8):** `xeway rm` also removes the `<id>.totals.json` sidecar (verified live in the rc5
-  get-lifecycle re-run); `xeway get` warns when the generated config id is a running server's id.
-- **Re-qualification on rc5** (engine SHA-256 `85fa170e…`, same engine as rc4 + the F3v2 serve fix): full
-  window evidence in [`docs/NEMOCHONK_IMPLEMENTATION.md`](docs/NEMOCHONK_IMPLEMENTATION.md) — W1d 22P/1F,
-  W3 vision 6/6 (CPU) + loan probes, W2c 8/8, W8 slot-json 5/5, W4 layouts 6/6, W2 corners + greedy4 8/8,
-  8-min soak 528/528 ok, get-lifecycle PASS; production restored rc=0 after every window. Open findings
-  awaiting owner decision: F4 (no prefix reuse on follow-up turns), F9 (GPU loan layout constraint), F10
-  (greedy solo/concurrent parity can flip at near-ties under MTP+thinking; sampled parity holds).
+  verified live (HTTP 200 at empty history; penalties change output with history; `slot_penalty_ok` PASS at conc 4).
+- **Structured output with thinking on (F3):** for mistral5+thinking the schema rides the template's native
+  `json_schema` kwarg into `[MODEL_SETTINGS]` (validated server-side) while `thinking=False` retains the plain
+  engine grammar; verified live across conc-1 (8/8), slot-mode solo + 2-concurrent (5/5), and conc-4.
+- **Spill prefill watchdog stall fixed (F6):** `NemoChonk::forward` and pipelined stage threads emit progress
+  beats per chunk; 1-card `NC_SPILL` 24k-token needle with default 60 s watchdog + MTP on passes 6/6, and
+  restart/restore via `--conversation-save` is verified.
+- **CLI fixes (F7/F8):** `xeway rm` removes the `<id>.totals.json` sidecar (verified live); `xeway get` warns
+  when the generated config id is a running server's id.
+- **Qualification evidence:** full rc5 + rc6 window tables and evidence paths in
+  [`docs/NEMOCHONK_IMPLEMENTATION.md`](docs/NEMOCHONK_IMPLEMENTATION.md); production restored `rc=0` after every
+  window.
 
 ---
 

@@ -167,13 +167,14 @@ while True:
                 print(f"ERR BGEN: no such free slot (--batch {slots}) or a bad max_new", flush=True)
                 continue
             if nc:
-                # nc_admit's contract: basic sampling keys and ckpt=0 only (plus img_keys on BGENI), and ckpt=0 present
-                ckpt_seen = ckpt_zero = False
+                # nc_admit's contract: full sampling/penalties/grammar/checkpoints + img_keys on BGENI
                 bad = None
                 for kv in keys:
                     k, _, v = kv.partition("=")
                     if k == "ckpt":
-                        ckpt_seen, ckpt_zero = True, v == "0"
+                        if v not in ("0", "1"):
+                            bad = "ckpt must be 0 or 1"
+                            break
                     elif k == "draft":
                         if v not in ("mtp", "off"):
                             bad = "only draft=mtp or draft=off is supported by NemoChonk slots"
@@ -181,13 +182,10 @@ while True:
                     elif k == "img_keys" and head == "BGENI":
                         pass
                     elif k not in BASIC:
-                        bad = f"key {k} is not supported by NemoChonk slots (basic sampling and ckpt=0 only)"
+                        bad = f"key {k} is not supported by NemoChonk slots"
                         break
                 if bad is not None:
                     print(f"ERR BGEN: {bad}", flush=True)
-                    continue
-                if not ckpt_seen or not ckpt_zero:
-                    print("ERR BGEN: NemoChonk slots require ckpt=0 (no checkpoint reuse)", flush=True)
                     continue
             if LOG:
                 LOG.write(f"# ADMIT {slot} {len(active)}\n"); LOG.flush()
@@ -389,48 +387,82 @@ class NcSlotsService(unittest.TestCase):
             self.assertEqual(len(self.svc.history), 2)
         self.wait_slots_free()
 
-    def test_no_checkpoint_recording_but_held_bookkeeping_kept(self):
-        """nc mode: conv_checkpoints.record_slot is never called - not at a slot's BDONE, not when the consumer
-        leaves at the stop token, not in the background BSTOP drain of a stop-string reply (the engine's nc path
-        runs ckpt=0 and re-reads the full prompt into the slot, so there is no engine checkpoint to mirror) -
-        while the slot_held bookkeeping pick_slot and SlotLease need is kept."""
-        self.start(info=["batch_slots=2", "slot_cache=0", "nc_slots=2"])
-        with mock.patch.object(self.engine.conv_checkpoints, "record_slot") as rec:
-            out = {}
+    def test_checkpoint_recording_and_prompt_end_slot_routing(self):
+        """nc mode: conv_checkpoints.record_slot IS called on slot completion and background BSTOP drain, and
+        pick_slot routes a follow-up turn (whose thinking was stripped) back to the slot holding its prompt-end."""
+        self.start(info=["batch_slots=2", "slot_cache=1", "nc_slots=2"])
+        out = {}
 
-            def go(k, t, **kw):
-                out[k] = self.chat(t, **kw)
-            a = threading.Thread(target=go, args=("a", "first question LONGREPLY"))
-            a.start()
-            time.sleep(0.05)
-            go("b", "second question")
-            a.join(30)
-            # a consumer that leaves mid-slot at a stop string: the background BSTOP drain must not record either
-            go("c", "hi LONGREPLY", stop=["la la"])
-            rec.assert_not_called()
+        def go(k, t, **kw):
+            out[k] = self.chat(t, ckpt=False, **kw)
+        a = threading.Thread(target=go, args=("a", "first question LONGREPLY"))
+        a.start()
+        time.sleep(0.05)
+        go("b", "second question")
+        a.join(30)
+        # a consumer that leaves mid-slot at a stop string: the background BSTOP drain also records checkpoints
+        go("c", "hi LONGREPLY", stop=["la la"])
         self.assertEqual(out["a"]["choices"][0]["message"]["content"], "ok, " + "la " * 15 + "done.")
         self.assertEqual(out["b"]["choices"][0]["message"]["content"], "ok, done.")
         self.assertEqual(out["c"]["choices"][0]["message"]["content"], "ok, ")
         self.assertTrue(any(h for h in self.engine.slot_held), "slot_held bookkeeping is kept")
-        for b in range(self.engine.batch):
-            self.assertEqual(self.engine.conv_checkpoints.slot_checkpoints(b), [])
         self.wait_slots_free()
+        # Prompt-end matching routes a thinking-stripped follow-up back to the slot whose slot_prompt is its prefix.
+        self.engine.slot_prompt[1] = [10, 20, 30, 40, 50]
+        self.engine.slot_held[1] = [10, 20, 30, 40, 50, 99, 98, 97]
+        self.engine.slot_prompt[0] = [1, 2, 3]
+        self.engine.slot_held[0] = [1, 2, 3, 4]
+        with self.engine.slot_cv:
+            picked = self.engine.pick_slot([10, 20, 30, 40, 50, 60, 70])
+        self.assertEqual(picked, 1)
 
-    def test_request_without_ckpt0_is_admitted_with_checkpoints_disabled(self):
-        """Nc BGEN requires ckpt=0, but the HTTP client need not know that contract: the server adds it in this mode,
-        the fake engine admits the request, and the default mode still leaves the key absent."""
-        self.start(info=["batch_slots=2", "nc_slots=2"])
+    def test_request_without_ckpt0_keeps_checkpoints_enabled(self):
+        """Nc BGEN supports checkpoints by default: omitting strata_checkpoint sends no ckpt=0, while explicit
+        strata_checkpoint=False sends ckpt=0."""
+        self.start(info=["batch_slots=2", "slot_cache=1", "nc_slots=2"])
         self.engine.SLOT_PARK_S = 0.05
-        r = self.chat("no checkpoint key here", ckpt=False)
+        r = self.chat("checkpoints enabled by default", ckpt=False)
         self.assertEqual(r["choices"][0]["message"]["content"], "ok, done.")
         sent = self.sent()
         bgen = [x for x in sent if x.startswith("BGEN ")]
-        self.assertTrue(bgen, sent)
-        self.assertTrue(all("ckpt=0" in x for x in bgen), bgen)
+        self.assertEqual(len(bgen), 1, sent)
+        self.assertNotIn("ckpt=0", bgen[0], bgen)
         self.assertFalse(any(x.startswith(("GEN ", "GENI ", "BYIELD ")) for x in sent), sent)
         self.wait_slots_free()
-        r = self.chat("with ckpt=0 explicitly")
+        r = self.chat("with ckpt=0 explicitly", ckpt=True)
         self.assertEqual(r["choices"][0]["message"]["content"], "ok, done.")
+        bgen2 = [x for x in self.sent() if x.startswith("BGEN ")]
+        self.assertEqual(len(bgen2), 2, bgen2)
+        self.assertIn("ckpt=0", bgen2[1], bgen2)
+
+    def test_enc_command_serializes_with_concurrent_bgen(self):
+        """F9 regression: encode_images() acquires self.ctl so an ENC command running concurrently with BGEN
+        never steals DONE/BADM lines from self.lines or hangs the paired text request."""
+        self.start(info=["batch_slots=2", "nc_slots=2", "vision_dynamic=1"])
+        enc_err: list[str] = []
+        txt_out: list[dict] = []
+
+        def run_txt():
+            txt_out.append(self.chat("concurrent text LONGREPLY", ckpt=False))
+
+        def run_enc():
+            try:
+                self.engine.encode_images([(Path("/tmp/a.png"), Path("/tmp/a.sve"))], register=True)
+            except ValueError as e:
+                enc_err.append(str(e))
+
+        t1 = threading.Thread(target=run_txt)
+        t2 = threading.Thread(target=run_enc)
+        t1.start()
+        t2.start()
+        t1.join(15)
+        t2.join(15)
+        self.assertFalse(t1.is_alive(), "text request hung during concurrent ENC")
+        self.assertFalse(t2.is_alive(), "ENC request hung during concurrent BGEN")
+        self.assertEqual(len(txt_out), 1)
+        self.assertEqual(txt_out[0]["choices"][0]["message"]["content"], "ok, " + "la " * 15 + "done.")
+        self.assertEqual(len(enc_err), 1)
+        self.wait_slots_free()
 
     def test_penalties_accepted_and_unsupported_key_returns_400(self):
         """NemoChonk slots accept penalties (repetition_penalty -> penalty_repeat) and return HTTP 400 (not a
