@@ -32,6 +32,8 @@ public:
         int slots = 1;           ///< time-sliced sequence slots (1: the existing single-sequence behavior; >1:
                                  ///<   independent recurrent/KV/sampler/MTP state per slot, switched between whole
                                  ///<   forwards)
+        bool usage = false;      ///< count every routed (layer, expert) on the device (`usage_counts`), for the web
+                                 ///<   console's heat grid; off: the routing is not counted
     };
     /// A dump of a device buffer of `rows` rows of `width` floats, under llama.cpp's name for it (attn_norm, gdp_out,
     /// kqv_out, l_out, result_norm) and its layer (-1: none).
@@ -141,6 +143,9 @@ public:
     uint64_t device_bytes() const;
     /// Routed expert weights held in pinned host USM (NC_SPILL=1); device_bytes() never includes these.
     uint64_t host_bytes() const;
+    /// The routing counted since load (Options::usage), layer-major: a row of `n_expert` doubles a trunk layer that
+    /// routes, summed over the stages.  False with `err` when the histogram was not asked for.
+    bool usage_counts(std::vector<double>& heat, std::string& err) const;
     void set_dump(Dump d);
 
 private:

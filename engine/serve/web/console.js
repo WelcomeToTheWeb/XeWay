@@ -147,6 +147,11 @@ const expertsOf = (c, i) => {
   if (!x?.known || (x.by_layer && !x.units)) return layersOf(c, i);
   if (x.usage === "counts" || x.usage === "rank") {
     const heat = tr("c.expertHeat", "{n} experts · usage heat", {n: fmt(unitsOnCard(x, i).length)});
+    if (x.whole) {
+      const cc = x.cards?.[i] || x.cards?.[0];
+      const n = cc ? (cc.last ?? x.layers - 1) - (cc.first ?? 0) + 1 : x.layers;
+      return `${tr("c.layerHeat", "{n} layers · whole in VRAM", {n: fmt(n)})} · ${heat}`;
+    }
     return x.tensor ? `${layersOf(c, i)} · ${heat}` : heat;
   }
   if (x.whole) {
@@ -162,7 +167,8 @@ const expertHeat = (uses, peak, rank, ranked) => uses == null
   : uses > 0 && peak > 0 ? 0.2 + 0.8 * Math.sqrt(uses / peak) : 0.12;
 // 160 cells make at most 32 columns at five rows; a cell holds a band of the existing expert ranking.
 const groupUnits = (units, target = 160) => { const size = Math.max(1, Math.ceil(units.length / target)); return Array.from({length: Math.ceil(units.length / size)}, (_, k) => units.slice(k * size, (k + 1) * size)); };
-const groupRows = (groups) => Math.min(5, groups.length);
+// every grid is five rows: more cells become columns, fewer leave the grid's last rows out
+const groupRows = () => 5;
 const expertKey = (u) => `${u[0]}:${u[1]}`;
 // Only new use flashes: the first sample, an idle group and a counter reset leave the cumulative heat alone.
 const expertUsageChanges = (before, after) => {
@@ -185,7 +191,9 @@ function die(i) {
   const x = S.experts, c = x?.cards?.[i] || x?.cards?.[0], vram = x?.cards?.length || 0;
   if (!x?.known) return el("span", {class: "none"}, x ? tr("c.noExperts", "This engine reports no expert placement.") : "");
   const name = (la) => tr("c.layer", "Layer {n}", {n: la});
-  if (x.whole) {
+  // a routed whole-layer model's experts, once its live sidecar exists (the same heat grid a tiered model gets)
+  const units = x.units?.length ? unitsOnCard(x, i) : null;
+  if (x.whole && !units) {
     // Every layer is whole on a card (NemoChonk): a cell a layer, shaded by its place in the card's range.
     const first = c.first ?? 0, last = c.last ?? x.layers - 1, n = last - first + 1;
     const gib = c.gib ? ` · ${c.gib.toFixed(1)} GiB` : "";
@@ -198,11 +206,11 @@ function die(i) {
           style: {opacity: String(0.35 + 0.65 * (k + 1) / n)}});
       }));
   }
-  if (!x.by_layer) {
+  if (!x.by_layer && !units) {
     const parts = [["v", c.held], ["r", x.ram], ["d", x.disk]].filter((p) => p[1]);
     return el("div", {class: "one", tip: tr("c.noRanking", "The engine keeps no ranking for this model, so this is the sum over all layers.")}, parts.map(([k, n]) => el("i", {class: k, style: {flex: String(n)}})));
   }
-  if (!x.units) {   // an older server: keep its layer placement until the page and API are updated together
+  if (!units) {   // an older server: keep its layer placement until the page and API are updated together
     const last = x.tensor || c.last == null ? x.layers - 1 : c.last;
     return x.by_layer.slice(c.first, last + 1).map((row, k) => {
       const held = row.slice(0, vram).reduce((a, b) => a + b, 0), parts = [["v", "VRAM", held], ["r", tr("c.ram", "RAM"), row[vram]], ["d", tr("c.disk", "Disk"), row[vram + 1]]].filter((p) => p[2]);
@@ -210,7 +218,6 @@ function die(i) {
         parts.map((p) => el("i", {class: p[0], style: {flex: String(p[2])}})));
     });
   }
-  const units = unitsOnCard(x, i);
   if (!units.length) return el("span", {class: "none"}, tr("c.noResidentExperts", "No resident experts are reported for this card."));
   const counts = x.usage === "counts", groups = groupUnits(units), rows = groupRows(groups);
   const totals = groups.map((group) => group.reduce((sum, u) => sum + (u[4] || 0), 0));

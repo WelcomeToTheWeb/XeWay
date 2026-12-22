@@ -9,6 +9,9 @@ The placement comes from two sources.  The engine's start lines give the counts:
 the layers a later card runs, the experts copied to RAM.  The ranking it keeps (--expert-profile-save) says which ones:
 each card holds the first of its own layers' experts in that order, RAM the next ones, and the rest is read from the
 model's files.  The engine writes the ranking every few minutes, so the picture is that old (`ranked_at`).
+
+A whole-layer model (NemoChonk) names each routed layer's experts and their histogram row in its start lines, and
+the same sidecar holds their counts: those experts are drawn as the heat grid too, a card's layers whole in VRAM.
 """
 from __future__ import annotations
 
@@ -25,7 +28,7 @@ CACHE = re.compile(r"expert cache (\d+) slots")
 SPLIT = re.compile(r"layer split: \w+? ?runs layers (\d+)-(\d+), expert cache (\d+) slots")
 IN_RAM = re.compile(r"resident CPU experts: [\d.]+ GiB, (\d+) experts")
 OTHER_HALF = re.compile(r"tensor parallel: \w+ holds all (\d+) experts of its half")
-WHOLE = re.compile(r"layer (\d+) loaded on GPU (\d+) \(([\d.]+) GiB")     # NemoChonk's: a layer whole on one card
+WHOLE = re.compile(r"layer (\d+) loaded on GPU (\d+) \(([\d.]+) GiB[^)]*\)(?:, (\d+) experts \(moe (\d+)\))?")
 PAIRS = re.compile(r"profile .*: (\d+) ranked pairs")
 BAD = re.compile(r"\b(fatal|error|failed|failure|device_lost|non-finite|out of memory|refused)\b", re.I)
 WARN = re.compile(r"\b(warning|warn|falls? back|stalled|retry|retrying|does not fit)\b", re.I)
@@ -134,17 +137,72 @@ def start_counts(text: str) -> dict | None:
 
 
 def whole_layers(text: str) -> dict | None:
-    """The placement of an engine that loads every layer whole onto a card and says so, or None."""
-    found = [(int(la), int(gpu), float(gib)) for la, gpu, gib in WHOLE.findall(text)]
+    """The placement of an engine that loads every layer whole onto a card and says so, or None.
+
+    A routed layer also names its experts and their row in the routing histogram (`routed`: (layer, gpu, experts,
+    moe row)).  That is what lets the console show a whole-layer MoE model's experts, not only its layers.
+    """
+    found = [(int(la), int(gpu), float(gib), int(n or 0), int(moe) if moe else -1)
+             for la, gpu, gib, n, moe in WHOLE.findall(text)]
     if not found:
         return None
     cards = []
-    for gpu in sorted({g for _, g, _ in found}):
-        own = [(la, gib) for la, g, gib in found if g == gpu]
+    for gpu in sorted({g for _, g, _, _, _ in found}):
+        own = [(la, gib) for la, g, gib, _, _ in found if g == gpu]
         cards.append({"first": min(la for la, _ in own), "last": max(la for la, _ in own), "gib": own[-1][1]})
-    return {"known": True, "whole": True, "ranked_at": None, "tensor": False, "by_layer": None, "experts": None,
-            "total": None, "layers": max(la for la, _, _ in found) + 1, "cards": cards, "ram": 0, "disk": 0,
-            "usage": "none", "units": []}
+    routed = [(la, gpu, n, moe) for la, gpu, _, n, moe in found if n > 0 and moe >= 0]
+    experts = max((n for _, _, n, _ in routed), default=None)
+    return {"known": True, "whole": True, "ranked_at": None, "tensor": False, "by_layer": None,
+            "experts": experts, "total": len(routed) * experts if routed and experts else None,
+            "layers": max(la for la, _, _, _, _ in found) + 1, "cards": cards, "ram": 0, "disk": 0,
+            "usage": "none", "units": [], "routed": routed}
+
+
+def read_usage(path: str | None, experts: int):
+    """(rows, layer-major uint32 counts) of a live FREQ sidecar of any layer count, or (0, None).
+
+    A whole-layer model's histogram carries one row a routed layer, and the MTP layer's after them; the rows the
+    placement names come first, so a longer file is read as far as the placement needs it.
+    """
+    if not path or experts <= 0:
+        return 0, None
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+    except OSError:
+        return 0, None
+    body = data[4:]
+    if data[:4] != b"FREQ" or not body or len(body) % (4 * experts):
+        return 0, None
+    return len(body) // (4 * experts), [v[0] for v in struct.iter_unpack("<I", body)]
+
+
+def whole_usage(view: dict, args) -> dict:
+    """A whole-layer view with its experts' routing counts, when the engine writes the live sidecar.
+
+    Every routed layer's experts become console units ([layer, expert, card, rank, uses]), so the page draws the
+    same heat grid a tiered model gets; without counts the layer grid stands (the `routed` key stays internal).
+    """
+    routed = view.get("routed") or []
+    out = {k: v for k, v in view.items() if k != "routed"}
+    experts = view.get("experts") or 0
+    if not routed or experts <= 0:
+        return out
+    path = usage_sidecar(args)
+    _, counts = read_usage(path, experts)
+    if not counts or not path:
+        return out
+    card_of = {gpu: i for i, gpu in enumerate(sorted({g for _, g, _, _ in routed}))}
+    units = []
+    for la, gpu, n, moe in routed:
+        for e in range(min(n, experts)):
+            idx = moe * experts + e
+            units.append([la, e, card_of[gpu], idx, counts[idx] if idx < len(counts) else None])
+    try:
+        at = os.path.getmtime(path)
+    except OSError:
+        at = None
+    return {**out, "usage": "counts", "units": units, "live_at": at}
 
 
 def place(counts: dict, ranking) -> dict:
@@ -241,6 +299,16 @@ def profile_save_path(args) -> str | None:
     return None
 
 
+def usage_sidecar(args) -> str | None:
+    """The live FREQ file the engine keeps: --expert-usage's own path, else .live beside --expert-profile-save's."""
+    args = [str(a) for a in args or []]
+    for flag in ("--expert-usage", "--expert-profile-save"):
+        if flag in args and args.index(flag) + 1 < len(args):
+            p = args[args.index(flag) + 1]
+            return p if flag == "--expert-usage" else p + ".live"
+    return None
+
+
 class Experts:
     """place() of the running engine, recomputed when its log, profile, or newer live sidecar changes."""
 
@@ -257,7 +325,7 @@ class Experts:
                     self.whole = None
                 self.counts_key, self.counts = key, None
                 if self.whole and self.whole[1]:
-                    return self.whole[0]
+                    return whole_usage(self.whole[0], args)
                 try:
                     with open(log or "", "rb") as f:
                         f.seek(int(start or 0))
@@ -269,14 +337,13 @@ class Experts:
                 except OSError:
                     pass
             if not self.counts:
-                return self.whole[0] if self.whole else {"known": False}
+                return whole_usage(self.whole[0], args) if self.whole else {"known": False}
             path = profile_path(args)
             try:
                 at = os.path.getmtime(path) if path else None
             except OSError:
                 path = at = None
-            live_path = profile_save_path(args) or path
-            live = live_path + ".live" if live_path else None
+            live = usage_sidecar(args) or (path + ".live" if path else None)
             try:
                 live_at = os.path.getmtime(live) if live else None
             except OSError:

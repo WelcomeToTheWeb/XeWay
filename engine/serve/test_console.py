@@ -176,6 +176,40 @@ class Placement(unittest.TestCase):
         self.assertEqual((v["usage"], v["units"]), ("none", []))
         self.assertEqual(v["cards"], [{"first": 0, "last": 1, "gib": 2.5}, {"first": 2, "last": 2, "gib": 0.87}])
 
+    def test_a_whole_layer_moe_model_shows_its_experts_from_the_live_sidecar(self):
+        start = ("nemochonk: layer 0 loaded on GPU 0 (0.94 GiB there so far), 4 experts (moe 0)\n"
+                 "nemochonk: layer 1 loaded on GPU 0 (2.50 GiB there so far)\n"
+                 "nemochonk: layer 2 loaded on GPU 1 (0.87 GiB there so far), 4 experts (moe 1)\n"
+                 "xestrata (nemochonk): warm-up window 2.07 s\n")
+        with tempfile.TemporaryDirectory() as d:
+            log, save = Path(d) / "e.log", Path(d) / "p.bin"
+            log.write_text(start, encoding="utf-8")
+            live = Path(str(save) + ".usage")
+            live.write_bytes(b"FREQ" + struct.pack("<12I", *range(100, 112)))   # the two routed rows, then the MTP's
+            v = C.Experts().get(str(log), 0, ["--expert-usage", str(live)])
+        self.assertTrue(v["known"] and v["whole"])
+        self.assertEqual((v["usage"], v["experts"], v["total"], v["layers"]), ("counts", 4, 8, 3))
+        self.assertEqual(v["cards"], [{"first": 0, "last": 1, "gib": 2.5}, {"first": 2, "last": 2, "gib": 0.87}])
+        self.assertEqual(v["units"][0], [0, 0, 0, 0, 100])
+        self.assertEqual(v["units"][3], [0, 3, 0, 3, 103])
+        self.assertEqual(v["units"][4], [2, 0, 1, 4, 104])                    # layer 2's first expert, on card 1
+        self.assertEqual(len(v["units"]), 8)
+        self.assertNotIn("routed", v)
+
+    def test_the_sidecar_is_expert_usage_s_path_or_the_profile_save_s_live(self):
+        self.assertEqual(C.usage_sidecar(["--expert-usage", "/x/u"]), "/x/u")
+        self.assertEqual(C.usage_sidecar(["--expert-profile-save", "/x/p"]), "/x/p.live")
+        self.assertEqual(C.usage_sidecar(["--expert-profile-save", "/x/p", "--expert-usage", "/x/u"]), "/x/u")
+        self.assertIsNone(C.usage_sidecar([]))
+        self.assertIsNone(C.usage_sidecar(None))
+
+    def test_a_whole_layer_model_without_a_sidecar_keeps_its_layer_grid(self):
+        start = ("nemochonk: layer 0 loaded on GPU 0 (0.94 GiB there so far), 4 experts (moe 0)\n"
+                 "xestrata (nemochonk): warm-up window 2.07 s\n")
+        v = self.view(start)                                                   # a profile, but no host of the live file
+        self.assertEqual((v["usage"], v["units"]), ("none", []))
+        self.assertEqual(v["total"], 4)                                        # the placement still names its experts
+
     def test_the_tensor_layout_names_every_card_it_runs_on(self):
         from serve import xpu_stats
         cards = ["0000:03:00.0", "0000:07:00.0", "0000:0b:00.0"]
@@ -359,6 +393,24 @@ console.log(JSON.stringify([
         self.assertIn("grid-auto-flow:column", groups)
         self.assertIn("minmax(0,1fr)", groups)
 
+    def test_the_layer_grid_is_five_rows_too(self):
+        layer = re.search(r"\.die \.layer-grid\{([^}]*)\}", self.CSS).group(1)
+        self.assertIn("grid-template-rows:repeat(5,14px)", layer)
+        self.assertIn("grid-auto-flow:column", layer)
+
+    @unittest.skipUnless(shutil.which("node"), "node is not installed")
+    def test_the_row_count_is_always_five(self):
+        line = next(x for x in self.JS.splitlines() if x.startswith("const groupRows = "))
+        out = subprocess.run(["node", "-e",
+                              f"{line}console.log(JSON.stringify([0,1,3,5,7].map((n)=>groupRows(Array(n)))))"],
+                             capture_output=True, text=True, check=True).stdout
+        self.assertEqual(json.loads(out), [5, 5, 5, 5, 5])
+
+    def test_a_routed_whole_layer_model_gets_the_expert_grid(self):
+        die = re.search(r"function die\(i\) \{(.*?)\n\}", self.JS, re.S).group(1)
+        self.assertIn("const units = x.units?.length ? unitsOnCard(x, i) : null;", die)
+        self.assertIn("if (x.whole && !units)", die)
+
     def test_new_use_flashes_and_reduced_motion_uses_a_static_highlight(self):
         self.assertIn("min-width:0;opacity:var(--heat,1)", self.CSS)
         self.assertIn(
@@ -380,8 +432,9 @@ console.log(JSON.stringify([
                  "Math.max(0,...groups.map((g)=>g.length))];})")
         script = "\n".join(lines) + f"\nconsole.log(JSON.stringify({calls}))"
         out = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout
+        # five rows in every case, more cells becoming columns (never more or fewer rows)
         self.assertEqual(json.loads(out), [
-            [0, 0, 0, 0], [1, 1, 1, 1], [5, 5, 1, 1],
+            [0, 5, 0, 0], [1, 5, 1, 1], [5, 5, 1, 1],
             [81, 5, 17, 2], [160, 5, 32, 64], [160, 5, 32, 125],
         ])
 

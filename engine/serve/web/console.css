@@ -98,8 +98,8 @@ main{flex:1;min-width:0;display:flex;flex-direction:column}
 .die .expert-group.in-use{position:relative;z-index:1;animation:expert-use .9s ease-out}
 @keyframes expert-use{0%{opacity:1;filter:brightness(1.6);box-shadow:0 0 0 2px var(--pin-b),0 0 12px var(--pin-b)}100%{opacity:var(--heat);filter:brightness(1);box-shadow:0 0 0 0 transparent,0 0 0 0 transparent}}
 .die .expert:hover{outline:2px solid var(--ink);outline-offset:1px}
-.die .layer-grid{grid-template-columns:repeat(auto-fill,minmax(14px,1fr))}
-.die .layer{aspect-ratio:1.4;min-width:8px}
+.die .layer-grid{grid-auto-flow:column;grid-auto-columns:minmax(8px,1fr);grid-template-rows:repeat(5,14px)}
+.die .layer{aspect-ratio:auto;width:100%;height:14px;min-width:0}
 .expert-grid:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 .v{background:var(--vram)} .r{background:var(--ram)} .d{background:var(--disk)}
 .gauges{display:grid;grid-template-columns:max-content minmax(0,1fr) max-content;gap:3px 12px;align-items:center;font-size:13px}

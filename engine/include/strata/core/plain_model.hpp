@@ -277,6 +277,10 @@ struct PlainOptions {
     /// The routed experts written here, a record a token and MoE layer as generate.cpp's --dump-routing writes them
     /// (int32 layer, int32 k, k int32 ids, k float weights, 0 here): tools/make_profile.py reads them.  Empty: none.
     std::string dump_routing;
+    /// Count every (moe layer, expert) this run routes, even when the VRAM tier holds them all (a whole-layer
+    /// model's resident graph), so the serve loop can write generate.cpp's FREQ sidecar for the web console.  The
+    /// plain engine's --expert-usage turns it on; off: `heat_` fills only where the tier or --dump-routing needs it.
+    bool count_routing = false;
     /// --window-hashes PATH: a line per serial verify window (index, position, size, a hash of its final normed rows,
     /// its argmaxes), the answer-drift fingerprint generate.cpp writes (strata/spec/window_hash.hpp).  Empty: none.
     std::string window_hashes;
@@ -953,6 +957,10 @@ public:
     /// Writes what this run learned as a profile (rank_learned_profile: the experts in VRAM now, then by the routing
     /// counted since the load, then by the profile it started from), for the next load's `profile`.
     bool save_profile(const std::string& path, std::string& err) const;
+    /// Writes the routing counted since the load as expert_cache.hpp's FREQ sidecar (n_moe_ layers, spec_.n_expert
+    /// experts; the MTP layer's row last when it routes), the file the web console reads once a second.  The stages
+    /// of a layer split count their own layers, so their rows are summed here as save_profile sums them.
+    bool write_usage(const std::string& path, std::string& err) const;
     /// XESTRATA_QSA_SCAN_PROFILE=1: QSA index scan (block scores + top-k) and attention timing share over decode windows.
     std::string qsa_scan_profile_report() const;
 
@@ -1544,6 +1552,8 @@ private:
     bool all_resident(int64_t rings, const int64_t* layers, std::string& err);
     bool capture_res(int T, bool mtp, strata::gpu::Graph*& exec, std::string& err);
     void res_count();
+    /// NemoChonk's side of write_usage: its stages' device histograms (plain_model_nemochonk.cpp, where NcState is)
+    bool nc_usage(const std::string& path, std::string& err) const;
     /// A MoE layer's ring and its experts in the window's graph (record_block, record_moe)
     void moe_ring(int64_t ml, int T, uint32_t& ring, const float* rlog, strata::gpu::Stream cs);
     bool moe_experts(int64_t ml, int T, uint32_t ring, std::vector<strata::gpu::Graph*>& segs, strata::gpu::Stream cs,
@@ -2228,6 +2238,8 @@ private:
     std::vector<std::vector<int32_t>> free_;      ///< per moe layer, its free slots
     std::vector<int64_t> slot_layer_;             ///< per slot, the moe layer it holds experts of
     std::vector<double> heat_;                    ///< [moe layer][expert] routed entries since the load
+    bool live_usage_ = false;                     ///< count_routing: the console's FREQ sidecar wants every window
+    bool count_routes_ = false;                   ///< whether a window publishes its routing to the host for counting
     std::FILE* route_dump_ = nullptr;             ///< --dump-routing's file, or null
     std::FILE* hash_file_ = nullptr;              ///< --window-hashes' file, opened on the first window, or null
     /// `n` tokens' `k` routed experts of MoE layer `layer` into --dump-routing's file

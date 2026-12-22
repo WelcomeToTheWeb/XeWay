@@ -63,6 +63,7 @@ struct Layer {
     // straight into qkv
     const void* qkv8 = nullptr;
     bool rec = false, routes = false, ffn = false;
+    int64_t moe = -1;   // the trunk layer's row in the routing histogram (Options::usage), or -1
     int idx = -1;   // the layer's recurrent state or K/V cache
     const float *attn_norm = nullptr, *a_read = nullptr, *a_mix = nullptr, *a_write = nullptr;
     const float *f_read = nullptr, *f_mix = nullptr, *f_write = nullptr, *ffn_norm = nullptr;
@@ -227,6 +228,7 @@ struct NcStage {
           *lsum = nullptr;
     int32_t *idx = nullptr, *bounds = nullptr, *rows = nullptr, *cursor = nullptr, *slot = nullptr, *entry = nullptr,
             *iota = nullptr;
+    int32_t* usage_hist = nullptr;   // Options::usage: a row (E counts) a trunk routed layer, on this stage's GPU
     void* xqm = nullptr;
     // opt-in FP16 prompt products on the XMX engines (xmx_gemm), each matrix's FP16 copy beside its Q8_0 (the decode
     // windows'): two B70s at 32K, q/k/v 116 -> 40 ms a 2048-token chunk, +6.3 GiB.  NC_F16_DENSE=1 enables the copies;
@@ -1067,6 +1069,7 @@ struct NcStage {
         const std::string p = "blk." + std::to_string(l) + ".";
         b.rec = s.recurrent[(size_t) l];
         b.routes = s.layer_routes(l);
+        b.moe = s.moe_index(l);
         b.ffn = has(p + "ffn_norm.weight");
         if (!(b.attn_norm = vec(p + "attn_norm.weight", N, err)) || !(b.a_read = vec(p + "hc_attn_read.weight", 3, err)) ||
             !(b.a_mix = vec(p + "hc_attn_mix.weight", 9, err)) || !(b.a_write = vec(p + "hc_attn_write.weight", 3, err)))
@@ -1240,8 +1243,14 @@ struct NcStage {
         layers.resize((size_t) (le - lb));
         for (int64_t l = lb; l < le; ++l) {
             if (!load_layer(l, layers[(size_t) (l - lb)], err)) return false;
-            std::fprintf(stderr, "nemochonk: layer %lld loaded on GPU %d (%.2f GiB there so far)\n", (long long) l, dev,
-                         bytes / 1073741824.0);
+            // a routed layer names its experts and their row of the routing histogram: the web console reads these
+            // lines to put each expert on the card that holds its layer (serve/console_view.py)
+            if (layers[(size_t) (l - lb)].routes)
+                std::fprintf(stderr, "nemochonk: layer %lld loaded on GPU %d (%.2f GiB there so far), %lld experts (moe %lld)\n",
+                             (long long) l, dev, bytes / 1073741824.0, (long long) s.n_expert, (long long) s.moe_index(l));
+            else
+                std::fprintf(stderr, "nemochonk: layer %lld loaded on GPU %d (%.2f GiB there so far)\n", (long long) l, dev,
+                             bytes / 1073741824.0);
         }
         if (le == s.n_layer) {
             if (!(head_read = vec("hc_head_read.weight", 3, err)) || !(out_norm = vec("output_norm.weight", N, err)) ||
@@ -1291,6 +1300,15 @@ struct NcStage {
                 !(slot = dalloc<int32_t>(T * K, err)) || !(entry = dalloc<int32_t>(T * K, err)) ||
                 !(iota = dalloc<int32_t>(T * K, err)) || !(xqm = dalloc<uint8_t>((int64_t) act, err)))
                 return false;
+            // Options::usage: the web console's heat, one row an expert count a routed trunk layer (moe() adds into
+            // it on the device; the MTP layer keeps its row at zero)
+            if (opt.usage && s.n_moe_layers() > 0) {
+                if (!(usage_hist = dalloc<int32_t>(s.n_moe_layers() * E, err))) return false;
+                if (!gpu::memset(usage_hist, 0, (size_t) (s.n_moe_layers() * E) * sizeof(int32_t))) {
+                    err = std::string("nemochonk: the routing histogram: ") + gpu::last_error();
+                    return false;
+                }
+            }
             k::nc_iota(iota, T * K, cs);
             std::vector<int32_t> pb((size_t) (2 * (T + 1)));
             for (int64_t r = 0; r <= T; ++r) {
@@ -1626,7 +1644,9 @@ struct NcStage {
         if (T <= row_exact_rows()) k::f32_gemv_fp32_mmvf_multi(rt, N, b.router, logits, E, N, E, (int) T, cs);
         else k::f32_gemm_rows(rt, N, b.router, logits, E, N, E, T, cs);
         k::moe_route_sigmoid(logits, b.bias, T, E, K, s.expert_weights_norm, (float) s.expert_weights_scale, idx, wt, cs);
-        k::moe_route_lists(idx, wt, T, K, E, bounds, rows, wgrp, cursor, cs, slot, entry);
+        // Options::usage: the layer's row of the routing histogram, the kernel's atomic counts (null: not counted)
+        int32_t* acc = b.moe >= 0 && usage_hist != nullptr ? usage_hist + b.moe * E : nullptr;
+        k::moe_route_lists(idx, wt, T, K, E, bounds, rows, wgrp, cursor, cs, slot, entry, acc);
         tick(8);
         proj(b.lat_down, rt, lat, T);
         tick(9);
@@ -2118,6 +2138,7 @@ struct NemoChonk::Impl {
     Options opt;
     std::unique_ptr<GgufModel> mtp_model;
     std::vector<std::unique_ptr<NcStage>> stages;
+    int64_t usage_rows = 0;   // Options::usage: the routing histogram's rows (the trunk's routed layers)
     std::vector<float> xfer;   // the streams between two stages, a chunk's rows
     // a prompt of several chunks over several stages: each stage on its own thread, two buffers between two stages
     // (stage i writes chunk c into pipe[i][c % 2] once stage i + 1 has taken chunk c - 2 from it)
@@ -2321,6 +2342,7 @@ bool NemoChonk::load(const GgufModel& m, const ModelSpec& s, const Options& opt,
     try {
         p_->opt = opt;
         if (opt.slots < 1) { err = "nemochonk: slots must be at least 1"; return false; }
+        p_->usage_rows = opt.usage ? s.n_moe_layers() : 0;
         const int64_t n = opt.layers > 0 ? std::min(opt.layers, s.n_layer) : s.n_layer;
         std::vector<int64_t> cut{0};
         for (int64_t c : opt.split)
@@ -2494,6 +2516,27 @@ bool NemoChonk::draft(int32_t tok, int n, std::vector<int32_t>& out, std::string
 }
 
 uint64_t NemoChonk::mtp_sel_reused() const { return p_->stages.empty() ? 0 : p_->last().sel_reused; }
+
+bool NemoChonk::usage_counts(std::vector<double>& heat, std::string& err) const {
+    if (p_ == nullptr || p_->usage_rows <= 0 || p_->stages.empty()) {
+        err = "nemochonk: the routing histogram was not asked for (Options::usage)";
+        return false;
+    }
+    const int64_t rows = p_->usage_rows, E = p_->stages.front()->E;
+    if (E <= 0) { err = "nemochonk: no expert layer to count"; return false; }
+    heat.assign((size_t) (rows * E), 0.0);
+    std::vector<int32_t> host((size_t) (rows * E));
+    for (const auto& st : p_->stages) {
+        if (st->usage_hist == nullptr) continue;
+        set_current_device(st->dev);   // the histogram lives on the stage's own device
+        if (!gpu::copy(host.data(), st->usage_hist, host.size() * sizeof(int32_t))) {
+            err = std::string("nemochonk: the routing counts: ") + gpu::last_error();
+            return false;
+        }
+        for (size_t i = 0; i < host.size(); ++i) heat[i] += (double) std::max(host[i], 0);
+    }
+    return true;
+}
 
 bool NemoChonk::save(int64_t tokens, std::vector<std::vector<uint8_t>>& parts, std::vector<uint8_t>& typesize,
                      std::string& err) {
