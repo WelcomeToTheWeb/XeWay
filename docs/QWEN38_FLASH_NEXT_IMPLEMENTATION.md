@@ -189,6 +189,25 @@ The following are the gaps that keep rows below out of `PASS`; each is owned by 
   passed this check on answer correctness alone; C5 requires `cached_tokens > 0`, so C5 is the artifact behind the
   `FAIL`. Owner: this record; needs a server-log diagnosis and a fix.
 
+### Engine-side contract notes (code read, 2026-12-22, not measured)
+
+These come from reading `engine/src/program/generate.cpp` and `engine/docs/BATCHING.md` on this branch. They explain
+what the window flags do and do not do; none of them is a measured result.
+
+- **MTP needs `--spec` at 2 or more.** Without it the engine drops `--mtp` with `--mtp is ignored without --spec T`
+  (`generate.cpp:6561-6565`), and `SAVE`/`RESTORE` also refuse without `--mtp` (`generate.cpp:14770`). `xeway` writes
+  both, so only hand-made configs meet this.
+- **Grammar is off when `--batch-groups` is above 1.** The INFO line then reports `grammar=0` and a per-request grammar
+  is ignored (`generate.cpp:12767`, `15155-15159`). Window A's 4-slot config reported
+  `method: prompt_and_validate, constrained_decoding: false`, so its schema check evidences the validated path, not
+  grammar-constrained decoding; a constrained check needs `--batch-groups 1`.
+- **`--batch` bounds disagree between the usage text and the book.** The engine prints `2..8`
+  (`generate.cpp:976-978`), `docs/BATCHING.md:26` says 2-16, and the real ceiling is the window rows: 8, or 16 with
+  `--wide-window` (`include/strata/kernels/window_limits.hpp:20-24`). The qualified 4-slot window is inside every
+  reading.
+- **Video is product-side.** The engine has no video path; `serve/video_frames.py` samples frames and sends each as a
+  picture, so Window B's clip is evidence for that frame path and for nothing else in the engine.
+
 ## Phase 4 — frozen-release qualification (release `xeway-1.3.0`, 2026-12-22)
 
 Frozen release: `release/xeway-1.3.0`, BUILDINFO release `2026-12-22T11:47:32-05:00`, engine SHA-256
@@ -283,7 +302,7 @@ qualified.
 | Streaming, sampling, stop, and errors | OpenAI + Anthropic | `PASS` | Window A: SSE, HTTP 400 over-limit, cancel-then-serve, `/v1/messages` | Sampling stays at the config's temperature 1 for production traffic |
 | Reasoning and thinking controls | `reasoning_effort` low/medium/xhigh, off | `PASS` | Window A: `low` returns reasoning + answer, `none` returns no reasoning | `medium`/`xhigh` only inspected in the template |
 | Tool calls and tool results | streamed and multi-turn | `PASS` | Window A: call then result | Streaming tool deltas not separated from the call check |
-| JSON/schema response formats | `json_object`, `json_schema` | `PASS` | Window A: strict schema parsed | `json_object` covered by the same path |
+| JSON/schema response formats | `json_object`, `json_schema` | `PASS` | Window A: strict schema parsed | Validated (`prompt_and_validate`), not grammar-constrained, because 4 slots turn grammar off; `json_object` covered by the same path |
 | Conversation cache and save/restore | 12 GiB cache, `--conversation-save` | `PARTIAL` | Window A: 117,687 cached tokens, 96.19 s → 0.51 s | 1-card 60K reuse `FAIL` (F13); disk restore across a restart not run |
 | Native and advertised context | 131,072 served (262,144 native) | `PASS` | Window A: 117,677-token prompt, 400 over 131,072 | 262,144 single-chat not measured |
 | Long-context recall and indexer state | needle at 8K/32K/120K | `PASS` | Window A: exact code at 7,917 / 31,437 / 117,677 tokens | 250K rung moved to the 262,144 single-chat window |
