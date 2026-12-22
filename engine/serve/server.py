@@ -105,7 +105,7 @@ from serve import script_guard  # noqa: E402
 from serve import context_compress  # noqa: E402
 from serve.structured import (StructuredOutputError, answer_grammar, checked_calls, constrained_tools,  # noqa: E402
                               call_names_grammar, extract_json, prepare_format, strict_schemas, tool_grammar,
-                              validated_json)
+                              template_format_kwargs, validated_json)
 from serve import responses as responses_api  # noqa: E402
 from serve.responses import ResponsesError, error_body as responses_error_body  # noqa: E402
 from serve import images as images_api  # noqa: E402
@@ -14625,6 +14625,7 @@ def make_handler(svc: Service):
                     raise ValueError(f"{key} must be a whole number")
             bias_api.normalize(req.get("logit_bias"), len(getattr(svc.tok, "tokens", ())) or None)
             messages, tools, kw = openai_to_messages(req)
+            template_format_kwargs(kw, req.get("response_format"), getattr(svc.template, "call_form", "qwen"))
             require_messages(messages)   # an empty conversation is a 400, as OpenAI answers it, not a reply to nothing
             self._no_local_images(messages)
             prompt_tools = tools
@@ -15151,6 +15152,8 @@ def make_handler(svc: Service):
                 tools = (tools or []) + offered
                 skipped = [k for k in skipped if not k.startswith("web_search")]
             kw = responses_api.template_kwargs(req, {"reasoning_effort": svc.effort_default()})
+            template_format_kwargs(kw, responses_api.text_format(req),
+                                   getattr(svc.template, "call_form", "qwen"))
             messages = responses_api.verbosity_messages(req, messages)
             if req.get("truncation") not in (None, "auto", "disabled"):
                 raise ResponsesError('truncation is "auto" or "disabled"', "truncation")
@@ -15280,6 +15283,7 @@ def make_handler(svc: Service):
             read for the same request, rendered and tokenized - the model does not run."""
             req = svc.with_shared(req, "anthropic")
             messages, tools, kw = anthropic_to_messages(req, svc.anthropic_think_unasked)
+            template_format_kwargs(kw, anthropic_format(req), getattr(svc.template, "call_form", "qwen"))
             if tool_choice_of(req.get("tool_choice"))[0] == "none":   # as the request itself: no tools offered
                 tools = None
             force = forced_call(req.get("tool_choice"), tools, getattr(svc.template, "call_form", "qwen"))
@@ -15317,6 +15321,7 @@ def make_handler(svc: Service):
                     "max_uses": sum(uses) if uses else None,
                     "locale": search_api.locale(ws.get("user_location"), self.headers.get("Accept-Language"))})
             messages, tools, kw = anthropic_to_messages(req, svc.anthropic_think_unasked)
+            template_format_kwargs(kw, anthropic_format(req), getattr(svc.template, "call_form", "qwen"))
             self._no_local_images(messages)
             callable_tools, deferred = anthropic_tools(req)     # #4663: the deferred tools are callable, unlisted
             if search_tools is not None:

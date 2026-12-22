@@ -327,16 +327,9 @@ class Structured(unittest.TestCase):
 class AnswerGrammarTags(unittest.TestCase):
     """The answer grammar's thinking tag must end at the string the model actually emits in the raw stream
     (Phase 4 finding F3: Mistral 5 writes [/THINK], not </think>, and its template puts no blank line before
-    the answer - with the wrong tag the grammar never advanced and every thinking request hit the budget)."""
-
-    def test_mistral5_thinking_grammar_uses_the_models_own_close_tag(self):
-        g = structured.answer_grammar({"type": "json_object"}, True, "mistral5")
-        fmt = json.loads(g["text"])["format"]
-        self.assertEqual(fmt["type"], "sequence")
-        self.assertEqual(len(fmt["elements"]), 2)     # thinking tag, then the JSON: no separator element
-        self.assertEqual(fmt["elements"][0]["type"], "tag")
-        self.assertEqual(fmt["elements"][0]["end"], "[/THINK]")
-        self.assertEqual(fmt["elements"][1], {"type": "json_schema", "json_schema": {"type": "object"}})
+    the answer - with the wrong tag the grammar never advanced and every thinking request hit the budget).
+    Mistral 5's control tokens cannot be matched by the engine's grammar at all (grammar.cpp's Vocab), so
+    mistral5 + thinking gets no engine grammar and the template carries the schema (template_format_kwargs)."""
 
     def test_qwen_thinking_grammar_keeps_think_close_and_blank_line(self):
         g = structured.answer_grammar({"type": "json_object"}, True, "qwen")
@@ -351,6 +344,24 @@ class AnswerGrammarTags(unittest.TestCase):
                 g = structured.answer_grammar({"type": "json_object"}, False, form)
                 self.assertEqual(g["kind"], "json_schema")
                 self.assertEqual(json.loads(g["text"]), {"type": "object"})
+
+    def test_mistral5_thinking_gets_no_engine_grammar(self):
+        # [THINK]/[/THINK] are GGUF control tokens, which the engine's grammar matcher treats as special tokens
+        # no grammar allows (grammar.cpp's Vocab), so the template carries the schema instead
+        self.assertIsNone(structured.answer_grammar({"type": "json_object"}, True, "mistral5"))
+        self.assertIsNone(structured.answer_grammar(FORMAT, True, "mistral5"))
+
+    def test_template_format_kwargs_injects_the_schema_for_mistral5(self):
+        kw = {}
+        self.assertTrue(structured.template_format_kwargs(kw, {"type": "json_object"}, "mistral5"))
+        self.assertEqual(kw["json_schema"], {"type": "object"})
+        already = {"json_schema": {"type": "object"}}
+        self.assertFalse(structured.template_format_kwargs(already, {"type": "json_object"}, "mistral5"))
+        self.assertFalse(structured.template_format_kwargs({}, {"type": "json_object"}, "qwen"))
+        self.assertFalse(structured.template_format_kwargs({}, {"type": "text"}, "mistral5"))
+        schema_kw = {}
+        self.assertTrue(structured.template_format_kwargs(schema_kw, FORMAT, "mistral5"))
+        self.assertEqual(schema_kw["json_schema"], STORY_SCHEMA)
 
 
 if __name__ == "__main__":

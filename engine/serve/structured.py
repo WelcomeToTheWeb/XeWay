@@ -324,7 +324,11 @@ def _structural(fmt: dict) -> dict:
 
 def answer_grammar(response_format, thinking: bool, form: str = "qwen"):
     """A json_schema / json_object response_format (prepare_format's checks done) -> the engine's grammar for the
-    answer, or None for text.  After the thinking, the template's separator, then the JSON."""
+    answer, or None for text.  After the thinking, the template's separator, then the JSON.  Mistral 5 with
+    thinking gets None: its [THINK]/[/THINK] are GGUF control tokens, which the engine's grammar matcher treats
+    as special tokens no grammar allows (src/core/grammar.cpp's Vocab empties token_type.json types 3/5), so a
+    thinking-phase tag could never close and the sequence would never let eos through - the template carries the
+    schema natively instead (template_format_kwargs) and validated_json checks the answer."""
     kind = response_format.get("type") if isinstance(response_format, dict) else None
     if kind == "json_object":
         schema = {"type": "object"}
@@ -334,12 +338,35 @@ def answer_grammar(response_format, thinking: bool, form: str = "qwen"):
         return None
     if not thinking:
         return {"kind": "json_schema", "text": json.dumps(schema, ensure_ascii=False)}
+    if form == "mistral5":
+        return None
     close, sep = thinking_close(form)
     elements = [_thinking_tag(close)]
     if sep:
         elements.append({"type": "const_string", "value": sep})
     elements.append({"type": "json_schema", "json_schema": schema})
     return _structural({"type": "sequence", "elements": elements})
+
+
+def template_format_kwargs(kw: dict, response_format, form: str) -> bool:
+    """Put a response_format's schema into the template kwargs for call forms whose control tokens no engine
+    grammar can match (Mistral 5): its template reads `json_schema` natively into [MODEL_SETTINGS], and
+    validated_json checks the answer afterwards.  Mutates `kw` - the kwargs the prompt render receives, so this
+    must run before the service prepares (renders) the prompt.  Returns True when it applied; no-op for other
+    forms, non-JSON formats, or a request that already set json_schema itself."""
+    if form != "mistral5" or not isinstance(response_format, dict) or "json_schema" in kw:
+        return False
+    kind = response_format.get("type")
+    schema: dict | None = None
+    if kind == "json_object":
+        schema = {"type": "object"}
+    elif kind == "json_schema":
+        raw = response_format.get("json_schema") or {}
+        schema = raw.get("schema") if isinstance(raw, dict) else None
+    if not isinstance(schema, dict):
+        return False
+    kw["json_schema"] = schema
+    return True
 
 
 def tool_grammar(tools, strict: set, patterns: dict, thinking: bool, form: str):
