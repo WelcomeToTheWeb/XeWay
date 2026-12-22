@@ -448,7 +448,7 @@ whose BUILDINFO features list `nemochonk` (1.2.0 on) and `nemochonk-vision` for 
 
 `nemochonk-unsloth` · GGUFs by Unsloth · [huggingface.co/unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF](https://huggingface.co/unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF)
 
-`nemochonk-atomicchat` · GGUFs by AtomicChat · [huggingface.co/AtomicChat/NemoChonk-Nano-95B-A7B-GGUF](https://huggingface.co/AtomicChat/NemoChonk-Nano-95B-A7B-GGUF)
+`nemochonk-atomicchat` · GGUFs by AtomicChat · [huggingface.co/AtomicChat/NemoChonk-Nano-95B-A7B-Uncensored-GGUF](https://huggingface.co/AtomicChat/NemoChonk-Nano-95B-A7B-Uncensored-GGUF)
 
 – Vision ✓ (CPU reader and GPU Dynamic Vision Loan on all layouts, solo and concurrent) · – Video · – Image gen · ✓ MTP drafts (a 5.1 GB file by ox-ox, fetched with the model) · ✓ Batching (1–16 time-sliced slots via `--batch N`, with prefix reuse & RAM/disk conversation cache)
 

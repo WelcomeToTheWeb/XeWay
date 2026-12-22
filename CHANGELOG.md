@@ -118,7 +118,14 @@ Notable changes to XeWay by release. Measured numbers apply to the setup named o
   restart/restore via `--conversation-save` is verified.
 - **CLI fixes (F7/F8):** `xeway rm` removes the `<id>.totals.json` sidecar (verified live); `xeway get` warns
   when the generated config id is a running server's id.
-- **Qualification evidence:** full rc5 + rc6 window tables and evidence paths in
+- **Tool-result images with Dynamic Vision Loan (`EngineVision.encode`):** fixed `EngineVision` inheriting
+  `Vision.encode()` (which expected a started sidecar subprocess), so tool-returned images now encode through the
+  in-engine GPU loan path cleanly and fall back to CPU sidecar when needed.
+- **Phase 4 sign-off complete on rc6:** live tools (non-streaming, SSE streaming, forced `tool_choice`, multi-turn
+  tool result, tool-result image, concurrent tool+text parity 6/6), Anthropic `/v1/messages` + cache reuse, full
+  context ladder (108 / 8K / 32K / 120K / 124K / 133K-400), console/metrics/status/router/TUI, frozen CLI greedy
+  repeatability (`logits_exact=True`) + MTP-vs-no-MTP parity + missing/corrupt auxiliary file refusal, and live
+  `rc5 → rc6 → rc5 → rm` update/rollback lifecycle (7/7) all passed. Full evidence and signed-off release gate in
   [`docs/NEMOCHONK_IMPLEMENTATION.md`](docs/NEMOCHONK_IMPLEMENTATION.md); production restored `rc=0` after every
   window.
 

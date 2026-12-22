@@ -4947,6 +4947,14 @@ class EngineVision(Vision):
                 if h in stale:
                     del self._path_handles[p]
 
+    def encode(self, source: str | bytes, keep=(), detail: str | None = None) -> tuple[Path, int]:
+        """Single-image encode (e.g. tool-result images): delegate to encode_all() when dynamic loan is active
+        so in-engine ENC runs instead of expecting a started sidecar subprocess; fall back to super().encode()
+        once on CPU."""
+        if not self._dynamic_available():
+            return super().encode(source, keep=keep, detail=detail)
+        return self.encode_all([source], details=[detail] if detail is not None else None)[0]
+
     def encode_all(self, sources: list, cancel=None, *, details: list | None = None,
                    max_new_tokens: int | None = None) -> list[tuple[Path, int]]:
         if not self._dynamic_available():

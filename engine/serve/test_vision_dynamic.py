@@ -124,6 +124,9 @@ class DynamicVisionTests(unittest.TestCase):
         res2 = v.encode_all([TINY_PNG])
         self.assertEqual(res2, res1)
         self.assertEqual(len(eng.calls), 1)
+        # Single-image encode() (used for tool-result images) also routes through Dynamic Vision Loan.
+        self.assertEqual(v.encode(TINY_PNG), res1[0])
+        self.assertEqual(len(eng.calls), 1)
 
         # Invalidation and engine process epoch change drop stale handles.
         v.invalidate_handles(["1-1"])
