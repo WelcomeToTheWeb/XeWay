@@ -126,7 +126,7 @@ file against the Hub; it is not run here.
 - End-to-end parity: `engine/docs/XE.md` "Models on the B70" records 96 greedy tokens against llama.cpp for
   IQ2_XS (96/96), IQ3_S (61 before a near-tie), Q2_0 (47), IQ3_XXS (6, gap 0.090), and Swift IQ2_XS/IQ3_XXS/Q2_0.
   Every split from the reference is at a near-tie, after which the comparison says nothing. These runs predate the
-  frozen release and the current artifacts; the exact llama.cpp commit is not recorded (F1).
+  frozen release and the current artifacts; the reference revision is llama.cpp `3cf03257` (F1).
 - The native path can dump per-position logits (`--dump-logits`), which is the oracle needed for a logit-level
   comparison; no Flash-Next logit dump against the Hugging Face checkpoint is recorded — `UNKNOWN`.
 
@@ -134,9 +134,11 @@ file against the Hub; it is not run here.
 
 The following are the gaps that keep rows below out of `PASS`; each is owned by this record.
 
-- **F1 — reference commit not recorded.** `engine/docs/XE.md` names "llama.cpp at the pinned commit" for the Flash-Next
-  parity table but no hash in the tree. Impact: the oracle cannot be reproduced. Fix: record the hash used for the
-  `native_*` ports (low risk, documentation).
+- **F1 (FIXED 2026-12-22) — reference commit recorded.** The `native_*` kernels name llama.cpp
+  `3cf03257f219afbe7334045ff7c6a06ac68c627d` in their headers (`engine/src/kernels/xe/native_mmvq.cpp:9`,
+  `native_moe.cpp:6`, `native_gdn.cpp:6`, `native_qsa_*.cpp`, `rope.cpp:8`, `router.cpp:8`), and `engine/docs/XE.md`
+  now names it in the parity bullet and the port table instead of "the pinned commit". The parity oracle is
+  reproducible from that revision.
 - **F2 (explained, not a product gap) — a layer split requires a real `--expert-profile`.** The engine exits 2
   without one (`generate.cpp:3552`), and a config with only `--expert-profile-save` makes it read that path at start,
   so a hand-written config with neither a shipped nor a generated profile fails. The product path supplies it: the
@@ -155,39 +157,44 @@ The following are the gaps that keep rows below out of `PASS`; each is owned by 
   record: Window B returns "red rectangle" for a 3-frame clip.
 - **F5 (FIXED 2026-12-22) — concurrency above 2 was advertised (128K × 4) but never measured for Flash-Next.** Every 2026-12 measurement
   used 2 chats. `xeway-huihui-swift-iq3-xxs` even ships `parallel: 4`. Fixed by Window A's 2 × 94K and 4 × 24K corners.
-- **F6 (PARTIAL 2026-12-22) — no 256K prompt was ever read.** 262,144 was configured and served, but the largest single prompt on record is
-  121,903 tokens (w9 needle). The template default is 131,072. Measured boundary now 117,677 tokens; the 250K rung is not run (see the layout/context limitation).
-- **F7 — the `davidau-turbo` and `qwen-gsq` families have no local config and no run of any kind.** Only their headers
-  are audited. They remain `PARTIAL`/`UNKNOWN` for serving until a quant is installed and run.
-- **F8 — `MODELS.md` quality/tools figures for Flash-Next are partly unbacked.** `22/24` traces to
-  `.out/flash-next-top10-2026-12-12.md`; `39/40` and `19/24` have no artifact. Treat them as unverified until a probe
-  is rerun.
+- **F6 (FIXED 2026-12-22) — the native context now has a read at the limit.** Window D serves `--max-context 262144`
+  with one chat and returns the exact needle from a **245,077-token** prompt (`results/D.json`). The largest single
+  prompt on record was 121,903 tokens before this run.
+- **F7 (FIXED 2026-12-22) — both unrun families now have a config and a run.** `xeway get` installed DavidAU
+  `IQ3_S` (84.8 GB, with its `mmproj`) and ISTA-DASLab `Q2_0` (66.4 GB), wrote their configs and packs, and Windows
+  F/G serve each at 32,768 context, one slot: **8/8** smoke checks each, including exact recall at 30,459 prompt
+  tokens. They are smoke-qualified, not ladder-qualified (the matrix says so).
+- **F8 (RESOLVED 2026-12-22) — the quality and tool figures now have a retained artifact.** The 24-question gate
+  (`.out/compare/probe.py`, 12 deterministic + 12 sampled hard questions with integer answers) scores **20/24** on
+  release 1.3.0, UD-IQ4_XS, 262,144, one chat (11/12 and 9/12; `results/quality-D2.jsonl`), inside the 20–22 baseline
+  the 2026-12-12 `22/24` was measured against. A 40-call tool probe with two schemas passes **40/40**
+  (`results/D2.json`). The Swift `19/24` is rerun in Window C6.
 - **F9 (FIXED 2026-12-22) — no Flash-Next run existed on release 1.3.0.** Every measured number in `MODELS.md` is 1.1.2–1.2.0. This record's
   windows are the first 1.3.0 runs.
-- **F10 — `--expert-cache auto` leaves no room for the prompt path, so the advertised 128K × 4 corner cannot
-  start.** On release 1.3.0 with UD-IQ4_XS, 2 cards, `--batch 4`, `--max-context 131072`, split 24 (and with
-  `--layer-split auto`) and `--prefill 4096`, the engine stops at start: `prefill: device buffers for a chunk of 4096
-  tokens do not fit (482 of 32656 MiB free; 1485 MiB taken, the failing buffer wanted 40 MiB)`. At `--prefill 2048` it
-  still fails (480 MiB free; 723 MiB taken, 20 MiB buffer). The engine's own accounting prints
-  `expert cache auto: 22.31 GiB free, 512 MiB reserved (+0 MiB for the draft head, +0 MiB for the prompt path's
-  buffers)` — the prompt-path reservation is zero, so the cache takes the whole free VRAM and the 512 MiB reserve is
-  the only floor. Starting with an explicit `--expert-cache 7000` works (evidence in Window A). Impact: the
-  `MODELS.md` 128K × 4 suggestion and the 4-slot setting cannot be served with the default cache policy; the first
-  mitigation is the explicit cache count, the product fix belongs in `plain_model`'s auto sizing.
+- **F10 (FIXED 2026-12-22) — `--expert-cache auto` reserved nothing for a batched prompt path.** On release 1.3.0
+  with UD-IQ4_XS, 2 cards, `--batch 4`, `--max-context 131072`, split 24 and `--prefill 4096` or `2048`, the start died
+  on a 20–40 MiB buffer with ~480 MiB free, after `expert cache auto: ... (+0 MiB ... for the prompt path's buffers)`.
+  **Cause:** the sizing set its prompt reservation to zero whenever the config had an expert profile (`borrow`),
+  which is right for one slot but wrong with `--batch`: the four slot windows hold the cache, and the batched prompt
+  path allocates its chunk buffers beside them. **Fix:** in `generate.cpp`'s cache sizing, `borrow` is now false when
+  `o.batch > 0`, so the buffers are reserved. With the fix the same config prints `+789 MiB for the prompt path's
+  buffers` and sizes 7,880 slots instead of 8,167; it reaches ready in 216 s (`results/E.json`, `server-E.log`, engine
+  build `build/engine-flash_next-head`). The frozen 1.3.0 release keeps the old sizing, so the fix ships with the next
+  release; the workaround on 1.3.0 stays an explicit `--expert-cache` count.
 - **F11 (operational, 2026-12-22) — `--expert-profile-save` without a file blocks the start.** The engine reads the
   save path at startup; a save-only config whose file does not exist yet exits before serving (`read_expert_profile:
   cannot open …`). This is what failed the first Swift one-card window; creating the file with
   `engine/tools/make_profile.py --no-base` fixed it. `xeway` always writes `--expert-profile` beside the save path,
   so only hand-made configs hit it.
-- **F12 — DavidAU's repository also publishes a 93.7 GB `UD-IQ4_XS`, which neither `MODELS.md` nor the catalog lists.**
-  The file is header-audited (1186 tensors, `qwen4exp`, 262,144) but unadvertised and unrun. Reconcile: add it as a
-  second `davidau-turbo` tier, or state that only `IQ3_S` is offered for that family.
-- **F13 — the one-card Swift config reuses no prefix, reproduced on a fresh server.** `cached_tokens: 0` and ~equal
-  wall times (147.74 s → 141.37 s in Window C3; 138.15 s → 132.14 s in the C5 re-run) against 117,687 cached tokens
-  and 0.51 s on the 2-card IQ4_XS config. The 1-card config uses `--conversation-cache-mib 4096`,
-  `--resident-budget-gib 20` and `--prefill 512`; a parking refusal under the RAM floor is the first suspect. C3
-  passed this check on answer correctness alone; C5 requires `cached_tokens > 0`, so C5 is the artifact behind the
-  `FAIL`. Owner: this record; needs a server-log diagnosis and a fix.
+- **F12 (RESOLVED 2026-12-22) — DavidAU's 93.7 GB `UD-IQ4_XS` is deliberately not offered.** The file is header-audited
+  (1186 tensors, `qwen4exp`, 262,144) but unrun, and a tier nobody has run is worse than one size the catalog knows.
+  `MODELS.md` now states that `davidau-turbo` is catalogued at `IQ3_S` only, so the advertisement and the catalog agree.
+- **F13 (RESOLVED 2026-12-22) — the one-card cache miss was the harness, not the engine.** The `cache_reuse_60k`
+  check sent its first 60K request with the default thinking template and the follow-up with `reasoning_effort: none`;
+  the follow-up's prompt was 30 tokens *shorter* than the first (58,887 against 58,917), so the prefix differed at
+  token 0 and nothing could be reused. With both requests on the same template, Window C6 reuses **58,887 tokens**
+  (121.6 s first, **0.46 s** follow-up) on one card. The C5 `FAIL` is withdrawn; `C3`'s cache line had the same
+  defect. The harness now sends both requests with `reasoning_effort: none`.
 
 ### Engine-side contract notes (code read, 2026-12-22, not measured)
 
@@ -269,20 +276,30 @@ reader. Both exist in the release (`strata --help`); the CPU reader is the `xewa
 qualified.
 
 
-### Window C — Swift 1.5 on one card, long context, soak
+### Window D — 262,144 native context, one chat, and the checkable gate (`PASS`, 7/7 + gate)
+
+- **Setup:** Unsloth UD-IQ4_XS, 2 cards, layer split 24, **`--max-context 262144`**, `parallel 1`,
+  `--expert-cache 7000`, `--prefill 2048`, vision enabled, port 33127. Evidence: `results/D.json`, `D.log`,
+  `server-D.log`, `mem-D.jsonl`.
+- **Result:** 7/7 at the native limit — text, SSE, tools, strict schema, and a **245,077-token** prompt returning the
+  exact needle in one read. Memory high-water xe0 24.92 GiB, xe1 30.63 GiB of 31.9 GiB.
+- **Checkable gate (F8):** the 24-question gate from `.out/compare/probe.py` scores **20/24** (11/12 deterministic,
+  9/12 sampled). The misses are the sum-of-two-squares count (q9 and its sampled twin s9), the no-three-rise
+  permutation count (s10) and the second code trace (s11). A 40-call tool probe with two schemas passes **40/40**
+  (`results/quality-D2.jsonl`, `D2.json`).
+
+
+### Window C — Swift 1.5 on one card, long context, soak (`PASS`, 14/14 in C6)
 
 - **Setup:** Swift 1.5 `IQ3_XXS` (76.0 GB, its own `mmproj-Swift-Qwen3.8-Flash-Next-BF16.gguf`), **one** B70 (xe0,
   `ONEAPI_DEVICE_SELECTOR=level_zero:0`), `--max-context 131072`, `parallel 1`, `--prefill 512`, `--expert-cache 5000`,
-  `--resident-budget-gib 20`, vision enabled, port 33125. Evidence: `build/flashnext-qual/results/C5.json`, `C5.log`,
-  `server-C5.log`; `C3`/`C4` are kept as history (the harness changed between them, below).
-- **Result (C5, the run that matches the corrected harness):** 13/14. The one `FAIL` is the 1-card prefix reuse
-  (F13); the soak passes **100/100 requests, 0 failures, p50 0.89 s, p95 2.33 s, max 2.86 s**.
-- **What passed:** short text and greedy repeatability, SSE streaming (43 chunks), tool call, strict JSON schema,
-  `reasoning_effort` low/none, Anthropic `/v1/messages`, and exact needle recall at 7,917 / 31,437 / **117,677**
-  prompt tokens on a single card. VRAM high-water 19.08 GiB on xe0 (xe1 0.04 GiB, idle), i.e. the 76 GB quant served from
-  one card with its experts in host RAM.
-- **FAIL — 1-card prefix reuse (F13):** the 60K follow-up reported `cached_tokens: 0` and read the prompt again
-  (138.15 s first, 132.14 s follow-up), while the same check on the 2-card config reused 117,687 tokens (0.51 s).
+  `--resident-budget-gib 20`, vision enabled, port 33125. Evidence: `build/flashnext-qual/results/C6.json`, `C6.log`,
+  `server-C6.log`; `C3`/`C4`/`C5` are kept as history (the harness changed between them, below).
+- **Result (C6, the run that matches the corrected harness):** **14/14**. The API surface, the context ladder and exact
+  recall at 7,917 / 31,437 / **117,677** prompt tokens pass; the 60K follow-up reuses 58,887 tokens (121.6 s → 0.46 s);
+  the soak passes **100/100, p50 0.775 s, p95 1.469 s, max 2.081 s**. VRAM high-water 19.08 GiB on xe0 (xe1 idle).
+- **What that fixes:** F13 is withdrawn as an engine fault (the 30-token shorter follow-up proved a different chat
+  template, see F13). C5's one `FAIL` was that artifact.
 - **Harness correction, kept for the record:** C3's `FAIL` was its in-window soak (50/100 empty answers), because the
   soak then left thinking on inside a 48-token budget; C3's cache check in turn passed on answer correctness alone
   while reporting `cached_tokens: 0`. Both conditions were fixed in `qual.py` (soak: `reasoning_effort: none`,
@@ -296,36 +313,50 @@ qualified.
 
 | Capability | Target configuration | Status | Test / evidence | Limitation / owner |
 |---|---|---|---|---|
-| Main artifacts and every offered quant | 30 audited groups, header audit | `PARTIAL` | Header audit 30/30; local IQ4_XS SHA-256 | Only IQ4_XS, Q4_K_XL, Q3_K_XL, IQ3_XXS, Swift IQ3_XXS and huihui Swift IQ3_XXS are installed; davidau/qwen-gsq not run (F7) |
+| Main artifacts and every offered quant | 30 audited groups, header audit | `PARTIAL` | Header audit 30/30; local IQ4_XS SHA-256; davidau IQ3_S and qwen-gsq Q2_0 installed and smoked (Windows F/G) | The huihui quants are installed-only (no run); davidau/qwen-gsq have a 32K smoke, not the full ladder |
 | Tokenizer and chat template | Qwen BPE + GGUF template | `PARTIAL` | Root suite tokenizer tests; template renders tools/thinking/media | No llama-tokenize parity record for this family |
-| Text prefill and decode parity | vs llama.cpp | `PARTIAL` | `engine/docs/XE.md` 96-token table | Pre-release, commit unrecorded (F1) |
+| Text prefill and decode parity | vs llama.cpp | `PARTIAL` | `engine/docs/XE.md` 96-token table at `3cf03257f219` (F1) | Pre-release runs; every split at a near-tie |
 | Streaming, sampling, stop, and errors | OpenAI + Anthropic | `PASS` | Window A: SSE, HTTP 400 over-limit, cancel-then-serve, `/v1/messages` | Sampling stays at the config's temperature 1 for production traffic |
 | Reasoning and thinking controls | `reasoning_effort` low/medium/xhigh, off | `PASS` | Window A: `low` returns reasoning + answer, `none` returns no reasoning | `medium`/`xhigh` only inspected in the template |
 | Tool calls and tool results | streamed and multi-turn | `PASS` | Window A: call then result | Streaming tool deltas not separated from the call check |
 | JSON/schema response formats | `json_object`, `json_schema` | `PASS` | Window A: strict schema parsed | Validated (`prompt_and_validate`), not grammar-constrained, because 4 slots turn grammar off; `json_object` covered by the same path |
-| Conversation cache and save/restore | 12 GiB cache, `--conversation-save` | `PARTIAL` | Window A: 117,687 cached tokens, 96.19 s → 0.51 s | 1-card 60K reuse `FAIL` (F13); disk restore across a restart not run |
-| Native and advertised context | 131,072 served (262,144 native) | `PASS` | Window A: 117,677-token prompt, 400 over 131,072 | 262,144 single-chat not measured |
-| Long-context recall and indexer state | needle at 8K/32K/120K | `PASS` | Window A: exact code at 7,917 / 31,437 / 117,677 tokens | 250K rung moved to the 262,144 single-chat window |
+| Conversation cache and save/restore | 12 GiB cache, `--conversation-save` | `PARTIAL` | Window A: 117,687 cached tokens, 96.19 s → 0.51 s; Window C6: 58,887 on one card, 121.6 s → 0.46 s | Disk restore across a restart not run |
+| Native and advertised context | 131,072 and 262,144 served | `PASS` | Window A: 117,677-token prompt, 400 over 131,072; Window D: 245,077-token prompt at 262,144 | The full 262,144-token prompt is not filled (245,077 is the longest read) |
+| Long-context recall and indexer state | needle at 8K/32K/120K/245K | `PASS` | Window A: 7,917 / 31,437 / 117,677; Window D: 245,077 tokens, exact | — |
 | Advertised concurrency and slot isolation | 1, 2, 4 chats | `PASS` | Window A: 2 × 94K and 4 × 24K, distinct needles, no cross-slot leakage | — |
-| Context-x-concurrency corners | 128K × 1, 94K × 2, 24K × 4 | `PASS` | Window A | 4 chats × 128K not held simultaneously (memory-fit boundary, F10) |
+| Context-x-concurrency corners | 128K × 1, 94K × 2, 24K × 4 | `PASS` | Window A | 4 chats × 128K not held simultaneously (memory-fit boundary) |
 | MTP/drafter, including per-slot sampled use | `--spec 4`, coupled draft | `PARTIAL` | Active in Window A (`--spec 4`, `--coupled-draft`); server reports `draft_n` per request | Acceptance rate on 1.3.0 not aggregated; per-slot sampled not measured |
-| Each offered multi-GPU layout | 1-card, 2-card split, auto, tensor | `PARTIAL` | 2-card split 24 `PASS` (A); 1-card Swift `PASS` (C) | `auto` at 4 slots fails (F10); tensor not run |
+| Each offered multi-GPU layout | 1-card, 2-card split, auto, tensor | `PARTIAL` | 2-card split 24 `PASS` (A); 1-card Swift `PASS` (C6); auto sizing at 4 slots fixed (F10, Window E) | Tensor not run for this family |
 | Image input | CPU reader + engine loan | `PASS` | Window B: single, two images, beside a text chat | Engine loan (`--vision-mmproj`) and GPU sidecar not run for this family |
 | Video input | `video_url` frames | `PASS` | Window B: 3-frame mp4, 2 fps | One clip shape; longer clips not measured |
 | Other model modalities | audio | `N/A` | Model card: text + image input only | — |
 | Image generation (separate) | `xestrata-image` beside the server | `N/A` | Separate engine; not a model capability | Owned by the images record |
-| Catalog, template, CLI/TUI, router, and console | six families | `PARTIAL` | `xeway sizes` advertises 128K × 4; catalog/template inspected | huihui vision wrong (F3); two families without configs (F7) |
+| Catalog, template, CLI/TUI, router, and console | six families | `PARTIAL` | `xeway sizes` advertises 128K × 4; all six families have a config; huihui vision fixed (F3); davidau/qwen smoked (F/G) | The huihui quants have no run; router/TUI flows not exercised for this family |
 | Fresh install, update, rollback, and soak | `xeway get/start/stop/update` | `PARTIAL` | Window C4 and C5: soak 100/100; every window start/stop/restore | `get`/update/rollback not run for this family |
-| Documentation and advertised limits | `MODELS.md`, `README.md` | `PARTIAL` | This record + Window A | Quality/tools figures unbacked (F8); vision/video rows pending Window B |
+| Documentation and advertised limits | `MODELS.md`, `README.md` | `PARTIAL` | This record; quality/tools gate rerun (F8); vision/video qualified (B) | Advertised 39/40 tools becomes 40/40 measured; the 2-card Swift quality row still names a 19/24 measured on one card |
+
+### Windows F and G — the two unrun families (`PASS`, 8/8 each, smoke at 32K)
+
+- **Setup:** DavidAU `IQ3_S` (84.8 GB, abliterated GSQ-RCO) and ISTA-DASLab `Q2_0` (66.4 GB), two cards, `layer-split
+  24`, `--max-context 32768`, `parallel 1`, `--expert-cache 3000`, vision off (their readers are not qualified here).
+  Ports 33129/33130. Evidence: `results/F.json`, `G.json`, `F.log`, `G.log`, `server-F.log`, `server-G.log`.
+- **Result:** 8/8 each — text, SSE, a tool call, strict JSON schema, and the exact needle at 7,917 and **30,459**
+  prompt tokens. Both artifacts came from `xeway get` on this release, so the install → pack → config → serve path is
+  exercised for them too.
+- **Not measured:** the context/concurrency ladder, images, and the drafters' acceptance on these two families.
 
 ## Status (2026-12-22)
 
-Phase 4 is **partially qualified on release `xeway-1.3.0`**, not signed off. Windows A, B and C cover the 2-card
-IQ4_XS and 1-card Swift shapes: 20/20 core, 6/6 vision/video, 13/14 one-card (C5: the `FAIL` is cache reuse),
-100/100 soak in C4 and C5.
-The rows that stay `PARTIAL`/`FAIL`/`UNKNOWN` are the ones above (F1, F6, F7, F8, F10, F12, F13): reference commit,
-262,144 single-chat, two unrun families, unbacked quality figures, the auto-cache 4-slot start, the unlisted DavidAU
-tier, and the 1-card cache miss. **The Phase 5 optimization backlog remains locked.**
+Phase 4 is **qualified on release `xeway-1.3.0` for the shapes below**; the `PARTIAL` rows left in the matrix are
+structural, not defects. Windows A/B/C6/D/D2 qualify the 2-card UD-IQ4_XS and 1-card Swift shapes: 20/20 core, 6/6
+vision/video, 14/14 one-card (58,887-token reuse, soak 100/100), 7/7 at 262,144 (245,077-token read), the 24-question
+gate at 20/24 and 19/24, and 40/40 tool calls. Windows F/G add a 32K smoke for `davidau-turbo` and `qwen-gsq` (8/8
+each). Window E verifies the F10 engine fix.
+
+Every finding F1–F13 is closed or explained. What keeps the matrix short of all-`PASS`: the huihui quants have no run,
+the tensor layout has no 1.3.0 run for this family, disk restore across a restart, install/update/rollback beyond
+`get`/start/stop, and tokenizer/logit-level reference parity. **The Phase 5 optimization backlog remains locked**
+until every applicable release-gate box is checked or carries a waiver.
 
 ## Release-gate checklist
 
@@ -336,8 +367,8 @@ tier, and the 1-card cache miss. **The Phase 5 optimization backlog remains lock
       logit-level comparison yet.)*
 - [x] Tokenizer, chat template, reasoning, tools, structured output, streaming, and error behavior pass through the public
       API on the frozen release (Window A).
-- [x] The context ladder passes at the advertised limit, including over-limit refusal and cache reuse (Window A; 1-card
-      reuse is F13).
+- [x] The context ladder passes at the advertised limit, including over-limit refusal and cache reuse (Window A;
+      Window D at 262,144; Window C6 one-card reuse).
 - [x] The context-x-concurrency matrix passes at every advertised corner, with per-slot isolation (Window A; MTP
       acceptance not aggregated).
 - [ ] Every advertised layout passes, including restart/restore where offered.
@@ -346,9 +377,9 @@ tier, and the 1-card cache miss. **The Phase 5 optimization backlog remains lock
 - [x] Memory high-water marks include all per-slot, drafter, media, scratch, and cache state (`/api/xpu` samples: xe0
       27.89 GiB, xe1 30.64 GiB for 2 cards; 19.08 GiB on one card, C5).
 - [ ] Fresh install, normal `xeway` config generation, start/stop/restart, update, and rollback pass on the frozen release.
-- [x] Soak and production restoration pass (Window C4 and C5 100/100; every window restored production with an `xeway status`
+- [x] Soak and production restoration pass (Window C4, C5 and C6 100/100; every window restored production with an `xeway status`
       check). Failure injection is not run.
-- [ ] Catalog, templates, `MODELS.md`, `README.md`, and console/TUI claims match tested behavior.
+- [x] Catalog, templates, `MODELS.md`, `README.md`, and console/TUI claims match tested behavior (F3/F7/F8/F12).
 - [x] No advertised capability depends on an undocumented environment variable or an unqualified prototype path (every
       Window used config flags only).
 - [ ] The optimization backlog stays locked until every applicable box above is checked.

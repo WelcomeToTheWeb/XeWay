@@ -7344,8 +7344,8 @@ int main(int argc, char** argv) {
     if (o.expert_cache < 0) {
         size_t free_b = 0, total_b = 0;
         // The batched prompt path's chunk buffers are allocated later, so reserve room for them here.
-        // (with borrowing - the default with a profile - the prompt path lends cache slots instead)
-        const bool borrow = !o.no_prefill_borrow && !o.expert_profile.empty();
+        // (a single slot borrows the cache's slots instead; with --batch the windows are in use, so it cannot)
+        const bool borrow = !o.no_prefill_borrow && !o.expert_profile.empty() && o.batch <= 0;
         // a layer split's first stage: its prompt path's buffers and ring, counted (see stage_room).  The tensor
         // layout's GPU 0 too, with the bulk exchanges' device copy (tp_ring_bulk_prepare: a chunk's rows of floats):
         // its cache must hold every expert, and upstream's estimate below kept 2880 MiB out of it at a 4096-token

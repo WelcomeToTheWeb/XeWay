@@ -142,17 +142,23 @@ Notable changes to XeWay by release. Measured numbers apply to the setup named o
   four 24K chats at once, cancel-then-serve.
 - **Images and video:** 6/6 checks pass — one image, two images in order, an image beside a text chat, and a 3-frame
   `video_url` clip through the CPU picture reader.
-- **One card (Swift 1.5 `IQ3_XXS`, xe0 only, 131072):** 13/14 — the API surface (streaming, tools, JSON schema,
-  reasoning, Anthropic) and exact recall at 117,677 tokens pass (19.08 GiB VRAM high-water). The one failure is prefix
-  reuse: the 60K follow-up reports `cached_tokens: 0` and reads the prompt again (138.15 s → 132.14 s), while the
-  2-card config reuses 117,687 tokens in 0.51 s (finding F13, reproduced on a fresh server with the corrected harness).
-  The soak passes 100/100 (C4 and C5).
-- **Finding F10 (open):** `--expert-cache auto` leaves no room for the prompt path's device buffers when 4 slots at
-  131,072 are requested, so the advertised 128K × 4 corner only starts with an explicit `--expert-cache` count. The
-  engine's own log prints `+0 MiB for the prompt path's buffers`.
+- **One card (Swift 1.5 `IQ3_XXS`, xe0 only, 131072):** 14/14 in the corrected run — the API surface, exact recall at
+  117,677 tokens, a 58,887-token prefix reuse (121.6 s → 0.46 s) and the soak (100/100, p50 0.775 s). The earlier
+  `FAIL` was the harness: its first request used the thinking template and the follow-up did not, so the prefix
+  differed at token 0 (F13, withdrawn as an engine fault).
+- **262,144 native context:** 7/7 at the limit with one chat, including an exact needle from a **245,077-token** prompt
+  (VRAM 24.92 / 30.63 GiB). The 24-question quality gate scores **20/24** (20–22 is the 2026-12-12 baseline) and a
+  40-call tool probe passes **40/40**; the same gate on one-card Swift scores **19/24**.
+- **The two unrun families:** `xeway get` installed DavidAU `IQ3_S` and ISTA-DASLab `Q2_0`; each serves 8/8 smoke
+  checks at 32,768 context (text, streaming, tools, strict JSON schema, 30,459-token needle).
+- **Finding F10 (fixed):** `--expert-cache auto` reserved nothing for a batched prompt path. The cache sizing now
+  treats `--batch` as non-borrowing, reserves the chunk buffers (`+789 MiB` at `--prefill 2048`) and the 4-slot 128K
+  start reaches ready; the fix ships with the next engine release (1.3.0 keeps the explicit-cache workaround).
+- **Reference and catalog:** the `native_*` reference revision (llama.cpp `3cf03257`) is recorded in `engine/docs/XE.md`
+  (F1), and DavidAU's unrun `UD-IQ4_XS` is explicitly not offered (F12).
 - **Catalog fix:** `huihui-unsloth` is no longer advertised as text-only; its repository ships
-  `mmproj-Qwen3.8-Flash-Next-BF16.gguf`. `MODELS.md` now records the qualified Unsloth vision/video run and marks the
-  unbacked quality/tools figures.
+  `mmproj-Qwen3.8-Flash-Next-BF16.gguf`. `MODELS.md` records the qualified Unsloth vision/video run and the measured
+  quality/tool gate.
 
 ## 1.2.0 — 2026-12-18
 

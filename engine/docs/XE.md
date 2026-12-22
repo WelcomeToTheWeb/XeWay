@@ -688,7 +688,7 @@ The decode-kernel checks record `rope_parity`, `router_top10_parity` and `bf16_g
 Each model went through the same checks (the procedure):
 
 - `native_expert_parity` on layers covering every expert type pairing, and `dequant_bf16_test`
-- a short prompt, and 96 greedy tokens against llama.cpp at the pinned commit on the CPU
+- a short prompt, and 96 greedy tokens against llama.cpp `3cf03257f219afbe7334045ff7c6a06ac68c627d` on the CPU
 - the three draft modes with fixed residency
 - the server (streaming, a cancel, a three-turn conversation)
 - a 26,293-token prompt with and without KV streaming
@@ -870,7 +870,7 @@ The GPU's q8_1 activation contract and the CPU's activations (`canon_expert.cpp`
 | `shared_expert_parity` | Ported, registered in CTest, passes on the B70, including the SYCL-graph replay of the native scalar gate |
 | `sampler_parity` | Ported, registered in CTest, passes on the B70 |
 | `qsa_prompt_attn_parity` | The existing FP64 reference and FP32 baseline, ported to SYCL (built, not a CTest case: it is also a benchmark). The XMX kernel passes it at int8 and FP16 KV, the tensor-core one at INT8, FP16 and K8V4 (Q4_0 skipped); without the matrix engines the caller keeps `qsa_decode_attn_batch` |
-| `native_moe`, `native_gdn`, `native_gdn_preprocess`, `native_ple_postops`, `native_qsa`, `native_qsa_score`, `native_qsa_indexer`, `native_flash_attn`, `qsa_select`, `fused_gdn` (no in-tree parity) | Probes against ggml-cpu at the pinned commit pass on the B70; not registered in CTest |
+| `native_moe`, `native_gdn`, `native_gdn_preprocess`, `native_ple_postops`, `native_qsa`, `native_qsa_score`, `native_qsa_indexer`, `native_flash_attn`, `qsa_select`, `fused_gdn` (no in-tree parity) | Probes against ggml-cpu at `3cf03257f219` pass on the B70; not registered in CTest |
 | `native_expert_parity`, `dequant_bf16_test` | Ported, built with `STRATA_NATIVE_EXPERTS`, not registered (they need the model shards). Pass on the B70 with the shards of every model under [Models](#models-on-the-b70) |
 | `iq_parity` | Ported and built, not registered. `tools/iq_fixture.py` writes `logs/iq_fixture` from ranged reads of the pinned model revision. All 10 formats pass. Q6_K/Q8_0 are not in its list |
 | `ple_parity` | Has the checked-in `ple_oracle_vectors.inc`; full checks also need the actual table and reference artifacts |

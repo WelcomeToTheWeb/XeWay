@@ -315,6 +315,9 @@ Refusals removed (abliteration): far fewer refusals and reduced safety filtering
 | --- | ---: | ---: | --- | --- | --- |
 | IQ3_S | 83.9 GB | 51.3 GiB | ~ 256K × 1 | ✓ 128K × 4 | 3.5-bit, matches the full model, needs a 64 GB PC: 83.9 GB, 62 GB |
 
+Its repository also publishes a 93.7 GB `UD-IQ4_XS`, which XeWay does not offer: this family is catalogued at `IQ3_S`
+only, so nobody downloads a size the catalog has never run.
+
 ### Qwen3.8-Flash-Next (ISTA-DASLab GSQ-RCO)
 
 `qwen-gsq` · by Qwen; GSQ-RCO quants by ISTA-DASLab · [huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF)
@@ -405,9 +408,10 @@ for the experts, depending on context and the number of chats. Fast NVMe storage
 A follow-up message in a long chat reuses the conversation cache: on a 124K-token chat it read 248 new tokens in
 0.63 s. Image generation beside it (Qwen-Image-2.1-Turbo, below) did not measurably slow decoding.
 
-Quality and tools in the table above: the Unsloth 22/24 is in the 2026-12-12 top-10 study; the other quality scores
-and the 39/40 tool figure have no retained artifact and are unverified until a probe is rerun (2026-12-22
-qualification record, F8).
+Quality and tools, measured on release 1.3.0 (2026-12-22): the 24-question gate scores **20/24** on UD-IQ4_XS at
+262,144 (11/12 deterministic, 9/12 sampled; the 2026-12-12 tensor run scored 22/24, inside the same 20–22 baseline),
+and a 40-call tool probe passes **40/40**. On Swift IQ3_XXS, one card, the same gate scores **19/24** (10/12 and
+9/12), the artifact behind the 19/24 here.
 
 **Two cards: where the layers split matters.** Let the engine choose it (`xeway set ID layout split:auto`, the
 default for new configs since 1.1.4): it measures each card's speed, free memory and link at start. With the second
