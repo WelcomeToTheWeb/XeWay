@@ -298,17 +298,33 @@ def validated_json(text, validator, finish):
 
 
 # ---- grammar-constrained decoding (the engine's grammar=, src/core/grammar.cpp; xgrammar's structural tags)
-# The thinking (up to </think>) is never constrained: a request that thinks gets the grammar after it.
+# The thinking is never constrained: a request that thinks gets the grammar after it. The tag's end must be the
+# string the model actually emits in the raw stream the engine constrains, not the parser's normalized form.
 _THINKING = {"type": "tag", "begin": "", "content": {"type": "any_text"}, "end": "</think>"}
+
+
+def _thinking_tag(close: str) -> dict:
+    """The thinking phase of an answer grammar: free text until the model's own end-of-thinking string."""
+    return {"type": "tag", "begin": "", "content": {"type": "any_text"}, "end": close}
+
+
+def thinking_close(form: str) -> tuple[str, str]:
+    """The raw end-of-thinking string and the separator before the answer, per call form. Mistral 5 writes
+    [THINK]...[/THINK] with the answer directly after [/THINK] (its template puts no blank line there); the
+    <think>...</think> forms close with </think> followed by the template's blank line."""
+    if form == "mistral5":
+        from serve.mistral5 import THINK_END      # deferred: mistral5 imports serve.frontend
+        return THINK_END, ""
+    return "</think>", "\n\n"
 
 
 def _structural(fmt: dict) -> dict:
     return {"kind": "structural_tag", "text": json.dumps({"type": "structural_tag", "format": fmt}, ensure_ascii=False)}
 
 
-def answer_grammar(response_format, thinking: bool):
+def answer_grammar(response_format, thinking: bool, form: str = "qwen"):
     """A json_schema / json_object response_format (prepare_format's checks done) -> the engine's grammar for the
-    answer, or None for text.  After the thinking, the template's blank line, then the JSON."""
+    answer, or None for text.  After the thinking, the template's separator, then the JSON."""
     kind = response_format.get("type") if isinstance(response_format, dict) else None
     if kind == "json_object":
         schema = {"type": "object"}
@@ -318,8 +334,12 @@ def answer_grammar(response_format, thinking: bool):
         return None
     if not thinking:
         return {"kind": "json_schema", "text": json.dumps(schema, ensure_ascii=False)}
-    return _structural({"type": "sequence", "elements": [_THINKING, {"type": "const_string", "value": "\n\n"},
-                                                         {"type": "json_schema", "json_schema": schema}]})
+    close, sep = thinking_close(form)
+    elements = [_thinking_tag(close)]
+    if sep:
+        elements.append({"type": "const_string", "value": sep})
+    elements.append({"type": "json_schema", "json_schema": schema})
+    return _structural({"type": "sequence", "elements": elements})
 
 
 def tool_grammar(tools, strict: set, patterns: dict, thinking: bool, form: str):

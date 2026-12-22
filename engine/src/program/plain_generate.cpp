@@ -2159,6 +2159,9 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
             "temperature", "top_p", "top_k", "min_p", "seed",
             "penalty_repeat", "penalty_freq", "penalty_present", "penalty_last_n", "pen_from",
             "logit_bias", "grammar",
+            // head=N (the system-prompt KV head boundary): accepted and ignored here - a slot keeps its own
+            // prefix, so there is no shared LRU head to protect (parse_gen_keys skips it: no field)
+            "head",
         };
         bool ckpt_bad = false;
         for (const char* q = endp; *q != '\0';) {
@@ -5417,9 +5420,9 @@ int plain_main(int argc, char** argv) {
     if (eos.empty() && arch == "suzume") eos = eos_tokens(gguf, arch);
     }
     if (opt.vision && arch != "qwen35" && arch != "qwen35moe" && arch != "sensenova_loop" &&
-        arch != "inkling2_loop" && arch != "muse-glimmer") {
+        arch != "inkling2_loop" && arch != "muse-glimmer" && arch != "nemochonk") {
         std::fprintf(stderr, "xestrata (%s): --vision is off: pictures are read for qwen35, qwen35moe, sensenova_loop, "
-                     "inkling2_loop and muse-glimmer\n", arch.c_str());
+                     "inkling2_loop, muse-glimmer and nemochonk\n", arch.c_str());
         opt.vision = false;
     }
     // the CPU: asked for, or a dense model (Qwen3.5, PLaMo 3) on a PC whose SYCL runtime lists no GPU it can use

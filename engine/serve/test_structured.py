@@ -324,5 +324,34 @@ class Structured(unittest.TestCase):
         self.assertEqual(r.returncode, 0)
 
 
+class AnswerGrammarTags(unittest.TestCase):
+    """The answer grammar's thinking tag must end at the string the model actually emits in the raw stream
+    (Phase 4 finding F3: Mistral 5 writes [/THINK], not </think>, and its template puts no blank line before
+    the answer - with the wrong tag the grammar never advanced and every thinking request hit the budget)."""
+
+    def test_mistral5_thinking_grammar_uses_the_models_own_close_tag(self):
+        g = structured.answer_grammar({"type": "json_object"}, True, "mistral5")
+        fmt = json.loads(g["text"])["format"]
+        self.assertEqual(fmt["type"], "sequence")
+        self.assertEqual(len(fmt["elements"]), 2)     # thinking tag, then the JSON: no separator element
+        self.assertEqual(fmt["elements"][0]["type"], "tag")
+        self.assertEqual(fmt["elements"][0]["end"], "[/THINK]")
+        self.assertEqual(fmt["elements"][1], {"type": "json_schema", "json_schema": {"type": "object"}})
+
+    def test_qwen_thinking_grammar_keeps_think_close_and_blank_line(self):
+        g = structured.answer_grammar({"type": "json_object"}, True, "qwen")
+        fmt = json.loads(g["text"])["format"]
+        self.assertEqual(len(fmt["elements"]), 3)
+        self.assertEqual(fmt["elements"][0]["end"], "</think>")
+        self.assertEqual(fmt["elements"][1], {"type": "const_string", "value": "\n\n"})
+
+    def test_no_thinking_is_a_plain_schema_grammar_for_every_form(self):
+        for form in ("qwen", "mistral5"):
+            with self.subTest(form=form):
+                g = structured.answer_grammar({"type": "json_object"}, False, form)
+                self.assertEqual(g["kind"], "json_schema")
+                self.assertEqual(json.loads(g["text"]), {"type": "object"})
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -56,7 +56,10 @@ features_of() {   # what xeway may offer for an engine folder (xeway release_has
     # NemoChonk's runner with MXFP4 experts (the catalog's "needs"), plus Pixtral vision when built in
     if grep -rqa "nemochonk: the MXFP4 experts' layout" "$d/xestrata-engine"; then
         f="$f nemochonk"
+        # the runtime gate too: plain_generate.cpp's --vision arch allowlist must name nemochonk, or the engine
+        # silently turns --vision off at startup and every image request 400s (found in Phase 4 window 3)
         if grep -qa "the model has no \[IMG\] token" "$d/xestrata-engine" && \
+           grep -qa "muse-glimmer and nemochonk" "$d/xestrata-engine" && \
            [ -x "$d/xestrata-vision" ] && grep -qa "Pixtral image sides" "$d/xestrata-vision" && \
            [ -f "$E/serve/mistral5.py" ] && grep -q "def expand_image_ids" "$E/serve/mistral5.py"; then
             f="$f nemochonk-vision"

@@ -3730,6 +3730,10 @@ def write_config(e: dict, t: dict, say=print) -> str | None:
             return None
         cfg["exe"] = str(engine_dir(rel, "flash_next") / "strata")
     new = t["id"]
+    if running(new) is not None:
+        # checkouts on this machine share one state folder, so the catalog id can be a running server's id
+        say(f"warning: {new} is a running server's config id here (shared state folder) - "
+            f"rename the new config before starting it")
     old = tmpl["id"]
     shards = [t["dir"] / x["name"] for x in t["files"]]
     a = cfg["args"]
@@ -4376,9 +4380,10 @@ def removal_plan(m: dict, besides: set | frozenset = frozenset()) -> dict:
             continue
         outside[d] = [str(f) for f, t in texts if str(d) + "/" in t or t.rstrip().endswith(str(d))]
         files.append((d, _bytes_in(d)))
+    totals = Path(str(Path(m["path"]).with_suffix("")) + ".totals.json")   # the server's lifetime totals file
     return {"config": m["path"], "tokdir": own if own.is_dir() else None,
             "presets": [p["name"] for p in presets() if not p.get("error") and p.get("model") == m["id"]],
-            "layouts": sorted(besides),
+            "layouts": sorted(besides), "totals": totals if totals.is_file() else None,
             "files": files, "kept": kept, "outside": outside, "bytes": sum(b for _d, b in files)}
 
 
@@ -4387,6 +4392,8 @@ def plan_text(m: dict, plan: dict) -> str:
     s = f"configs/{m['id']}.json (a copy is kept in {REMOVED})"
     if plan["tokdir"]:
         s += f", configs/{m['id']}/ (its tokenizer)"
+    if plan.get("totals"):
+        s += f", configs/{m['id']}.totals.json (its lifetime totals)"
     if plan["presets"]:
         s += "; the presets " + ", ".join(plan["presets"])
     s += ". "
@@ -4433,6 +4440,8 @@ def remove_model(m: dict, with_files: bool, say=print, besides: set | frozenset 
         except (ValueError, OSError):
             pass
     Path(m["path"]).unlink(missing_ok=True)
+    if plan.get("totals"):
+        plan["totals"].unlink(missing_ok=True)   # the server's lifetime totals go with the config
     say(f"{m['id']} removed" + (f": {freed / 1e9:.1f} GB freed" if freed else " (its model files are kept)"))
     return True
 

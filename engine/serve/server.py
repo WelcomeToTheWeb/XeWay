@@ -14783,8 +14783,8 @@ def make_handler(svc: Service):
             # the engine writes the answer, or a strict tool's call, under its schema when it can (structured.py): one
             # grammar cannot allow a call and hold the answer to the schema, so with tools only the calls have one
             strict, patterns = constrained_tools(req.get("tools"))
-            grammar = answer_grammar(req.get("response_format"), thinking) if validator is not None and not tools \
-                else tool_grammar(tools, strict, patterns, thinking, form)
+            grammar = answer_grammar(req.get("response_format"), thinking, form) \
+                if validator is not None and not tools else tool_grammar(tools, strict, patterns, thinking, form)
             if grammar is None and image_force_names and len(image_force_names) > 1:
                 grammar = call_names_grammar(image_force_names, thinking, form)
                 req["strata_grammar_first_round"] = grammar is not None
@@ -15256,8 +15256,10 @@ def make_handler(svc: Service):
                 has_grammar=req.get("strata_grammar") is not None,
             )
             strict, patterns = constrained_tools(responses_api.given_tools(req))   # namespaces' and additional_tools'
-            grammar = answer_grammar(responses_api.text_format(req), thinking) if validator is not None and not tools \
-                else tool_grammar(tools, strict, patterns, thinking, getattr(svc.template, "call_form", "qwen"))
+            form = getattr(svc.template, "call_form", "qwen")
+            grammar = answer_grammar(responses_api.text_format(req), thinking, form) \
+                if validator is not None and not tools \
+                else tool_grammar(tools, strict, patterns, thinking, form)
             if grammar is None and image_forced and len(image_names) > 1:   # the forced call's name: an image tool's
                 grammar = call_names_grammar(image_names, thinking, getattr(svc.template, "call_form", "qwen"))
                 req["strata_grammar_first_round"] = grammar is not None
@@ -15350,7 +15352,8 @@ def make_handler(svc: Service):
             )
             strict, patterns = constrained_tools(req.get("tools"))
             # with tools only the calls have a grammar: the answer is checked after it is written (#60)
-            svc.attach_grammar(req, answer_grammar(anthropic_format(req), thinking)
+            svc.attach_grammar(req, answer_grammar(anthropic_format(req), thinking,
+                                                   getattr(svc.template, "call_form", "qwen"))
                                if validator is not None and not tools
                                else tool_grammar(tools, strict, patterns, thinking,
                                                  getattr(svc.template, "call_form", "qwen")))

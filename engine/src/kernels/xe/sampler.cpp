@@ -749,8 +749,7 @@ void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* hi
     p.gumbel = p_in.gumbel || gumbel_active();   // the target's pick; greedy rows never read it
     if (n_tokens <= 0 || n_vocab <= 0) return;
     if (p.penalty_last_n > 0 && (history == nullptr || history_len <= 0))
-        throw core::DeviceError("sample_tokens: penalty_last_n " + std::to_string(p.penalty_last_n) +
-                                " needs a history (len " + std::to_string(history_len) + ")");
+        p.penalty_last_n = 0;   // no history yet (the request's first sampled token): there is nothing to penalize
     auto& q = core::Runtime::get().stream(stream);
     const size_t words = (history != nullptr && history_len > 0 && p.penalty_last_n > 0)
                              ? (size_t) ((n_vocab + 31) / 32) : 1;   // the penalty bitmap
@@ -907,8 +906,7 @@ void sample_candidates(const float* logits, int n_tokens, int n_vocab, const int
     SamplerParams p = p_in;
     p.gumbel = false;   // traversal verification operates over the full surviving top-k/top-p/min-p target law
     if (p.penalty_last_n > 0 && (history == nullptr || history_len <= 0))
-        throw core::DeviceError("sample_candidates: penalty_last_n " + std::to_string(p.penalty_last_n) +
-                                " needs a history (len " + std::to_string(history_len) + ")");
+        p.penalty_last_n = 0;   // no history yet: there is nothing to penalize (the traversal verifies the target law)
     auto& q = core::Runtime::get().stream(stream);
     const size_t words = (history != nullptr && history_len > 0 && p.penalty_last_n > 0)
                              ? (size_t) ((n_vocab + 31) / 32) : 1;
