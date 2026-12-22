@@ -73,7 +73,11 @@ def reply(ids):            # the rest of the reply after what the prompt already
     return R[k:]
 active = {}          # slot -> [tokens left, max_new, produced]
 stopped = set()      # BSTOPped slots: they end "cancel" at their next window
-BASIC = ("temperature", "top_p", "top_k", "min_p", "seed")
+BASIC = (
+    "temperature", "top_p", "top_k", "min_p", "seed",
+    "penalty_repeat", "penalty_freq", "penalty_present", "penalty_last_n", "pen_from",
+    "logit_bias", "grammar",
+)
 def window():        # one time-sliced window: every active slot one token (nc_slot_step's round)
     for b in sorted(active):
         left, max_new, produced = active[b]
@@ -171,8 +175,8 @@ while True:
                     if k == "ckpt":
                         ckpt_seen, ckpt_zero = True, v == "0"
                     elif k == "draft":
-                        if v != "mtp":
-                            bad = "only draft=mtp is supported by NemoChonk slots"
+                        if v not in ("mtp", "off"):
+                            bad = "only draft=mtp or draft=off is supported by NemoChonk slots"
                             break
                     elif k == "img_keys" and head == "BGENI":
                         pass
@@ -428,25 +432,25 @@ class NcSlotsService(unittest.TestCase):
         r = self.chat("with ckpt=0 explicitly")
         self.assertEqual(r["choices"][0]["message"]["content"], "ok, done.")
 
-    def test_unsupported_sampling_key_is_refused(self):
-        """The nc BGEN path takes basic sampling keys only: a request whose sampling adds another key
-        (repetition_penalty -> penalty_repeat) goes out as asked and is refused (ERR BGEN: key ... not supported),
-        answered 503 after the retries; a basic-sampling ckpt=0 request still works beside it."""
+    def test_penalties_accepted_and_unsupported_key_returns_400(self):
+        """NemoChonk slots accept penalties (repetition_penalty -> penalty_repeat) and return HTTP 400 (not a
+        misleading 503) immediately if the engine refuses an unsupported request key."""
         self.start(info=["batch_slots=2", "nc_slots=2"])
         self.engine.SLOT_PARK_S = 0.05
-        self.engine.BGEN_REFUSALS_MAX = 2
-        with self.assertRaises(urllib.error.HTTPError) as cm:
-            self.chat("penalized", repetition_penalty=1.5)
-        with cm.exception:
-            self.assertEqual(cm.exception.code, 503)
-            err = json.loads(cm.exception.read().decode())
-        self.assertEqual(err["error"]["type"], "server_error", err)
+        r = self.chat("penalized", repetition_penalty=1.5)
+        self.assertEqual(r["choices"][0]["message"]["content"], "ok, done.")
         bgen = [x for x in self.sent() if x.startswith("BGEN ")]
-        self.assertTrue(any("penalty_repeat=1.5" in x for x in bgen), bgen)   # the key went out as asked
+        self.assertTrue(any("penalty_repeat=1.5" in x for x in bgen), bgen)
         self.assertTrue(all("ckpt=0" in x for x in bgen), bgen)
         self.wait_slots_free()
-        r = self.chat("basic sampling again")
-        self.assertEqual(r["choices"][0]["message"]["content"], "ok, done.")
+        # A genuinely unsupported key (no_repeat_ngram_size) returns 400 immediately without retrying slots.
+        with self.assertRaises(urllib.error.HTTPError) as cm:
+            self.chat("bad ngram", no_repeat_ngram_size=3)
+        with cm.exception:
+            self.assertEqual(cm.exception.code, 400)
+        self.wait_slots_free()
+        r2 = self.chat("healthy after 400")
+        self.assertEqual(r2["choices"][0]["message"]["content"], "ok, done.")
 
     def test_nc_slots_one_is_not_the_mode(self):
         """N>1 is required: INFO nc_slots=1 is not the time-sliced mode - the default behavior (solo GEN for a

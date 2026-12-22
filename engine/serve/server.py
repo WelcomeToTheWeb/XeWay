@@ -3115,7 +3115,11 @@ class StrataEngine:
                         # #1994: the engine says this slot is not free (its view and ours differ for a moment, or a
                         # slot it still holds).  That is not the request's fault and nothing was read: park the slot
                         # for a moment (busy here too), and wait for another one - never a 400 for the conversation.
-                        if not (self._ctl_erred and str(e).startswith("BGEN:") and left >= 1 and not cancel.is_set()):
+                        # Permanent request-level refusals (unsupported keys, bad grammar/logit_bias, context overflow)
+                        # are client errors and surface immediately as HTTP 400 rather than retrying into a 503.
+                        msg = str(e)
+                        slot_busy_err = msg.startswith("BGEN:") and "no such free slot" in msg
+                        if not (self._ctl_erred and slot_busy_err and left >= 1 and not cancel.is_set()):
                             raise
                         refused += 1
                         print(f"[xestrata] parallel: the engine refused slot {slot} ({e}); trying another slot "

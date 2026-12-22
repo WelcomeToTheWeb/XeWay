@@ -1811,23 +1811,23 @@ CATALOG = [
      "repo": "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF",
      "pattern": r"^(?P<tier>UD-Q4_K_XL)/NemoChonk-Nano-95B-A7B-Preview-(?P=tier)-(?P<i>\d{5})-of-(?P<n>\d{5})\.gguf$",
      "dir": "unsloth-NemoChonk-Nano-95B-A7B-{tier}", "pack": None, "pack_args": [],
-     "id": "xeway-nemochonk-unsloth-{tl}", "ple": 0, "kv_token": 15.6e3, "seq_gib": 0.05, "fixed_gib": 5.8,
-     "all_vram": True, "needs": "nemochonk", "split_at": 21,
+     "id": "xeway-nemochonk-unsloth-{tl}", "ple": 0, "kv_token": 11520, "scores_token": 2048, "seq_gib": 0.118,
+     "fixed_gib": 5.8, "layers": 40, "spill_dense_gib": 5.3, "needs": "nemochonk", "split_at": 21,
      "vision": False, "match": "unsloth-NemoChonk-Nano", "drafter": "mtp-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf",
      "drafter_repo": "ox-ox/NemoChonk-Nano-95B-A7B-Preview-GGUF",
      "drafter_path": "mtp-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf",
-     "quants": {"UD-Q4_K_XL": "MXFP4 experts, 53 GB: two 32 GB cards"}},
+     "quants": {"UD-Q4_K_XL": "MXFP4 experts, 53 GB: two 32 GB cards (or 1 card with NC_SPILL)"}},
     {"family": "nemochonk-atomicchat", "group": "nemochonk", "title": "NemoChonk Nano 95B-A7B Preview (AtomicChat)",
      "arch": "nemochonk", "kind": "gguf", "by": "Mistral AI; GGUFs by AtomicChat; MTP head by ox-ox",
      "engine": "(XeWay: nemochonk runner)",
      "about": "7B active of 512 experts; gated delta-product layers with 8 sparse-attention layers; text only; "
-              "one or two chats at a time (the engine's slots); MTP drafts (2 a window)",
+              "scalable time-sliced slots (--batch N); MTP drafts (2 a window)",
      "repo": "AtomicChat/NemoChonk-Nano-95B-A7B-GGUF",
      "pattern": r"^NemoChonk-Nano-95B-A7B-Preview-(?P<tier>[A-Za-z0-9_]+)/NemoChonk-Nano-95B-A7B-Preview-(?P=tier)"
                 r"(?:-(?P<i>\d{5})-of-(?P<n>\d{5}))?\.gguf$",
      "dir": "atomicchat-NemoChonk-Nano-95B-A7B-{tier}", "pack": None, "pack_args": [],
-     "id": "xeway-nemochonk-{tl}", "ple": 0, "kv_token": 15.6e3, "seq_gib": 0.05, "fixed_gib": 5.8,
-     "all_vram": True, "needs": "nemochonk", "split_at": 21,
+     "id": "xeway-nemochonk-{tl}", "ple": 0, "kv_token": 11520, "scores_token": 2048, "seq_gib": 0.118,
+     "fixed_gib": 5.8, "layers": 40, "spill_dense_gib": 5.3, "needs": "nemochonk", "split_at": 21,
      "vision": False, "match": "NemoChonk-Nano", "drafter": "mtp-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf",
      "drafter_repo": "ox-ox/NemoChonk-Nano-95B-A7B-Preview-GGUF",
      "drafter_path": "mtp-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf",
@@ -2422,35 +2422,60 @@ def split_cards_cfg(cfg: dict, cards: list[str], points=None) -> dict:
     return cfg
 
 
+def nemochonk_default_split(e: dict, gpus: int) -> list[int]:
+    """Default layer split points for NemoChonk on `gpus` >= 2 cards (layer 21 for 2 cards; even across 40 layers)."""
+    if gpus <= 1:
+        return []
+    if gpus == 2:
+        return [int(e.get("split_at", 21))]
+    return even_split(int(e.get("layers", 40)), gpus)
+
+
 def nemochonk_settings_error(m: dict, cfg: dict, need: dict | None, host: dict, *, layout: str | None = None,
                              cards: list[str] | None = None, split_at=None, ctx: int | None = None,
                              par: int | None = None, gpus: int | None = None) -> str:
-    """Why a NemoChonk run-settings or layout write is outside its qualified two-card configuration, or "".
-    The same check guards the TUI and the direct CLI/write paths, before either changes the config."""
+    """Why a NemoChonk run-settings or layout write cannot run on this machine, or "".
+    Scales across 1..N cards (all-VRAM or NC_SPILL host-RAM offload) and 1..16 slots (--batch N), bounded by fit()."""
     e = family_of({**m, "cfg": cfg})
     if not e or e.get("arch") != "nemochonk":
         return ""
-    if host.get("cards", 0) < 2:
-        return "NemoChonk needs its validated two-card layer split"
+    max_cards = host.get("cards", 0)
+    if max_cards < 1:
+        return "no graphics card found for NemoChonk"
     full = all_cards_cfg(cfg)
-    layout = layout or ("split" if cards or (gpus is not None and gpus > 1) else layout_of(cfg)["layout"])
-    if layout != "split" or (gpus is not None and gpus != 2):
-        return "NemoChonk uses only its validated two-card layer split"
-    if cards is None and layout_of(full)["layout"] == "split":
-        cards = cards_of(full)
     if cards is not None:
         try:
             cards = card_list(cards)
         except ValueError as ex:
             return str(ex)
-        if len(cards) != 2:
-            return "NemoChonk's validated layout uses exactly two distinct cards"
-    qualified = int(e.get("split_at", 21))
-    points = split_list(split_at) if split_at not in (None, "") else split_list(arg_of(full, "--layer-split"))
-    if not points:
-        points = [qualified]
-    if points != [qualified]:
-        return f"NemoChonk's validated split is layer {qualified}"
+        if gpus is None:
+            gpus = len(cards)
+        elif gpus != len(cards):
+            return f"asked for {gpus} cards but gave {len(cards)}"
+    cur_layout = layout_of(cfg)["layout"]
+    if layout is None:
+        if gpus == 1:
+            layout = "one"
+        elif (gpus is not None and gpus > 1) or (cards and len(cards) > 1):
+            layout = "split"
+        else:
+            layout = cur_layout
+    if layout not in ("one", "split"):
+        return "NemoChonk supports one card or a layer split across cards"
+    target_gpus = 1 if layout == "one" else (gpus or (len(cards) if cards else max(2, gpus_of(full))))
+    if target_gpus < 1 or target_gpus > max_cards:
+        return f"this machine has {max_cards} card(s), cannot use {target_gpus}"
+    if layout == "split" and target_gpus < 2:
+        return "a layer split needs at least 2 cards"
+    if layout == "split":
+        n_layers = int(e.get("layers", 40))
+        points = split_list(split_at) if split_at not in (None, "") else (
+            split_list(arg_of(full, "--layer-split")) if target_gpus == gpus_of(full) else [])
+        if not points:
+            points = nemochonk_default_split(e, target_gpus)
+        err = split_error(points, n_layers, target_gpus)
+        if err:
+            return err
     ctx = ctx_of(cfg) if ctx is None else int(ctx)
     par = par_of(cfg) if par is None else int(par)
     if not 4096 <= ctx <= 1048576:
@@ -2458,14 +2483,15 @@ def nemochonk_settings_error(m: dict, cfg: dict, need: dict | None, host: dict, 
     if not 1 <= par <= 16:
         return "the concurrency must be 1..16"
     if par > par_cap(e):
-        return f"the engine runs at most {par_cap(e)} NemoChonk slots at once (NC_SLOTS is 1 or 2; more slots need an engine change)"
+        return f"the engine runs at most {par_cap(e)} NemoChonk slots at once"
     if par > 1 and (arg_of(full, "--conversation-save") or arg_of(full, "--prefix-cache")):
-        return "NemoChonk's two-chat slots need --conversation-save and --prefix-cache off (the engine refuses them)"
+        return "NemoChonk's multi-chat slots need --conversation-save and --prefix-cache off (the engine refuses them)"
     if need is None:
         return "NemoChonk's memory use is unknown"
-    ft = fit(need, split_host(host, 2), ctx, par)
+    fit_host = host_for(host, 1) if target_gpus == 1 else split_host(host, target_gpus)
+    ft = fit(need, fit_host, ctx, par)
     if not ft["ok"] or ft["tier"] >= 2:
-        return f"{fmt_ctx(ctx)} x {par} does not fit NemoChonk's two cards ({ft['words']})"
+        return f"{fmt_ctx(ctx)} x {par} does not fit NemoChonk on {gpus_words(target_gpus)} ({ft['words']})"
     return ""
 
 
@@ -2475,7 +2501,16 @@ def gpu_choices(cfg: dict, need: dict | None, host: dict) -> tuple[list[int], st
     full = gpus_of(all_cards_cfg(cfg))
     fam = need["family"] if need is not None else family_of({"cfg": cfg})
     if (fam or {}).get("arch") == "nemochonk":
-        return ([2] if host.get("cards", 0) >= 2 else []), "NemoChonk needs its validated two-card layer split"
+        n_have = host.get("cards", 0)
+        if n_have < 1:
+            return [], "no graphics card found"
+        choices = []
+        if need is None or fit(need, host_for(host, 1), CONTEXTS[0], 1)["ok"]:
+            choices.append(1)
+        for k in range(2, n_have + 1):
+            if need is None or fit(need, split_host(host, k), CONTEXTS[0], 1)["ok"]:
+                choices.append(k)
+        return choices, ("" if choices else "NemoChonk does not fit this machine's VRAM or RAM")
     if full == 1:
         return [1], "its config has no layer split, so it always runs on one card"
     multi = list(range(2, max(full, host.get("cards", full)) + 1))      # a split over any two or more of its cards
@@ -2529,6 +2564,39 @@ def fit(need: dict, host: dict, ctx: int, par: int) -> dict:
     if e.get("memory_unknown") or need.get("memory_unknown"):
         return {"kv": None, "share": None, "tier": 4, "words": "KV, overhead and production limits are unmeasured",
                 "note": "", "over": None, "fits": False, "ok": False, "unknown": True}
+    if e.get("arch") == "nemochonk":
+        # Exact Phase 1 memory model (docs/NEMOCHONK_IMPLEMENTATION.md):
+        #   per-slot KV + indexer: 11,520 B/tok (8 trunk MQA + 1 MTP); per-slot fixed: 120.8 MiB (max_t=3);
+        #   per-GPU shared indexer scores scratch (kIdxRows=512): 2,048 B/tok/GPU (scales with cards, not slots).
+        n_cards = max(1, int(host.get("cards", 1)))
+        kv_token = need.get("kv_token", e["kv_token"])
+        scores_token = e.get("scores_token", 2048)
+        kv = kv_token * ctx * par + scores_token * ctx * n_cards + e["seq_gib"] * GiB * par
+        vram = max(0, host["vram_use"] - need.get("reserve", 0))
+        ram = max(0, host["ram_use"] - need["conv_cache"])
+        card = host["vram_use"]
+        share = kv / card if card else 1.0
+        fixed = e.get("fixed_gib", 5.8) * GiB
+        resident = need["resident"] + fixed
+        # Under NC_SPILL=1, routed experts live in pinned host USM while dense weights (~5.3 GiB or 11%) + MTP/scratch stay in VRAM.
+        dense_w = min(need["resident"], max(e.get("spill_dense_gib", 5.3) * GiB, need["resident"] * 0.11))
+        spill_vram = dense_w + fixed
+        spill_ram = max(0, need["resident"] - dense_w) + n_cards * (128 * 1024 * 1024)
+        if resident + kv <= vram:
+            tier, words, over, fits = 0, "all in VRAM", 0, True
+        elif spill_vram + kv <= vram and spill_ram <= ram:
+            tier = 1
+            words = f"VRAM + {spill_ram / GiB:.0f} GiB experts in RAM (NC_SPILL)"
+            over, fits = spill_ram, True
+        elif spill_vram + kv > vram:
+            tier, over, fits = 3, max(0, spill_vram + kv - vram), False
+            words = f"{over / GiB:.1f} GiB too big for VRAM even with NC_SPILL"
+        else:
+            tier, over, fits = 3, max(0, spill_ram - ram), False
+            words = f"needs {spill_ram / GiB:.1f} GiB of RAM for NC_SPILL, {ram / GiB:.1f} GiB usable"
+        note = "" if share <= KV_SHARE_OK else ("less expert headroom" if share <= KV_SHARE_MAX else "KV crowds VRAM")
+        return {"kv": kv, "share": share, "tier": tier, "words": words, "note": note, "over": over, "fits": fits,
+                "ok": tier < 2 and share <= KV_SHARE_MAX}
     if e.get("one_card") and not host.get("one_card") and not host.get("split"):
         host = host_for(host, 1)                 # more cards are copies of it (replicas), unless its layers split
     kv_token = need.get("kv_token", e["kv_token"])         # an installed model's own KV format
@@ -2577,11 +2645,10 @@ fit_mem = fit   # the TUI's own fit() places text in a column
 
 
 def par_cap(e: dict) -> int:
-    """The most concurrent chats a family's engine run takes.  NemoChonk's time-sliced slots are NC_SLOTS 1 or 2 -
-    the engine refuses more at load, whatever the machine's memory; the other families' catalog "max_par" (8 unlisted).
-    Context has no family cap for NemoChonk either: the machine's own fit check bounds it."""
+    """The most concurrent chats a family's engine run takes.  NemoChonk's time-sliced slots scale up to 16 (--batch N),
+    bounded per machine by fit(); the other families use catalog "max_par" (8 unlisted)."""
     if e.get("arch") == "nemochonk":
-        return 2
+        return 16
     return int(e.get("max_par", 8))
 
 
@@ -2596,14 +2663,21 @@ def recommend(need: dict, host: dict, par: int | None = None, ctx: int | None = 
     ctxs = [c for c in CONTEXTS if c <= e.get("max_ctx", CONTEXTS[-1])]
     cap = par_cap(e)
     pars = [p for p in CONCURRENCY if p <= cap] or [1]
+    tiers = (0, 1) if e.get("arch") == "nemochonk" else (1,)
     if ctx:
-        ok = [p for p in CONCURRENCY if p <= cap and fit(need, host, ctx, p)["ok"]]
-        return ctx, (max(ok) if ok else 1)
-    for floor in (131072, 32768, 0):
-        for p in ([par] if par else sorted(pars, reverse=True)):
-            ok = [c for c in ctxs if c >= floor and fit(need, host, c, p)["ok"]]
+        for max_tier in tiers:
+            ok = [p for p in CONCURRENCY if p <= cap and
+                  (ft := fit(need, host, ctx, p))["ok"] and ft["tier"] <= max_tier]
             if ok:
-                return max(ok), p
+                return ctx, max(ok)
+        return ctx, 1
+    for max_tier in tiers:
+        for floor in (131072, 32768, 0):
+            for p in ([par] if par else sorted(pars, reverse=True)):
+                ok = [c for c in ctxs if c >= floor and
+                      (ft := fit(need, host, c, p))["ok"] and ft["tier"] <= max_tier]
+                if ok:
+                    return max(ok), p
     return min(ctxs), (par or 1)
 
 
@@ -3825,13 +3899,25 @@ def save_run_settings(m: dict, ctx: int | None = None, par: int | None = None, g
         cfg = undo_layout(cfg)                 # Flash-Next off the tensor layout: its split, then the cards asked for
     on_one = bool((cfg.get("xeway") or {}).get("all_cards"))
     if e and e.get("arch") == "nemochonk" and (
-            cards or split_at or (gpus is not None and gpus != gpus_of(cfg))):
+            cards or split_at or (gpus is not None and gpus != gpus_of(cfg)) or card):
         full = all_cards_cfg(cfg)
-        own = cards_of(full)
-        use_cards = cards or (own if len(own) == 2 else
-                              pick_cards(2, own[0] if own else cfg.get("gpu_pci"), busy_cards(m["id"])))
-        points = split_at if split_at not in (None, "") else arg_of(full, "--layer-split") or str(e.get("split_at", 21))
-        cfg = split_cards_cfg(full, use_cards, points)
+        target_gpus = 1 if card else (len(cards) if cards else (gpus if gpus is not None else gpus_of(full)))
+        if target_gpus == 1:
+            cfg = undo_layout(full)
+            set_arg(cfg, "--layer-split", None)
+            set_arg(cfg, "--split-device", None)
+            cfg.pop("layer_split", None)
+        else:
+            own = cards_of(full)
+            use_cards = cards or (own[:target_gpus] if len(own) >= target_gpus else
+                                  pick_cards(target_gpus, own[0] if own else cfg.get("gpu_pci"), busy_cards(m["id"])))
+            if split_at not in (None, ""):
+                points = split_at
+            elif target_gpus == gpus_of(full) and arg_of(full, "--layer-split"):
+                points = arg_of(full, "--layer-split")
+            else:
+                points = split_words(nemochonk_default_split(e, target_gpus))
+            cfg = split_cards_cfg(full, use_cards, points)
     elif gpus is not None and gpus > 1 and gpus_of(all_cards_cfg(cfg)) > 1 and (
             cards or split_at or gpus != gpus_of(cfg)):
         need, host = model_need({**m, "cfg": cfg}), host or host_memory()
@@ -3870,10 +3956,17 @@ def save_run_settings(m: dict, ctx: int | None = None, par: int | None = None, g
     cfg = plain_ram_cfg({**m, "cfg": cfg}, host)
     if e and e.get("arch") == "nemochonk":
         env = cfg.setdefault("env", {})
-        if par_of(cfg) > 1:
-            env["NC_SLOTS"] = str(par_of(cfg))      # the engine's time-sliced slots follow the concurrency
-        else:
-            env.pop("NC_SLOTS", None)
+        env.pop("NC_SLOTS", None)                   # concurrency flows through standard "parallel" -> --batch N
+        need_nc = model_need({**m, "cfg": cfg})
+        host_nc = host or host_memory()
+        g_nc = gpus_of(cfg)
+        if need_nc is not None:
+            ft_nc = fit(need_nc, host_for(host_nc, 1) if g_nc == 1 else split_host(host_nc, g_nc),
+                        ctx_of(cfg), par_of(cfg))
+            if ft_nc["tier"] == 1:
+                env["NC_SPILL"] = "1"
+            else:
+                env.pop("NC_SPILL", None)
     tmp = path.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(cfg, indent=2))
     tmp.replace(path)
@@ -4503,7 +4596,9 @@ def layout_choices(m: dict) -> tuple[list[str], str]:
     cfg = m["cfg"]
     e = family_of(m)
     if e and e.get("arch") == "nemochonk":
-        return (["split"] if len(have) >= 2 else []), "NemoChonk needs its validated two-card layer split"
+        if len(have) < 1:
+            return [], "no graphics card found"
+        return (["one", "split"] if len(have) >= 2 else ["one"]), "NemoChonk: one card (VRAM or NC_SPILL) or a layer split"
     if len(have) < 2:
         return ["one"], "this machine has one card"
     if layout_style(cfg) == "split":
@@ -4776,14 +4871,20 @@ def layout_cfg(cfg: dict, layout: str, split_at=None, helper_mib: int | None = N
     cfg = undo_layout(cfg)
     e = family_of({"cfg": cfg})
     if e and e.get("arch") == "nemochonk":
-        qualified = int(e.get("split_at", 21))
-        split_at = qualified if split_at in (None, "") else split_at
-        if layout != "split" or split_list(split_at) != [qualified]:
-            raise ValueError(f"NemoChonk uses only its validated two-card split at layer {qualified}")
-        if cards is not None and len(card_list(cards)) != 2:
-            raise ValueError("NemoChonk's validated layout uses exactly two distinct cards")
+        if layout not in ("one", "split"):
+            raise ValueError("NemoChonk supports one card or a layer split across cards")
+        if layout == "one":
+            set_arg(cfg, "--layer-split", None)
+            set_arg(cfg, "--split-device", None)
+            cfg.pop("layer_split", None)
+            return cfg
         if cards is None:
-            cards = pick_cards(2, cfg.get("gpu_pci") or one_card_of(cfg))
+            cards = pick_cards(min(2, len(_intel_cards())), cfg.get("gpu_pci") or one_card_of(cfg))
+        cards = card_list(cards)
+        if len(cards) < 2:
+            raise ValueError("a layer split needs at least 2 distinct cards")
+        if split_at in (None, ""):
+            split_at = split_words(nemochonk_default_split(e, len(cards)))
     if layout == "one":
         return cfg
     base = layout_style(cfg)

@@ -212,24 +212,24 @@ class NemoChonkCards(unittest.TestCase):
         from xeway_tui import model as M
         self.M = M
         self.cards, self.layers = X._intel_cards, X.model_layers
-        self.host_memory, self.model_need = X.host_memory, X.model_need
+        self.host_memory, self._orig_model_need = X.host_memory, X.model_need
         self.release_for = X.release_for
         X._intel_cards = lambda: [(A, "B70"), (B, "B70"), (C, "B70")]
         X.model_layers = lambda cfg: 42
         X.host_memory = lambda: self.host(3)
-        X.model_need = self.model_need
+        X.model_need = self.fake_model_need
         X.release_for = lambda e: Path("/r")
 
     def tearDown(self):
         X._intel_cards, X.model_layers = self.cards, self.layers
-        X.host_memory, X.model_need = self.host_memory, self.model_need
+        X.host_memory, X.model_need = self.host_memory, self._orig_model_need
         X.release_for = self.release_for
 
     def host(self, cards=2):
         return {"cards": cards, "card_vram": 31.9 * GiB, "vram": cards * 31.9 * GiB,
                 "vram_use": cards * (31.9 - 1.5) * GiB, "ram": 92 * GiB, "ram_use": 84 * GiB}
 
-    def model_need(self, m):
+    def fake_model_need(self, m):
         e = X.family_of(m)
         size = 53382844864 if e["family"] == "nemochonk-unsloth" else 34709497440
         return {"family": e, "resident": size, "download": size, "conv_cache": 0}
@@ -248,142 +248,98 @@ class NemoChonkCards(unittest.TestCase):
                          "--max-context", "131072"],
                 "env": {"ONEAPI_DEVICE_SELECTOR": "level_zero:0"}, "xeway": {"family": e["family"]}}
 
-    def test_validated_sizes_fit_on_two_cards(self):
-        # no catalog caps on context or concurrency any more: what a size offers is what this machine's fit allows
-        # (the engine's NC_SLOTS still bounds the concurrency at 2), so the two sizes recommend differently
-        for family, size, want in (("nemochonk-unsloth", 53382844864, ("ok", 2, 131072, 2)),
-                                   ("nemochonk-atomicchat", 34709497440, ("ok", 2, 262144, 2))):
+    def test_scalable_fit_on_two_cards_and_more_hardware(self):
+        # Phase 3b (Rule 6): scalable slots (1..16 via --batch) and scalable 1..N card layouts bounded by fit().
+        for family, size, want_gpus in (("nemochonk-unsloth", 53382844864, 2),
+                                        ("nemochonk-atomicchat", 34709497440, 2)):
             e = X.variant(family)
             t = {"label": family, "resident": size, "download": size}
-            self.assertEqual(self.M.card_counts(X, e, 2), [2])
-            self.assertEqual(self.M.card_counts(X, e, 4), [2])
-            self.assertEqual(self.M.card_counts(X, e, 1), [])
-            ft = self.M.quant_fit(X, e, t, self.host())
-            self.assertEqual((ft["sym"], ft["gpus"], ft["ctx"], ft["par"]), want, ft)
-            self.assertEqual(self.M.quant_fit(X, e, t, self.host(4))["gpus"], 2)
+            self.assertEqual(self.M.card_counts(X, e, 2), [1, 2])
+            self.assertEqual(self.M.card_counts(X, e, 4), [1, 2, 3, 4])
+            self.assertEqual(self.M.card_counts(X, e, 1), [1])
+            ft = self.M.quant_fit(X, e, t, self.host(2))
+            self.assertEqual((ft["sym"], ft["gpus"]), ("ok", want_gpus), ft)
+            self.assertGreaterEqual(ft["ctx"], 131072)
+            self.assertGreaterEqual(ft["par"], 2)
             features = dict(self.M.features(X, e))
             self.assertTrue(features["MTP drafts"])
-            self.assertTrue(features["Batching"])       # two engine slots, not the old one-chat cap
+            self.assertTrue(features["Batching"])
             wz = self.wizard(e, [(A, "B70"), (B, "B70")])
-            self.assertEqual(wz.concurrencies(), [1, 2])
+            self.assertIn(4, wz.concurrencies())
             self.assertEqual(max(wz.contexts()), 1048576)
             self.assertFalse(wz.shared_ok())
 
-    def test_an_oversized_size_still_cannot_spill_to_ram(self):
-        e = X.variant("nemochonk-atomicchat")
-        ft = self.M.quant_fit(X, e, {"label": "Q4_K_M", "resident": 59050000000, "download": 59050000000},
-                              self.host())
-        self.assertEqual((ft["sym"], ft["gpus"]), ("no", 2))
-        self.assertIn("cannot use RAM", ft["words"])
+    def test_one_card_uses_nc_spill_when_ram_allows_and_refuses_low_ram(self):
+        e = X.variant("nemochonk-unsloth")
+        need = {"family": e, "resident": 53382844864, "download": 53382844864, "conv_cache": 0}
+        # 1x 32 GB card + 84 GiB usable RAM -> Tier 1 (NC_SPILL) fits
+        ft_spill = X.fit(need, self.host(1), 131072, 2)
+        self.assertEqual((ft_spill["tier"], ft_spill["fits"], ft_spill["ok"]), (1, True, True), ft_spill)
+        self.assertIn("NC_SPILL", ft_spill["words"])
+        # 1x 32 GB card + only 24 GiB usable RAM -> refused cleanly
+        low_ram = {**self.host(1), "ram": 32 * GiB, "ram_use": 24 * GiB}
+        ft_no = X.fit(need, low_ram, 131072, 1)
+        self.assertEqual((ft_no["tier"], ft_no["fits"], ft_no["ok"]), (3, False, False), ft_no)
+        # 1x 96 GB card -> Tier 0 all in VRAM
+        big_card = {"cards": 1, "card_vram": 96 * GiB, "vram": 96 * GiB, "vram_use": 94 * GiB,
+                    "ram": 64 * GiB, "ram_use": 56 * GiB}
+        ft_vram = X.fit(need, big_card, 131072, 4)
+        self.assertEqual((ft_vram["tier"], ft_vram["fits"], ft_vram["ok"]), (0, True, True), ft_vram)
 
-    def test_all_vram_rejects_the_one_card_extra_that_would_spill(self):
-        e = {**X.variant("nemochonk-unsloth"), "fixed_gib": 0}
-        need = {"family": e, "resident": 18 * GiB, "download": 18 * GiB, "conv_cache": 0}
-        host = {"cards": 1, "card_vram": 20 * GiB, "vram": 20 * GiB, "vram_use": 20 * GiB,
-                "ram": 92 * GiB, "ram_use": 84 * GiB, "one_card": True}
-        ft = X.fit(need, host, 4096, 1)
-        self.assertGreater(ft["over"], 0)
-        self.assertEqual((ft["tier"], ft["fits"], ft["ok"]), (3, False, False), ft)
-        self.assertIn("cannot use RAM", ft["words"])
-
-    def test_the_card_picker_offers_exactly_the_two_card_split(self):
+    def test_card_picker_offers_one_card_and_multi_card_splits(self):
         e = X.variant("nemochonk-atomicchat")
         wz = self.wizard(e, [(A, "B70"), (B, "B70"), (C, "B70")])
-        self.assertEqual(wz.layouts(), ["split"])
+        self.assertEqual(wz.layouts(), ["one", "split"])
         options = wz.card_options()
-        self.assertEqual(len(options), 1, options)
-        self.assertEqual((options[0]["gpus"], options[0]["layout"], options[0]["cards"]), (2, "split", [A, B]))
+        self.assertTrue(any(o["gpus"] == 1 for o in options), options)
+        self.assertTrue(any(o["gpus"] == 2 and o.get("layout") == "split" for o in options), options)
+        self.assertTrue(any(o["gpus"] == 3 and o.get("layout") == "split" for o in options), options)
         one = self.wizard(e, [(A, "B70")])
-        self.assertEqual(one.layouts(), [])
-        self.assertEqual(one.card_options()[0]["gpus"], 0)
-        X._intel_cards = lambda: [(A, "B70")]
-        self.assertEqual(X.layout_choices({"cfg": {"xeway": {"family": e["family"]}}})[0], [])
+        self.assertEqual(one.layouts(), ["one"])
+        self.assertEqual(one.card_options()[0]["gpus"], 1)
 
-    def test_a_one_card_host_cannot_finish_a_new_setup(self):
-        e = X.variant("nemochonk-atomicchat")
-        wz = self.wizard(e, [(A, "B70")])
-        wz.f.update({"name": "", "gpus": 1, "ctx": 131072, "par": 1, "layout": "one"})
-        wz.go = lambda step: None
-        wz.disk = lambda: None
-        wz.take_quant({"label": "IQ2_M", "resident": 34709497440, "download": 34709497440})
-        self.assertEqual(wz.f["gpus"], 0)
-        self.assertEqual(wz.check(), "no card can run this model here")
-
-    def test_a_one_card_config_can_be_repaired_to_the_split(self):
-        e = X.variant("nemochonk-unsloth")
-        cfg = self.config(e)
-        need = {"family": e, "resident": 53382844864, "download": 53382844864, "conv_cache": 0}
-        m = {"id": "x", "cfg": cfg}
-        self.assertEqual(X.gpu_choices(cfg, need, self.host(3))[0], [2])
-        self.assertEqual(X.gpu_choices(cfg, need, self.host(1))[0], [])
-        self.assertEqual(X.layout_choices(m)[0], ["split"])
-        with tempfile.TemporaryDirectory() as d:
-            path = Path(d, "x.json")
-            path.write_text(json.dumps(cfg))
-            m["path"] = str(path)
-            X.apply_settings(m, {"layout": "split", "cards": [A, B], "context": 131072, "concurrency": 1})
-            now = json.loads(path.read_text())
-        self.assertEqual(X.gpus_of(now), 2)
-        self.assertEqual((X.arg_of(now, "--layer-split"), X.arg_of(now, "--split-device")), ("21", B))
-        self.assertEqual(now["env"]["ONEAPI_DEVICE_SELECTOR"], "level_zero:0,1")
-
-    def test_direct_writes_enforce_the_policy_without_touching_the_file(self):
+    def test_scalable_writes_support_one_two_three_cards_and_standard_parallel(self):
         e = X.variant("nemochonk-unsloth")
         with tempfile.TemporaryDirectory() as d:
             path = Path(d, "x.json")
             path.write_text(json.dumps(self.config(e)))
             m = {"id": "x", "path": str(path), "cfg": json.loads(path.read_text())}
-            original = path.read_bytes()
-            with self.assertRaises(ValueError):
-                X.save_run_settings(m, gpus=3, cards=[A, B, C])
-            self.assertEqual(path.read_bytes(), original)
-            X.save_run_settings(m, gpus=2, cards=[A, B])
+            # 1 card on 32 GB B70 + 84 GiB RAM sets NC_SPILL=1 and strips split flags
+            X.save_run_settings(m, gpus=1, card=A, ctx=131072, par=1)
+            now = json.loads(path.read_text())
+            self.assertEqual(X.gpus_of(now), 1)
+            self.assertEqual(now["env"].get("NC_SPILL"), "1")
+            self.assertNotIn("NC_SLOTS", now["env"])
+            # 2 cards (default split 21) fits in VRAM -> NC_SPILL cleared
+            X.save_run_settings(m, gpus=2, cards=[A, B], ctx=131072, par=2)
             now = json.loads(path.read_text())
             self.assertEqual(X.gpus_of(now), 2)
             self.assertEqual((X.arg_of(now, "--layer-split"), X.arg_of(now, "--split-device")), ("21", B))
-            qualified = path.read_bytes()
-            invalid = [
-                lambda: X.save_run_settings(m, par=3),     # the engine's NC_SLOTS is 1 or 2, whatever the memory
-                lambda: X.save_run_settings(m, gpus=2, cards=[A, B], split_at=20),
-                lambda: X.save_run_settings(m, gpus=1),
-                lambda: X.apply_settings(m, {"layout": "split", "cards": [A, B, C],
-                                             "context": 131072, "concurrency": 1}),
-                lambda: X.set_layout(m, "one"),
-                lambda: X.set_layout(m, "split", cards=[A, B, C]),
-                lambda: X.set_split_point(m, 20),
-                lambda: X.save_shared(m, True),
-            ]
-            for change in invalid:
-                with self.subTest(change=change), self.assertRaises(ValueError):
-                    change()
-                self.assertEqual(path.read_bytes(), qualified)
-            # no catalog caps: a larger context and two chats are written when this machine's fit allows them
-            X.save_run_settings(m, ctx=262144)
-            self.assertEqual(X.ctx_of(json.loads(path.read_text())), 262144)
-            X.save_run_settings(m, ctx=131072, par=2)
-            now = json.loads(path.read_text())
             self.assertEqual(now.get("parallel"), 2)
-            self.assertEqual(now["env"].get("NC_SLOTS"), "2")
-        need = self.model_need(m)
-        self.assertEqual(X.recommend(need, self.host(2), ctx=131072), (131072, 2))
-
-    def test_concurrency_two_writes_nc_slots_and_one_removes_it(self):
-        e = X.variant("nemochonk-unsloth")
-        with tempfile.TemporaryDirectory() as d:
-            path = Path(d, "x.json")
-            path.write_text(json.dumps(self.config(e)))
-            m = {"id": "x", "path": str(path), "cfg": json.loads(path.read_text())}
-            X.save_run_settings(m, gpus=2, cards=[A, B], ctx=4096)
-            X.save_run_settings(m, par=2)
-            now = json.loads(path.read_text())
-            self.assertEqual(now.get("parallel"), 2)
-            self.assertEqual(now["env"].get("NC_SLOTS"), "2")
-            X.save_run_settings(m, par=1)
-            now = json.loads(path.read_text())
-            self.assertNotIn("parallel", now)
             self.assertNotIn("NC_SLOTS", now["env"])
+            self.assertNotIn("NC_SPILL", now["env"])
+            # Custom valid split point (layer 20) and 3-card split (even 13,27) both work
+            X.save_run_settings(m, gpus=2, cards=[A, B], split_at=20)
+            self.assertEqual(X.arg_of(json.loads(path.read_text()), "--layer-split"), "20")
+            X.save_run_settings(m, gpus=3, cards=[A, B, C], ctx=131072, par=4)
+            now = json.loads(path.read_text())
+            self.assertEqual(X.gpus_of(now), 3)
+            self.assertEqual(X.arg_of(now, "--layer-split"), "13,27")
+            self.assertEqual(now.get("parallel"), 4)
+            self.assertNotIn("NC_SLOTS", now["env"])
+            # Invalid split count or par > 16 or unsupported layout is refused without touching file
+            saved = path.read_bytes()
+            for bad in (
+                lambda: X.save_run_settings(m, gpus=3, cards=[A, B, C], split_at=20),
+                lambda: X.save_run_settings(m, par=17),
+                lambda: X.set_layout(m, "tensor"),
+                lambda: X.save_shared(m, True),
+            ):
+                with self.subTest(bad=bad), self.assertRaises(ValueError):
+                    bad()
+                self.assertEqual(path.read_bytes(), saved)
 
-    def test_concurrency_two_refuses_conversation_save_and_prefix_cache(self):
+    def test_concurrency_above_one_refuses_conversation_save_and_prefix_cache(self):
         e = X.variant("nemochonk-unsloth")
         for flag in ("--conversation-save", "--prefix-cache"):
             with self.subTest(flag=flag), tempfile.TemporaryDirectory() as d:
@@ -398,19 +354,16 @@ class NemoChonkCards(unittest.TestCase):
                     X.save_run_settings(m, par=2)
                 self.assertEqual(path.read_bytes(), qualified)
 
-    def test_concurrency_above_the_engine_slots_is_refused_even_when_the_memory_allows_it(self):
-        # the smaller size fits three chats in memory on this mock host; the engine's NC_SLOTS (1 or 2) still refuses
+    def test_concurrency_above_two_is_allowed_when_memory_fits(self):
         e = X.variant("nemochonk-atomicchat")
         with tempfile.TemporaryDirectory() as d:
             path = Path(d, "x.json")
             path.write_text(json.dumps(self.config(e)))
             m = {"id": "x", "path": str(path), "cfg": json.loads(path.read_text())}
-            X.save_run_settings(m, gpus=2, cards=[A, B], ctx=4096)
-            qualified = path.read_bytes()
-            with self.assertRaises(ValueError) as cm:
-                X.save_run_settings(m, par=3)
-            self.assertIn("NC_SLOTS", str(cm.exception))
-            self.assertEqual(path.read_bytes(), qualified)
+            X.save_run_settings(m, gpus=2, cards=[A, B], ctx=4096, par=4)
+            now = json.loads(path.read_text())
+            self.assertEqual(now.get("parallel"), 4)
+            self.assertNotIn("NC_SLOTS", now["env"])
 
 
 class ManyCards(unittest.TestCase):

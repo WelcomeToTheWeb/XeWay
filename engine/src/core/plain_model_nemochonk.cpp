@@ -127,15 +127,21 @@ std::string find_mtp(const std::string& gguf, const std::string& given) {
 
 bool PlainModel::load_nemochonk(std::string& err) {
     try {
-        int slots = 1;
+        int slots = std::max(1, opt_.batch_slots);
+        const char* slots_src = opt_.batch_slots > 1 ? "--batch" : nullptr;
         if (const char* s = std::getenv("NC_SLOTS")) {
             char* end = nullptr;
             const long value = std::strtol(s, &end, 10);
-            if (end == s || *end != '\0' || (value != 1 && value != 2)) {
-                err = "nemochonk: NC_SLOTS must be 1 or 2";
+            if (end == s || *end != '\0' || value < 1 || value > strata::kernels::kWindowMaxT) {
+                err = "nemochonk: NC_SLOTS must be 1.." + std::to_string(strata::kernels::kWindowMaxT);
                 return false;
             }
             slots = (int) value;
+            slots_src = "NC_SLOTS";
+        }
+        if (slots > strata::kernels::kWindowMaxT) {
+            err = "nemochonk: --batch must be at most " + std::to_string(strata::kernels::kWindowMaxT);
+            return false;
         }
         if (slots > 1 && (phase_sampling_.active() || base_sampler_.edt)) {
             err = "nemochonk: phase sampling cannot be configured before a multi-slot load";
@@ -263,7 +269,8 @@ bool PlainModel::load_nemochonk(std::string& err) {
             std::fprintf(stderr, "xestrata (nemochonk): %.2f GiB of routed expert weights in host RAM (NC_SPILL)\n",
                          nc_->nc.host_bytes() / 1073741824.0);
         if (slots > 1)
-            std::fprintf(stderr, "xestrata (nemochonk): %d time-sliced slots (NC_SLOTS)\n", slots);
+            std::fprintf(stderr, "xestrata (nemochonk): %d time-sliced slots (%s)\n", slots,
+                         slots_src ? slots_src : "--batch");
         return true;
     } catch (const std::exception& e) {
         err = std::string("nemochonk: ") + e.what();

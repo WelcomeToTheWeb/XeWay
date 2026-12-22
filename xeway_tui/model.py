@@ -228,12 +228,10 @@ def card_counts(X, e: dict, n_cards: int) -> list[int]:
     if e.get("memory_unknown"):
         return [1] if n_cards >= 1 else []       # one bring-up card, not a measured fit or a multi-card claim
     if n_cards <= 1:
-        return [] if e.get("arch") in ("hy4", "nemochonk") else [1]
-    if e.get("arch") == "nemochonk":
-        return [2]
+        return [] if e.get("arch") == "hy4" else ([1] if n_cards == 1 else [])
     if e.get("arch") == "hy4":
         return list(range(2, n_cards + 1))
-    if e.get("arch") == "qwen" or (e.get("plain") and e.get("kind") == "gguf"):
+    if e.get("arch") in ("qwen", "nemochonk") or (e.get("plain") and e.get("kind") == "gguf"):
         return list(range(1, n_cards + 1))
     return [1]
 
@@ -650,7 +648,9 @@ class Wizard:
         if e.get("arch") == "nemochonk":
             if self.m is not None and hasattr(X, "layout_choices"):
                 return X.layout_choices(self.m)[0]
-            return ["split"] if len(self.cards) >= 2 else []
+            if len(self.cards) < 1:
+                return []
+            return ["one", "split"] if len(self.cards) >= 2 else ["one"]
         if len(self.cards) < 2 or not hasattr(X, "layout_choices"):
             return ["one"]
         if self.m is not None:
@@ -686,8 +686,7 @@ class Wizard:
                             "style": "warn" if other else "ok"})
         lays = self.layouts()
         n = len(self.cards)
-        inferred = set(range(2, n + 1)) if ("split" in lays or "replicas" in lays) and \
-            (self.e or {}).get("arch") != "nemochonk" else set()
+        inferred = set(range(2, n + 1)) if ("split" in lays or "replicas" in lays) else set()
         multi = sorted({k for k in counts if k > 1} | inferred)
 
         def busy(cards):
@@ -847,14 +846,20 @@ class Wizard:
         if f["ctx"] > self.e.get("max_ctx", 1 << 30):
             return f"{self.e['title']} holds at most {X.fmt_ctx(self.e.get('max_ctx', 1 << 30))} of context"
         if self.e.get("arch") == "nemochonk":
-            qualified = int(self.e.get("split_at", 21))
-            points = X.split_list(f.get("split_at")) if f.get("split_at") not in (None, "") else [qualified]
-            if f["layout"] != "split" or f["gpus"] != 2:
-                return "NemoChonk needs its validated two-card layer split"
-            if points != [qualified]:
-                return f"NemoChonk's validated split is layer {qualified}"
-            if f["par"] > (self.X.par_cap(self.e) if hasattr(self.X, "par_cap") else 2):
-                return "the engine runs at most 2 NemoChonk slots at once (NC_SLOTS is 1 or 2)"
+            cap = self.X.par_cap(self.e) if hasattr(self.X, "par_cap") else 16
+            if f["layout"] not in ("one", "split"):
+                return "NemoChonk supports one card or a layer split across cards"
+            if f["layout"] == "split" and f["gpus"] < 2:
+                return "a layer split needs at least 2 cards"
+            if f["par"] > cap:
+                return f"the engine runs at most {cap} NemoChonk slots at once"
+            if f["layout"] == "split" and f.get("split_at") and hasattr(X, "split_error"):
+                try:
+                    err = X.split_error(X.split_list(f["split_at"]), int(self.e.get("layers", 40)), f["gpus"])
+                except ValueError as ex:
+                    err = str(ex)
+                if err:
+                    return err
         n = self.layers()
         if f["layout"] == "split" and f["split_at"] and f["gpus"] > 1 and hasattr(X, "split_error"):
             try:

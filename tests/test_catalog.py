@@ -203,13 +203,17 @@ class NemoChonk(unittest.TestCase):
         self.assertEqual((X.gpus_of(cfg), X.arg_of(cfg, "--split-device")), (2, "0000:07:00.0"))
 
     def test_both_families_recommend_what_the_machine_fits(self):
-        # no catalog caps on context or concurrency: the recommendation is bounded by this host's fit and by the
-        # engine's NC_SLOTS slots (par_cap), so the smaller size reaches a larger context at two chats
-        for e, size, want in ((self.e, 53382844864, (131072, 2)), (self.atomic, 34709497440, (262144, 2))):
+        # Phase 3b (Rule 6): no catalog caps on context or concurrency; par_cap is 16 (--batch N), and recommend()
+        # prefers Tier 0 (all in VRAM) on the 2x 32 GB reference host before falling back to NC_SPILL.
+        for e, size in ((self.e, 53382844864), (self.atomic, 34709497440)):
             self.assertNotIn("max_ctx", e)
             self.assertNotIn("max_par", e)
-            self.assertEqual(X.par_cap(e), 2)
-            self.assertEqual(X.recommend(self.need(e, size), self.host), want)
+            self.assertEqual(X.par_cap(e), 16)
+            ctx, par = X.recommend(self.need(e, size), self.host)
+            ft = X.fit(self.need(e, size), self.host, ctx, par)
+            self.assertEqual((ft["tier"], ft["ok"]), (0, True), ft)
+            self.assertGreaterEqual(ctx, 131072)
+            self.assertGreaterEqual(par, 2)
 
     def test_atomicchat_config_uses_the_validated_context(self):
         old = self.release("xeway-1.1.4", "shared-pass")
@@ -234,11 +238,15 @@ class NemoChonk(unittest.TestCase):
             self.assertAlmostEqual((size + ft["kv"]) / X.GiB + e["fixed_gib"], took, delta=0.3)
             self.assertEqual((ft["tier"], ft["fits"]), (0, True))
 
-    def test_a_size_past_the_cards_never_goes_to_ram(self):
+    def test_a_size_past_the_cards_spills_to_ram_and_refuses_when_ram_short(self):
         e = X.variant("nemochonk-atomicchat")
-        ft = X.fit(self.need(e, 59.05e9), self.host, 131072, 1)          # Q4_K_M
-        self.assertFalse(ft["fits"] or ft["ok"])
-        self.assertIn("too big for the cards", ft["words"])
+        ft = X.fit(self.need(e, 59.05e9), self.host, 131072, 1)          # Q4_K_M: spills to host RAM (Tier 1)
+        self.assertEqual((ft["tier"], ft["fits"], ft["ok"]), (1, True, True), ft)
+        self.assertIn("NC_SPILL", ft["words"])
+        low_ram = {**self.host, "ram": 32 * X.GiB, "ram_use": 24 * X.GiB}
+        ft_no = X.fit(self.need(e, 59.05e9), low_ram, 131072, 1)
+        self.assertFalse(ft_no["fits"] or ft_no["ok"])
+        self.assertIn("RAM", ft_no["words"])
 
     def test_the_installed_files_are_their_own_variants(self):
         for folder, want in (("unsloth-NemoChonk-Nano-95B-A7B-UD-Q4_K_XL", "nemochonk-unsloth"),

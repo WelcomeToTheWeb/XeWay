@@ -1012,11 +1012,8 @@ def wiz_rows(app, wz) -> list[dict]:
                                                  "given here replaces the config's own."},
             *([{"key": "split_at", "label": "Split at layer" if f["gpus"] <= 2 else "Split points",
                 "value": split_words(g, f, wz.layers()), "style": "text",
-                "kind": "info" if (wz.e or {}).get("arch") == "nemochonk" else
-                        ("cycle" if f["gpus"] <= 2 else "text"),
-                "help": f"NemoChonk's validated split is layer {int((wz.e or {}).get('split_at', 21))}."
-                        if (wz.e or {}).get("arch") == "nemochonk" else
-                        ("Where the layers move to the second card. Lower puts more on the second card (more room "
+                "kind": "cycle" if f["gpus"] <= 2 else "text",
+                "help": ("Where the layers move to the second card. Lower puts more on the second card (more room "
                          "for context on the first)." if f["gpus"] <= 2 else
                          f"The first layer of each later card, {f['gpus'] - 1} rising numbers such as 16,32 (Enter "
                          "types them; empty shares the layers evenly).")}]

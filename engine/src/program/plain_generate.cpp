@@ -1404,10 +1404,14 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
         int32_t d = -1;                // --batch-mtp: the MTP layer's draft after it (-1: none)
         int64_t p = 0, produced = 0, max_new = 0;
         std::vector<int32_t> ids;      // the tokens its state holds
+        std::vector<int32_t> keys;     // NemoChonk: prompt+image keys held in slot state for prefix reuse
         std::vector<Checkpoint> checks;
         strata::kernels::SamplerParams sp;
         int pen_n = 0;                 // its penalty window (0: none), so its rows get their own history
         int64_t reply0 = 0;            // where its reply began in `ids` (the penalty window's start)
+        bool no_mtp = false;           // NemoChonk: draft=off, no MTP head, or active grammar
+        std::unique_ptr<strata::core::Grammar> grammar;
+        std::vector<uint32_t> grammar_row;
         Clock::time_point t0;
         std::shared_ptr<const strata::core::ConversationDiskOrigin> disk_origin;
     };
@@ -1425,6 +1429,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
         BSlot& s = bs[b];
         s.active = s.stop = false;
         s.held = true;
+        if (s.grammar) s.grammar->stop();
         std::printf("BDONE %d %lld %s %.1f\n", (int) b, (long long) s.produced, why,
                     std::chrono::duration<double, std::milli>(Clock::now() - s.t0).count());
     };
@@ -1466,6 +1471,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
     auto take = [&](size_t b, int32_t y) {
         BSlot& s = bs[b];
         s.ids.push_back(s.x);
+        if (nc_batch) s.keys.push_back(s.x);
         ++s.p;
         s.x = y;
         ++s.produced;
@@ -1483,17 +1489,47 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
             if (s.p + 1 >= ctx) { slot_done(b, "length"); continue; }
             if (!model.nc_select_slot((int) b, berr)) return false;
             model.set_sampler(s.sp);
+            if (s.pen_n > 0) {
+                const int64_t r0 = std::min<int64_t>(s.reply0, (int64_t) s.ids.size());
+                const int64_t avail = (int64_t) s.ids.size() - r0;
+                const int keep_ids = (int) std::min<int64_t>(avail, std::max(0, s.pen_n - 1));
+                std::vector<int32_t> hist;
+                hist.reserve((size_t) keep_ids + 1);
+                if (keep_ids > 0) hist.insert(hist.end(), s.ids.end() - keep_ids, s.ids.end());
+                hist.push_back(s.x);
+                if (!model.set_history(hist.data(), (int) hist.size(), berr)) return false;
+            } else if (!model.set_history(nullptr, 0, berr)) {
+                return false;
+            }
+            const bool g_on = s.grammar && s.grammar->active();
+            if (g_on) {
+                bool masked = s.grammar->fill(&s.x, 1, s.grammar_row.data());
+                if (!masked && s.grammar->active()) {
+                    std::fprintf(stderr, "xestrata (%s): slot %zu grammar failed: rest of reply unconstrained\n",
+                                 arch.c_str(), b);
+                    s.grammar->stop();
+                }
+                if (!model.set_allowed(masked ? s.grammar_row.data() : nullptr, berr)) return false;
+            } else if (!model.set_allowed(nullptr, berr)) {
+                return false;
+            }
             const int64_t left = s.max_new - s.produced;
             if (left <= 0) { slot_done(b, "length"); continue; }
-            std::vector<int32_t> out((size_t) std::max(1, opt.max_t));
+            const int64_t step_lim = std::min<int64_t>(left, (g_on || s.no_mtp) ? 1 : opt.max_t);
+            std::vector<int32_t> out((size_t) std::max<int64_t>(1, step_lim));
             int n_emit = 0;
-            if (!model.spec_step(eos, std::min<int64_t>(left, opt.max_t), out.data(), n_emit, nullptr, berr))
+            if (!model.spec_step(eos, step_lim, out.data(), n_emit, nullptr, berr))
                 return false;
             if (n_emit <= 0) {
                 berr = "nemochonk slot " + std::to_string(b) + " made no decode progress";
                 return false;
             }
             for (int i = 0; i < n_emit; ++i) {
+                if (s.grammar && s.grammar->active() && !s.grammar->commit(&out[(size_t) i], 1)) {
+                    std::fprintf(stderr, "xestrata (%s): slot %zu grammar refused token: rest unconstrained\n",
+                                 arch.c_str(), b);
+                    s.grammar->stop();
+                }
                 const bool going = take(b, out[(size_t) i]);
                 if (!going && i + 1 < n_emit) {
                     berr = "nemochonk slot " + std::to_string(b) + " emitted past its stop";
@@ -2107,8 +2143,9 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
         }
     }
     if (!probe_running) announce();
-    // NemoChonk's BGEN/BGENI admission reads straight into the selected slot.  The generic GEN path below keeps its live
-    // session and copy_session contract for dense batch models; this path has no live session or checkpoint reuse.
+    // NemoChonk's BGEN/BGENI admission reads straight into the selected slot (resuming from its held prefix when
+    // the incoming prompt strictly extends it).  Supports full sampling, penalties, logit_bias, grammar, MTP on/off,
+    // and Pixtral vision (BGENI) across any slot count 1..16.
     auto nc_admit = [&](int b, long long max_new, char* endp, bool bimg) -> bool {
         auto refuse = [&](const std::string& why) {
             std::printf("ERR BGEN: %s\n", why.c_str());
@@ -2118,8 +2155,12 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
         if (endp == nullptr || max_new < 1) return refuse("a bad max_new or request");
         if (bimg && (!opt.vision || image_pad < 0))
             return refuse(opt.vision ? "the model has no [IMG] token" : "this engine was started without --vision");
-        static const std::vector<std::string> basic{"temperature", "top_p", "top_k", "min_p", "seed"};
-        bool ckpt_seen = false, ckpt_zero = true;
+        static const std::vector<std::string> allowed_keys{
+            "temperature", "top_p", "top_k", "min_p", "seed",
+            "penalty_repeat", "penalty_freq", "penalty_present", "penalty_last_n", "pen_from",
+            "logit_bias", "grammar",
+        };
+        bool ckpt_bad = false;
         for (const char* q = endp; *q != '\0';) {
             while (*q == ' ') ++q;
             const char* start = q;
@@ -2130,24 +2171,25 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
             if (eq == std::string::npos) break;
             const std::string key = tok.substr(0, eq), val = tok.substr(eq + 1);
             if (key == "ckpt") {
-                ckpt_seen = true;
-                if (val != "0") ckpt_zero = false;
+                if (val != "0") ckpt_bad = true;
             } else if (key == "draft") {
-                if (val != "mtp") return refuse("only draft=mtp is supported by NemoChonk slots");
+                if (val != "mtp" && val != "off")
+                    return refuse("only draft=mtp or draft=off is supported by NemoChonk slots");
             } else if (bimg && key == "img_keys") {
-                // accepted on BGENI (the server tags picture hashes for prompt-cache parity)
-            } else if (std::find(basic.begin(), basic.end(), key) == basic.end()) {
-                return refuse("key " + key + " is not supported by NemoChonk slots (basic sampling and ckpt=0 only)");
+                // accepted on BGENI (picture hashes for exact-prefix continuation)
+            } else if (std::find(allowed_keys.begin(), allowed_keys.end(), key) == allowed_keys.end()) {
+                return refuse("key " + key + " is not supported by NemoChonk slots");
             }
         }
-        if (!ckpt_seen || !ckpt_zero) return refuse("NemoChonk slots require ckpt=0 (no checkpoint reuse)");
+        if (ckpt_bad) return refuse("NemoChonk slots require ckpt=0 (no host-snapshot checkpoints)");
         strata::kernels::SamplerParams sp;
         sp.greedy = true;
         sp.temperature = 0.0f;
         sp.top_p = 1.0f;
-        bool req_ckpt = true;
-        std::string req_draft;
-        std::string emb_path;
+        bool req_ckpt = false;
+        bool req_bias = false;
+        int64_t req_pen_from = -1;
+        std::string req_draft, req_bias_text, req_grammar, emb_path;
         std::vector<uint64_t> img_keys;
         strata::program::GenKeyFields kf;
         kf.temperature = &sp.temperature;
@@ -2155,13 +2197,21 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
         kf.top_k = &sp.top_k;
         kf.min_p = &sp.min_p;
         kf.seed = &sp.seed;
+        kf.penalty_repeat = &sp.penalty_repeat;
+        kf.penalty_freq = &sp.penalty_freq;
+        kf.penalty_present = &sp.penalty_present;
+        kf.penalty_last_n = &sp.penalty_last_n;
+        kf.penalty_last_n_clamp0 = true;
+        kf.pen_from = &req_pen_from;
+        kf.logit_bias = &req_bias_text;
+        kf.logit_bias_present = &req_bias;
+        kf.grammar = &req_grammar;
         kf.ckpt_bool = &req_ckpt;
         kf.draft = &req_draft;
         kf.img_keys = &img_keys;
         strata::program::parse_gen_keys(endp, kf, bimg, &emb_path);
-        if (req_ckpt || (!req_draft.empty() && req_draft != "mtp"))
-            return refuse("NemoChonk slots require ckpt=0 and draft=mtp");
-        if (model.window_drafts() <= 0) return refuse("NemoChonk slots require the MTP head");
+        if (req_ckpt || (!req_draft.empty() && req_draft != "mtp" && req_draft != "off"))
+            return refuse("NemoChonk slots require ckpt=0 and draft=mtp|off");
         if (bimg && emb_path.empty()) return refuse("bad request: missing embeddings file");
         sp.greedy = sp.temperature <= 0.0f;
         std::vector<int32_t> ids;
@@ -2172,6 +2222,19 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                           std::to_string(max_new) + ") exceeds the context (" + std::to_string((long long) ctx) + ")");
         if (std::any_of(ids.begin(), ids.end(), [&](int32_t t) { return t < 0 || t >= V; }))
             return refuse("a token id is outside the vocabulary");
+        std::vector<float> bias;
+        std::string cerr;
+        if (req_bias && !strata::core::parse_logit_bias(req_bias_text, (int) V, bias, cerr))
+            return refuse("logit_bias: " + cerr);
+        std::unique_ptr<strata::core::Grammar> slot_grammar;
+        std::vector<uint32_t> slot_grammar_row;
+        if (!req_grammar.empty()) {
+            slot_grammar = std::make_unique<strata::core::Grammar>();
+            if (!slot_grammar->start(req_grammar, (int) V, std::vector<int32_t>(eos.begin(), eos.end()), cerr))
+                return refuse("grammar: " + cerr);
+            slot_grammar_row.resize((size_t) slot_grammar->words());
+        }
+        std::vector<int32_t> keys = ids;
         std::vector<strata::program::MediaBlock> slot_media;
         std::vector<const float*> slot_rows;
         if (bimg) {
@@ -2184,39 +2247,77 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                 if (ids[(size_t) i] != image_pad) { ++i; continue; }
                 if (k >= slot_media.size()) { ve = "the prompt has more pictures than the embeddings file"; break; }
                 const strata::program::MediaBlock& im = slot_media[k++];
+                const int64_t grid[3] = {im.n_rows, im.nx, im.ny};
+                uint64_t h = fnv1a(grid, sizeof grid);
+                h = img_keys.size() == slot_media.size()
+                        ? fnv1a(&img_keys[k - 1], sizeof(uint64_t), h)
+                        : fnv1a(im.rows->data(), im.rows->size() * sizeof(float), h);
                 for (int64_t j = 0; j < im.n_rows && ve.empty(); ++j)
                     if (i + j >= n || ids[(size_t) (i + j)] != image_pad)
                         ve = "picture " + std::to_string(k) + " has " + std::to_string((long long) im.n_rows) +
                              " rows but fewer [IMG] tokens";
-                for (int64_t j = 0; j < im.n_rows && ve.empty(); ++j)
+                for (int64_t j = 0; j < im.n_rows && ve.empty(); ++j) {
                     slot_rows[(size_t) (i + j)] = im.rows->data() + (size_t) j * (size_t) N;
+                    keys[(size_t) (i + j)] = j == 0 ? -1 - (int32_t) (h & 0x3fffffff) : -1;
+                }
                 i += im.n_rows;
             }
             if (ve.empty() && k != slot_media.size()) ve = "the embeddings file has more pictures than the prompt";
             if (!ve.empty()) return refuse(ve);
         }
         std::string aerr;
-        if (!model.nc_select_slot(b, aerr) || !model.reset(aerr)) return refuse(aerr);
-        bs[(size_t) b] = BSlot{};
-        if (!model.set_logit_bias({}, aerr) || !model.set_allowed(nullptr, aerr) ||
-            !model.set_history(nullptr, 0, aerr))
+        if (!model.nc_select_slot(b, aerr)) return refuse(aerr);
+        BSlot& prev = bs[(size_t) b];
+        int64_t resume = 0;
+        if (prev.held && !prev.keys.empty() && prev.keys.size() < keys.size() &&
+            prev.p == (int64_t) prev.keys.size() &&
+            std::equal(prev.keys.begin(), prev.keys.end(), keys.begin())) {
+            resume = (int64_t) prev.keys.size();
+        } else if (!model.reset(aerr)) {
             return refuse(aerr);
+        }
+        bs[(size_t) b] = BSlot{};
+        if (!model.set_logit_bias(bias, aerr) || !model.set_history(nullptr, 0, aerr))
+            return refuse(aerr);
+        const bool penalties = sp.penalty_repeat != 1.0f || sp.penalty_freq != 0.0f || sp.penalty_present != 0.0f;
+        const int pen_n = penalties ? std::min<int>(sp.penalty_last_n > 0 ? sp.penalty_last_n : 64,
+                                                    strata::kernels::kPenaltyWindowCap)
+                                    : 0;
+        if (pen_n > 0) sp.penalty_last_n = pen_n;
+        const int64_t reply0 = req_pen_from >= 0 ? std::min(req_pen_from, n) : n;
+        if (pen_n > 0 && reply0 < n) {
+            const int take_h = (int) std::min<int64_t>(n - reply0, pen_n);
+            if (!model.set_history(ids.data() + (n - take_h), take_h, aerr)) return refuse(aerr);
+        }
+        if (slot_grammar && slot_grammar->active()) {
+            const bool masked = slot_grammar->fill(&ids.back(), 1, slot_grammar_row.data());
+            if (!masked && slot_grammar->active()) slot_grammar->stop();
+            if (!model.set_allowed(masked ? slot_grammar_row.data() : nullptr, aerr)) return refuse(aerr);
+        } else if (!model.set_allowed(nullptr, aerr)) {
+            return refuse(aerr);
+        }
         model.set_sampler(sp);
         stop_req.store(false);
         yield_req.store(false);
         const auto t0 = Clock::now();
         model.set_prompt_progress([&](int64_t read, int64_t total) {
             const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
-            std::printf("PP %lld %lld %.0f %.1f\n", (long long) read, (long long) total, ms,
+            std::printf("PP %lld %lld %.0f %.1f\n", (long long) (resume + read), (long long) (resume + total), ms,
                         ms > 0.0 ? 1000.0 * (double) read / ms : 0.0);
             std::fflush(stdout);
-            strata::core::progress_at("reading the prompt, done up to token", read);
+            strata::core::progress_at("reading the prompt, done up to token", resume + read);
             strata::core::progress_beat();
         });
         model.set_prompt_stop(&stop_req);
         if (bimg) model.set_embeddings(&slot_rows);
         int32_t first = -1;
-        const bool ok = model.prompt(ids.data(), n, 0, &first, nullptr, aerr);
+        bool ok = model.prompt(ids.data() + resume, n - resume, resume, &first, nullptr, aerr);
+        if (!ok && resume > 0) {
+            // Fallback cleanly to full reset if slot state position did not match the cached prefix.
+            resume = 0;
+            aerr.clear();
+            ok = model.reset(aerr) && model.prompt(ids.data(), n, 0, &first, nullptr, aerr);
+        }
         if (bimg) model.set_embeddings(nullptr);
         model.set_prompt_stop(nullptr);
         model.set_prompt_progress(nullptr);
@@ -2233,15 +2334,19 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
             std::string rerr;
             (void) model.reset(rerr);
             strata::program::print_done({0, n, prompt_ms, 0.0, "cancel", 0, 0, 0, 0, 0, 0, 0, 0.0,
-                                         stopped >= 0 ? stopped : 0, 0, {}});
+                                         stopped >= 0 ? resume + stopped : resume, 0, {}});
             std::printf("BADM %d 0\n", b);
             std::fflush(stdout);
             return true;
         }
+        if (slot_grammar && slot_grammar->active() && !slot_grammar->commit(&first, 1))
+            slot_grammar->stop();
+        const bool no_mtp = req_draft == "off" || (slot_grammar && slot_grammar->active()) ||
+                            model.window_drafts() <= 0;
         const bool eos_first = std::find(eos.begin(), eos.end(), first) != eos.end();
         const bool done_after_first = max_new <= 1 || eos_first;
         if (!done_after_first && !stop_req.load() &&
-            !model.spec_start(first, n, aerr, false)) {
+            !model.spec_start(first, n, aerr, no_mtp)) {
             std::string rerr;
             (void) model.reset(rerr);
             return refuse(aerr);
@@ -2256,17 +2361,26 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
             (void) model.reset(rerr);
         }
         const char* finish = eos_first ? "stop" : canceled ? "cancel" : "length";
-        strata::program::print_done({1, n, prompt_ms, decode_ms, finish, 0, 0, 0, 0, 0, 0, 0, 0.0, n, 0, {}});
+        strata::program::print_done({1, n, prompt_ms, decode_ms, finish, 0, 0, 0, 0, 0, 0, 0, 0.0, resume, 0, {}});
         const bool cont = !done_after_first && !canceled;
-        if (cont) {
+        if (!canceled) {
             BSlot& sl = bs[(size_t) b];
-            sl.active = true;
+            sl.active = cont;
+            sl.held = !cont;
             sl.x = first;
             sl.p = n;
             sl.produced = 1;
             sl.max_new = max_new;
             sl.sp = sp;
-            sl.ids = ids;
+            sl.pen_n = pen_n;
+            sl.reply0 = reply0;
+            sl.no_mtp = no_mtp;
+            sl.ids = std::move(ids);
+            sl.keys = std::move(keys);
+            if (cont && slot_grammar && slot_grammar->active()) {
+                sl.grammar = std::move(slot_grammar);
+                sl.grammar_row = std::move(slot_grammar_row);
+            }
             sl.t0 = Clock::now();
         }
         std::printf("BADM %d %d\n", b, cont ? 1 : 0);

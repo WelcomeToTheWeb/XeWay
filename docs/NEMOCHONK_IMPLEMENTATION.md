@@ -174,20 +174,31 @@ optimization backlog locked.
   - **Remaining vision items (Phase 3d / 4):** GPU parity check of `encode_pixtral_gpu` vs `encode_pixtral_cpu`/`mtmd`,
     `xeway` catalog (`mmproj`, `vision: True`) & `vision_modes()` wiring (Phase 3d), and live 95B GPU multimodal QA +
     concurrent image+text qualification on the frozen release (Phase 4).
-- **Concurrency WIP (`NC_SLOTS=1|2`, committed in `08e7240` + `1febe66` + `77de5a2`):**
-  - Integration-build HTTP two-request parity tests at 131K (`http-default-131k`, `http-fallback-131k`,
-    `http-spill-131k`) and 204,800-token fit loads passed (`/tmp/opencode/nc-spill-concurrency-results/RESULT.md`).
-  - **Rule 3/4/6 gaps blocking `PASS`:**
-    1. Driven by prototype env var `NC_SLOTS` rather than the normal engine/config interface.
-    2. Hard-capped at 1..2 slots (`plain_model_nemochonk.cpp:134`, `xeway:2406, 2523`) despite core `nemochonk.cpp`
-       supporting arbitrary `opt.slots >= 1`.
-    3. Hard-coded to 2 cards at layer split 21 (`xeway:2378–2423`), refusing 1-card and 3+-card hosts.
-    4. Multi-slot mode refuses `--conversation-save`, `--prefix-cache`, checkpoints (`ckpt=0`), `BGENI` images,
-       penalties, grammar/JSON schema, logit bias, logprobs, phase/EDT, `BYIELD`, and solo hand-back; `server.py` maps
-       engine `ERR BGEN:` refusals to HTTP 503 instead of HTTP 400.
-    5. `xeway` `fit()` does not yet model per-slot MTP/indexer/recurrent, vision, cache, or `NC_SPILL` offload.
-    6. No frozen release has been built/qualified from this branch (local config still points at
-       `release/xeway-1.2.0-nemochonk-topk/engine/strata`).
+- **Phase 3b scalable concurrency, layouts & memory model wired (host/unit tests passing; GPU + frozen-release
+  qualification pending):**
+  - **General slot count & standard `--batch N` contract (`plain_model_nemochonk.cpp`, `xeway`):** Removed the
+    hard-coded 1..2 slot ceiling (`1..16` slots via `--batch N`; legacy `NC_SLOTS` still honored for backward
+    compatibility). `xeway` `save_run_settings` now writes standard `"parallel": par` (removing `env["NC_SLOTS"]`) and
+    automatically manages `env["NC_SPILL"] = "1"` for Tier 1 host-RAM offload.
+  - **Closed multi-slot runtime gaps (`plain_generate.cpp`, `server.py`):**
+    - `nc_admit` + `nc_slot_step` now support full sampling + penalties (`penalty_repeat`/`freq`/`present`/`last_n`/
+      `pen_from`), `logit_bias`, per-slot `grammar` (structured JSON schema), `draft=mtp|off` (with graceful MTP-off
+      fallback when no MTP GGUF is loaded), `BGENI` vision, and O(1) exact-prefix continuation on held slots (with
+      `reused` reported in `DONE`).
+    - `server.py` now distinguishes slot-busy (`no such free slot` → retry / HTTP `503`) from permanent request-level
+      `ERR BGEN:` refusals (immediate HTTP `400`, zero wasted retries).
+  - **Rule 6 scalable layouts & exact Phase 1 `fit()` model (`xeway`, `xeway_tui`):**
+    - `xeway` `fit()` implements the exact Phase 1 NemoChonk model (`11,520 B/tok/slot` KV+indexer, `2,048 B/tok/GPU`
+      shared `scores` scratch, `120.8 MiB/slot` fixed state, `5.8 GiB` MTP/runtime fixed, Tier 0 all-VRAM vs Tier 1
+      `NC_SPILL` host-RAM routed experts); `recommend()` prefers Tier 0 before falling back to Tier 1 `NC_SPILL`.
+    - Removed hard-coded 2-card / split-21 / 2-slot locks across `xeway` and `xeway_tui` (`1..N` cards, default split
+      21 on 2 cards / even split on 3+ cards, custom valid splits, 1-card large-VRAM or `NC_SPILL`).
+  - **Verified:** `xestrata-engine` builds clean, `serve.test_nc_slots` + `serve.test_parallel` +
+    `serve.test_nemochonk_vision` (**49/49 OK**), and root `tests/` (**230/230 OK**, covering 1-card `NC_SPILL`,
+    1-card low-RAM refusal, 1-card 96 GB VRAM, 2-card/3-card splits, custom splits, and `par > 2`).
+  - **Remaining before Phase 4:** `xeway` catalog `mmproj` & `vision_modes()` wiring (Phase 3d), GPU Pixtral parity &
+    live 95B GPU multimodal + multi-slot (>2 slots, mixed workloads, penalties/grammar/MTP-off, offload) qualification
+    on the frozen release (Phase 4).
 
 ## Implementation schedule (`MODEL_IMPLEMENTATION.md` §6)
 
@@ -215,17 +226,17 @@ optimization backlog locked.
 | Main artifacts and every offered quant | Unsloth `UD-Q4_K_XL` (+ `mmproj-BF16.gguf`, MTP head); AtomicChat `IQ2_M` | PARTIAL | All 4 Unsloth + `ox-ox` local SHA-256 pins verified byte-for-byte against Hub LFS; AtomicChat Hub repo returned 404 on 2026-12-21 | Decide AtomicChat catalog status (Hub 404) & verify fresh fetch/reinstall on frozen release. Owner: Phase 3d/4 |
 | Tokenizer and chat template | Pinned GGUF `n4-v6` (`tekken-num3`, 262,144 vocab) + Mistral 5 v15 template | PARTIAL | `strata_tokenizer.py` matched `llama-tokenize` (`80ca635`) 7/7 exact; Mistral 5 `[IMG]`/`[IMG_END]` expansion & literal escaping verified in `serve.test_nemochonk_vision` (8/8 OK) | Qualify end-to-end on frozen release. Owner: Phase 4 |
 | Text prefill and decode parity | Native `nemochonk` engine vs `nc_host.cpp` / `llama.cpp`, greedy & sampled | PARTIAL | Integration `nc_gpu` prompt/decode/32K parity passed on candidate build (`/tmp/opencode/nc-spill-concurrency-results/RESULT.md`); not yet qualified on frozen release | Requalify on frozen release for all offered quants. Owner: Phase 3a/4 |
-| Streaming, sampling, stop, and errors | Public OpenAI/Anthropic API, SSE streaming, penalties, bias, logprobs, HTTP 400 errors | PARTIAL | Solo streaming/sampling works; multi-slot refuses penalties/bias/logprobs/grammar and returns HTTP 503 on `ERR BGEN:` instead of 400 | Lift multi-slot sampling limits and fix 400 vs 503 mapping; reconcile template sampling defaults. Owner: Phase 3a/3b |
+| Streaming, sampling, stop, and errors | Public OpenAI/Anthropic API, SSE streaming, penalties, bias, logprobs, HTTP 400 errors | PARTIAL | Multi-slot now supports penalties, `logit_bias`, and `grammar`, and maps non-busy `ERR BGEN:` refusals to HTTP 400 (`serve.test_nc_slots` 11/11 OK); not yet qualified live on frozen release | Reconcile template sampling defaults & qualify live HTTP on frozen release. Owner: Phase 3d/4 |
 | Reasoning and thinking controls | Mistral 5 `[MODEL_SETTINGS]` `reasoning_effort` (`low`/`high`/`max`) + `[THINK]` parsing | UNKNOWN | `serve/mistral5.py` implemented; no frozen-release live HTTP qualification across `low`/`high`/`max` yet | Qualify all three effort levels + invalid-effort HTTP 400 on frozen release. Owner: Phase 3a/4 |
 | Tool calls and tool results | `[AVAILABLE_TOOLS]` / `[TOOL_CALLS]NAME[ARGS]{...}` / `[TOOL_RESULTS]` streaming & non-streaming | UNKNOWN | `serve/mistral5.py` parser implemented; no frozen-release live multi-turn + streaming tool-call evidence yet | Qualify streaming, non-streaming, forced call, and multi-turn tool results (including tool-result images). Owner: Phase 3a/3c/4 |
 | JSON/schema response formats | `json_object` and strict `json_schema` (solo & concurrent) | PARTIAL | Unsloth template reads `response_format` into `[MODEL_SETTINGS]`; multi-slot mode refuses grammar keys; no frozen-release live test | Verify both solo and concurrent `json_object` & `json_schema` through public HTTP API. Owner: Phase 3a/3b/4 |
 | Conversation cache and save/restore | Engine RAM cache, checkpoints (`NC_COW` / v2 snapshots), and `--conversation-save` disk save/restore | PARTIAL | v2 snapshot & COW host/slot unit tests passed; multi-slot mode currently forces `ckpt=0` and refuses `--conversation-save` and `--prefix-cache` | Qualify solo cold-restart restore and define/implement (or waive) concurrent slot cache/checkpoint behavior. Owner: Phase 3a/3b/4 |
 | Native and advertised context | Native 1,048,576; runtime fit-bounded serving; 2× B70 131K default + 204.8K spill verified | PARTIAL | Integration 131K & 204.8K HTTP fit loads passed; `fit()` omits per-slot MTP/indexer/vision/cache/offload; no frozen-release over-limit HTTP 400 test | Implement complete `fit()` model and qualify context ladder + over-limit refusal on frozen release. Owner: Phase 3a/3b/3d/4 |
 | Long-context recall and indexer/recurrent state | Short / medium / 131K boundary needle recall + follow-up reuse | UNKNOWN | No frozen-release needle-in-a-haystack ladder across short/medium/131K recorded yet | Run full needle recall ladder + recurrent/KV/indexer boundary verification on frozen release. Owner: Phase 3a/4 |
-| Advertised concurrency and slot isolation | Scalable `slots >= 1` via standard config (no prototype `NC_SLOTS` env var); isolated state & cancellation | PARTIAL | Prototype `NC_SLOTS=2` passed 41 unit tests + 131K HTTP pair parity; hard-capped at 2 slots, relies on env var, lacks `BYIELD`/solo hand-back and full API surface | Generalize slot count, wire normal config, close API/cache/vision gaps, and qualify mixed workloads + cancellation. Owner: Phase 3b/4 |
-| Context-x-concurrency corners | 131K × 1, 131K × 2, and shorter-context × >2 slots (plus mixed short/long prompts) | PARTIAL | Integration 131K × 2 short-prompt pair passed (~31.5/30.0 GiB on 2× B70); mixed long/short prompts and >2-slot short-context corner not tested | Qualify all corners on frozen release with mixed workloads and recorded VRAM/RAM high-water marks. Owner: Phase 3b/4 |
-| MTP/drafter, including per-slot sampled use | `ox-ox` BF16 MTP head (`--spec 3`), sampled & greedy per slot, plus MTP-off fallback | PARTIAL | Per-slot MTP tested in `NC_SLOTS=2` (`plain_generate.cpp:2150` refuses multi-slot if MTP absent); not qualified on frozen release | Support graceful MTP-off fallback in multi-slot mode and qualify MTP on/off (sampled + greedy) on frozen release. Owner: Phase 3b/4 |
-| Each offered multi-GPU layout | Scalable 1-card (VRAM or `NC_SPILL` offload), 2-card split, and N-card split | PARTIAL | 2-card split-21 and `NC_SPILL` integration tests passed; `xeway:2378–2423` hard-blocks 1-card, 3+-card, and non-21 splits | Generalize layout/split/offload logic in `xeway` & engine; qualify 2-card split + offload + restart/restore on frozen release. Owner: Phase 3b/3d/4 |
+| Advertised concurrency and slot isolation | Scalable `slots >= 1` (`1..16` via `--batch N`, no prototype `NC_SLOTS` env var); isolated state, penalties, grammar, prefix reuse & cancellation | PARTIAL | Engine supports `--batch 1..16`, per-slot penalties/bias/grammar/MTP-off/`BGENI`/prefix reuse; `serve.test_nc_slots` + `serve.test_parallel` + `serve.test_nemochonk_vision` (49/49) and root `tests/` (230/230) pass; 131K 2-slot HTTP pair parity passed on earlier candidate | Qualify live multi-slot (1, 2, >2 slots, mixed short/long, penalties/grammar, cancellation) on frozen release. Owner: Phase 4 |
+| Context-x-concurrency corners | 131K × 1, 131K × 2, and shorter-context × >2 slots (plus mixed short/long prompts) | PARTIAL | Integration 131K × 2 short-prompt pair passed (~31.5/30.0 GiB on 2× B70); exact `fit()` model implemented in `xeway`; mixed long/short prompts and >2-slot short-context corner not yet run on GPU | Qualify all corners on frozen release with mixed workloads and recorded VRAM/RAM high-water marks. Owner: Phase 4 |
+| MTP/drafter, including per-slot sampled use | `ox-ox` BF16 MTP head (`--spec 3`), sampled & greedy per slot, plus MTP-off fallback | PARTIAL | `nc_admit` now supports `draft=mtp` and `draft=off` plus MTP-off fallback when no MTP head is loaded; not yet qualified on frozen release | Qualify MTP on/off (sampled + greedy, per-slot) on frozen release. Owner: Phase 4 |
+| Each offered multi-GPU layout | Scalable 1-card (VRAM or `NC_SPILL` offload), 2-card split, and N-card split | PARTIAL | `xeway` & `xeway_tui` generalized across 1..N cards, custom/default splits, and automatic `NC_SPILL` Tier 1 offload (`tests/test_layouts.py` + `tests/test_catalog.py` 230/230 OK); 2-card split-21 & `NC_SPILL` integration tests passed earlier | Qualify 2-card split + `NC_SPILL` offload + restart/restore on frozen release. Owner: Phase 4 |
 | Image input | Pixtral `mmproj-BF16.gguf` via CPU (`open_cpu`) + GPU / Dynamic Vision Loan (`open_staged`), solo & concurrent (`GENI` + `BGENI`) | PARTIAL | CPU Pixtral matches `mtmd` (`80ca635`) on 30-layer `mmproj-BF16.gguf` (BF16 mean cos `0.999994`, W8A8 `0.999747`, `[IMG_BREAK]` `1.000000`); GPU + Dynamic Vision Loan, `NemoChonk::set_embeddings`, `GENI`+`BGENI` (`[IMG]`=10), and Mistral 5 `[IMG]`/`[IMG_END]` server wiring built & tested (`test_pixtral.py` 4/4, `serve.test_nemochonk_vision` 8/8, `vision_glimmer_test` 157/157) | Verify GPU Pixtral parity vs CPU/`mtmd`, wire `xeway` catalog/`vision_modes()` (Phase 3d), and qualify live 95B solo/multi-image/concurrent image+text on frozen release (Phase 4). Owner: Phase 3d/4 |
 | Video input | Video frames / temporal encoder | N/A | Official Mistral model card (`mistralai/NemoChonk-Nano-95B-A7B-Preview` rev `8b1fcd46`): "Text and image input, text output" (`pipeline_tag: image-text-to-text`); `mmproj-BF16.gguf` is 2D Pixtral with no video tensors | Confirmed absent from model and mmproj |
 | Other model modalities | Audio / speech / etc. | N/A | Official Mistral model card (`mistralai/NemoChonk-Nano-95B-A7B-Preview` rev `8b1fcd46`): text and image input, text output only | Confirmed absent from model |
