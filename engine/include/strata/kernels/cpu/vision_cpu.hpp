@@ -33,6 +33,10 @@ inline constexpr int kVisionAttnBlock = 32;
 /// y [n][C] = (x - mean) / sqrt(var + eps) * w + b, per row (FP32), rows on the pool.
 void vision_layer_norm(ExpertPool& pool, const float* x, int64_t n, int64_t C, const float* w, const float* b, float eps,
                        float* y);
+/// y [n][C] = x / sqrt(mean(x * x) + eps) * w, per row (FP32), without a bias, on the pool.
+void vision_rms_norm(ExpertPool& pool, const float* x, int64_t n, int64_t C, const float* w, float eps, float* y);
+/// gate[i] = silu(gate[i]) * up[i], on the pool.
+void vision_swiglu(ExpertPool& pool, float* gate, const float* up, int64_t n);
 /// x[i] = GELU(x[i]), the tanh form (the ViT's MLP), on the pool.
 void vision_gelu_tanh(ExpertPool& pool, float* x, int64_t n);
 /// x[i] = GELU(x[i]), the erf form (the merger's MLP), on the pool.
@@ -44,8 +48,9 @@ void vision_add_scale(ExpertPool& pool, float* x, const float* v, const float* s
 
 /// The 2-D RoPE's angles [T][hd / 2] (cos, sin) for the patches at yx [T][2] (row, column): pair j < hd / 4 turns by
 /// the row, the rest by the column, j counted from each half's start, theta^(-4 f / hd) (qk_norm_rope.hpp's Theta).
+/// `width_freq_scale` is one for the existing encoders; Pixtral uses theta^(-2 / hd) for its odd width frequencies.
 void vision_rope_table(const int32_t* yx, int64_t T, int64_t hd, float theta, std::vector<float>& cos,
-                       std::vector<float>& sin);
+                       std::vector<float>& sin, float width_freq_scale = 1.0f);
 
 /// The attention of one layer: qkv [T][q | k | v][heads][hd] (the product's rows, bias added) -> out [T][heads * hd].
 /// The pairs (`neox`: j, j + hd / 2; else interleaved 2j, 2j + 1) of q and k rotated by the table, q scaled by

@@ -353,6 +353,18 @@ Vision::Norm Vision::norm(const std::string& name) {
     return n;
 }
 
+Vision::Norm Vision::rms_norm(const std::string& name, int64_t width) {
+    const TensorInfo* t = image::find_checked(*g_, name + ".weight");
+    if (t == nullptr || !weight_type_ok((int) t->type) || (int64_t) t->elements() != width)
+        throw std::runtime_error("vision: no valid " + name + ".weight");
+    std::vector<float> w((size_t) width);
+    const void* data = g_->tensor_data(*t);
+    for (int64_t i = 0; i < width; ++i) w[(size_t) i] = weight_at(data, (int) t->type, (size_t) i);
+    Norm n;
+    n.w = upload_f32(w.data(), width);
+    return n;
+}
+
 void Vision::collect_staged_bindings() {
     staged_bindings_.clear();
     auto bind16 = [&](const uint16_t*& p) {
@@ -382,11 +394,13 @@ void Vision::collect_staged_bindings() {
         bind_w(l.o);
         bind_w(l.up);
         bind_w(l.down);
+        bind_w(l.gate);
         bind32(l.ls1);
         bind32(l.ls2);
     }
     bind_merger(final_);
     bind_w(glimmer_fc3_);
+    bind_w(patch_merger_);
     for (Merger& m : deepstack_) bind_merger(m);
 }
 
@@ -953,6 +967,9 @@ bool Vision::read(const std::string& path, std::string& err) {
         glimmer_patch0_ = {};
         glimmer_patch1_ = {};
         glimmer_fc3_ = {};
+        pixtral_ = false;
+        patch_merger_ = {};
+        img_break_.clear();
         g_ = std::make_unique<GgufFile>(path);
         const MetaValue* pt = g_->get("clip.vision.projector_type");
         if (pt != nullptr && pt->type == MetaType::STRING && pt->s == "muse-glimmer-1.5") {
@@ -1012,6 +1029,10 @@ bool Vision::read(const std::string& path, std::string& err) {
                 throw std::runtime_error("vision: Glimmer projector tensor shapes do not chain");
             return true;
         }
+        const MetaValue* pt_root = g_->get("clip.projector_type");
+        pixtral_ = (pt_root != nullptr && pt_root->type == MetaType::STRING && pt_root->s == "pixtral") ||
+                   (pt != nullptr && pt->type == MetaType::STRING && pt->s == "pixtral");
+        if (pixtral_ && !pool_) throw std::runtime_error("vision: Pixtral currently requires open_cpu");
         const bool inkling2 = pt != nullptr && pt->type == MetaType::STRING && pt->s == "inkling2v";
         has_cls_ = inkling2;
         neox_rope_ = !inkling2;
@@ -1021,6 +1042,21 @@ bool Vision::read(const std::string& path, std::string& err) {
             const MetaValue* v = g_->get(key);
             return v ? v->num() : def;
         };
+        if (pixtral_) {
+            rope_theta_ = (float) num("clip.rope.freq_base", 10000.0);
+            image_longest_edge_ = (int64_t) num("clip.vision.preproc_image_size",
+                                                num("clip.vision.image_size", 0.0));
+            auto read_arr3 = [&](const char* key, std::array<float, 3>& dst) {
+                const MetaValue* v = g_->get(key);
+                if (v == nullptr) return;
+                if (v->type != MetaType::ARRAY || v->items.size() < 3)
+                    throw std::runtime_error(std::string("vision: bad ") + key);
+                for (size_t i = 0; i < 3; ++i) dst[i] = (float) v->items[i].num();
+            };
+            read_arr3("clip.vision.image_mean", image_mean_);
+            read_arr3("clip.vision.image_std", image_std_);
+            if (image_longest_edge_ <= 0) throw std::runtime_error("vision: Pixtral has no preprocessing image size");
+        }
         C_ = (int64_t) num("clip.vision.embedding_length", 1152);
         heads_ = (int64_t) num("clip.vision.attention.head_count", 16);
         ffn_ = (int64_t) num("clip.vision.feed_forward_length", 4304);
@@ -1037,7 +1073,7 @@ bool Vision::read(const std::string& path, std::string& err) {
         const TensorInfo* p1 = image::find_checked(*g_, "v.patch_embd.weight.1");
         const TensorInfo* pb = image::find_checked(*g_, "v.patch_embd.bias");
         const int ptype = p0 != nullptr ? (int) p0->type : -1;
-        if (p0 == nullptr || (!inkling2 && pb == nullptr) ||
+        if (p0 == nullptr || (!inkling2 && !pixtral_ && pb == nullptr) ||
             (ptype != kTypeF16 && ptype != kTypeF32 && ptype != kTypeBF16))
             throw std::runtime_error("vision: no patch embedding (F16, F32 or BF16)");
         const int64_t pk = 3 * patch_ * patch_;
@@ -1084,19 +1120,22 @@ bool Vision::read(const std::string& path, std::string& err) {
             for (int64_t i = 0; i < C_; ++i) cls_emb_[(size_t) i] = a[i] + b[i];
             pre_ln_ = norm("v.pre_ln");
         }
-        const TensorInfo* pe = image::find_checked(*g_, "v.position_embd.weight");
-        if (pe == nullptr || (int) pe->type != kTypeF32 || pe->shape.size() < 2)
-            throw std::runtime_error("vision: no position embeddings");
-        grid_ = (int64_t) std::lround(std::sqrt((double) pe->shape[1]));
-        if (grid_ * grid_ * C_ > (int64_t) pe->elements())
-            throw std::runtime_error("vision: the position embeddings are shorter than the header says");
-        pos_.resize((size_t) (grid_ * grid_ * C_));
-        std::memcpy(pos_.data(), g_->tensor_data(*pe), pos_.size() * 4);
+        if (pixtral_) pre_ln_ = rms_norm("v.pre_ln", C_);
+        if (!pixtral_) {
+            const TensorInfo* pe = image::find_checked(*g_, "v.position_embd.weight");
+            if (pe == nullptr || (int) pe->type != kTypeF32 || pe->shape.size() < 2)
+                throw std::runtime_error("vision: no position embeddings");
+            grid_ = (int64_t) std::lround(std::sqrt((double) pe->shape[1]));
+            if (grid_ * grid_ * C_ > (int64_t) pe->elements())
+                throw std::runtime_error("vision: the position embeddings are shorter than the header says");
+            pos_.resize((size_t) (grid_ * grid_ * C_));
+            std::memcpy(pos_.data(), g_->tensor_data(*pe), pos_.size() * 4);
+        }
         for (int64_t i = 0; i < layers; ++i) {
             const std::string p = "v.blk." + std::to_string(i) + ".";
             Layer l;
-            l.ln1 = norm(p + "ln1");
-            l.ln2 = norm(p + "ln2");
+            l.ln1 = pixtral_ ? rms_norm(p + "ln1", C_) : norm(p + "ln1");
+            l.ln2 = pixtral_ ? rms_norm(p + "ln2", C_) : norm(p + "ln2");
             if (image::find_checked(*g_, p + "attn_qkv.weight") != nullptr)
                 l.qkv = linear(p + "attn_qkv");
             else
@@ -1104,6 +1143,12 @@ bool Vision::read(const std::string& path, std::string& err) {
             l.o = linear(p + "attn_out");
             l.up = linear(p + "ffn_up");
             l.down = linear(p + "ffn_down");
+            if (pixtral_) {
+                l.gate = linear(p + "ffn_gate");
+                if (l.qkv.k != C_ || l.qkv.n != 3 * C_ || l.o.k != C_ || l.o.n != C_ || l.gate.k != C_ ||
+                    l.gate.n != ffn_ || l.up.k != C_ || l.up.n != ffn_ || l.down.k != ffn_ || l.down.n != C_)
+                    throw std::runtime_error("vision: a Pixtral block's shapes do not match its metadata");
+            }
             if (const TensorInfo* g1 = image::find_checked(*g_, p + "ls1.weight"); g1 != nullptr) {
                 if ((int) g1->type != kTypeF32 || (int64_t) g1->elements() != C_)
                     throw std::runtime_error("vision: bad " + p + "ls1.weight");
@@ -1121,10 +1166,25 @@ bool Vision::read(const std::string& path, std::string& err) {
             }
             layers_.push_back(l);
         }
-        if (inkling2)
+        if (pixtral_) {
+            final_ = {rms_norm("mm.input_norm", C_), linear("mm.1"), linear("mm.2")};
+            patch_merger_ = linear("mm.patch_merger");
+            if (patch_merger_.k != C_ * merge_ * merge_ || patch_merger_.n != C_ || final_.fc1.k != C_ ||
+                final_.fc1.n != out_dim_ || final_.fc2.k != out_dim_)
+                throw std::runtime_error("vision: the Pixtral projector's shapes do not match its metadata");
+            const TensorInfo* ib = image::find_checked(*g_, "v.token_embd.img_break");
+            if (ib == nullptr || !weight_type_ok((int) ib->type) || (int64_t) ib->elements() != out_dim_)
+                throw std::runtime_error("vision: no valid v.token_embd.img_break");
+            img_break_.resize((size_t) out_dim_);
+            const void* data = g_->tensor_data(*ib);
+            for (int64_t i = 0; i < out_dim_; ++i)
+                img_break_[(size_t) i] = weight_at(data, (int) ib->type, (size_t) i);
+            weight_bytes_ += (uint64_t) out_dim_ * 4;
+        } else if (inkling2) {
             final_ = {Norm{}, linear("mm.1"), linear("mm.2")};
-        else
+        } else {
             final_ = {norm("v.post_ln"), linear("mm.0"), linear("mm.2")};
+        }
         if (final_.fc2.n != out_dim_) throw std::runtime_error("vision: the merger's output size");
         return true;
     } catch (const std::exception& e) {
@@ -1587,9 +1647,32 @@ VisionOut Vision::encode_glimmer_pair(const float* first_rgb, const float* secon
     return out;
 }
 
+void Vision::pixtral_layout(const float* rgb, int64_t width, int64_t height, std::vector<float>& patches,
+                            std::vector<int32_t>& yx) const {
+    const int64_t unit = patch_ * merge_;
+    if (width <= 0 || height <= 0 || width % unit != 0 || height % unit != 0)
+        throw std::invalid_argument("vision: Pixtral image sides must be positive multiples of " + std::to_string(unit));
+    const int64_t ph = height / patch_, pw = width / patch_, T = ph * pw, pk = 3 * patch_ * patch_;
+    patches.resize((size_t) (T * pk));
+    yx.resize((size_t) (2 * T));
+    int64_t t = 0;
+    for (int64_t py = 0; py < ph; ++py)
+        for (int64_t px = 0; px < pw; ++px, ++t) {
+            float* row = patches.data() + (size_t) t * pk;
+            for (int64_t c = 0; c < 3; ++c)
+                for (int64_t ky = 0; ky < patch_; ++ky)
+                    for (int64_t kx = 0; kx < patch_; ++kx)
+                        row[(c * patch_ + ky) * patch_ + kx] =
+                            rgb[(c * height + py * patch_ + ky) * width + px * patch_ + kx];
+            yx[(size_t) (2 * t)] = (int32_t) py;
+            yx[(size_t) (2 * t + 1)] = (int32_t) px;
+        }
+}
+
 VisionOut Vision::encode(const float* rgb, int64_t width, int64_t height) {
     if (glimmer_) return encode_pair(rgb, rgb, width, height, false);
     if (pool_) return encode_cpu(rgb, width, height);
+    if (pixtral_) throw std::runtime_error("vision: Pixtral currently requires open_cpu");
     std::vector<float> pf;
     std::vector<int32_t> yx;
     std::vector<float> pos;
@@ -1681,7 +1764,80 @@ void Vision::merger_cpu(const Merger& m, const float* x, int64_t rows, int64_t i
     product_cpu(cbig_.data(), m.fc2, out.data(), rows);
 }
 
+VisionOut Vision::encode_pixtral_cpu(const float* rgb, int64_t width, int64_t height) {
+    namespace kc = kernels::cpu;
+    const kc::ScopedThreadPin pin(host_cpu_);
+    std::vector<float> patches;
+    std::vector<int32_t> yx;
+    pixtral_layout(rgb, width, height, patches, yx);
+    const int64_t ph = height / patch_, pw = width / patch_, T = ph * pw, S = T;
+    cx_.resize((size_t) (S * C_));
+    ch_.resize((size_t) (S * std::max(C_, ffn_)));
+    cy_.resize((size_t) (S * std::max(3 * C_, ffn_)));
+    cbig_.resize((size_t) (S * std::max(C_, ffn_)));
+    product_cpu(patches.data(), patch16_, cx_.data(), T);
+    kc::vision_rms_norm(*pool_, cx_.data(), S, C_, pre_ln_.w, eps_, ch_.data());
+    std::memcpy(cx_.data(), ch_.data(), (size_t) (S * C_) * 4);
+    std::vector<float> cos, sin;
+    const float width_freq_scale = std::pow(rope_theta_, -2.0f / (float) hd_);
+    kc::vision_rope_table(yx.data(), S, hd_, rope_theta_, cos, sin, width_freq_scale);
+    for (const Layer& l : layers_) {
+        kc::vision_rms_norm(*pool_, cx_.data(), S, C_, l.ln1.w, eps_, ch_.data());
+        product_cpu(ch_.data(), l.qkv, cy_.data(), S);
+        attn_.run(*pool_, cy_.data(), S, heads_, hd_, cos, sin, ch_.data(), i8_ ? &isa_ : nullptr, false);
+        product_cpu(ch_.data(), l.o, cy_.data(), S);
+        kc::vision_add(*pool_, cx_.data(), cy_.data(), S * C_);
+        kc::vision_rms_norm(*pool_, cx_.data(), S, C_, l.ln2.w, eps_, ch_.data());
+        product_cpu(ch_.data(), l.gate, cbig_.data(), S);
+        product_cpu(ch_.data(), l.up, cy_.data(), S);
+        kc::vision_swiglu(*pool_, cbig_.data(), cy_.data(), S * ffn_);
+        product_cpu(cbig_.data(), l.down, cy_.data(), S);
+        kc::vision_add(*pool_, cx_.data(), cy_.data(), S * C_);
+    }
+
+    const int64_t gh = ph / merge_, gw = pw / merge_, rows = gh * gw, mm = merge_ * merge_;
+    kc::vision_rms_norm(*pool_, cx_.data(), S, C_, final_.norm.w, eps_, ch_.data());
+    cbig_.resize((size_t) (rows * C_ * mm));
+    for (int64_t y = 0; y < gh; ++y)
+        for (int64_t x = 0; x < gw; ++x) {
+            float* dst_row = cbig_.data() + (size_t) ((y * gw + x) * C_ * mm);
+            for (int64_t c = 0; c < C_; ++c)
+                for (int64_t dy = 0; dy < merge_; ++dy)
+                    for (int64_t dx = 0; dx < merge_; ++dx) {
+                        const int64_t src = (y * merge_ + dy) * pw + x * merge_ + dx;
+                        dst_row[(size_t) ((c * merge_ + dy) * merge_ + dx)] = ch_[(size_t) (src * C_ + c)];
+                    }
+        }
+    product_cpu(cbig_.data(), patch_merger_, cy_.data(), rows);
+    cbig_.resize((size_t) (rows * final_.fc1.n));
+    product_cpu(cy_.data(), final_.fc1, cbig_.data(), rows);
+    kc::vision_gelu_tanh(*pool_, cbig_.data(), rows * final_.fc1.n);
+    std::vector<float> merged((size_t) (rows * out_dim_));
+    product_cpu(cbig_.data(), final_.fc2, merged.data(), rows);
+
+    VisionOut out;
+    out.dim = out_dim_;
+    out.image_grid_h = gh;
+    out.image_grid_w = gw;
+    out.rows = rows + gh - 1;
+    out.grid_h = 1;
+    out.grid_w = out.rows;
+    out.main.resize((size_t) (out.rows * out_dim_));
+    int64_t o = 0;
+    for (int64_t y = 0; y < gh; ++y) {
+        for (int64_t x = 0; x < gw; ++x, ++o)
+            std::memcpy(out.main.data() + (size_t) o * out_dim_, merged.data() + (size_t) (y * gw + x) * out_dim_,
+                        (size_t) out_dim_ * 4);
+        if (y + 1 < gh) {
+            std::memcpy(out.main.data() + (size_t) o * out_dim_, img_break_.data(), (size_t) out_dim_ * 4);
+            ++o;
+        }
+    }
+    return out;
+}
+
 VisionOut Vision::encode_cpu(const float* rgb, int64_t width, int64_t height) {
+    if (pixtral_) return encode_pixtral_cpu(rgb, width, height);
     namespace kc = kernels::cpu;
     const kc::ScopedThreadPin pin(host_cpu_);
     std::vector<float> patches, pos;

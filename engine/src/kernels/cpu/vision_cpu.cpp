@@ -127,6 +127,26 @@ void vision_layer_norm(ExpertPool& pool, const float* x, int64_t n, int64_t C, c
     });
 }
 
+void vision_rms_norm(ExpertPool& pool, const float* x, int64_t n, int64_t C, const float* w, float eps, float* y) {
+    const int64_t per = std::max<int64_t>(1, kSpan / std::max<int64_t>(1, C));
+    spans(pool, n, per, [&](int64_t t0, int64_t t1) {
+        for (int64_t t = t0; t < t1; ++t) {
+            const float* xr = x + t * C;
+            float* yr = y + t * C;
+            float ss = 0;
+            for (int64_t c = 0; c < C; ++c) ss += xr[c] * xr[c];
+            const float inv = 1.f / std::sqrt(ss / (float) C + eps);
+            for (int64_t c = 0; c < C; ++c) yr[c] = xr[c] * inv * w[c];
+        }
+    });
+}
+
+void vision_swiglu(ExpertPool& pool, float* gate, const float* up, int64_t n) {
+    spans(pool, n, kSpan, [&](int64_t i0, int64_t i1) {
+        for (int64_t i = i0; i < i1; ++i) gate[i] = gate[i] / (1.f + std::exp(-gate[i])) * up[i];
+    });
+}
+
 void vision_gelu_tanh(ExpertPool& pool, float* x, int64_t n) {
     spans(pool, n, kSpan, [&](int64_t i0, int64_t i1) { rows().gelu_tanh_span(x + i0, i1 - i0); });
 }
@@ -153,7 +173,7 @@ void vision_add_scale(ExpertPool& pool, float* x, const float* v, const float* s
 }
 
 void vision_rope_table(const int32_t* yx, int64_t T, int64_t hd, float theta, std::vector<float>& cos,
-                       std::vector<float>& sin) {
+                       std::vector<float>& sin, float width_freq_scale) {
     const int64_t half = hd / 2, quarter = hd / 4;
     cos.resize((size_t) (T * half));
     sin.resize((size_t) (T * half));
@@ -162,7 +182,9 @@ void vision_rope_table(const int32_t* yx, int64_t T, int64_t hd, float theta, st
             const bool row = j < quarter;
             const float pos = (float) yx[2 * t + (row ? 0 : 1)];
             const int64_t f = row ? j : j - quarter;
-            const float a = pos * std::pow(theta, -(float) (2 * f) / (0.5f * (float) hd));
+            const float freq = std::pow(theta, -(float) (2 * f) / (0.5f * (float) hd)) *
+                               (row ? 1.0f : width_freq_scale);
+            const float a = pos * freq;
             cos[(size_t) (t * half + j)] = std::cos(a);
             sin[(size_t) (t * half + j)] = std::sin(a);
         }

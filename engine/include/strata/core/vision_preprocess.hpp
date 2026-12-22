@@ -9,10 +9,12 @@
 #include "strata/image/pipeline.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -68,6 +70,115 @@ inline std::vector<float> picture_planes(const std::vector<uint8_t>& rgba, int64
         out[plane + i] = (float) canvas[i * 4 + 1] * (2.f / 255.f) - 1.f;
         out[2 * plane + i] = (float) canvas[i * 4 + 2] * (2.f / 255.f) - 1.f;
     }
+    return out;
+}
+
+/// The largest merged-cell budget of a Pixtral image at its metadata longest edge (row breaks are not counted).
+inline int64_t pixtral_max_tokens(int64_t patch, int64_t merge, int64_t longest_edge) {
+    const int64_t align = patch * merge;
+    const int64_t side = (longest_edge + align - 1) / align;
+    return side * side;
+}
+
+/// Pixtral/Mistral3 sizing: round-half-even longest-edge reduction, ceiling alignment to patch * merge, then the
+/// optional cell budgets. The default budget is the sidecar's own longest-edge grid, not an unlimited reader_size.
+inline Size pixtral_size(int64_t width, int64_t height, int64_t patch, int64_t merge, int64_t longest_edge,
+                         int64_t min_tokens, int64_t max_tokens) {
+    const int64_t align = patch * merge;
+    if (width <= 0 || height <= 0 || align <= 0 || longest_edge <= 0) return {0, 0};
+    if (max_tokens <= 0) max_tokens = pixtral_max_tokens(patch, merge, longest_edge);
+    const double ratio = std::max((double) height / (double) longest_edge, (double) width / (double) longest_edge);
+    int64_t w = width, h = height;
+    if (ratio > 1.0) {
+        w = std::max<int64_t>(1, (int64_t) std::nearbyint((double) width / ratio));
+        h = std::max<int64_t>(1, (int64_t) std::nearbyint((double) height / ratio));
+    }
+    int64_t w_bar = ((w - 1) / align + 1) * align;
+    int64_t h_bar = ((h - 1) / align + 1) * align;
+    const int64_t min_pixels = std::max<int64_t>(0, min_tokens) * align * align;
+    const int64_t max_pixels = std::max<int64_t>(0, max_tokens) * align * align;
+    auto ceil_by = [align](float x) { return (int64_t) std::ceil(x / (float) align) * align; };
+    auto floor_by = [align](float x) { return (int64_t) std::floor(x / (float) align) * align; };
+    if (max_pixels > 0 && h_bar * w_bar > max_pixels) {
+        const float beta = std::sqrt((float) h * (float) w / (float) max_pixels);
+        h_bar = std::max(align, floor_by((float) h / beta));
+        w_bar = std::max(align, floor_by((float) w / beta));
+    } else if (min_pixels > 0 && h_bar * w_bar < min_pixels) {
+        const float beta = std::sqrt((float) min_pixels / ((float) h * (float) w));
+        h_bar = ceil_by((float) h * beta);
+        w_bar = ceil_by((float) w * beta);
+    }
+    if (max_pixels > 0 && h_bar * w_bar > max_pixels) {
+        int64_t& long_edge = w_bar > h_bar ? w_bar : h_bar;
+        const int64_t short_edge = w_bar > h_bar ? h_bar : w_bar;
+        long_edge = std::max(align, max_pixels / short_edge / align * align);
+    }
+    return {w_bar, h_bar};
+}
+
+/// RGBA8 over white -> direct float32 OpenCV INTER_CUBIC (a = -0.75, four taps, no clipping) -> planar RGB normalized
+/// with the mmproj's mean and standard deviation. This is deliberately not the Qwen Pillow/black-canvas path above.
+inline std::vector<float> pixtral_picture_planes(const std::vector<uint8_t>& rgba, int64_t width, int64_t height,
+                                                 const Size& size, const std::array<float, 3>& mean,
+                                                 const std::array<float, 3>& std) {
+    if (width <= 0 || height <= 0 || size.w <= 0 || size.h <= 0 ||
+        rgba.size() != (size_t) (width * height * 4))
+        throw std::invalid_argument("vision: invalid Pixtral input image");
+    std::vector<uint8_t> rgb((size_t) (width * height * 3));
+    for (size_t i = 0; i < (size_t) (width * height); ++i) {
+        const uint32_t a = rgba[i * 4 + 3];
+        for (size_t c = 0; c < 3; ++c) {
+            const uint32_t v = rgba[i * 4 + c];
+            rgb[i * 3 + c] = (uint8_t) ((v * a + 255u * (255u - a) + 127u) / 255u);
+        }
+    }
+    struct Filter {
+        int idx[4];
+        float w[4];
+    };
+    auto filters = [](int in, int out) {
+        std::vector<Filter> result(out);
+        const double scale = double(in) / out;
+        constexpr float a = -0.75f;
+        for (int i = 0; i < out; ++i) {
+            const float pos = (i + 0.5) * scale - 0.5;
+            const int base = (int) std::floor(pos);
+            const float x = pos - base;
+            const float y = 1.0f - x;
+            auto& f = result[i];
+            for (int j = 0; j < 4; ++j) f.idx[j] = std::max(0, std::min(base + j - 1, in - 1));
+            f.w[0] = a * x * y * y;
+            f.w[1] = ((a + 2) * x - (a + 3)) * x * x + 1;
+            f.w[2] = ((a + 2) * y - (a + 3)) * y * y + 1;
+            f.w[3] = 1 - f.w[0] - f.w[1] - f.w[2];
+        }
+        return result;
+    };
+    const bool same = size.w == width && size.h == height;
+    const auto cols = same ? std::vector<Filter>() : filters((int) width, (int) size.w);
+    const auto rows = same ? std::vector<Filter>() : filters((int) height, (int) size.h);
+    const size_t plane = (size_t) (size.w * size.h);
+    std::vector<float> out(plane * 3);
+    for (int64_t y = 0; y < size.h; ++y)
+        for (int64_t x = 0; x < size.w; ++x) {
+            float value[3] = {};
+            if (same) {
+                const size_t i = (size_t) (y * width + x);
+                for (size_t c = 0; c < 3; ++c) value[c] = rgb[i * 3 + c];
+            } else {
+                const Filter& row = rows[(size_t) y];
+                const Filter& col = cols[(size_t) x];
+                for (int j = 0; j < 4; ++j)
+                    for (int i = 0; i < 4; ++i) {
+                        const size_t p = ((size_t) row.idx[j] * width + col.idx[i]) * 3;
+                        const float w = col.w[i] * row.w[j];
+                        for (size_t c = 0; c < 3; ++c) value[c] += rgb[p + c] * w;
+                    }
+            }
+            const size_t dst = (size_t) (y * size.w + x);
+            for (size_t c = 0; c < 3; ++c)
+                out[c * plane + dst] = (value[c] / 255.0f - mean[c]) / std[c];
+        }
     return out;
 }
 

@@ -1754,6 +1754,17 @@ if(STRATA_ENABLE_XE)
   add_executable(strata-vision tools/vision/strata_vision.cpp)
   target_link_libraries(strata-vision PRIVATE strata_image)
   strata_utf8_manifest(strata-vision)
+  if(STRATA_BUILD_TESTS)
+    find_package(Python3 QUIET COMPONENTS Interpreter)
+    if(Python3_Interpreter_FOUND)
+      add_test(NAME pixtral_cpu_parity
+               COMMAND ${Python3_EXECUTABLE}
+                       ${CMAKE_CURRENT_SOURCE_DIR}/tools/vision/test_pixtral.py
+                       $<TARGET_FILE:strata-vision>)
+      set_tests_properties(pixtral_cpu_parity PROPERTIES
+        ENVIRONMENT "LD_LIBRARY_PATH=${_strata_sycl_lib}:$ENV{LD_LIBRARY_PATH}" TIMEOUT 120)
+    endif()
+  endif()
   add_executable(strata-image-lora-probe src/image/lora_probe.cpp)
   target_link_libraries(strata-image-lora-probe PRIVATE strata_image)
   # the adapter's delta (y += scale (x A^T) B^T) against an FP64 reference: the plain form, a fused weight's rows, a

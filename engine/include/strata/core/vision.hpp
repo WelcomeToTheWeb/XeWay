@@ -1,10 +1,9 @@
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later
 // include/strata/core/vision.hpp - the vision encoder the chat's picture reader and the image engine share: Qwen3-VL's
-// ViT and its merger, from the model's mmproj GGUF, on the GPU (open) or on the CPU (open_cpu: the chat's reader on a
-// machine without a GPU to spare).  A picture (RGB in -1 .. 1, sides multiples of 32) to the text model's image
-// embeddings, one per 32 x 32 pixels (2 x 2 patches merged), and the DeepStack ones the text encoder adds after its
-// first layers.  The two share the reading of the file, the patches and the positions; the CPU's products take int8
+// ViT and its merger on the GPU (open) or CPU (open_cpu), plus Pixtral/Mistral3's RMSNorm ViT and learned patch merger
+// on the CPU. A picture's normalized planar RGB becomes the text model's image embeddings; Pixtral also inserts its
+// learned row-break rows and flattens the transport grid. The CPU's products take int8
 // weights and activations by default (W8A8, kernels/cpu/i8_gemm.hpp: about twice as fast and further from the
 // reference), or with XESTRATA_VISION_CPU_I8=0 BF16 weights (kernels/cpu/bf16_gemm.hpp) and FP32 activations, the
 // closer form (kernels/cpu/vision_cpu.hpp).
@@ -13,6 +12,7 @@
 #include "strata/kernels/cpu/vision_cpu.hpp"
 #include "strata/prefill/gemm.hpp"
 
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -31,7 +31,8 @@ namespace strata::core {
 
 /// The encoder's output: rows tokens of dim (main), and one such block per DeepStack layer (host FP32).
 struct VisionOut {
-    int64_t rows = 0, dim = 0, grid_h = 0, grid_w = 0;   // grid: the merged tokens' rows and columns
+    int64_t rows = 0, dim = 0, grid_h = 0, grid_w = 0;   // transport grid; Pixtral flattens this to rows x 1
+    int64_t image_grid_h = 0, image_grid_w = 0;          // merged image grid before Pixtral's row-break embeddings
     std::vector<float> main;
     std::vector<std::vector<float>> deepstack;
 };
@@ -94,6 +95,11 @@ public:
     /// Both inputs are normalized planar RGB with identical dimensions.  The output is raw fc3, normalized once by
     /// the engine, just like encode()'s Glimmer result.
     VisionOut encode_pair(const float* first_rgb, const float* second_rgb, int64_t width, int64_t height, bool video);
+    /// Pixtral/Mistral3 encoding is currently available through open_cpu; existing encoders are unchanged.
+    bool pixtral() const { return pixtral_; }
+    int64_t image_longest_edge() const { return image_longest_edge_; }
+    const std::array<float, 3>& image_mean() const { return image_mean_; }
+    const std::array<float, 3>& image_std() const { return image_std_; }
 
 private:
     struct W {
@@ -108,7 +114,7 @@ private:
     };
     struct Layer {
         Norm ln1, ln2;
-        W qkv, o, up, down;
+        W qkv, o, up, down, gate;   // gate is Pixtral's separate gated-SiLU input; existing encoders leave it empty
         const float *ls1 = nullptr, *ls2 = nullptr;   // optional LayerScale gammas [C]
         int deepstack = -1;   // the DeepStack merger it feeds, -1 none
     };
@@ -133,6 +139,7 @@ private:
     W linear(const std::string& name);
     W linear_concat3(const std::string& a, const std::string& b, const std::string& c);
     W linear_from_f32(int64_t n, int64_t k, const float* w_f32, const float* b_f32);
+    Norm rms_norm(const std::string& name, int64_t width);
     const uint16_t* upload_f16_dev(const uint16_t* src, int64_t count);
     const float* upload_f32_dev(const float* src, int64_t count);
     const float* upload_f32(const float* src, int64_t count);
@@ -140,11 +147,14 @@ private:
     Norm norm(const std::string& name);
     void layout(const float* rgb, int64_t width, int64_t height, std::vector<float>& patches, std::vector<int32_t>& yx,
                 std::vector<float>& pos) const;
+    void pixtral_layout(const float* rgb, int64_t width, int64_t height, std::vector<float>& patches,
+                        std::vector<int32_t>& yx) const;
     VisionOut encode_cpu(const float* rgb, int64_t width, int64_t height);
     VisionOut encode_glimmer_pair(const float* first_rgb, const float* second_rgb, int64_t width, int64_t height,
                                   bool video);
     VisionOut encode_glimmer_gpu(const float* first_rgb, const float* second_rgb, int64_t width, int64_t height,
                                  bool video);
+    VisionOut encode_pixtral_cpu(const float* rgb, int64_t width, int64_t height);
     void product(const uint16_t* x16, const W& w, float* y, int64_t T);
     void product_cpu(const float* x, const W& w, float* y, int64_t T);
     void grow(int64_t patches);
@@ -189,7 +199,10 @@ private:
     std::vector<void*> allocs_;
     uint64_t weight_bytes_ = 0;
     int64_t C_ = 0, heads_ = 0, hd_ = 0, ffn_ = 0, patch_ = 16, merge_ = 2, out_dim_ = 0, grid_ = 0;
-    float eps_ = 1e-6f;
+    int64_t image_longest_edge_ = 0;
+    float eps_ = 1e-6f, rope_theta_ = 10000.f;
+    std::array<float, 3> image_mean_{0.5f, 0.5f, 0.5f}, image_std_{0.5f, 0.5f, 0.5f};
+    bool pixtral_ = false;
     bool has_cls_ = false;
     bool neox_rope_ = true;
     bool gelu_erf_mlp_ = false;
@@ -202,6 +215,8 @@ private:
     std::vector<float> pos_;              // the learned position embeddings [grid * grid][C] (host)
     std::vector<Layer> layers_;
     Merger final_;
+    W patch_merger_;                   // Pixtral's learned 2 x 2 merger, between final_.norm and final_.fc1
+    std::vector<float> img_break_;     // Pixtral's [IMG_BREAK] text-embedding row
     std::vector<Merger> deepstack_;
     // working buffers
     int64_t cap_ = 0;

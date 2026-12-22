@@ -26,6 +26,7 @@
 #include "strata/core/runtime.hpp"
 #include "strata/core/vision.hpp"
 #include "strata/core/vision_glimmer.hpp"
+#include "strata/core/vision_preprocess.hpp"
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/kernels/cpu/bf16_gemm.hpp"
 #include "strata/kernels/cpu/i8_gemm.hpp"
@@ -111,6 +112,19 @@ std::vector<float> picture_planes(const std::vector<uint8_t>& rgba, int64_t widt
                     at.rgba.data() + (size_t) (y * new_w) * 4, (size_t) new_w * 4);
     return strata::image::image_planes(canvas, size.w, size.h, 3, strata::image::PlaneAlpha::Keep,
                                        strata::image::PlaneRange::Signed);
+}
+
+Size pixtral_reader_size(const strata::core::Vision& vision, int64_t width, int64_t height, int64_t min_tokens,
+                         int64_t max_tokens) {
+    const auto s = strata::core::vision_prep::pixtral_size(width, height, vision.patch(), vision.merge(),
+                                                           vision.image_longest_edge(), min_tokens, max_tokens);
+    return {s.w, s.h};
+}
+
+std::vector<float> pixtral_planes(const strata::core::Vision& vision, const std::vector<uint8_t>& rgba, int64_t width,
+                                  int64_t height, const Size& size) {
+    return strata::core::vision_prep::pixtral_picture_planes(
+        rgba, width, height, {size.w, size.h}, vision.image_mean(), vision.image_std());
 }
 
 // "ENC <image> <out>": paths may contain spaces, so the image path ends at the last " " before the output path (as
@@ -539,6 +553,9 @@ int main(int argc, char** argv) {
         return 1;
     }
     const int64_t align = vision.patch() * vision.merge();
+    if (vision.pixtral() && max_tokens <= 0)
+        max_tokens = strata::core::vision_prep::pixtral_max_tokens(vision.patch(), vision.merge(),
+                                                                   vision.image_longest_edge());
     // Warm up at the rejection boundary (max_tokens + max_tokens / 8 rows; 2048x2048 when max_tokens == 0) before
     // READY: the encoder's GPU work buffers are sized up front so no accepted picture triggers a reallocation after the
     // text engine has claimed VRAM.  The CPU's buffers are host memory, so it only verifies the size rule.
@@ -550,6 +567,9 @@ int main(int argc, char** argv) {
             strata::core::glimmer::make_grid(2048, 2048, vision.patch(), vision.merge(), budget);
         check_sz = {grid.pixel_w, grid.pixel_h};
         check_tokens = grid.output_tokens();
+    } else if (vision.pixtral()) {
+        check_sz = pixtral_reader_size(vision, 2048, 2048, min_tokens, max_tokens);
+        check_tokens = (check_sz.w / align) * (check_sz.h / align);
     } else {
         check_sz = reader_size(2048, 2048, align, min_tokens, max_tokens);
         check_tokens = (check_sz.w / align) * (check_sz.h / align);
@@ -672,6 +692,10 @@ int main(int argc, char** argv) {
                     const strata::core::glimmer::PreprocessedImage image = strata::core::glimmer::preprocess_rgb255(
                         planes, w, h, vision.patch(), vision.merge(), budget);
                     out = vision.encode(image.rgb.data(), image.grid.pixel_w, image.grid.pixel_h);
+                } else if (vision.pixtral()) {
+                    const Size sz = pixtral_reader_size(vision, w, h, eff_min, eff_max);
+                    const std::vector<float> rgb = pixtral_planes(vision, rgba, w, h, sz);
+                    out = vision.encode(rgb.data(), sz.w, sz.h);
                 } else {
                     const Size sz = reader_size(w, h, align, eff_min, eff_max);
                     const std::vector<float> rgb = picture_planes(rgba, w, h, sz);
@@ -690,10 +714,11 @@ int main(int argc, char** argv) {
             continue;
         }
         // never silently produce many times the budget (I7, #3690): over the limit (a rounding margin of an eighth)
-        // the picture is refused, as mtmd's reader refused it
-        if (eff_limit > 0 && n > eff_limit + eff_limit / 8) {
+        // the picture is refused, as mtmd's reader refused it. Pixtral's budget counts merged cells, not row breaks.
+        const int64_t budget_tokens = vision.pixtral() ? out.image_grid_w * out.image_grid_h : n;
+        if (eff_limit > 0 && budget_tokens > eff_limit + eff_limit / 8) {
             std::printf("ERR the picture became %lld image tokens, over the limit of %lld (vision.max_tokens); send a "
-                        "smaller picture or raise the limit\n", (long long) n, (long long) eff_limit);
+                        "smaller picture or raise the limit\n", (long long) budget_tokens, (long long) eff_limit);
             std::fflush(stdout);
             continue;
         }

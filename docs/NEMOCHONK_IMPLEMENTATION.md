@@ -79,12 +79,56 @@ optimization backlog locked.
 
 | Artifact | Source repo & revision | Bytes | SHA-256 / verification state |
 |---|---|---:|---|
-| `NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf` | `unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF` (`230bd636`) | 49,524,185,280 | Hub LFS: `acaa1922b5c5ec587179a7781ae1d144a985b7929406e9a21c4d59dc0a594c8d` (local size matches; local `sha256sum` pending) |
-| `NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00002-of-00002.gguf` | `unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF` (`230bd636`) | 3,858,659,584 | Hub LFS: `c874ab8b2eac25887ac94889ef1bf966f91945e35f107f020d1f1b84b94ff5c4` (local size matches; local `sha256sum` pending) |
+| `NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf` | `unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF` (`230bd636`) | 49,524,185,280 | **Verified local & Hub:** `acaa1922b5c5ec587179a7781ae1d144a985b7929406e9a21c4d59dc0a594c8d` |
+| `NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00002-of-00002.gguf` | `unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF` (`230bd636`) | 3,858,659,584 | **Verified local & Hub:** `c874ab8b2eac25887ac94889ef1bf966f91945e35f107f020d1f1b84b94ff5c4` |
 | `mmproj-BF16.gguf` | `unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF` (`230bd636`) | 3,375,479,264 | **Verified local & Hub:** `6bbdcc3e5c69bc909d19fbd9f7eaaf35096018354398ec723198d932b0b1087b` |
 | `mmproj-F16.gguf` (optional alt) | `unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF` (`230bd636`) | 3,339,516,384 | Hub LFS: `35d858593cc3a0e5a235e830a02a1aa01956e7f9ffc515475902eef2ae8776c0` (not downloaded) |
 | `mtp-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf` | `ox-ox/NemoChonk-Nano-95B-A7B-Preview-GGUF` (`1fd59fdb`) | 5,113,057,216 | **Verified local & Hub:** `8ac64ac87a2836c355194b049c6fd6ca1151acab45318385743f5adf7cea3c74` |
 | `NemoChonk-Nano-95B-A7B-Preview-IQ2_M.gguf` | `AtomicChat/NemoChonk-Nano-95B-A7B-GGUF` (`33135485`) | 34,709,497,440 | Local `.sha256`/`.metadata`: `c2dd934ffc6a39a110ba631eacce42eba028d86d7238b731d33153f4380ebd02` (Hub returned 404 on 2026-12-21) |
+
+## Phase 1 reference oracles, tokenizer parity, and memory model (2026-12-21)
+
+- **Artifact pins verified:** Both Unsloth `UD-Q4_K_XL` shards (`49.72 GiB`), `mmproj-BF16.gguf` (`3.14 GiB`), and the
+  `ox-ox` BF16 MTP head (`4.76 GiB`) passed local `sha256sum` byte-for-byte against Hugging Face LFS OIDs.
+- **Tokenizer parity oracle (`PASS` vs `llama-tokenize` `80ca635`):** `engine/tools/strata_tokenizer.py`
+  (`Tokenizer.from_dir`) matched `/home/webadmin/XeWay/build/nemochonk/llama.cpp/build-cpu/bin/llama-tokenize --no-bos
+  --ids` on Unsloth `UD-Q4_K_XL` across **7/7 test cases** (`basic`, `digits_tekken`, `control_tokens`,
+  `img_specials` `[IMG][IMG_BREAK][IMG_END]`, `tools`, `unicode`, `code`) with exact token-ID agreement.
+- **Text reference oracle:** `engine/src/reference/nc_host.cpp` (F32 / `--ggml-acts` host forward pass matching
+  `llama.cpp` `80ca635e13fe`, PR #35028) plus `llama-eval-callback` / `llama-cli` in
+  `/home/webadmin/XeWay/build/nemochonk/llama.cpp/build-cpu/bin/`. Host snapshot & COW tests passed on current build:
+  `nc_snapshot_test` (`failures: 0`), `nc_cow_cache_test` (24/24 PASS).
+- **Pixtral vision reference oracle (`llama.cpp` `80ca635` `tools/mtmd/models/pixtral.cpp`, `mtmd-graph.cpp`,
+  `mtmd.cpp`):** Inspecting the upstream `mtmd` graph directly identified **both** root causes of the cosine `~0`
+  mismatch against `mtmd-raw` (and both were mirrored in `test_pixtral.py`'s synthetic NumPy reference):
+  1. **2D RoPE pairing (`mtmd-graph.cpp:631–678`):** `build_rope_2d` calls `ggml_rope_ext(..., n_dim/2, mode=0)` on
+     `[0, hd/2)` (row) and `[hd/2, hd)` (col) with `freq_scale_odd = theta^(-2 / hd)`. `mode=0` is **interleaved
+     `(2j, 2j+1)` (`neox = false`)**, matching `vision_cpu_rows.inl:29–38`. `vision.cpp` erroneously passed
+     `neox = true`, pairing `(j, j + hd/2)` across the row/column boundary.
+  2. **2×2 patch-merger gather order (`pixtral.cpp:41–52`):** `ggml_im2col` (matching HF `F.unfold`) packs each merged
+     block **channel-outermost `[c][dy][dx]`**, whereas `vision.cpp` gathered channel-innermost `[dy][dx][c]`.
+  3. **Confirmed agreements & prompt format:** `FFN_GELU` in `pixtral.cpp:61` maps to `ggml_gelu` (tanh-GELU, matching
+     `vision_gelu_tanh`). `mtmd.cpp:1210–1213, 2243–2244` emits `N` vision embeddings (already containing internal
+     `v.token_embd.img_break` rows after every grid row except the last) followed immediately by `[IMG_END]` (token
+     `13`), with no image-start token.
+- **Exact layer geometry & memory model (from GGUF metadata + `engine/src/core/nemochonk.cpp`):**
+  - **40 layers:** 8 NoPE MQA + lightning-indexer layers (`[3, 7, 12, 17, 22, 27, 32, 36]`), 32 GDP recurrent layers,
+    28 latent-MoE layers, 4 dense ReLU² FFN layers (`[0, 1, 38, 39]`), 8 attention-only layers
+    (`[2, 6, 11, 16, 21, 26, 31, 35]`). At split 21: GPU 0 holds 4 MQA + 15 MoE layers; GPU 1 holds 4 MQA + 13 MoE +
+    MTP head (1 MQA layer) + output head.
+  - **Weights:** Unsloth `UD-Q4_K_XL` `49.72 GiB` (`44.62 GiB` routed experts spillable to host RAM under `NC_SPILL=1`,
+    leaving `~5.28 GiB` dense weights on GPUs) + `ox-ox` MTP BF16 `4.76 GiB` (last stage); AtomicChat `IQ2_M`
+    `32.33 GiB`; Pixtral `mmproj-BF16.gguf` `3.14 GiB` (`0 GiB` VRAM on `open_cpu`, `~3.14 GiB + scratch` on GPU /
+    Dynamic Vision Loan).
+  - **Per-slot fixed state (`max_t = 3` for `--spec 3`):** `24.0 MiB` recurrent GDP states + `6.2 MiB` conv histories +
+    `90.6 MiB` rollback snapshots = **`120.8 MiB / slot`** (`30.2 MiB / slot` at `max_t = 1`; `271.7 MiB / slot` at
+    `max_t = 8`).
+  - **Per-slot KV + indexer cache:** `8 × 1,280 B = 10,240 B/tok` (trunk) + `1,280 B/tok` (MTP) = **`11,520 B/tok`
+    (`11.25 KiB/tok`)** (`1.524 GiB / slot` at 131K, `2.315 GiB / slot` at 204.8K, `11.368 GiB / slot` at 1M,
+    including fixed `120.8 MiB` at `max_t = 3`).
+  - **Per-GPU shared indexer `scores` scratch (`kIdxRows = 512`):** **`2,048 B/tok / GPU`** (`256 MiB / GPU` at 131K,
+    `2.0 GiB / GPU` at 1M) — scales with GPU count, **not** slot count.
+  - **Host staging:** `128 MiB / GPU` (`kStaging`).
 
 ## Phase 0 baseline and known gaps (2026-12-21)
 
@@ -99,10 +143,18 @@ optimization backlog locked.
   insertion + OpenCV-bicubic preprocessing exist in `engine/src/core/vision.cpp`,
   `engine/include/strata/core/vision_preprocess.hpp`, `engine/src/kernels/cpu/vision_cpu.cpp`,
   `engine/tools/vision/strata_vision.cpp`, and `engine/tools/vision/test_pixtral.py`.
-  - **Open parity blocker (`FAIL`):** Against `llama.cpp` `mtmd` (`80ca635`) on `mmproj-BF16.gguf`
-    (`/tmp/opencode/nemochonk-vision/parity/README.md`), `[IMG_BREAK]` is bit-exact (`cosine = 1.0`), but the 4 merged
-    image rows are uncorrelated (`cosine ~ 0`). Prime suspect is `encode_pixtral_cpu` gathering 2×2 patch-merger inputs
-    as `[dy][dx][c]` instead of ggml/HF `[c][dy][dx]`.
+  - **CPU Pixtral parity verified (`PASS` against `llama.cpp` `mtmd` `80ca635` on real `mmproj-BF16.gguf`):**
+    After fixing `neox = false` (interleaved 2D RoPE) and channel-outermost `[c][dy][dx]` patch-merger gather in
+    `engine/src/core/vision.cpp` and `engine/tools/vision/test_pixtral.py`:
+    - `test_pixtral.py` against `xestrata-vision`: **4/4 OK**; `vision_glimmer_test` regression check: **157/157 OK**.
+    - Real 30-layer 1.7B `mmproj-BF16.gguf` vs `mtmd-raw` (`/tmp/opencode/nemochonk-vision/parity/compare.py`, 56×56 →
+      5 rows `[4 merged + 1 IMG_BREAK]`):
+      - Color (`XESTRATA_VISION_CPU_I8=0`, BF16/FP32): **mean cosine `0.999994`**, min `0.999989`, mean MAE
+        `2.546e-04`, `[IMG_BREAK]` cosine `1.000000` (MAE `0.0`).
+      - Gray (`XESTRATA_VISION_CPU_I8=0`, BF16/FP32): **mean cosine `0.999983`**, min `0.999965`, mean MAE
+        `4.245e-04`, `[IMG_BREAK]` cosine `1.000000` (MAE `0.0`).
+      - Color (`XESTRATA_VISION_CPU_I8=1`, default W8A8): **mean cosine `0.999747`**, min `0.999495`, mean MAE
+        `1.450e-03`, `[IMG_BREAK]` cosine `1.000000` (MAE `0.0`).
   - **Remaining vision gaps:** GPU + Dynamic Vision Loan (`open_staged` / `vision_loan_cmd.hpp`) support for Pixtral,
     embedding override injection in `NemoChonk::forward`/`embed_rows`/`PlainModel::nc_prompt`/`set_positions`,
     `plain_generate.cpp` `[IMG]` (token 10) `GENI` and `BGENI` support, Mistral 5 `[IMG]`/`[IMG_END]` handling in
@@ -145,8 +197,8 @@ optimization backlog locked.
 
 | Capability | Target configuration | Status | Test / evidence | Limitation / owner |
 |---|---|---|---|---|
-| Main artifacts and every offered quant | Unsloth `UD-Q4_K_XL` (+ `mmproj-BF16.gguf`, MTP head); AtomicChat `IQ2_M` | PARTIAL | Local `mmproj-BF16.gguf` and `ox-ox` MTP SHA-256 verified; Unsloth shard local SHA-256 check pending; AtomicChat Hub repo returned 404 on 2026-12-21 | Verify local shard hashes; decide AtomicChat catalog status (Hub 404). Owner: Phase 1 |
-| Tokenizer and chat template | Pinned GGUF `n4-v6` (`tekken-num3`, 262,144 vocab) + Mistral 5 v15 template | PARTIAL | Text tokenization works (`serve/fixtures/nemochonk/chat_template.jinja`, `mistral5.py`); image placeholder (`[IMG]` / trailing-image-first) not wired in `server.py`/`frontend.py` | Wire `[IMG]`/`[IMG_END]` template + server expansion; check tokenizer parity vs `llama-tokenize`. Owner: Phase 3a/3c |
+| Main artifacts and every offered quant | Unsloth `UD-Q4_K_XL` (+ `mmproj-BF16.gguf`, MTP head); AtomicChat `IQ2_M` | PARTIAL | All 4 Unsloth + `ox-ox` local SHA-256 pins verified byte-for-byte against Hub LFS; AtomicChat Hub repo returned 404 on 2026-12-21 | Decide AtomicChat catalog status (Hub 404) & verify fresh fetch/reinstall on frozen release. Owner: Phase 3d/4 |
+| Tokenizer and chat template | Pinned GGUF `n4-v6` (`tekken-num3`, 262,144 vocab) + Mistral 5 v15 template | PARTIAL | `strata_tokenizer.py` matched `llama-tokenize` (`80ca635`) 7/7 exact (incl. `[IMG][IMG_BREAK][IMG_END]`, Tekken digits, tools, UTF-8); server `[IMG]`/`[IMG_END]` placeholder expansion not yet wired | Wire `[IMG]`/`[IMG_END]` template + server expansion. Owner: Phase 3c |
 | Text prefill and decode parity | Native `nemochonk` engine vs `nc_host.cpp` / `llama.cpp`, greedy & sampled | PARTIAL | Integration `nc_gpu` prompt/decode/32K parity passed on candidate build (`/tmp/opencode/nc-spill-concurrency-results/RESULT.md`); not yet qualified on frozen release | Requalify on frozen release for all offered quants. Owner: Phase 3a/4 |
 | Streaming, sampling, stop, and errors | Public OpenAI/Anthropic API, SSE streaming, penalties, bias, logprobs, HTTP 400 errors | PARTIAL | Solo streaming/sampling works; multi-slot refuses penalties/bias/logprobs/grammar and returns HTTP 503 on `ERR BGEN:` instead of 400 | Lift multi-slot sampling limits and fix 400 vs 503 mapping; reconcile template sampling defaults. Owner: Phase 3a/3b |
 | Reasoning and thinking controls | Mistral 5 `[MODEL_SETTINGS]` `reasoning_effort` (`low`/`high`/`max`) + `[THINK]` parsing | UNKNOWN | `serve/mistral5.py` implemented; no frozen-release live HTTP qualification across `low`/`high`/`max` yet | Qualify all three effort levels + invalid-effort HTTP 400 on frozen release. Owner: Phase 3a/4 |
@@ -159,7 +211,7 @@ optimization backlog locked.
 | Context-x-concurrency corners | 131K × 1, 131K × 2, and shorter-context × >2 slots (plus mixed short/long prompts) | PARTIAL | Integration 131K × 2 short-prompt pair passed (~31.5/30.0 GiB on 2× B70); mixed long/short prompts and >2-slot short-context corner not tested | Qualify all corners on frozen release with mixed workloads and recorded VRAM/RAM high-water marks. Owner: Phase 3b/4 |
 | MTP/drafter, including per-slot sampled use | `ox-ox` BF16 MTP head (`--spec 3`), sampled & greedy per slot, plus MTP-off fallback | PARTIAL | Per-slot MTP tested in `NC_SLOTS=2` (`plain_generate.cpp:2150` refuses multi-slot if MTP absent); not qualified on frozen release | Support graceful MTP-off fallback in multi-slot mode and qualify MTP on/off (sampled + greedy) on frozen release. Owner: Phase 3b/4 |
 | Each offered multi-GPU layout | Scalable 1-card (VRAM or `NC_SPILL` offload), 2-card split, and N-card split | PARTIAL | 2-card split-21 and `NC_SPILL` integration tests passed; `xeway:2378–2423` hard-blocks 1-card, 3+-card, and non-21 splits | Generalize layout/split/offload logic in `xeway` & engine; qualify 2-card split + offload + restart/restore on frozen release. Owner: Phase 3b/3d/4 |
-| Image input | Pixtral `mmproj-BF16.gguf` via CPU (`open_cpu`) + GPU / Dynamic Vision Loan (`open_staged`), solo & concurrent (`GENI` + `BGENI`) | FAIL | Uncommitted Pixtral CPU encoder fails `mtmd` parity (merged rows cosine ~0; `[IMG_BREAK]` cosine 1.0); engine embedding injection, GPU/loan path, server `[IMG]`, `BGENI`, and `xeway` wiring not implemented | Fix patch-merger `[c][dy][dx]` gather bug, verify `mtmd`/HF parity, wire engine/GPU+loan/server/`BGENI`/`xeway`, qualify solo + multi-image + concurrent text+image. Owner: Phase 3c/4 |
+| Image input | Pixtral `mmproj-BF16.gguf` via CPU (`open_cpu`) + GPU / Dynamic Vision Loan (`open_staged`), solo & concurrent (`GENI` + `BGENI`) | PARTIAL | CPU Pixtral encoder matches `mtmd` (`80ca635`) on real 30-layer `mmproj-BF16.gguf` (color BF16 mean cos `0.999994`, gray `0.999983`, W8A8 `0.999747`, `[IMG_BREAK]` `1.000000`); `test_pixtral.py` 4/4 OK; `vision_glimmer_test` 157/157 OK | Wire GPU/Dynamic Vision Loan, engine embedding injection (`GENI` + `BGENI`), server `[IMG]`/`[IMG_END]`, and `xeway` catalog/CLI; qualify solo + multi-image + concurrent text+image. Owner: Phase 3c/4 |
 | Video input | Video frames / temporal encoder | N/A | Official Mistral model card (`mistralai/NemoChonk-Nano-95B-A7B-Preview` rev `8b1fcd46`): "Text and image input, text output" (`pipeline_tag: image-text-to-text`); `mmproj-BF16.gguf` is 2D Pixtral with no video tensors | Confirmed absent from model and mmproj |
 | Other model modalities | Audio / speech / etc. | N/A | Official Mistral model card (`mistralai/NemoChonk-Nano-95B-A7B-Preview` rev `8b1fcd46`): text and image input, text output only | Confirmed absent from model |
 | Image generation (separate from vision input) | Diffusion / image output | N/A | Official Mistral model card (`mistralai/NemoChonk-Nano-95B-A7B-Preview` rev `8b1fcd46`): text output only | Confirmed absent from model |
