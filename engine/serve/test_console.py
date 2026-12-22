@@ -176,6 +176,40 @@ class Placement(unittest.TestCase):
         self.assertEqual((v["usage"], v["units"]), ("none", []))
         self.assertEqual(v["cards"], [{"first": 0, "last": 1, "gib": 2.5}, {"first": 2, "last": 2, "gib": 0.87}])
 
+    def test_a_whole_layer_moe_model_shows_its_experts_from_the_live_sidecar(self):
+        start = ("nemochonk: layer 0 loaded on GPU 0 (0.94 GiB there so far), 4 experts (moe 0)\n"
+                 "nemochonk: layer 1 loaded on GPU 0 (2.50 GiB there so far)\n"
+                 "nemochonk: layer 2 loaded on GPU 1 (0.87 GiB there so far), 4 experts (moe 1)\n"
+                 "xestrata (nemochonk): warm-up window 2.07 s\n")
+        with tempfile.TemporaryDirectory() as d:
+            log, save = Path(d) / "e.log", Path(d) / "p.bin"
+            log.write_text(start, encoding="utf-8")
+            live = Path(str(save) + ".usage")
+            live.write_bytes(b"FREQ" + struct.pack("<12I", *range(100, 112)))   # the two routed rows, then the MTP's
+            v = C.Experts().get(str(log), 0, ["--expert-usage", str(live)])
+        self.assertTrue(v["known"] and v["whole"])
+        self.assertEqual((v["usage"], v["experts"], v["total"], v["layers"]), ("counts", 4, 8, 3))
+        self.assertEqual(v["cards"], [{"first": 0, "last": 1, "gib": 2.5}, {"first": 2, "last": 2, "gib": 0.87}])
+        self.assertEqual(v["units"][0], [0, 0, 0, 0, 100])
+        self.assertEqual(v["units"][3], [0, 3, 0, 3, 103])
+        self.assertEqual(v["units"][4], [2, 0, 1, 4, 104])                    # layer 2's first expert, on card 1
+        self.assertEqual(len(v["units"]), 8)
+        self.assertNotIn("routed", v)
+
+    def test_the_sidecar_is_expert_usage_s_path_or_the_profile_save_s_live(self):
+        self.assertEqual(C.usage_sidecar(["--expert-usage", "/x/u"]), "/x/u")
+        self.assertEqual(C.usage_sidecar(["--expert-profile-save", "/x/p"]), "/x/p.live")
+        self.assertEqual(C.usage_sidecar(["--expert-profile-save", "/x/p", "--expert-usage", "/x/u"]), "/x/u")
+        self.assertIsNone(C.usage_sidecar([]))
+        self.assertIsNone(C.usage_sidecar(None))
+
+    def test_a_whole_layer_model_without_a_sidecar_keeps_its_layer_grid(self):
+        start = ("nemochonk: layer 0 loaded on GPU 0 (0.94 GiB there so far), 4 experts (moe 0)\n"
+                 "xestrata (nemochonk): warm-up window 2.07 s\n")
+        v = self.view(start)                                                   # a profile, but no host of the live file
+        self.assertEqual((v["usage"], v["units"]), ("none", []))
+        self.assertEqual(v["total"], 4)                                        # the placement still names its experts
+
     def test_the_tensor_layout_names_every_card_it_runs_on(self):
         from serve import xpu_stats
         cards = ["0000:03:00.0", "0000:07:00.0", "0000:0b:00.0"]
@@ -302,7 +336,7 @@ class Page(unittest.TestCase):
     def test_expert_usage_polls_every_second(self):
         poll = re.search(r"^every\(1000, async \(\) => \{(.*?)\n\}\);", self.JS, re.S | re.M).group(1)
         self.assertIn('S.experts = await get("api/experts");', poll)
-        self.assertIn("S.expertFlashes = expertUsageChanges(before, S.experts);", poll)
+        self.assertIn("S.expertFlashes = expertUsageDeltas(before, S.experts);", poll)
         self.assertIn('document.querySelectorAll(".expert-group.in-use")', poll)
 
     def test_the_catalogs_are_complete(self):
@@ -330,23 +364,29 @@ class Page(unittest.TestCase):
         self.assertLess(quarter, peak)
 
     @unittest.skipUnless(shutil.which("node"), "node is not installed")
-    def test_only_new_expert_use_flashes_its_group(self):
+    def test_only_new_expert_use_counts_towards_a_flash(self):
         key = re.search(r"const expertKey = .*?;", self.JS).group(0)
-        changes = re.search(r"const expertUsageChanges = .*?\n\};", self.JS, re.S).group(0)
-        group = next(x for x in self.JS.splitlines() if x.startswith("const groupInUse = "))
-        script = "\n".join((key, changes, group, """
+        deltas = re.search(r"const expertUsageDeltas = .*?\n\};", self.JS, re.S).group(0)
+        cut = re.search(r"const flashCut = .*?\n\};", self.JS, re.S).group(0)
+        lines = [next(x for x in self.JS.splitlines() if x.startswith(f"const {name} = "))
+                 for name in ("groupUse", "groupFlash")]
+        script = "\n".join((key, deltas, cut, *lines, """
 const sample = (a, b, c) => ({usage:"counts", units:[[0,0,null,0,a],[0,1,null,1,b],[0,2,null,2,c]]});
-const before = sample(10,20,30), after = sample(10,25,30);
-const reset = sample(0,0,0), restarted = sample(0,4,0), changed = expertUsageChanges(before, after);
+const before = sample(10,20,30), after = sample(10,25,32);
+const reset = sample(0,0,0), restarted = sample(0,4,0), changed = expertUsageDeltas(before, after);
 console.log(JSON.stringify([
-  [...expertUsageChanges(null, after)], [...expertUsageChanges(before, before)], [...changed],
-  [...expertUsageChanges(after, reset)], [...expertUsageChanges(reset, restarted)],
-  [...expertUsageChanges({usage:"rank", units:before.units}, after)],
-  groupInUse(after.units.slice(0, 2), changed), groupInUse(after.units.slice(2), changed),
+  [...expertUsageDeltas(null, after)], [...expertUsageDeltas(before, before)], [...changed],
+  [...expertUsageDeltas(after, reset)], [...expertUsageDeltas(reset, restarted)],
+  [...expertUsageDeltas({usage:"rank", units:before.units}, after)],
+  groupUse(after.units.slice(0, 2), changed), groupUse(after.units.slice(2), changed),
+  flashCut([0, 0, 9, 9, 30, 60, 75, 2], 75), flashCut([...Array(18).fill(0), 60, 75], 75),
+  flashCut([0, 0, 1, 1], 1), flashCut([...Array(14).fill(2), 80, 50], 80),
+  groupFlash(75, 75, 60), groupFlash(60, 75, 60), groupFlash(59, 75, 60),
 ]));
 """))
         out = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout
-        self.assertEqual(json.loads(out), [[], [], ["0:1"], [], ["0:1"], [], True, False])
+        self.assertEqual(json.loads(out), [[], [], [["0:1", 5], ["0:2", 2]], [], [["0:1", 4]], [],
+                                          5, 2, 75, 60, None, 50, 1, 0.8, 0])
 
     def test_expert_grids_do_not_scroll_and_groups_use_columns(self):
         grid = re.search(r"\.die \.expert-grid\{([^}]*)\}", self.CSS).group(1)
@@ -359,15 +399,34 @@ console.log(JSON.stringify([
         self.assertIn("grid-auto-flow:column", groups)
         self.assertIn("minmax(0,1fr)", groups)
 
+    def test_the_layer_grid_is_five_rows_too(self):
+        layer = re.search(r"\.die \.layer-grid\{([^}]*)\}", self.CSS).group(1)
+        self.assertIn("grid-template-rows:repeat(5,14px)", layer)
+        self.assertIn("grid-auto-flow:column", layer)
+
+    @unittest.skipUnless(shutil.which("node"), "node is not installed")
+    def test_the_row_count_is_always_five(self):
+        line = next(x for x in self.JS.splitlines() if x.startswith("const groupRows = "))
+        out = subprocess.run(["node", "-e",
+                              f"{line}console.log(JSON.stringify([0,1,3,5,7].map((n)=>groupRows(Array(n)))))"],
+                             capture_output=True, text=True, check=True).stdout
+        self.assertEqual(json.loads(out), [5, 5, 5, 5, 5])
+
+    def test_a_routed_whole_layer_model_gets_the_expert_grid(self):
+        die = re.search(r"function die\(i\) \{(.*?)\n\}", self.JS, re.S).group(1)
+        self.assertIn("const units = x.units?.length ? unitsOnCard(x, i) : null;", die)
+        self.assertIn("if (x.whole && !units)", die)
+
     def test_new_use_flashes_and_reduced_motion_uses_a_static_highlight(self):
         self.assertIn("min-width:0;opacity:var(--heat,1)", self.CSS)
         self.assertIn(
-            ".die .expert-group.in-use{position:relative;z-index:1;animation:expert-use .9s ease-out}",
-            self.CSS)
-        self.assertIn("@keyframes expert-use{0%{opacity:1;", self.CSS)
+            ".die .expert-group.in-use{position:relative;z-index:1;animation:expert-use "
+            "calc(.55s + .55s * var(--flash,1)) ease-out}", self.CSS)
+        self.assertIn("@keyframes expert-use{0%{opacity:1;filter:brightness(calc(1.2 + .6 * var(--flash,1)))", self.CSS)
         self.assertIn("100%{opacity:var(--heat);", self.CSS)
         reduced = self.CSS.split("@media (prefers-reduced-motion:reduce){", 1)[1]
-        self.assertIn(".die .expert-group.in-use{animation:none;opacity:1;", reduced)
+        self.assertIn(".die .expert-group.in-use{animation:none;opacity:1;"
+                      "filter:brightness(calc(1.15 + .5 * var(--flash,1)))", reduced)
 
     @unittest.skipUnless(shutil.which("node"), "node is not installed")
     def test_expert_groups_fit_five_rows(self):
@@ -380,8 +439,9 @@ console.log(JSON.stringify([
                  "Math.max(0,...groups.map((g)=>g.length))];})")
         script = "\n".join(lines) + f"\nconsole.log(JSON.stringify({calls}))"
         out = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout
+        # five rows in every case, more cells becoming columns (never more or fewer rows)
         self.assertEqual(json.loads(out), [
-            [0, 0, 0, 0], [1, 1, 1, 1], [5, 5, 1, 1],
+            [0, 5, 0, 0], [1, 5, 1, 1], [5, 5, 1, 1],
             [81, 5, 17, 2], [160, 5, 32, 64], [160, 5, 32, 125],
         ])
 

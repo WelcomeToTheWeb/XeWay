@@ -13,7 +13,7 @@ const OLD = {monitor: "overview", "monitor/requests": "requests", "monitor/xpus"
 const POINTS = 120;                // the speed charts: two minutes, a point a second
 const LOG_KEEP = 2000;
 const READ_MIN = 256;              // a prompt speed from fewer newly read tokens says little
-const S = {tab: "overview", metrics: null, requests: null, xpu: null, experts: null, expertFlashes: new Set(), about: null, health: null, names: [],
+const S = {tab: "overview", metrics: null, requests: null, xpu: null, experts: null, expertFlashes: new Map(), about: null, health: null, names: [],
            dec: [], pre: [], logAt: null, logLines: 0, logBad: 0, logTail: [], shown: null};
 
 // ---------------------------------------------------------------- small helpers
@@ -147,6 +147,11 @@ const expertsOf = (c, i) => {
   if (!x?.known || (x.by_layer && !x.units)) return layersOf(c, i);
   if (x.usage === "counts" || x.usage === "rank") {
     const heat = tr("c.expertHeat", "{n} experts · usage heat", {n: fmt(unitsOnCard(x, i).length)});
+    if (x.whole) {
+      const cc = x.cards?.[i] || x.cards?.[0];
+      const n = cc ? (cc.last ?? x.layers - 1) - (cc.first ?? 0) + 1 : x.layers;
+      return `${tr("c.layerHeat", "{n} layers · whole in VRAM", {n: fmt(n)})} · ${heat}`;
+    }
     return x.tensor ? `${layersOf(c, i)} · ${heat}` : heat;
   }
   if (x.whole) {
@@ -162,20 +167,31 @@ const expertHeat = (uses, peak, rank, ranked) => uses == null
   : uses > 0 && peak > 0 ? 0.2 + 0.8 * Math.sqrt(uses / peak) : 0.12;
 // 160 cells make at most 32 columns at five rows; a cell holds a band of the existing expert ranking.
 const groupUnits = (units, target = 160) => { const size = Math.max(1, Math.ceil(units.length / target)); return Array.from({length: Math.ceil(units.length / size)}, (_, k) => units.slice(k * size, (k + 1) * size)); };
-const groupRows = (groups) => Math.min(5, groups.length);
+// every grid is five rows: more cells become columns, fewer leave the grid's last rows out
+const groupRows = () => 5;
 const expertKey = (u) => `${u[0]}:${u[1]}`;
-// Only new use flashes: the first sample, an idle group and a counter reset leave the cumulative heat alone.
-const expertUsageChanges = (before, after) => {
-  const changed = new Set(), previous = new Map();
-  if (!before || before.usage !== "counts" || after?.usage !== "counts") return changed;
+// Only new use flashes, and only a group's busiest cells: the counter rise since the last sample, a group's own
+// share of it.  The first sample, an idle group and a counter reset leave the cumulative heat alone.
+const expertUsageDeltas = (before, after) => {
+  const deltas = new Map(), previous = new Map();
+  if (!before || before.usage !== "counts" || after?.usage !== "counts") return deltas;
   for (const u of before.units || []) if (Number.isFinite(u[4])) previous.set(expertKey(u), u[4]);
   for (const u of after.units || []) {
     const key = expertKey(u), was = previous.get(key);
-    if (Number.isFinite(u[4]) && was != null && u[4] > was) changed.add(key);
+    if (Number.isFinite(u[4]) && was != null && u[4] > was) deltas.set(key, u[4] - was);
   }
-  return changed;
+  return deltas;
 };
-const groupInUse = (group, changed) => group.some((u) => changed.has(expertKey(u)));
+const groupUse = (group, deltas) => group.reduce((sum, u) => sum + (deltas.get(expertKey(u)) || 0), 0);
+// a card's busiest tenth of groups flashes: at least a tenth of the busiest group's new use (two experts' worth),
+// then the tenth's own cut, so a poll's small blips cannot crowd out the squares using the most experts
+const flashCut = (values, hot) => {
+  const min = Math.max(2, Math.ceil(hot / 10));
+  const used = values.filter((v) => v >= min).sort((a, b) => b - a);
+  const k = Math.max(1, Math.ceil(values.length / 10));
+  return used.length ? used[Math.min(used.length, k) - 1] : Infinity;
+};
+const groupFlash = (use, hot, cut) => hot > 0 && use >= cut ? Math.min(1, use / hot) : 0;
 const linkOf = (c) => (c.link_gen ? `Gen${c.link_gen} x${c.link_width}` : null);
 const bar = (v) => el("div", {class: "bar"}, el("i", {style: {width: Math.max(0, Math.min(100, (v || 0) * 100)) + "%"}}));
 const gauge = (name, v, words) => el("div", {class: "gauge"}, el("span", null, name), bar(v), el("span", null, words));
@@ -185,7 +201,9 @@ function die(i) {
   const x = S.experts, c = x?.cards?.[i] || x?.cards?.[0], vram = x?.cards?.length || 0;
   if (!x?.known) return el("span", {class: "none"}, x ? tr("c.noExperts", "This engine reports no expert placement.") : "");
   const name = (la) => tr("c.layer", "Layer {n}", {n: la});
-  if (x.whole) {
+  // a routed whole-layer model's experts, once its live sidecar exists (the same heat grid a tiered model gets)
+  const units = x.units?.length ? unitsOnCard(x, i) : null;
+  if (x.whole && !units) {
     // Every layer is whole on a card (NemoChonk): a cell a layer, shaded by its place in the card's range.
     const first = c.first ?? 0, last = c.last ?? x.layers - 1, n = last - first + 1;
     const gib = c.gib ? ` · ${c.gib.toFixed(1)} GiB` : "";
@@ -198,11 +216,11 @@ function die(i) {
           style: {opacity: String(0.35 + 0.65 * (k + 1) / n)}});
       }));
   }
-  if (!x.by_layer) {
+  if (!x.by_layer && !units) {
     const parts = [["v", c.held], ["r", x.ram], ["d", x.disk]].filter((p) => p[1]);
     return el("div", {class: "one", tip: tr("c.noRanking", "The engine keeps no ranking for this model, so this is the sum over all layers.")}, parts.map(([k, n]) => el("i", {class: k, style: {flex: String(n)}})));
   }
-  if (!x.units) {   // an older server: keep its layer placement until the page and API are updated together
+  if (!units) {   // an older server: keep its layer placement until the page and API are updated together
     const last = x.tensor || c.last == null ? x.layers - 1 : c.last;
     return x.by_layer.slice(c.first, last + 1).map((row, k) => {
       const held = row.slice(0, vram).reduce((a, b) => a + b, 0), parts = [["v", "VRAM", held], ["r", tr("c.ram", "RAM"), row[vram]], ["d", tr("c.disk", "Disk"), row[vram + 1]]].filter((p) => p[2]);
@@ -210,11 +228,13 @@ function die(i) {
         parts.map((p) => el("i", {class: p[0], style: {flex: String(p[2])}})));
     });
   }
-  const units = unitsOnCard(x, i);
   if (!units.length) return el("span", {class: "none"}, tr("c.noResidentExperts", "No resident experts are reported for this card."));
   const counts = x.usage === "counts", groups = groupUnits(units), rows = groupRows(groups);
   const totals = groups.map((group) => group.reduce((sum, u) => sum + (u[4] || 0), 0));
   const peak = Math.max(1, ...totals.map((uses, k) => uses / groups[k].length));
+  const newUse = counts ? groups.map((group) => groupUse(group, S.expertFlashes)) : null;
+  const hot = counts ? Math.max(0, ...newUse) : 0;
+  const cut = counts ? flashCut(newUse, hot) : Infinity;
   return el("div", {class: "expert-grid expert-groups", role: "list", tabindex: "0",
       style: {gridTemplateRows: `repeat(${rows}, 14px)`},
       "aria-label": tr("c.expertHeatAria", "{n} experts in VRAM. Brighter cells are used more.", {n: fmt(units.length)})},
@@ -228,9 +248,9 @@ function die(i) {
         : `${tr("c.expertsOf", "{n} of {of} experts", {n: fmt(group.length), of: fmt(x.total)})}\n${use}\nVRAM`;
       const opacity = counts ? expertHeat(uses / group.length, peak, k, groups.length)
         : group.length === 1 ? expertHeat(null, 1, first[3], x.units.length) : expertHeat(null, 1, k, groups.length);
-      const active = counts && groupInUse(group, S.expertFlashes);
-      return el("i", {class: "expert expert-group" + (active ? " in-use" : ""), role: "listitem", "aria-label": label, tip: label,
-        style: {"--heat": String(opacity)}});
+      const flash = counts ? groupFlash(newUse[k], hot, cut) : 0;
+      return el("i", {class: "expert expert-group" + (flash > 0 ? " in-use" : ""), role: "listitem", "aria-label": label, tip: label,
+        style: {"--heat": String(opacity), "--flash": String(flash)}});
     }));
 }
 
@@ -526,8 +546,8 @@ every(1000, async () => {
   const before = S.experts;
   document.querySelectorAll(".expert-group.in-use").forEach((n) => n.classList.remove("in-use"));
   S.experts = await get("api/experts");
-  S.expertFlashes = expertUsageChanges(before, S.experts);
-  try { renderBoard(); } finally { S.expertFlashes = new Set(); }
+  S.expertFlashes = expertUsageDeltas(before, S.experts);
+  try { renderBoard(); } finally { S.expertFlashes = new Map(); }
 });
 every(30000, async () => {
   S.health = await get("health"); S.about = await get("api/xeway");

@@ -1339,8 +1339,8 @@ struct PlainDrafters {
 };
 
 static int plain_serve(strata::core::PlainModel& model, const strata::core::PlainOptions& opt, const std::string& arch,
-                       const std::vector<int32_t>& eos, const std::string& profile_save, double save_min,
-                       ConversationCache& cache, ConversationFolder& folder, const ControlVectors& cvecs,
+                       const std::vector<int32_t>& eos, const std::string& profile_save, const std::string& usage_path,
+                       double save_min, ConversationCache& cache, ConversationFolder& folder, const ControlVectors& cvecs,
                        PlainDrafters& dr, const strata::spec::WideCalibResult& wide_calib,
                        const strata::program::PhaseSampling& base_phase_sampling,
                        const strata::kernels::SamplerParams& cli_sp_defaults) {
@@ -2701,7 +2701,23 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
     // what the tier learned, every save_min minutes before the next request (at QUIT: after the loop), as
     // Qwen3.8-Flash-Next's serve does (#477)
     auto saved_at = std::chrono::steady_clock::now();
+    // and --expert-usage's live FREQ file, which the web console polls once a second: an atomic rewrite, no more
+    // often than that (generate.cpp's --expert-profile-save does the same with .live for its engine).  The window
+    // loop reaches here between the batch slots' steps, so a whole-layer model's grid keeps up with the routing.
+    auto usage_at = Clock::now() - std::chrono::seconds(1);
+    bool usage_ok = !usage_path.empty() && model.spec().n_expert > 0;   // a dense model has nothing to count
+    auto usage_tick = [&]() {
+        if (!usage_ok || Clock::now() - usage_at < std::chrono::seconds(1)) return;
+        usage_at = Clock::now();
+        std::string e;
+        if (model.write_usage(usage_path, e)) return;
+        usage_ok = false;
+        std::error_code ec;
+        std::filesystem::remove(usage_path, ec);
+        std::fprintf(stderr, "xestrata (%s): live expert usage stopped: %s\n", arch.c_str(), e.c_str());
+    };
     for (;;) {
+        usage_tick();
         if (model.nonfinite_logits() && !recover_nonfinite(false, err)) {
             std::printf("FATAL expert L1 repair failed: %s\n", err.c_str());
             std::fflush(stdout);
@@ -5013,6 +5029,8 @@ static void plain_usage(const std::string& arch) {
                  "  --pool-workers N     the CPU's expert threads (default every physical core but one)\n"
                  "  --expert-profile PATH        fill the VRAM tier from this profile at load\n"
                  "  --expert-profile-save PATH   write what this run learned as a profile\n"
+                 "  --expert-usage PATH  --serve: keep PATH holding the routing counts (a FREQ histogram, at most\n"
+                 "                       once a second), which the web console draws as its heat grid\n"
                  "  --expert-profile-save-every MIN   with --serve: also every MIN minutes between requests (default\n"
                  "                       10; 0: at QUIT only)\n"
                  "  --adapt-every N      windows between the tier's adaptive rounds (default 4; 0 off)\n"
@@ -5243,7 +5261,7 @@ int plain_main(int argc, char** argv) {
     bool spill_scan = false, spill_all = false;
     int64_t spill_budget = -1;
     std::vector<int32_t> eos;
-    std::string dump_path, profile_save;
+    std::string dump_path, profile_save, usage_path;
     std::vector<int32_t> follow;   // --spec-follow: the continuation emitted instead of the picks (benchmarks)
     ConversationCache cache;       // --serve: --conversation-cache-mib and its slots
     ConversationFolder folder;     // --serve: --conversation-save and its limits
@@ -5412,6 +5430,10 @@ int plain_main(int argc, char** argv) {
         if (a == "--vision") {
             opt.vision = true;
             if (i + 1 < argc && argv[i + 1][0] != '-') opt.vision_path = argv[++i];
+            continue;
+        }
+        if (a == "--expert-usage") {   // --serve: the live routing counts the web console shows, a file of its own
+            usage_path = next("--expert-usage");
             continue;
         }
         if (const int r = strata::program::parse_shared_option(a, next, shared); r != 0) {
@@ -5987,6 +6009,9 @@ int plain_main(int argc, char** argv) {
         if (opt.max_t < want_win) opt.max_t = want_win;
         opt.draft_windows = std::max(opt.draft_windows, std::min(opt.max_t - 1, std::max(0, opt.spec - 1) + opt.ngram_chain));
     }
+    // --expert-usage: a whole-layer model's resident windows count their routing too, for the web console's heat
+    // grid (plain_model.hpp's count_routing)
+    opt.count_routing = !usage_path.empty();
     if (!model.load(opt, err) || (serve && !model.enable_logit_guard(err)) || !model.prompt_warm(err))
         return start_failed(err);
     opt.max_cells = model.max_cells();
@@ -6114,8 +6139,8 @@ int plain_main(int argc, char** argv) {
         std::vector<int32_t> serve_eos = eos.empty() ? eos_tokens(gguf, arch) : eos;
         if (serve_eos.empty() && is_ernie_arch(arch)) serve_eos = {2, 8};
         if (serve_eos.empty() && model.is_suzume()) serve_eos = model.suzume_eos_tokens();
-        return plain_serve(model, opt, arch, serve_eos, profile_save, save_min, cache, folder, cvecs, dr, wide_calib,
-                           cli_ps, sp);
+        return plain_serve(model, opt, arch, serve_eos, profile_save, usage_path, save_min, cache, folder, cvecs, dr,
+                           wide_calib, cli_ps, sp);
     }
     const double load_s = std::chrono::duration<double>(Clock::now() - t0).count();
     std::unique_ptr<std::FILE, int (*)(std::FILE*)> dump_file(nullptr, &std::fclose);

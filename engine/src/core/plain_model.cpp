@@ -5344,6 +5344,10 @@ bool PlainModel::open_experts(std::string& err) {
         disp_.route_rec_t = opt_.max_t;
         disp_.route_rec.assign((size_t) (s.n_moe_layers() * opt_.max_t * s.n_expert_used), -1);
     }
+    // --expert-usage (the web console's sidecar) counts a whole-layer model's routing too: the resident graph hands
+    // the ids to the host only when a counter wants them (moe_ring), and res_count counts them after the window
+    live_usage_ = opt_.count_routing;
+    count_routes_ = !tier_whole_ || opt_.vram_elastic || route_dump_ != nullptr || !disp_.usage.empty() || live_usage_;
     if (!disp_.usage.empty() || lend_prompt_refill_enabled()) prompt_routed_.assign((size_t) (L * E), 0);
     trunk_layers_.assign(moe_local_.begin(), moe_local_.begin() + moe_trunk_);
     // (also after the RAM copy of what no VRAM tier holds is pinned, and on a later stage once the root's RAM is
@@ -9367,7 +9371,7 @@ void PlainModel::moe_ring(int64_t ml, int T, uint32_t& ring, const float* rlog, 
     if (res_rec_) {
         if (rlog != nullptr) k::router_top10(rlog, T, (int) E, (int) K, ids_, w_, cs, rnorm, rscale, ced_nk, ced_th);
         win_.resident_plan(res_d_ + ml * E, 0, T, ids_, ring, cs);
-        if (!tier_whole_ || opt_.vram_elastic || route_dump_ != nullptr || !disp_.usage.empty())
+        if (count_routes_)
             k::copy_i32_from_mapped(m_rroute_ + (size_t) (ring - 1) * (size_t) (opt_.max_t * K), ids_, (int64_t) T * K, cs);
     } else if (rlog == nullptr || !rnorm || rscale != 1.0f || ced_on || !win_.route_publish(0, T, rlog, ids_, w_, hn_, cs)) {
         if (rlog != nullptr) k::router_top10(rlog, T, (int) E, (int) K, ids_, w_, cs, rnorm, rscale, ced_nk, ced_th);
@@ -10537,7 +10541,7 @@ bool PlainModel::capture_res(int T, bool mtp, strata::gpu::Graph*& exec, std::st
 void PlainModel::res_count() {
     if (res_rings_.empty()) return;
     const int64_t E = spec_.n_expert, K = moe_k();
-    const bool track = !tier_whole_ || opt_.vram_elastic || route_dump_ != nullptr || !disp_.usage.empty();
+    const bool track = count_routes_;
     for (size_t r = 0; r < res_rings_.size(); ++r) {
         const int64_t layer = res_rings_[r];
         if (track) {
@@ -12589,6 +12593,16 @@ bool PlainModel::save_profile(const std::string& path, std::string& err) const {
             heat[i] += st->heat_[i];
         }
     return write_expert_profile(path, L, E, rank_learned_profile(L, E, resident, heat, prior_), err, &heat);
+}
+
+bool PlainModel::write_usage(const std::string& path, std::string& err) const {
+    if (nc_) return nc_usage(path, err);   // NemoChonk: its own routing histograms, on the stages' devices
+    if (dense_) { err = "plain model: a dense model has no experts to count"; return false; }
+    if (n_moe_ <= 0 || spec_.n_expert <= 0) { err = "plain model: no expert layer to count"; return false; }
+    std::vector<double> heat = heat_;
+    for (const auto& st : next_)   // every stage's counts (each counts its own layers)
+        for (size_t i = 0; i < heat.size() && i < st->heat_.size(); ++i) heat[i] += st->heat_[i];
+    return write_expert_usage(path, n_moe_, spec_.n_expert, heat, err);
 }
 
 // XeStrata's adaptive tier (generate.cpp's `adapt`): per MoE layer, a missing expert routed at least twice (decayed

@@ -150,6 +150,7 @@ bool PlainModel::load_nemochonk(std::string& err) {
         nc_.reset(new NcState);
         NemoChonk::Options o;
         o.slots = slots;
+        o.usage = opt_.count_routing;   // --expert-usage: the web console's live heat grid counts the routing
         if (opt_.max_cells == 0) {
             const int64_t ctx = spec_.context_length > 0 ? spec_.context_length : 65536;
             opt_.max_cells = std::min<int64_t>(ctx, 65536);
@@ -277,6 +278,21 @@ bool PlainModel::load_nemochonk(std::string& err) {
         nc_.reset();
         return false;
     }
+}
+
+// --expert-usage's live sidecar (plain_serve's tick): NemoChonk counts its routing on the stages' devices
+// (NemoChonk::Options::usage), so the rows are read back and laid out as generate.cpp's FREQ histogram does.  The
+// MTP layer's row stays zero: the console's heat is the trunk's routed experts.
+bool PlainModel::nc_usage(const std::string& path, std::string& err) const {
+    // the rows are NemoChonk's own, its trunk's routed layers: load_nemochonk leaves n_moe_ at 0 (it counts the tier's)
+    const int64_t E = spec_.n_expert;
+    std::vector<double> heat;
+    if (nc_ == nullptr || !nc_->nc.usage_counts(heat, err)) return false;
+    if (E <= 0 || heat.empty() || (int64_t) heat.size() % E != 0) {
+        err = "nemochonk: the routing histogram does not divide by the expert count";
+        return false;
+    }
+    return write_expert_usage(path, (int64_t) (heat.size() / (size_t) E), E, heat, err);
 }
 
 bool PlainModel::nc_reset(std::string& err) {
