@@ -367,9 +367,10 @@ class Page(unittest.TestCase):
     def test_only_new_expert_use_counts_towards_a_flash(self):
         key = re.search(r"const expertKey = .*?;", self.JS).group(0)
         deltas = re.search(r"const expertUsageDeltas = .*?\n\};", self.JS, re.S).group(0)
+        cut = re.search(r"const flashCut = .*?\n\};", self.JS, re.S).group(0)
         lines = [next(x for x in self.JS.splitlines() if x.startswith(f"const {name} = "))
                  for name in ("groupUse", "groupFlash")]
-        script = "\n".join((key, deltas, *lines, """
+        script = "\n".join((key, deltas, cut, *lines, """
 const sample = (a, b, c) => ({usage:"counts", units:[[0,0,null,0,a],[0,1,null,1,b],[0,2,null,2,c]]});
 const before = sample(10,20,30), after = sample(10,25,32);
 const reset = sample(0,0,0), restarted = sample(0,4,0), changed = expertUsageDeltas(before, after);
@@ -378,12 +379,14 @@ console.log(JSON.stringify([
   [...expertUsageDeltas(after, reset)], [...expertUsageDeltas(reset, restarted)],
   [...expertUsageDeltas({usage:"rank", units:before.units}, after)],
   groupUse(after.units.slice(0, 2), changed), groupUse(after.units.slice(2), changed),
-  groupFlash(5, 5), groupFlash(3, 5), groupFlash(2, 5), groupFlash(1, 1),
+  flashCut([0, 0, 9, 9, 30, 60, 75, 2], 75), flashCut([...Array(18).fill(0), 60, 75], 75),
+  flashCut([0, 0, 1, 1], 1), flashCut([...Array(14).fill(2), 80, 50], 80),
+  groupFlash(75, 75, 60), groupFlash(60, 75, 60), groupFlash(59, 75, 60),
 ]));
 """))
         out = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout
         self.assertEqual(json.loads(out), [[], [], [["0:1", 5], ["0:2", 2]], [], [["0:1", 4]], [],
-                                          5, 2, 1, 0.6, 0, 0])
+                                          5, 2, 75, 60, None, 50, 1, 0.8, 0])
 
     def test_expert_grids_do_not_scroll_and_groups_use_columns(self):
         grid = re.search(r"\.die \.expert-grid\{([^}]*)\}", self.CSS).group(1)

@@ -183,8 +183,15 @@ const expertUsageDeltas = (before, after) => {
   return deltas;
 };
 const groupUse = (group, deltas) => group.reduce((sum, u) => sum + (deltas.get(expertKey(u)) || 0), 0);
-// a group flashes when its new use reaches half the busiest group's on the card, and at least two experts' worth
-const groupFlash = (use, hot) => hot > 0 && use >= Math.max(2, Math.ceil(hot * 0.5)) ? Math.min(1, use / hot) : 0;
+// a card's busiest tenth of groups flashes: at least a tenth of the busiest group's new use (two experts' worth),
+// then the tenth's own cut, so a poll's small blips cannot crowd out the squares using the most experts
+const flashCut = (values, hot) => {
+  const min = Math.max(2, Math.ceil(hot / 10));
+  const used = values.filter((v) => v >= min).sort((a, b) => b - a);
+  const k = Math.max(1, Math.ceil(values.length / 10));
+  return used.length ? used[Math.min(used.length, k) - 1] : Infinity;
+};
+const groupFlash = (use, hot, cut) => hot > 0 && use >= cut ? Math.min(1, use / hot) : 0;
 const linkOf = (c) => (c.link_gen ? `Gen${c.link_gen} x${c.link_width}` : null);
 const bar = (v) => el("div", {class: "bar"}, el("i", {style: {width: Math.max(0, Math.min(100, (v || 0) * 100)) + "%"}}));
 const gauge = (name, v, words) => el("div", {class: "gauge"}, el("span", null, name), bar(v), el("span", null, words));
@@ -227,6 +234,7 @@ function die(i) {
   const peak = Math.max(1, ...totals.map((uses, k) => uses / groups[k].length));
   const newUse = counts ? groups.map((group) => groupUse(group, S.expertFlashes)) : null;
   const hot = counts ? Math.max(0, ...newUse) : 0;
+  const cut = counts ? flashCut(newUse, hot) : Infinity;
   return el("div", {class: "expert-grid expert-groups", role: "list", tabindex: "0",
       style: {gridTemplateRows: `repeat(${rows}, 14px)`},
       "aria-label": tr("c.expertHeatAria", "{n} experts in VRAM. Brighter cells are used more.", {n: fmt(units.length)})},
@@ -240,7 +248,7 @@ function die(i) {
         : `${tr("c.expertsOf", "{n} of {of} experts", {n: fmt(group.length), of: fmt(x.total)})}\n${use}\nVRAM`;
       const opacity = counts ? expertHeat(uses / group.length, peak, k, groups.length)
         : group.length === 1 ? expertHeat(null, 1, first[3], x.units.length) : expertHeat(null, 1, k, groups.length);
-      const flash = counts ? groupFlash(newUse[k], hot) : 0;
+      const flash = counts ? groupFlash(newUse[k], hot, cut) : 0;
       return el("i", {class: "expert expert-group" + (flash > 0 ? " in-use" : ""), role: "listitem", "aria-label": label, tip: label,
         style: {"--heat": String(opacity), "--flash": String(flash)}});
     }));
