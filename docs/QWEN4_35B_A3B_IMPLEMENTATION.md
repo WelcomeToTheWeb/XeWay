@@ -252,6 +252,24 @@ estimate is wrong. The fitting direction is conservative (formula «never above�
 | `ONE_SPARE` | 8 GiB | Engine headroom | Low — conservative RAM reserve |
 | Qwen4 `one_extra_gib` | -0.85 | AD-Q4_K_M, one B70 (2026-12-04) | Moderate — per-family override fitted on B70 |
 
+### Fixes applied 2026-12-22 for the "design for all hardware sizes" rule
+
+The new `AGENTS.md` section forbids hard-coding local limits in templates, fit logic, and UI choices. Three
+Qwen4-relevant instances were fixed:
+
+1. **`--pool-workers 13` in `templates/qwen4-35b-a3b.json` and `templates/flash-next.json`** — a value from this
+   host's hybrid CPU. The flag is now absent from both templates; `engine/setup.py` adds its hybrid-core
+   recommendation dynamically when it writes a config, and otherwise the engine's own per-physical-core default
+   applies.
+2. **`par_cap()` fallback of 8** (`xeway:2674`) — a fixed slot cap for families without a catalog `max_par`. It now
+   falls back to the engine's declared cap (`CONCURRENCY[-1]` = 16, `kWindowMaxT`; the server narrows to 8 only when
+   wide windows are off), with the per-machine bound still enforced by `fit()`.
+3. **`min(8, par_cap(...))` in the `xeway status` recommendation line** (`xeway:6446`) — removed, so the shown
+   alternatives reach the family's real cap instead of stopping at 8.
+
+`--resident-budget-gib` in the templates is a starting floor only: `write_config` recomputes it from the machine's
+fit (`xeway:3848-3860`), raising it when the model's experts exceed what its cards hold.
+
 ### Minor findings (cosmetic, not functional blockers)
 
 1. **`NAMES` dict only maps B70's PCI device ID** (`0xe223` → "Arc Pro B70", `xeway:5638`). On machines with other
@@ -261,9 +279,28 @@ estimate is wrong. The fitting direction is conservative (formula «never above�
    family isn't `memory_unknown`, the TUI defaults to 32K context × 1 chat. This is a conservative default, not
    machine-specific.
 
+### Hardware shapes: measured on hardware vs. verified by code only
+
+Per the `AGENTS.md` rule to separate local testability from product capability:
+
+| Shape | How verified |
+|---|---|
+| 2 cards × 32 GB (Arc Pro B70), tensor layout, 131K × 6 | **Measured** — GPU window 2026-12-22; production runs it |
+| 2 cards × 32 GB, tensor layout, 256K / 512K / 1M × 1 | **Measured** — context-fit window 2026-12-22 |
+| 1 card × 32 GB, experts in RAM | **Measured (prior)** — MODELS.md one-card rows |
+| 2 cards, layer split | **Measured (prior)** — MODELS.md split row |
+| 2 cards, replicas | **Measured (prior)** — MODELS.md replica rows |
+| 1 card × 12–24 GB, experts in RAM or streaming | **Code path only** — `fit()` tier 1/2, `--resident-budget-gib`, `--mmap-experts`; no hardware measurement |
+| 3+ cards, layer split (`--split-device` a list) | **Code path only** — `gpus_of()`/`split_cards_cfg()`; measured only at 2 |
+| 3+ cards, replicas | **Code path only** — `card_counts()`/`pick()`; measured only at 2 |
+| 3+ cards, tensor layout (pairs) | **Code path only** — `tp_pairs()`; measured only one pair |
+| > 6 concurrent chats (up to the engine's 16) | **Code path only** — `par_cap` at the engine cap, `fit()` bounds it per machine; measured at 2 (window) and 6 (production) |
+| Contexts above 1M | Not applicable — model native limit |
+
 ### Verification
 
-- `tests/test_tui.py` passes (234/234 root tests including TUI fit, layout, and wizard tests)
+- `tests/test_tui.py` passes (root suite after the 2026-12-22 fixes: 239/239, including the two new regression tests
+  for the slot cap and the template worker count; serve subset 124/124)
 - `tests/test_layouts.py` passes (fit constant validation)
 - No hardcoded PCI addresses, card counts, or VRAM amounts found in Qwen4 code paths
 

@@ -2672,11 +2672,13 @@ fit_mem = fit   # the TUI's own fit() places text in a column
 
 
 def par_cap(e: dict) -> int:
-    """The most concurrent chats a family's engine run takes.  NemoChonk's time-sliced slots scale up to 16 (--batch N),
-    bounded per machine by fit(); the other families use catalog "max_par" (8 unlisted)."""
+    """The most concurrent chats a family's engine run takes.  NemoChonk's time-sliced slots and the other families'
+    batch windows scale to the engine's own cap (the concurrency list's top: 16, kWindowMaxT; 8 with wide windows
+    off), bounded per machine by fit().  A catalog "max_par" narrows a family whose engine offers fewer slots (Hy4
+    has none) - no machine's measured count caps another machine's settings."""
     if e.get("arch") == "nemochonk":
-        return 16
-    return int(e.get("max_par", 8))
+        return CONCURRENCY[-1]
+    return int(e.get("max_par", CONCURRENCY[-1]))
 
 
 def recommend(need: dict, host: dict, par: int | None = None, ctx: int | None = None) -> tuple[int, int]:
@@ -6443,7 +6445,7 @@ def main(argv: list[str]) -> int:
             print(f"    recommended {fmt_ctx(rc)} x{rp}: xeway set {m['id']} context {rc}; "
                   f"xeway set {m['id']} concurrency {rp}")
             print("    " + "  ".join(f"x{p}:{fmt_ctx(recommend(need, host, par=p)[0])}" for p in CONCURRENCY
-                                     if p <= min(8, par_cap(need["family"])) and
+                                     if p <= par_cap(need["family"]) and
                                      fit_mem(need, host, recommend(need, host, par=p)[0], p)["ok"]))
         return 0
     if cmd == "halves":

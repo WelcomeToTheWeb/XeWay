@@ -28,8 +28,6 @@
     "10",
     "--vram-reserve-mib",
     "512",
-    "--pool-workers",
-    "13",
     "--conversation-cache-mib",
     "2048",
     "--conversation-cache-slots",

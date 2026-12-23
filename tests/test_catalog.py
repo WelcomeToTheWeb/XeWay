@@ -67,6 +67,23 @@ class Qwen4Variants(unittest.TestCase):
     def size(self, e: dict, tier: str) -> dict:
         return next(t for t in X.hf_sizes(e) if t["tier"] == tier)
 
+    def test_par_cap_is_the_engines_ceiling_not_a_local_default(self):
+        # AGENTS.md "design for all hardware sizes": a family without a catalog max_par must recommend up to the
+        # engine's own batch-window cap (16), not a fixed 8; per-machine fit still bounds it in recommend().
+        for fam in ("qwen4-35b-unsloth", "qwen4-35b-unbound", "qwen4-35b-swift", "qwen4-35b-gsq",
+                    "qwen4-35b-atomicchat"):
+            e = X.variant(fam)
+            self.assertNotIn("max_par", e, fam)
+            self.assertEqual(X.par_cap(e), X.CONCURRENCY[-1], fam)
+
+    def test_templates_do_not_hardcode_a_local_cpu_worker_count(self):
+        # AGENTS.md "design for all hardware sizes": a template may not carry this host's --pool-workers; setup adds
+        # its hybrid-core recommendation at config write time, and the engine's per-core default applies otherwise.
+        import json
+        for f in sorted((ROOT / "templates").glob("*.json")):
+            cfg = json.loads(f.read_text())
+            self.assertNotIn("--pool-workers", cfg["args"], f.name)
+
     def unsloth_table(self) -> Path:
         f = self.models / "unsloth-Qwen4-35B-A3B-Q8_0" / "Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf"
         f.parent.mkdir()
