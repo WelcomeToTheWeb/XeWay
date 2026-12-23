@@ -554,7 +554,9 @@ one-row head measured alone at 595 GB/s, so kernel headroom is gone and the head
 | The pick's candidate rows read in place | `native_mmvq_indexed` dots `W[cand[r]]` where the row lies, so the 2,560-row gather and its 8.4 MB copy are gone (fallback to gather + `native_mmvq` when the head's type has no indexed path; `NC_DRAFT_RERANK=0` forces the old form). The candidate count stays 40 a stratum: 16 a stratum saved a further 1.6% of the draft pass but cost 2 differing picks in 966. | 86.53 → 86.64 tok/s with the gather gone, 86.79 at 16 a stratum (+0.3% over both); draft pass 2.10 → 2.08 → 2.05 ms a window. The millisecond is the sketch's own `sketch_gemv_i1` + `sketch_stratified_topk`, not the exact stage — 1.02 ms a pick against 0.22 ms of sketch bytes. | `build/nemochonk-five/runs/draft-rerank/REPORT.md`; same binary and window discipline; 1,140 tokens an arm, tokens identical 15/15 |
 | Slot mode, 3 batch slots (production shape) | The release's `serve/server.py` with the config's `"exe"` at the candidate engine, `parallel: 3`, temporary qualification config removed by the job. | Sketch built and chosen in slot mode (`candidates read in place`, 517 vs 1,443 us); all three prompts answer token-for-token what they answer solo (181 / 62 / 177 tokens), P1 again after the batch identical; 90 s soak 132 requests, 0 errors, VRAM flat at 32,154 / 31,221 MiB (~1.4 GiB free on the head's card) | `build/nemochonk-five/runs/draft-slot/REPORT.md` (`server.log`, `engine.log`, `parity-soak.txt`) |
 
-Not yet in a frozen release: the numbers are the branch binary through `window-wrapper-runtime.sh`, production
-stopped and restored (`rc=0`, `xeway status` ready) after every window. `MODELS.md`'s NemoChonk row still carries the
-rc6 figures until a release ships this.
+Frozen in **`release/xeway-1.3.1`** (2026-12-23, engine SHA-256 `b5501f8f454b27ee…`, geometry `flash_next`,
+`MANIFEST OK`) and served by production from that release; `CHANGELOG.md` 1.3.1 and `MODELS.md` carry the numbers.
+The integrated tree was re-measured once (`build/nemochonk-five/runs/draft-ship/`): the shipped path read 86.68 tok/s
+with token ids identical to `off` 15/15, while that run's `off` arm read 79.72 against 81.25 before the rebase — the
++8.7% there is a slower baseline, not a faster arm.
 

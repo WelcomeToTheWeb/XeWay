@@ -40,7 +40,7 @@ machine). From the command line: `xeway families`, `xeway sizes FAMILY` and `xew
 | [Qwen3.6-35B-A3B](#qwen36-35b-a3b) | `engine/` | 1 | 32 GB+ | 116–118 sampled, 178–189 greedy | 2,680–2,885 tok/s | images | 256K |
 | [Qwen3.8 Flash-Next](#qwen38-flash-next) | `engine/` | 1–2 | 48–64 GB | 71–94 tok/s (MTP) | 1,567–1,700 tok/s | images + video* | 256K |
 | [Hy4-Flash (Maya)](#hy4-flash-maya) | `engine/` | 2 | 64 GB+ | 41–44 tok/s | 644–669 tok/s | — | 1M |
-| [NemoChonk Nano](#nemochonk-nano) | `engine/` (1.2.0+) | 2 | 16 GB+ | 79–93 tok/s (MTP; +5–13% in 1.3.0) | 2,146–2,929 tok/s | — | 128K |
+| [NemoChonk Nano](#nemochonk-nano) | `engine/` (1.2.0+) | 2 | 16 GB+ | 79–93 tok/s (MTP; +5–13% in 1.3.0, +6–9% in 1.3.1) | 2,146–2,929 tok/s | — | 128K |
 | [Muse Glimmer 1.5](#muse-glimmer-15-experimental) (experimental) | `engine/` (1.3.0, BUILDINFO `glimmer`) | 1–2 | 32 GB+ | 31–35 tok/s base, 36–48 tok/s (DFlash2) | 1,370–1,510 tok/s (19K–125K) | images + video (GPU/dynamic) | 128K verified (1M metadata) |
 | [Inkling-2-Mini](#inkling-2-mini) | `engine/` | 1 | 16 GB+ | 26–29 tok/s | 150–171 tok/s | — | 32K |
 | [SenseNova-Loop-9B](#sensenova-loop-9b) | `engine/` | 1 | 16 GB+ | not measured | not measured | images | 512K |
@@ -462,6 +462,12 @@ reuse (120K follow-up 44.1 s → 1.3 s; 32K multi-slot RAM-cache restore 14.0 s 
 Structured output (`json_object` / `json_schema`) works with thinking on via the template's native `json_schema`
 setting. Context is bounded by each machine's own fit check rather than a hard-coded catalog cap. Needs a release
 whose BUILDINFO features list `nemochonk` (1.2.0 on) and `nemochonk-vision` for image input.
+
+Since 1.3.1 the MTP draft's pick comes from a 1-bit sketch of the output head (129.5 MiB, 2,560 candidate rows read
+exact from the head itself) instead of a full 855.6 MB row read, which took decode from 81.25 to 86.51 tok/s on the
+`nemochonk-unbound` MXFP4 build and 83.10 to 88.19 on Unsloth `UD-Q4_K_XL` (2 cards, layer split 21, 131K, `--spec
+3`, 128-token replies), acceptance unchanged. `XESTRATA_DRAFT_SKETCH=0` turns it off; the verify pass always reads
+the full Q8 head, so a sketch pick can only cost acceptance, never change an accepted token.
 
 `nemochonk-unsloth` · GGUFs by Unsloth · [huggingface.co/unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF](https://huggingface.co/unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF)
 

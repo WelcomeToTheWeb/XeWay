@@ -3,6 +3,26 @@
 Notable changes to XeWay by release. Measured numbers apply to the setup named on each line; see
 [MODELS.md](MODELS.md) for full benchmark tables and hardware details.
 
+## 1.3.1 — 2026-12-23
+
+### NemoChonk: the MTP draft's pick from a 1-bit sketch of the head
+
+- **Six percent more decode for free.** A decode step ran the Q8_0 output head (855.6 MB) 3.04 times: twice for the
+  MTP draft chain's one-row picks and once for the verify window. The draft's pick was already greedy, so its argmax
+  now comes from a 1-bit sign+scale sketch of the head (129.5 MiB, 262,144 rows, the best 2,560 re-scored exactly
+  from the head's own rows) instead of reading the whole head. The verify pass keeps Q8_0, so an approximate pick can
+  only cost acceptance, never change an accepted token — measured acceptance, accepted tokens and token ids
+  identical, with 1 differing pick in 1,264 checked.
+- **Measured** (2× Arc Pro B70, layer-split 21, 131K, `--spec 3`, 15 requests, decode only): 81.25 → 86.51 tok/s
+  (+6.5%) on `nokeepai Mistral-5-Nano-95B-A7B-Unbound-MXFP4_MOE`, 83.10 → 88.19 (+6.1%) on Unsloth `UD-Q4_K_XL`.
+  On the integrated 1.3.1 tree: 86.68 tok/s for the shipped path, token ids identical to `off` 15/15.
+- **Load-time timing picks the form**: `DraftHeadSketch::choose` times both forms on the first draft row and keeps
+  the sketch only when it wins by 10%, so a card where it does not keeps the full-head pick. `XESTRATA_DRAFT_SKETCH=0`
+  turns it off, `=1` forces it; the sketch costs 136 MB of VRAM on the head's card (refused when the card has under
+  128 MiB spare). Its candidates read from the head's rows in place (`NC_DRAFT_RERANK=0` keeps the old gather).
+- **Three time-sliced batch slots** (`parallel: 3`) verified with it: each slot answers token-for-token what it answers
+  solo, and VRAM holds flat over a soak (32,154 / 31,221 MiB, ~1.4 GiB spare on the head's card).
+
 ## 1.3.0 — 2026-12-21
 
 ### Muse Glimmer 1.5 (30B) multimodal support
