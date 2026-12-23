@@ -6,6 +6,7 @@
 
 #include "strata/core/conversation_memory.hpp"
 #include "strata/core/device.hpp"
+#include "strata/core/draft_head.hpp"
 #include "strata/core/gpu.hpp"
 #include "strata/core/progress.hpp"   // the serve watchdog's beats: nemochonk never beat, so a long prefill
                                       // (1-card NC_SPILL especially) tripped the 60 s heartbeat with no progress
@@ -245,6 +246,17 @@ struct NcStage {
     int32_t* d_hist = nullptr;
     std::vector<int32_t> history;
     k::SamplerParams sampler;
+    // XESTRATA_DRAFT_SKETCH: the MTP draft's pick from a 1-bit sketch of the head, its ~2.5K best candidates taken
+    // again from the head itself (core/draft_head).  A draft only proposes - the verify window decides with the
+    // head - so what an approximate pick costs is acceptance, not the answer.  The two one-row head passes a step
+    // are 2.86 ms of the step's 11.47 ms of Q8 time: the sketch reads a tenth of the head a pass.
+    std::shared_ptr<strata::core::DraftHeadSketch> draft_sketch;
+    uint8_t* xq_head = nullptr;       // the head row's Q8_1 blocks, for the sketch's exact candidate rows
+    float* d_draft_prob = nullptr;    // the sketch's pick probability (one float; the draft is greedy)
+    int32_t* d_pick_ref = nullptr;    // NC_DRAFT_HEAD_CHECK: the same row's pick from the head itself
+    bool sketch_decided = false;      // the first pick timed both forms (DraftHeadSketch::choose), not before
+    bool sketch_on = false;
+    int64_t draft_picks = 0, draft_picks_checked = 0, draft_picks_differ = 0;
     // the MTP head (the last stage): its layer, cells mtp_done valid; pend the trunk's row before the next token
     bool mtp = false;
     Layer mL;
@@ -255,6 +267,9 @@ struct NcStage {
     int64_t mtp_done = 0;
     int64_t chk_n = 0, chk_hit = 0;
     uint64_t sel_reused = 0;   // draft rows that reused step 0's indexer selection (NC_MTP_SEL_REUSE)
+    // NC_PROFILE: the draft chain (SPEC, between forwards) in its own counters: no bin in forward() sees it
+    double draft_head_ms = 0.0, draft_step_ms = 0.0;
+    int64_t draft_head_passes = 0, draft_steps = 0;
     // NC_PROFILE=1: the stream synced after each part of a chunk, its time added up (ms), printed every 64 chunks.
     // MTP has its own timer and inner bins: its mqa()/moe() calls must not inflate the trunk's bins or shorten bin 6.
     bool prof = std::getenv("NC_PROFILE") != nullptr;
@@ -1332,6 +1347,27 @@ struct NcStage {
             if (!(head_logits = dalloc<float>(opt.max_t * n_vocab, err)) || !(hn = dalloc<float>(T * N, err)) ||
                 !(d_pick = dalloc<int32_t>(opt.max_t, err)) || !(d_hist = dalloc<int32_t>(k::kPenaltyWindowCap, err)))
                 return false;
+            // the drafts' pick from a sketch of the head (XESTRATA_DRAFT_SKETCH: -1 auto, 0 off, 1 on), built from
+            // the head's own rows on this device at about a tenth of their bytes, and only for a model that drafts
+            if (mtp && out.data != nullptr && n_vocab >= strata::core::DraftHeadSketch::kMinVocab &&
+                strata::core::DraftHeadSketch::env_mode() != 0) {
+                if (!(xq_head = dalloc<uint8_t>((int64_t) (N / 32) * 36 + 64, err)) ||
+                    !(d_draft_prob = dalloc<float>(1, err)) || !(d_pick_ref = dalloc<int32_t>(1, err)))
+                    return false;
+                const size_t row_bytes = (size_t) (N / 32) * 34;   // kNativeQ8Rows: n_in / 32 blocks of 34 bytes
+                auto sk = std::make_shared<strata::core::DraftHeadSketch>();
+                std::string e;
+                if (sk->build_from_device(out.type, out.data, row_bytes, n_vocab, (int) N, nullptr, cs, e)) {
+                    draft_sketch = sk;
+                    std::fprintf(stderr,
+                                 "nemochonk: draft sketch head %lld rows x %lld values, %.0f MB, %d candidates\n",
+                                 (long long) n_vocab, (long long) N, (double) sk->bytes() / 1e6,
+                                 sk->num_candidates());
+                } else {
+                    std::fprintf(stderr, "nemochonk: draft sketch head skipped (%s)\n",
+                                 e.empty() ? "build" : e.c_str());
+                }
+            }
         }
         if (lb > 0 && (std::getenv("NC_AHEAD") == nullptr || std::getenv("NC_AHEAD")[0] != '0')) {
             ps = gpu::stream_create();
@@ -1826,12 +1862,61 @@ struct NcStage {
         k::add_inplace(upd, xn, R * N, cs);
         k::native_qsa_rms_norm_weighted(upd, shn, mout, (int) N, (int) R, eps, cs);
         if (pick != nullptr) {
-            proj(out, mout + (R - 1) * N, head_logits, 1);
-            k::SamplerParams sp;
-            sp.greedy = true;
-            sp.temperature = 0.0f;
-            k::sample_tokens(head_logits, 1, (int) n_vocab, nullptr, 0, sp, d_pick, cs);
-            if (!gpu::copy_async(pick, d_pick, 4, cs, "nemochonk draft") || !gpu::stream_sync(cs)) {
+            if (prof) gpu::stream_sync(cs);
+            const auto t0 = std::chrono::steady_clock::now();
+            static const bool check_pick = std::getenv("NC_DRAFT_HEAD_CHECK") != nullptr;
+            const float* const row = mout + (R - 1) * N;
+            // the head's own greedy pick: the row through the whole head, the sampler's argmax
+            const auto full_pick = [this, row](int32_t* id, float* prob, void* s) {
+                proj(out, row, head_logits, 1);
+                k::SamplerParams sp;
+                sp.greedy = true;
+                sp.temperature = 0.0f;
+                k::sample_tokens(head_logits, 1, (int) n_vocab, nullptr, 0, sp, id, s);
+                (void) prob;   // the sampler yields no probability; the pick is all the draft needs
+            };
+            if (draft_sketch && !sketch_decided) {
+                // auto (-1) times both forms on the first real draft row; 1 forces it; 0 never builds it
+                sketch_decided = true;
+                const strata::core::DraftHeadSketch::Exact exact = [this](const uint8_t* r, int n, float* y, void* s) {
+                    k::native_mmvq(out.type, r, xq_head, y, (int) N, n, 1, s);
+                };
+                sketch_on = draft_sketch->choose(row, (const uint8_t*) out.data, exact, full_pick, nullptr, d_pick,
+                                                 d_draft_prob, cs, "nemochonk");
+                // choose() leaves d_pick holding the winner's own last pick, so this step skips the pass below
+            } else if (sketch_on) {
+                // the sketch's coarse pass over every row, then the head's own rows for its candidates
+                k::quantize_q8_1(row, xq_head, (int) N, 1, k::Q81Rule::Decode, cs);
+                const strata::core::DraftHeadSketch::Exact exact = [this](const uint8_t* r, int n, float* y, void* s) {
+                    k::native_mmvq(out.type, r, xq_head, y, (int) N, n, 1, s);
+                };
+                draft_sketch->greedy_pick(row, (const uint8_t*) out.data, exact, nullptr, d_pick, d_draft_prob, cs);
+            } else {
+                full_pick(d_pick, nullptr, cs);
+            }
+            if (check_pick && draft_sketch) {
+                full_pick(d_pick_ref, nullptr, cs);
+            }
+            if (prof) {
+                gpu::stream_sync(cs);
+                draft_head_ms +=
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                ++draft_head_passes;
+            }
+            int32_t ref = 0;
+            if (!gpu::copy_async(pick, d_pick, 4, cs, "nemochonk draft")) {
+                err = std::string("nemochonk: draft: ") + gpu::last_error();
+                return false;
+            }
+            if (draft_sketch) ++draft_picks;
+            if (check_pick && draft_sketch) {
+                if (!gpu::copy_async(&ref, d_pick_ref, 4, cs, "nemochonk draft ref") || !gpu::stream_sync(cs)) {
+                    err = std::string("nemochonk: draft: ") + gpu::last_error();
+                    return false;
+                }
+                ++draft_picks_checked;
+                if (*pick != ref) ++draft_picks_differ;
+            } else if (!gpu::stream_sync(cs)) {
                 err = std::string("nemochonk: draft: ") + gpu::last_error();
                 return false;
             }
@@ -2018,6 +2103,21 @@ struct NcStage {
                              prof_mtp_ms[20] / (double) prof_every, prof_mtp_ms[21] / (double) prof_every,
                              prof_mtp_ms[22] / (double) prof_every, prof_mtp_ms[23] / (double) prof_every);
             }
+            if (draft_sketch) {
+                std::fprintf(stderr, "NC_PROFILE GPU %d draft picks %lld %s (%lld checked, %lld differ)\n",
+                             dev, (long long) draft_picks, sketch_on ? "from the sketch" : "from the head",
+                             (long long) draft_picks_checked, (long long) draft_picks_differ);
+            }
+            if (mtp) {
+                double sum = 0.0;
+                for (int i = 0; i < 8; ++i) sum += prof_ms[i];
+                // the window's bins against the draft chain, whose counters run on (not reset with the bins)
+                std::fprintf(stderr, "NC_PROFILE GPU %d window sum %.2f ms, draft so far %.2f ms a step (head "
+                                     "%.2f ms, %lld of %lld passes)\n",
+                             dev, sum / (double) prof_every, draft_step_ms / (double) prof_n,
+                             draft_head_ms / (double) prof_n, (long long) draft_head_passes,
+                             (long long) draft_steps);
+            }
             std::fill(prof_ms, prof_ms + 24, 0.0);
             std::fill(prof_mtp_ms, prof_mtp_ms + 24, 0.0);
         }
@@ -2068,7 +2168,15 @@ struct NcStage {
         int32_t d = tok;
         for (int i = 0; i < n && pos - 1 + i < opt.cells; ++i) {
             if (i > 0) gpu::copy_async(mg, mout, (size_t) N * 4, cs, "nemochonk mtp chain");
+            if (prof) gpu::stream_sync(cs);
+            const auto t0 = std::chrono::steady_clock::now();
             if (!mtp_rows(&d, 1, pos - 1 + i, &d, err, reuse && i > 0)) return false;
+            if (prof) {
+                gpu::stream_sync(cs);
+                draft_step_ms +=
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                ++draft_steps;
+            }
             if (i == 0) mtp_done = pos;
             outd.push_back(d);
         }

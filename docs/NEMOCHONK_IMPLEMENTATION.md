@@ -540,3 +540,19 @@ matrix row is `PASS` or evidence-backed `N/A`; **Phase 5 optimization backlog is
 - **Evidence standard:** Every `PASS` entry must name machine, quant, context, release, layout, concurrency, modality,
   engine binary SHA-256, command, and evidence path. Host-only or fake-engine tests do not satisfy end-to-end `PASS`
   rows.
+
+## Phase 5 optimization record (2026-12-23, branch `nemochonk-inference-optimizations`)
+
+Phase 5 is unlocked (above) and the first measurement landed: the decode was mapped kernel by kernel first
+(`build/nemochonk-five/runs/trace-census/REPORT.md`, `runs/q8-family/REPORT.md`), which showed every remaining gain is
+**reading fewer bytes** — the Q8 dense/attn set streams at 620 GB/s and the Q8 head at 595 GB/s against the same
+one-row head measured alone at 595 GB/s, so kernel headroom is gone and the head is read 3.04 times a step.
+
+| Optimization | Change | Measured | Evidence |
+|---|---|---|---|
+| MTP draft head at 1 bit (shipped default) | The draft's greedy pick comes from `core/draft_head`'s `DraftHeadSketch` — a 129.5 MiB 1-bit sign+scale sketch of all 262,144 head rows, its best 2,560 candidates (40 per `id mod 64` stratum) re-scored exactly from the head's own Q8_0 rows. `DraftHeadSketch::choose` times it against the full head pick on the first draft row and keeps it only at `sketch < full * 0.90`; `XESTRATA_DRAFT_SKETCH=1\|0` forces it. The verify pass is untouched (Q8_0, three rows). | 523 us vs 1,443 us a pick; **83.10 → 88.19 tok/s (+6.1%)** on unsloth `UD-Q4_K_XL` and **81.25 → 86.51 (+6.5%)** on nokeepai `MXFP4_MOE`; accepted tokens and tokens ids identical 15/15 both models, acceptance 52.3% / 50.0% unchanged, 1 differing draft pick in 1,264 | `build/nemochonk-five/runs/draft-head/REPORT.md`, `runs/draft-head-default/REPORT.md`; engine SHA-256 `233222e0d4c985bc…` on `bd0a4eb` + the branch diff; 2× B70, layer-split 21, 131K context build, 15 requests, `decode_ms` |
+
+Not yet in a frozen release: the numbers are the branch binary through `window-wrapper-runtime.sh`, production
+stopped and restored (`rc=0`, `xeway status` ready) in both windows. `MODELS.md`'s NemoChonk row still carries the
+rc6 figures until a release ships this.
+
