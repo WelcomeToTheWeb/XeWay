@@ -210,6 +210,10 @@ With two cards, the 8-bit sizes fit in VRAM as a layer split, or each card runs 
 With two cards, **replicas** (one copy of the model per card) beat a layer split under load. A split only buys more
 room for context.
 
+The capability record behind these rows, with its requalification evidence and the rows still open (needle recall
+at the long boundary, live video and image generation, the non-tensor layouts on the current release), is in
+`docs/QWEN4_35B_A3B_IMPLEMENTATION.md`.
+
 ## Qwen3.6-35B-A3B
 
 35B parameters with 3B active per token, on XeStrata's plain engine path, on one card. It uses the GGUF's own MTP
