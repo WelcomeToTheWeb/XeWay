@@ -256,6 +256,7 @@ struct NcStage {
     int32_t* d_pick_ref = nullptr;    // NC_DRAFT_HEAD_CHECK: the same row's pick from the head itself
     bool sketch_decided = false;      // the first pick timed both forms (DraftHeadSketch::choose), not before
     bool sketch_on = false;
+    bool rerank_indexed = false;      // its candidates read from the head's rows in place (NC_DRAFT_RERANK=0: gathered)
     int64_t draft_picks = 0, draft_picks_checked = 0, draft_picks_differ = 0;
     // the MTP head (the last stage): its layer, cells mtp_done valid; pend the trunk's row before the next token
     bool mtp = false;
@@ -1359,10 +1360,14 @@ struct NcStage {
                 std::string e;
                 if (sk->build_from_device(out.type, out.data, row_bytes, n_vocab, (int) N, nullptr, cs, e)) {
                     draft_sketch = sk;
+                    const char* rk = std::getenv("NC_DRAFT_RERANK");
+                    rerank_indexed = k::native_mmvq_indexed_supported(out.type) &&
+                                     !(rk != nullptr && rk[0] == '0' && rk[1] == 0);
                     std::fprintf(stderr,
-                                 "nemochonk: draft sketch head %lld rows x %lld values, %.0f MB, %d candidates\n",
+                                 "nemochonk: draft sketch head %lld rows x %lld values, %.0f MB, %d candidates, "
+                                 "candidates read %s\n",
                                  (long long) n_vocab, (long long) N, (double) sk->bytes() / 1e6,
-                                 sk->num_candidates());
+                                 sk->num_candidates(), rerank_indexed ? "in place" : "gathered");
                 } else {
                     std::fprintf(stderr, "nemochonk: draft sketch head skipped (%s)\n",
                                  e.empty() ? "build" : e.c_str());
@@ -1875,14 +1880,21 @@ struct NcStage {
                 k::sample_tokens(head_logits, 1, (int) n_vocab, nullptr, 0, sp, id, s);
                 (void) prob;   // the sampler yields no probability; the pick is all the draft needs
             };
+            // the sketch's candidates read straight from the head's own rows, no gathered copy (kernels/native_mmvq)
+            const strata::core::DraftHeadSketch::ExactIndexed exact_idx =
+                [this](const uint8_t* w, const int32_t* cand, const int32_t* vmap, int n, float* y, void* s) {
+                    return k::native_mmvq_indexed(out.type, w, xq_head, y, (int) N, n, cand, vmap, s);
+                };
+            const strata::core::DraftHeadSketch::ExactIndexed rerank =
+                rerank_indexed ? exact_idx : strata::core::DraftHeadSketch::ExactIndexed{};
             if (draft_sketch && !sketch_decided) {
-                // auto (-1) times both forms on the first real draft row; 1 forces it; 0 never builds it
+                // the default times both forms on the first real draft row; 1 forces the sketch; 0 never builds it
                 sketch_decided = true;
                 const strata::core::DraftHeadSketch::Exact exact = [this](const uint8_t* r, int n, float* y, void* s) {
                     k::native_mmvq(out.type, r, xq_head, y, (int) N, n, 1, s);
                 };
                 sketch_on = draft_sketch->choose(row, (const uint8_t*) out.data, exact, full_pick, nullptr, d_pick,
-                                                 d_draft_prob, cs, "nemochonk");
+                                                 d_draft_prob, cs, "nemochonk", false, rerank);
                 // choose() leaves d_pick holding the winner's own last pick, so this step skips the pass below
             } else if (sketch_on) {
                 // the sketch's coarse pass over every row, then the head's own rows for its candidates
@@ -1890,7 +1902,8 @@ struct NcStage {
                 const strata::core::DraftHeadSketch::Exact exact = [this](const uint8_t* r, int n, float* y, void* s) {
                     k::native_mmvq(out.type, r, xq_head, y, (int) N, n, 1, s);
                 };
-                draft_sketch->greedy_pick(row, (const uint8_t*) out.data, exact, nullptr, d_pick, d_draft_prob, cs);
+                draft_sketch->greedy_pick(row, (const uint8_t*) out.data, exact, nullptr, d_pick, d_draft_prob, cs,
+                                          false, false, rerank);
             } else {
                 full_pick(d_pick, nullptr, cs);
             }
