@@ -209,7 +209,7 @@ class NemoChonk(unittest.TestCase):
 
     def release(self, name: str, features: str) -> Path:
         r = self.root / "release" / name
-        (r / "engine").mkdir(parents=True)
+        (r / "engine").mkdir(parents=True, exist_ok=True)
         (r / "engine/strata").touch()
         (r / "BUILDINFO").write_text(f"geometry:     flash_next qwen4_35b_a3b\nfeatures:     {features}\n")
         return r
@@ -387,7 +387,7 @@ class MuseGlimmer(unittest.TestCase):
 
     def release(self, name: str, features: str) -> Path:
         r = self.root / "release" / name
-        (r / "engine").mkdir(parents=True)
+        (r / "engine").mkdir(parents=True, exist_ok=True)
         (r / "engine/strata").touch()
         (r / "engine/xestrata-vision").touch()
         (r / "BUILDINFO").write_text(f"geometry:     flash_next\nfeatures:     {features}\n")
@@ -570,6 +570,155 @@ class MuseGlimmer(unittest.TestCase):
         self.assertFalse(features["Batching"])
         self.assertFalse(features["DFlash drafts"])
 
+D_UNSLOTH = "unsloth/DeepSeek-V4.1-Flash-1214-GGUF"
+D_GSQ = "ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF"
+D_ATOMIC = "AtomicChat/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF"
+# the real shard sizes of the unsloth UD-IQ1_S build (bytes), so the split's arithmetic is the real one
+D_IQ1_S = [5782365, 49707334240, 49292779104, 40803169120, 110595290592]
+D_HUB = {
+    D_UNSLOTH: [rec(f"UD-IQ1_S/DeepSeek-V4.1-Flash-1214-UD-IQ1_S-{i:05d}-of-00005.gguf", n)
+                for i, n in enumerate(D_IQ1_S, 1)],
+    D_GSQ: [rec(f"DeepSeek-V4.1-Flash-1214-GSQ-RCO-{t}-{i:05d}-of-00005.gguf", 10)
+            for t in ("IQ1_S", "IQ1_M", "IQ2_XXS") for i in range(1, 6)],
+    D_ATOMIC: [rec(f"DeepSeek-V4.1-Flash-1214-GSQ-RCO-{t}-{i:05d}-of-00007.gguf", 10)
+               for t in ("Q2_K-Fast", "IQ2_XS-Engram-Q2_K") for i in range(1, 8)] +
+              [rec(f"Q2_K-Fast/DeepSeek-V4.1-Flash-1214-GSQ-RCO-Q2_K-Fast-{i:05d}-of-00007.gguf", 10)
+               for i in range(1, 8)],
+}
+
+
+class DeepSeek41(unittest.TestCase):
+    """DeepSeek-V4.1-Flash-1214: the measured dense/expert split, the two engine gaps that gate it, and the fit that
+    lets a 250 GB build run on one card.  docs/DEEPSEEK_V41_FLASH_1214_IMPLEMENTATION.md holds the record."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        for d in ("models", "configs", "state"):
+            (self.root / d).mkdir()
+        for name, val in (("HERE", self.root), ("MODELS_DIR", self.root / "models"),
+                          ("PACKS_DIR", self.root / "packs"), ("CONFIGS", self.root / "configs"),
+                          ("STATE", self.root / "state"), ("models", list), ("template_for", lambda e: None),
+                          ("hf_files", lambda repo, refresh=False: D_HUB[repo])):
+            patch = mock.patch.object(X, name, val)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def release(self, features: str) -> Path:
+        r = self.root / "release" / "xeway-1.4.0"
+        (r / "engine").mkdir(parents=True, exist_ok=True)
+        (r / "engine/strata").touch()
+        (r / "BUILDINFO").write_text(f"geometry:     flash_next\nfeatures:     {features}\n")
+        return r
+
+    def size(self, family: str, tier: str) -> dict:
+        return next(t for t in X.hf_sizes(X.variant(family)) if t["tier"] == tier)
+
+    def test_the_family_is_listed_with_its_engine_feature(self):
+        e = X.variant("ds41")
+        self.assertEqual(e["family"], "ds41-unsloth")
+        self.assertIn("ds41", [g[0] for g in X.GROUPS])
+        self.assertEqual((e["arch"], e["needs"], e["max_par"], e["max_ctx"]), ("deepseek41", "deepseek41", 1, 1048576))
+        self.assertEqual(len(X.variants("ds41")), 3)
+
+    def test_a_sizes_dense_table_and_experts_come_from_the_measured_split(self):
+        t = self.size("ds41-unsloth", "UD-IQ1_S")
+        self.assertEqual([x["path"] for x in t["files"]][0],
+                         "UD-IQ1_S/DeepSeek-V4.1-Flash-1214-UD-IQ1_S-00001-of-00005.gguf")
+        self.assertEqual(t["download"], sum(D_IQ1_S))
+        self.assertEqual(t["resident"], int(6.66 * X.GiB))          # the dense path, measured from the tensor tables
+        self.assertEqual(t["ple"], int(103.00 * X.GiB))             # the Engram table in the shards
+        self.assertEqual(t["experts"], t["download"] - t["resident"] - t["ple"])
+        self.assertGreater(t["experts"], 120e9)
+
+    def test_the_q1_0_size_is_not_offered(self):
+        # 52 of IQ1_S's 120 expert tensors are Q1_0: a type this engine has no block geometry or decoder for
+        self.assertEqual([t["tier"] for t in X.hf_sizes(X.variant("ds41-gsq"))], ["IQ1_M", "IQ2_XXS"])
+        self.assertNotIn("IQ1_S", X.variant("ds41-gsq")["quants"])
+
+    def test_a_separate_engram_is_a_part_and_has_no_config(self):
+        e = X.variant("ds41-gsq")
+        t = self.size("ds41-gsq", "IQ1_M")
+        self.assertEqual(len(t["parts"]), 1)
+        repo, path, size, sha, dst = t["parts"][0]
+        self.assertEqual((repo, path), (D_GSQ, "DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL.gguf"))
+        self.assertEqual((size, sha), (110595290720, "ddac0174e07f396ddf1933e651b6e595681cadee1bb8719179ccae79fd3c214a"))
+        self.assertEqual(dst.name, path)
+        self.assertEqual(t["ple"], 0)                                      # the table is not in the shards
+        self.assertEqual(t["experts"], max(0, t["download"] - t["resident"]))
+        self.release("deepseek41")
+        said = []
+        self.assertIsNone(X.write_config(e, t, say=said.append))
+        self.assertIn("Engram", said[-1])
+        self.assertFalse((self.root / "configs" / f"{t['id']}.json").exists())
+
+    def test_its_release_is_one_with_the_runner(self):
+        e = X.variant("ds41-unsloth")
+        self.release("shared-pass")
+        self.assertIsNone(X.release_for(e))
+        said = []
+        self.assertIsNone(X.fetch(e, self.size("ds41-unsloth", "UD-IQ1_S"), say=said.append))
+        self.assertIn("deepseek41", said[-1])
+        self.release("deepseek41 deepseek41")
+        self.assertEqual(X.release_for(e).name, "xeway-1.4.0")
+
+    def test_the_config_is_the_plain_runner_with_its_own_sampling(self):
+        rel = self.release("deepseek41")
+        e = X.variant("ds41-unsloth")
+        t = self.size("ds41-unsloth", "UD-IQ1_S")
+        t["dir"].mkdir(parents=True)
+        for x in t["files"]:
+            (t["dir"] / x["name"]).write_bytes(b"fake")
+        self.assertEqual(X.write_config(e, t, say=lambda s: None), t["id"])
+        cfg = __import__("json").loads((self.root / "configs" / f"{t['id']}.json").read_text())
+        self.assertEqual(cfg["exe"], str(rel / "engine/strata"))
+        self.assertEqual(X.arg_of(cfg, "--native"), str(t["dir"] / t["files"][0]["name"]))
+        self.assertEqual(X.arg_of(cfg, "--max-context"), "131072")
+        self.assertEqual(X.arg_of(cfg, "--spec"), "0")               # no drafter wired for DeepSeek's DSpark yet
+        self.assertIn("--mmap-experts", cfg["args"])
+        self.assertIn("--expert-cache", cfg["args"])
+        self.assertNotIn("--ple-gguf", cfg["args"])                  # the table is in the shards: the engine finds it
+        self.assertNotIn("--vision", cfg["args"])
+        self.assertNotIn("parallel", cfg)
+        self.assertEqual(cfg["sampling"], {"temperature": 1.0, "top_p": 1.0})
+        self.assertEqual(cfg["xeway"]["family"], "ds41-unsloth")
+
+    def test_an_installed_folder_is_its_own_variant(self):
+        for folder, want in (("unsloth-DeepSeek-V4.1-Flash-1214-UD-IQ1_S", "ds41-unsloth"),
+                             ("ista-DeepSeek-V4.1-Flash-1214-IQ2_XXS", "ds41-gsq"),
+                             ("atomicchat-DeepSeek-V4.1-Flash-1214-Q2_K-Fast", "ds41-atomic")):
+            m = {"id": "x", "cfg": {"args": ["--native", f"/m/{folder}/DeepSeek-V4.1-Flash-1214-x-00001-of-00005.gguf"]}}
+            self.assertEqual(X.family_of(m)["family"], want)
+
+    def test_the_split_lets_a_250_gb_build_run_on_one_card(self):
+        e = X.variant("ds41-unsloth")
+        t = self.size("ds41-unsloth", "UD-IQ1_S")
+        need = {"family": e, "resident": t["resident"], "experts": t["experts"], "download": t["download"],
+                "ple": t["ple"], "conv_cache": 0}
+        one = {"cards": 1, "vram": 32 * X.GiB, "vram_use": 30.5 * X.GiB, "ram": 96 * X.GiB,
+               "ram_use": 88 * X.GiB, "card_vram": 32 * X.GiB, "one_card": True}
+        ft = X.fit(need, one, 1048576, 1)
+        self.assertTrue(ft["fits"] and ft["ok"], ft)
+        self.assertEqual(ft["tier"], 2)                              # the experts stream from the SSD
+        self.assertIn("SSD", ft["words"])
+        self.assertAlmostEqual(ft["kv"] / X.GiB, 6400 * 1048576 / X.GiB, places=3)
+        small = {**one, "vram": 12 * X.GiB, "vram_use": 10.5 * X.GiB, "card_vram": 12 * X.GiB}
+        self.assertEqual(X.fit(need, small, 1048576, 1)["tier"], 3)  # dense + 1M of KV past a 12 GB card
+        self.assertTrue(X.fit(need, small, 131072, 1)["fits"])
+
+    def test_the_cards_scale_with_the_machine(self):
+        e = X.variant("ds41-unsloth")
+        t = self.size("ds41-unsloth", "UD-IQ1_S")
+        need = {"family": e, "resident": t["resident"], "experts": t["experts"], "download": t["download"],
+                "ple": t["ple"], "conv_cache": 0}
+        two = {"cards": 2, "vram": 64 * X.GiB, "vram_use": 61 * X.GiB, "ram": 128 * X.GiB,
+               "ram_use": 120 * X.GiB, "card_vram": 32 * X.GiB}
+        self.assertEqual(X.gpu_choices({"args": []}, need, two)[0], [1, 2])
+        self.assertEqual(X.recommend(need, two)[1], 1)               # one chat: the engine's DS4.1 block has no slots
+
 
 if __name__ == "__main__":
+    unittest.main()
+
     unittest.main()

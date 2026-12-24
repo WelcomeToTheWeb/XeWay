@@ -11,7 +11,8 @@
 #
 # Options:
 #   --intel-llvm DIR   use a DPC++ 7.2.1 (or later) you already built (DIR holds bin/clang++, lib/libsycl.so)
-#   --only GEOMETRY    build one engine: flash_next (Qwen3.8 Flash-Next, Hy4, Qwen3.6, Inkling, SenseNova)
+#   --only GEOMETRY    build one engine: flash_next (Qwen3.8 Flash-Next, DeepSeek-V4.1-Flash-1214, Hy4, Qwen3.6,
+#                      Inkling, SenseNova)
 #                      or qwen4_35b_a3b (Qwen4-35B-A3B).  Default: both, in one release (release/xeway-VERSION:
 #                      Flash-Next's engines in engine/, Qwen4-35B-A3B's in engine-qwen4_35b_a3b/)
 #   --jobs N           parallel compile jobs (default: half the threads, at most RAM/12 GB)

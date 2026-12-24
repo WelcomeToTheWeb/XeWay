@@ -39,6 +39,7 @@ machine). From the command line: `xeway families`, `xeway sizes FAMILY` and `xew
 | [Qwen4-35B-A3B](#qwen4-35b-a3b) | `engine-qwen4_35b_a3b/` | 1 | 32 GB+ | 118–128 tok/s (MTP) | 3,273 tok/s | images + video | 1M |
 | [Qwen3.6-35B-A3B](#qwen36-35b-a3b) | `engine/` | 1 | 32 GB+ | 116–118 sampled, 178–189 greedy | 2,680–2,885 tok/s | images | 256K |
 | [Qwen3.8 Flash-Next](#qwen38-flash-next) | `engine/` | 1–2 | 48–64 GB | 71–94 tok/s (MTP) | 1,567–1,700 tok/s | images + video* | 256K |
+| [DeepSeek-V4.1-Flash-1214](#deepseek-v41-flash-1214) | `engine/` (1.4.0+) | 1–N | 32 GB+ | not measured | not measured | — (engine gap) | 1M |
 | [Hy4-Flash (Maya)](#hy4-flash-maya) | `engine/` | 2 | 64 GB+ | 41–44 tok/s | 644–669 tok/s | — | 1M |
 | [NemoChonk Nano](#nemochonk-nano) | `engine/` (1.2.0+) | 2 | 16 GB+ | 79–93 tok/s (MTP; +5–13% in 1.3.0) | 2,146–2,929 tok/s | — | 128K |
 | [Muse Glimmer 1.5](#muse-glimmer-15-experimental) (experimental) | `engine/` (1.3.0, BUILDINFO `glimmer`) | 1–2 | 32 GB+ | 31–35 tok/s base, 36–48 tok/s (DFlash2) | 1,370–1,510 tok/s (19K–125K) | images + video (GPU/dynamic) | 128K verified (1M metadata) |
@@ -422,6 +423,84 @@ default for new configs since 1.1.4): it measures each card's speed, free memory
 B70 on a PCIe x4 link, UD-Q3_K_XL at 256K ran fastest at 28 (the engine's choice) against the old fixed 24: decode
 about 12% faster, long prompts 36% faster, short turns 25% faster. The best split moves with the quant, the context
 and the link, so a number measured on another machine is not a default.
+
+## DeepSeek-V4.1-Flash-1214
+
+`deepseek-ai/DeepSeek-V4.1-Flash-1214` (MIT): 748B parameters, 16B active a token. Forty blocks of 384 routed experts
+(6 a token) and one shared expert; a compressed KV with four source blocks and their lightning indexer; two Engram
+n-gram tables, read from the SSD a row at a time; 1M tokens of context.
+
+This family needs a different fit from every other one here. Its **dense path** (attention, the shared experts, the
+embeddings, the head) is 5.7–15.7 GiB and fits any one card; its **routed experts** are 60–289 GiB and live in a VRAM
+tier, in RAM, or in the file itself, which is what `--mmap-experts` is for. So every size runs on one 32 GB card, and
+how fast depends on how many of its experts are in RAM rather than read from the SSD. The Engram table (60–366 GiB)
+never needs VRAM or RAM: it is a lookup, one row a token.
+
+✓ Text · ✗ Vision (engine gap) · ✗ Drafts (engine gap) · ✗ Batching: **one chat at a time**
+
+Three limits are the engine's, not the model's, and each has a ticket in
+[docs/DEEPSEEK_V41_FLASH_1214_IMPLEMENTATION.md](docs/DEEPSEEK_V41_FLASH_1214_IMPLEMENTATION.md): pictures
+(`plain_generate.cpp`'s `--vision` allowlist does not name `deepseek41`, though every repository ships a 0.97 GB
+projector), the DSpark draft (8.5 GB a copy; no `--draft` value takes it), and more than one chat (the block has no
+batch slots). 1214 has not been run on this machine yet — the smallest build is 217 GB — so there are no speeds here
+and the figures below are artifact sizes and the engine's own allocation, not measurements.
+
+### DeepSeek-V4.1-Flash-1214 (Unsloth UD)
+
+`ds41-unsloth` · by DeepSeek; Unsloth Dynamic quants, the Engram tables in the shards · [huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF) · MIT
+
+Eleven sizes, 233 GB to 699 GB on disk. Each shard set carries its own Engram table.
+
+| Quant | Download | Dense / Engram / Experts | One 32 GB card | Notes |
+| --- | ---: | --- | --- | --- |
+| UD-IQ1_S | 233.0 GB | 6.7 / 103.0 / 107.3 GiB | ✓ 1M × 1 | 3 GiB of experts from the SSD beside 96 GB of RAM |
+| UD-IQ1_M | 250.4 GB | 7.1 / 103.0 / 123.1 GiB | ✓ 1M × 1 | 19 GiB from the SSD |
+| UD-IQ2_XXS | 300.5 GB | 7.8 / 125.9 / 146.1 GiB | ✓ 1M × 1 | 43 GiB from the SSD |
+| UD-Q2_K_XL | 334.8 GB | 7.9 / 125.9 / 178.0 GiB | ✓ 1M × 1 | 75 GiB from the SSD |
+| UD-IQ3_XXS | 394.7 GB | 8.5 / 150.2 / 208.9 GiB | ✓ 1M × 1 | 106 GiB from the SSD |
+| UD-IQ3_S | 423.6 GB | 8.4 / 150.2 / 236.0 GiB | ✓ 1M × 1 | 133 GiB from the SSD |
+| UD-Q3_K_XL | 491.2 GB | 10.0 / 194.6 / 253.0 GiB | ✓ 1M × 1 | 152 GiB from the SSD |
+| UD-Q4_K_XL | 506.9 GB | 8.5 / 194.6 / 269.0 GiB | ✓ 1M × 1 | 166 GiB from the SSD |
+| UD-Q8_K_XL | 508.4 GB | 15.7 / 183.1 / 269.0 GiB | ✓ 1M × 1 | FP8 Engram table; 173 GiB from the SSD |
+| Q8_0 | 514.5 GB | 15.7 / 194.6 / 269.0 GiB | ✓ 1M × 1 | 173 GiB from the SSD |
+| BF16 | 698.8 GB | 15.7 / 366.2 / 269.0 GiB | ✓ 1M × 1 | unquantized; 173 GiB from the SSD |
+
+### DeepSeek-V4.1-Flash-1214 (ISTA-DASLab GSQ-RCO)
+
+`ds41-gsq` · by DeepSeek; GSQ-RCO per-tensor quants by ISTA-DASLab; the Engram table a file of its own · [huggingface.co/ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF) · MIT
+
+The smallest builds (121 GB and 139 GB backbones) plus one 110.6 GB Engram file that serves all of them. **XeWay lists
+them and can download them, but writes no config yet:** the engine's plain path reads the Engram table only from the
+model's own shards, and these keep it beside them (llama.cpp's `--ple`). `xeway sizes ds41-gsq` says so, and so does
+`xeway get`. The ticket is `E2` in the record.
+
+| Quant | Backbone | Dense / Experts | One 32 GB card | Notes |
+| --- | ---: | --- | --- | --- |
+| IQ1_M | 121.0 GB | 5.7 / 107.0 GiB | ✓ 1M × 1 (once E2 lands) | + 110.6 GB Engram file; 2 GiB from the SSD |
+| IQ2_XXS | 138.8 GB | 6.0 / 123.3 GiB | ✓ 1M × 1 (once E2 lands) | + 110.6 GB; 18 GiB from the SSD |
+
+Its `IQ1_S` (103.8 GB) is not offered: 52 of its 120 expert tensors are `Q1_0`, a type this engine has no decoder for
+(`E1`).
+
+### DeepSeek-V4.1-Flash-1214 Uncensored (AtomicChat)
+
+`ds41-atomic` · by DeepSeek; uncensored GSQ-RCO quants by AtomicChat, the Engram tables in the shards · [huggingface.co/AtomicChat/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF](https://huggingface.co/AtomicChat/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF) · MIT
+
+Refusals reduced (check what it writes). Six sizes; the two `-Engram-Q*` builds carry a smaller Engram table in their
+shards, which is 43–84 GB off the download.
+
+| Quant | Download | Dense / Engram / Experts | One 32 GB card | Notes |
+| --- | ---: | --- | --- | --- |
+| IQ2_XXS-Engram-Q3_K | 222.9 GB | 5.9 / 78.7 / 123.0 GiB | ✓ 1M × 1 | the smallest download; 18 GiB of experts from the SSD |
+| IQ1_M | 231.5 GB | 5.9 / 103.0 / 106.7 GiB | ✓ 1M × 1 | 1 GiB from the SSD |
+| IQ2_XS-Engram-Q2_K | 246.1 GB | 5.9 / 60.1 / 163.2 GiB | ✓ 1M × 1 | 58 GiB from the SSD |
+| IQ2_XXS | 249.0 GB | 5.9 / 103.0 / 123.0 GiB | ✓ 1M × 1 | 18 GiB from the SSD |
+| IQ2_XS | 292.2 GB | 5.9 / 103.0 / 163.2 GiB | ✓ 1M × 1 | 58 GiB from the SSD |
+| Q2_K-Fast | 303.7 GB | 5.9 / 103.0 / 174.0 GiB | ✓ 1M × 1 | 69 GiB from the SSD |
+
+"From the SSD" is against this file's reference machine (32 GB card, 96 GB of RAM): the rest of the experts are read
+from the file while it generates, which is slower. More RAM moves that boundary; `xeway sizes ds41` computes it for
+the machine it runs on.
 
 ## Hy4-Flash (Maya)
 

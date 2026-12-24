@@ -1,0 +1,248 @@
+# DeepSeek-V4.1-Flash-1214 capability record
+
+Updated: 2026-12-23. This is the implementation record `docs/MODEL_IMPLEMENTATION.md` requires for a new model. Status
+meanings are `PASS` (the exact advertised configuration passes end to end), `PARTIAL` (some paths work, the advertised
+capability is incomplete or untested), `FAIL` (required and currently failing), `UNKNOWN` (no adequate evidence) and
+`N/A` (evidence-backed absence or agreed out-of-scope). `PARTIAL`, `FAIL` and `UNKNOWN` block the advertisement of the
+row they belong to and keep the optimization gate locked.
+
+**Where this record stands (2026-12-23):** phase 0 (contract) is written and phase 3 has started on the product side —
+the XeWay catalog, fetch plan, per-machine fit and config writer — while four engine rows are still open (`E1`-`E4`
+below).  No DeepSeek-V4.1-Flash-1214 file has been run on this machine: the smallest offered build is 217 GB (unsloth
+`UD-IQ1_S`) against 259 GB free, and the engine-side gaps would stop two of the three repositories before a prompt.
+The engine-side evidence cited here is from upstream XeMaya's runs of the **1017** release of the same architecture
+(`engine/xemaya/STATUS.md`, `engine/xemaya/benchmarks/`), which says the code path works, not that 1214 works.
+
+## Contract
+
+- **Model / family:** DeepSeek-V4.1-Flash-1214 (`deepseek-ai/DeepSeek-V4.1-Flash-1214`, MIT), GGUF architecture
+  `deepseek41`, released 2026-12-14.  748B parameters, 16B active a token; 763.2B counting the Engram tables
+  (ISTA-DASLab's card).
+- **Catalog families (3), group `ds41`:**
+  | Family | Publisher | Repo | Quants offered |
+  |---|---|---|---|
+  | `ds41-unsloth` | Unsloth | `unsloth/DeepSeek-V4.1-Flash-1214-GGUF` | 11: `UD-IQ1_S` … `UD-Q8_K_XL`, `Q8_0`, `BF16` |
+  | `ds41-gsq` | ISTA-DASLab (GSQ-RCO) | `ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF` | 2: `IQ1_M`, `IQ2_XXS` (`IQ1_S` withheld, `E1`) |
+  | `ds41-atomic` | AtomicChat (Uncensored) | `AtomicChat/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF` | 6: `IQ1_M`, `IQ2_XXS`, `IQ2_XS`, `Q2_K-Fast`, two `-Engram-Q*` variants |
+- **Architecture** (GGUF metadata, verified on all three repositories): 40 blocks; hidden 5,120; 64 heads of
+  `key_length` 512 with **one** KV head (MQA over a compressed cache); `q_lora_rank` 1,280; `o_lora_rank` 1,024 in 8
+  output groups; 4 hyper-connection residual streams (Sinkhorn 20); 384 routed experts of 2,304 (6 a token, sqrt-softplus
+  gating, noaux-tc, scale 1.5) plus one shared expert; sliding window 128.
+- **Attention state (CSA/HCA):** four KV-source blocks `[2, 8, 14, 20]` with compress ratios `2, 2, 2, 1`; eight
+  indexer sources `[2, 8, 14, 20, 24, 28, 32, 36]` of 32 heads × 128, top-512; candidate blocks from block 20 (2,048
+  blocks of 8).  Blocks 0-1 and 40-42 in `compress_ratios` are outside `block_count` and unused.
+- **Engram** (the PLE n-gram table): blocks 1 and 14, 4-gram hash, 8 heads × 256, 16M-entry heads, rows read from the
+  SSD one at a time; one tensor, `per_layer_token_embd.weight`.
+- **Context:** native 1,048,576 tokens (`deepseek41.context_length`); YaRN ×16 from 65,536; vocabulary 129,280.
+- **Advertised serving context and concurrency:** 1M × **1 chat**.  The DS4.1 block keeps one set of rings and
+  compressed caches and has no batch slots (`E5`); the catalog therefore carries `max_par: 1`, and a config is written
+  at 131,072 tokens (`write_plain_config`'s conservative start), which the settings raise to 1M.
+- **Layouts offered:** one card, or a layer split over any 2..N cards of the machine (`--layer-split auto`, or explicit
+  points; `layout_cfg`), every expert not in the VRAM tier going to RAM or the file.
+- **Target machine for the fit figures:** 2 × Intel Arc Pro B70 (32 GB), 91.7 GiB RAM — the local reference rig
+  (`LOCAL.md`).  Nothing below is a claim about another machine's speed.
+- **Modalities:** text **advertised**; image input is a model capability that the engine does not implement yet (`E3`);
+  the DSpark draft exists as a file but no engine argument takes it (`E4`).
+
+## Artifacts and measured sizes
+
+The dense/expert split is measured, not estimated: `tools/ds41_gguf_split.py` reads every shard's tensor table (HTTP
+range requests, no weights) and sums each tensor's bytes by role with ggml's block geometry.  The totals reproduce each
+shard's file size to the byte (the tool prints 1,043 tensors for a shard set, the same count XeMaya's manifest test
+found for 1017).
+
+| Family · quant | Download | Dense path | Engram table | Routed experts |
+|---|---:|---:|---:|---:|
+| unsloth `UD-IQ1_S` | 233.0 GB | 6.66 GiB | 103.00 GiB | 107.31 GiB |
+| unsloth `UD-IQ1_M` | 250.4 GB | 7.07 GiB | 103.00 GiB | 123.13 GiB |
+| unsloth `UD-IQ2_XXS` | 300.5 GB | 7.84 GiB | 125.89 GiB | 146.11 GiB |
+| unsloth `UD-Q2_K_XL` | 334.8 GB | 7.90 GiB | 125.89 GiB | 178.01 GiB |
+| unsloth `UD-IQ3_XXS` | 394.7 GB | 8.52 GiB | 150.21 GiB | 208.89 GiB |
+| unsloth `UD-IQ3_S` | 423.6 GB | 8.37 GiB | 150.21 GiB | 235.95 GiB |
+| unsloth `UD-Q3_K_XL` | 491.2 GB | 9.96 GiB | 194.56 GiB | 252.96 GiB |
+| unsloth `UD-Q4_K_XL` | 506.9 GB | 8.54 GiB | 194.56 GiB | 268.95 GiB |
+| unsloth `UD-Q8_K_XL` | 508.4 GB | 15.68 GiB | 183.11 GiB (FP8) | 268.95 GiB |
+| unsloth `Q8_0` | 514.5 GB | 15.68 GiB | 194.56 GiB | 268.95 GiB |
+| unsloth `BF16` | 698.8 GB | 15.68 GiB | 366.22 GiB | 268.95 GiB |
+| ISTA `IQ1_M` | 121.0 GB + 110.6 GB Engram | 5.74 GiB | — (separate file) | 106.98 GiB |
+| ISTA `IQ2_XXS` | 138.8 GB + 110.6 GB Engram | 5.97 GiB | — (separate file) | 123.30 GiB |
+| AtomicChat `IQ1_M` | 231.5 GB | 5.88 GiB | 103.00 GiB | 106.69 GiB |
+| AtomicChat `IQ2_XXS` | 249.0 GB | 5.88 GiB | 103.00 GiB | 123.00 GiB |
+| AtomicChat `IQ2_XS` | 292.2 GB | 5.88 GiB | 103.00 GiB | 163.21 GiB |
+| AtomicChat `Q2_K-Fast` | 303.7 GB | 5.88 GiB | 103.00 GiB | 173.96 GiB |
+| AtomicChat `IQ2_XXS-Engram-Q3_K` | 222.9 GB | 5.88 GiB | 78.68 GiB | 123.00 GiB |
+| AtomicChat `IQ2_XS-Engram-Q2_K` | 246.1 GB | 5.88 GiB | 60.08 GiB | 163.21 GiB |
+
+Auxiliary files (pinned in the catalog where used):
+
+| File | Size | SHA-256 | Use |
+|---|---:|---|---|
+| ISTA `DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL.gguf` | 110,595,290,720 | `ddac0174e07f396ddf1933e651b6e595681cadee1bb8719179ccae79fd3c214a` | the shared Engram table of the ISTA builds (`E2`: fetched, not loadable yet) |
+| unsloth `mmproj-BF16.gguf` | 972,208,288 | `22fac260c90f56b49f7395c53a039670e18c8add620fbc295419919d8aacf346` | vision projector (`E3`) |
+| ISTA `mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf` | 972,208,096 | `2ea2e7ba633ce29279d184392314874258cf34fb6d7f9be4572e2cc2e6f82cde` | vision projector (`E3`) |
+| AtomicChat `mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf` | 972,208,064 | not pinned (nothing fetches it) | vision projector (`E3`) |
+| unsloth `dspark-…-Q8_0.gguf` | 7,976,914,912 | `adb95a4eaf057dfbf5b7431e6479e56eaa83ca83af2587675de6d2f0d974c887` | DSpark draft (`E4`) |
+| ISTA `dspark-…-MXFP4.gguf` | 8,506,280,032 | `f8ce47f0f921eadd18993bfbbefb90d8382b47fc18e2379a487473035adb9bdd` | DSpark draft (`E4`) |
+| AtomicChat `DeepSeek-V4.1-Flash-1214-DSpark.gguf` | 8,506,279,680 | `d469e2c3f121d89beeb6967e9c4e487372a7d96654bcb6c5c3e7304d2322cb6c` | DSpark draft (`E4`) |
+
+XeWay does not fetch the projectors or the drafts: nothing in an engine release takes them yet, so a fetch would be
+hundreds of MB (or 8.5 GB) of unusable weights.  The pins stay in this record for the ticket that wires them.
+
+## Engine support: what exists, and what blocks it
+
+The architecture is compiled into the engine's plain path.  Evidence, by file:
+
+| Piece | Where | State |
+|---|---|---|
+| Architecture registry and hyper-parameters | `engine/include/strata/artifact/model_spec.hpp:833`, `read_deepseek41` at `:401` | `PASS`: all required keys are in the three repositories' GGUFs (checked 2026-12-23), `nextn_predict_layers` absent, `hash_layer_count` 0 |
+| Tensor manifest (1,043 tensors, llama.cpp's shapes) | `engine/include/strata/artifact/ds41_manifest.hpp` | `PASS` for 1017 (`ds41_manifest_test`); `UNKNOWN` for 1214 (its tensor names and shapes need the same run once a file is here) |
+| Block forward, KV/compressor/indexer/candidate state | `engine/src/core/plain_ds41.cpp`, `engine/src/kernels/xe/ds41.cpp` | `PASS` on 1017 (XeMaya: 16/16 forced tokens against llama.cpp, median 0.012) |
+| Kernel parity | `engine/src/kernels/ds41_parity.cpp` | `PASS` on 1017, 18/18 on the CPU device and each Arc card (`engine/xemaya/STATUS.md`) |
+| Chunked prompt | `engine/src/prefill/plain_prompt_ds41.cpp` | `PASS` on 1017 (prefill 36.3 tok/s at 576 tokens, 91.8 at 8,192 on B70+B65) |
+| Engram rows | `engine/src/core/plain_ds41.cpp:243` | `PASS` when the table is in the model's shards; `FAIL` when it is a file of its own (`E2`) |
+| KV a token | `plain_ds41.cpp:256-290`: rings bounded by the window, `cells/ratio + 1` rows of `(512 + 128)` floats for each of blocks 2/8/14 at 1/2 and block 20 at 1/1 | **6,400 B/token**, derived from the allocation; `--kv int8` refused (`load_ds41`) |
+| Serving | `engine/src/program/plain_generate.cpp` | `PARTIAL`: text, streaming, sampling, stop; one chat (`E5`) |
+
+### Open engine rows
+
+- **E1 — `Q1_0` has no decoder.** `engine/include/strata/artifact/gguf_reader.hpp:102` names ggml type 41 `Q1_0`, but
+  `block_geometry` has no case 41 and no host or device dequantizer takes it.  ISTA-DASLab's `IQ1_S` uses `Q1_0` in
+  52 of its 120 expert tensors (their model card), so the file would be refused at load.  Consequence: `IQ1_S` is not
+  listed (`xeway` pattern).  Fix: add the geometry (64 values → 9 bytes, read from the file's own offset brackets),
+  a host dequantizer and the expert dot; requalify with `ds41_parity`.
+- **E2 — a separate Engram file cannot be passed.** `PlainModel::load_ds41` reads `per_layer_token_embd.weight` from
+  the `GgufModel` built from `--native`'s shards (`plain_ds41.cpp:243`), and `plain_main` has no option for a second
+  GGUF (`plain_generate.cpp:5225`; `--ple-gguf` exists only on the packed path, `generate.cpp:3748`).  ISTA-DASLab's
+  three builds keep the table in `DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL.gguf`, exactly as llama.cpp's `--ple` expects.
+  Consequence: `ds41-gsq` is listed and downloadable, but `xeway` writes no config for it (`config_gap`) until the
+  engine takes `--engram-gguf` — an option in `plain_main`, a second `GgufModel` in `PlainModel`, and the table's
+  pointer/type taken from it.  unsloth's and AtomicChat's builds carry the table in their shards and are unaffected.
+- **E3 — image input is off.** `plain_generate.cpp:5759` allows `--vision` for `qwen35`, `qwen35moe`,
+  `sensenova_loop`, `inkling2_loop`, `muse-glimmer` and `nemochonk` only; `deepseek41` takes the fallback.  The
+  manifest already knows the vision router bias (`exp_probs_b_vl.bias`), and all three repositories ship a 0.97 GB
+  projector.  Consequence: `vision: False` in the catalog, stated as a limitation in `MODELS.md`.
+- **E4 — the DSpark draft cannot be configured.** `DSpark` is a `Drafter` enum value (`spec/draft_probe.hpp:25`) and
+  its kernels are built (`kernels/xe/dspark_ops.cpp`), but every call site passes `dspark=false`
+  (`generate.cpp:13225`, `plain_generate.cpp:2080`) and `load_ds41` forces `opt_.spec = 0`.  `--draft` takes
+  `mtp|dflash2|dfly2|auto|off` and none of them is DSpark.  Consequence: `--spec 0` in the written config, no drafter
+  in the catalog.  Fix: a `dspark` value that loads the 8.5 GB file, its per-slot Markov state and its acceptance rule.
+- **E5 — one chat.** The block allocates one set of rings, compressed caches and candidate state per stage
+  (`plain_ds41.cpp:256-290`); there is no `max_t` axis and no batch slot.  Consequence: `max_par: 1`.
+- **E6 — tool calls and thinking are unqualified.** The server reads DS4.1's DSML tool calls (`engine/serve/dsml.py`),
+  but upstream never ran them against the model ("read by the server; not exercised with the model"), and the
+  `reasoning_effort` control has not been checked against 1214's template.  `PARTIAL` until a chat with tools and a
+  thinking request pass through `/v1/chat/completions`.
+- **E7 — KV is FP16 only.** `load_ds41` refuses `--kv int8`; there is no measured alternative to 6,400 B/token.
+- **E8 — 1214 itself is unrun.** No parity run, needle, soak or throughput for the 1214 revision on this engine.  The
+  1017 runs are the evidence that the code path works; they are not 1214 measurements.
+
+## XeWay wiring (this change)
+
+- **Catalog** (`xeway`, group `ds41`): three families, sizes from each repository's file list, the measured split in
+  `split_gib`, `needs: "deepseek41"` (the release must list it), `max_par: 1`, `max_ctx: 1048576`, `tokenizer: "gguf"`
+  (taken from the GGUF), the model card's sampling (temperature 1.0, top_p 1.0).
+- **Fetch:** shards from the Hub with each file's SHA-256; ISTA's shared Engram file as a `part`, downloaded once for
+  every one of its sizes; disk plan and resume unchanged.  The projector and the DSpark draft are not fetched (`E3`,
+  `E4`).
+- **Fit** (`xeway`'s `fit`, the `spill_experts` branch): the dense path and the KV must fit VRAM; the experts are
+  counted against the VRAM tier's free room plus host RAM; whatever neither holds is read from the file, which is the
+  engine's supported mode, so it is tier 2 ("fits, slower"), not a refusal.  Tier 3 is dense + KV past the card at that
+  context.  `recommend()` then returns the largest context whose KV stays inside the share rule, one chat.
+  `start_ram` reports the experts outside VRAM as the RAM the server needs beside another one, so a second model is
+  refused rather than evicted.
+- **Config** (`write_plain_config`): `--native <first shard> --max-context 131072 --mmap-experts --expert-cache auto
+  --spec 0`, the family's `sampling`, release gated on `deepseek41`.  `--ple-gguf` is **not** written: the table is in
+  the shards and the plain path finds it.  A family with `config_gap` (ISTA) is refused with the reason, before any
+  release is looked for.
+- **Layouts:** one card by default; the settings offer a layer split over 1..N cards of the machine
+  (`gpu_choices` for a `spill_experts` family), `--layer-split auto` or explicit points.
+- **Release detection:** `tools/make_release.sh` lists `deepseek41` when the engine carries the DS4.1 runner (its shape
+  refusal string) and the server is present.  A release built before this change does not list it, so the catalog
+  refuses rather than writing a config for an engine that may not have the path.
+
+## Capability matrix
+
+| Capability | Target configuration | Status | Test / evidence | Limitation / owner |
+|---|---|---|---|---|
+| Main artifacts and every offered quant | unsloth 11 sizes, ISTA 2, AtomicChat 6; every shard's SHA-256 from the Hub | `PASS` (listing and pins) / `UNKNOWN` (load) | `tools/ds41_gguf_split.py` on each build; `tests/test_catalog.py:DeepSeek41` | no size loaded here; `IQ1_S` withheld (`E1`) |
+| Tokenizer and chat template | `tokenizer: "gguf"`, extracted by `tools/strata_tokenizer.py`; the GGUF's own template | `UNKNOWN` | not run | template and 129,280-token vocab need a load |
+| Text prefill and decode parity | one request, greedy | `UNKNOWN` for 1214 / `PASS` for 1017 | `engine/xemaya/STATUS.md`, `benchmarks/` | `E8` |
+| Streaming, sampling, stop, errors | `/v1/chat/completions` SSE | `PARTIAL` | shared plain-path server code | not run on DS4.1 |
+| Reasoning and thinking controls | `reasoning_effort` low/high/max, 1-100 | `PARTIAL` | `serve/dsml.py` reads the format | `E6` |
+| Tool calls and tool results | DSML | `PARTIAL` | `serve/dsml.py` (read-only check) | `E6` |
+| JSON/schema response formats | grammar-constrained | `UNKNOWN` | shared server path | not run |
+| Conversation cache and save/restore | `--conversation-save` | `UNKNOWN` | shared plain path | not run |
+| Native and advertised context | 1,048,576 native; 131,072 in a written config; 1M through the settings | `PARTIAL` | GGUF metadata; KV arithmetic | no 1M measurement; `E8` |
+| Long-context recall and indexer/recurrent state | needle at 0.9 × context | `UNKNOWN` | — | needs a 1214 run |
+| Advertised concurrency and slot isolation | 1 chat | `PASS` (by construction: 1) | `max_par: 1`; `plain_ds41.cpp:256-290` | `E5` is a capability gap, not an advert |
+| Context × concurrency corners | 1M × 1, 131K × 1 | `PARTIAL` (fit) | `fit`'s `spill_experts` branch; `tests/test_catalog.py` | no runtime measurement |
+| MTP/drafter | DSpark, 8.5 GB, `--spec 0` today | `FAIL` | `E4` | not configurable |
+| Each offered multi-GPU layout | 1..N cards, `--layer-split auto` | `PARTIAL` | XeMaya ran 1017 on 2 and 3 cards | not run on 1214 |
+| Image input | mmproj 0.97 GB | `FAIL` | `plain_generate.cpp:5759` (`E3`) | `vision: False` |
+| Video input | — | `N/A` | the model takes images, not video | — |
+| Other model modalities | none | `N/A` | model card | — |
+| Image generation | — | `N/A` | not a capability of this model | — |
+| Catalog, template, CLI/TUI, router, and console | 3 families, fit, fetch, config | `PASS` (host) | `tests/test_catalog.py` (36 tests), TUI tests | — |
+| Fresh install, update, rollback, and soak | release with `deepseek41` | `UNKNOWN` | — | needs a release build and a download |
+| Documentation and advertised limits | this record, `MODELS.md` | `PASS` | this file | — |
+
+## What is advertised today, and what is not
+
+Advertised: text generation on the unsloth and AtomicChat families, up to 1M tokens of context, one chat, one card or a
+layer split over N cards, any of their quants (5.7-15.7 GiB dense path; 60-289 GiB of experts in VRAM/RAM/SSD).
+
+Not advertised, each with an owner row: ISTA-DASLab's builds as configs (`E2`), Unsloth's and AtomicChat's projectors
+(`E3`), all three DSpark drafts (`E4`), more than one chat (`E5`), tool calls and thinking as qualified behaviour
+(`E6`), `--kv int8` (`E7`), and any throughput or long-context claim (`E8`).
+
+## Fit and the numbers a machine sees
+
+- **KV:** 6,400 B a token (FP16), from the engine's allocation: blocks 2, 8 and 14 store every second token,
+  block 20 every token, each row 512 keys + 128 indexer values in floats.  1M tokens = 6.25 GiB.  The rings and window
+  buffers are bounded by the sliding window, not by the context.
+- **Fixed VRAM:** 1.0 GiB (rings, window buffers, hand-off sections, expert-tier bookkeeping), an estimate from the
+  allocations in `plain_ds41.cpp:256-330`, not a measurement.
+- **One card, 32 GB, `UD-IQ1_S`, 96 GB of RAM:** dense 6.66 + KV 6.25 (1M) + 1.0 = 13.9 GiB, leaving ~16 GiB of
+  the card for the expert tier and ~88 GiB of RAM; 107.3 GiB of experts leave ~3 GiB read from the SSD.  With 64 GB
+  of RAM the same size reads ~35 GiB from the SSD.  `xeway sizes` computes this for the machine it runs on.
+- **12 GB card:** 1M does not fit (dense + KV + fixed = 13.9 GiB > 11.5 usable); 131,072 does.
+- **Advertised context in a written config:** 131,072 (the shared conservative start), raised in the settings; the
+  catalog's 1M is the model metadata's ceiling, not a measured production limit.
+
+## Evidence and the commands behind it
+
+```bash
+# the measured split of any build (HTTP range reads; no weights fetched)
+python3 tools/ds41_gguf_split.py \
+  hf:unsloth/DeepSeek-V4.1-Flash-1214-GGUF/UD-IQ1_S/DeepSeek-V4.1-Flash-1214-UD-IQ1_S-00001-of-00005.gguf
+# 5 shards, 1043 tensors, 40 blocks, 384 experts, context 1048576
+#   dense 6.66 GiB, engram 103.00 GiB, experts 107.31 GiB
+
+# the catalog, the fit and the fetch plan without a GPU or a download
+python3 -m unittest discover -s tests -p "test_catalog.py"
+python3 xeway families          # the ds41 group
+python3 xeway sizes ds41        # dense + experts per quant, the recommended context, the disk it needs
+```
+
+What was run for this record: `tools/ds41_gguf_split.py` on every offered build (the table above), the metadata
+comparison of the three repositories, the 248-test root suite (248 passed, 33 s, this branch, 2026-12-23), and the CLI
+listings shown above.  No model file was downloaded, no GPU window was opened, and the production server was not
+touched.
+
+## Order of work from here
+
+1. **`E2`** — `--engram-gguf` in the plain path, so ISTA-DASLab's builds (the smallest, 121 GB + 110.6 GB) can load;
+   then drop `ds41-gsq`'s `config_gap`.
+2. **`E1`** — `Q1_0` geometry, host decoder and expert dot; then offer ISTA's `IQ1_S` (103.8 GB backbone).
+3. **A 1214 run on this machine** — one unsloth `UD-IQ1_S` (217 GB, fits the free disk), `xeway get`, a GPU window with
+   `xeway status` checked after it (`AGENTS.md`): tokenizer, template, greedy parity against llama.cpp for the same
+   build, a needle at 0.9 × 131072, and a measured high-water mark against this record's estimates.  `E8` closes.
+4. **`E3`** — `deepseek41` in the `--vision` allowlist, the projector loaded as the plain path's encoder, an image
+   request through the API.
+5. **`E4`** — `--draft dspark`: the file, its per-slot Markov state, acceptance; then advertise the draft and fetch it.
+6. **`E5`** — batch slots for DS4.1 (per-slot rings and compressed caches), which also unlocks the context ×
+   concurrency matrix.
+7. **`E6`** — tools and `reasoning_effort` against 1214's template; then the JSON/schema and cache rows.
+
+The optimization gate stays locked until steps 1-4 have evidence: no speed-driven change to this path before the
+capability rows above are `PASS` or `N/A`.
