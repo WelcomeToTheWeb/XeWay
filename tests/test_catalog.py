@@ -637,7 +637,7 @@ class DeepSeek41(unittest.TestCase):
         self.assertEqual([t["tier"] for t in X.hf_sizes(X.variant("ds41-gsq"))], ["IQ1_M", "IQ2_XXS"])
         self.assertNotIn("IQ1_S", X.variant("ds41-gsq")["quants"])
 
-    def test_a_separate_engram_is_a_part_and_has_no_config(self):
+    def test_a_separate_engram_is_a_part_its_config_names(self):
         e = X.variant("ds41-gsq")
         t = self.size("ds41-gsq", "IQ1_M")
         self.assertEqual(len(t["parts"]), 1)
@@ -647,9 +647,33 @@ class DeepSeek41(unittest.TestCase):
         self.assertEqual(dst.name, path)
         self.assertEqual(t["ple"], 0)                                      # the table is not in the shards
         self.assertEqual(t["experts"], max(0, t["download"] - t["resident"]))
+        # a release with the runner but not --engram-gguf: its engine would ignore the flag, so no config
         self.release("deepseek41")
         said = []
         self.assertIsNone(X.write_config(e, t, say=said.append))
+        self.assertIn("deepseek41-engram", said[-1])
+        self.assertFalse((self.root / "configs" / f"{t['id']}.json").exists())
+        # a release that lists it: the config names the part beside the shards
+        self.release("deepseek41 deepseek41-engram")
+        t["dir"].mkdir(parents=True, exist_ok=True)
+        for x in t["files"]:
+            (t["dir"] / x["name"]).write_bytes(b"fake")
+        for p in t["parts"]:
+            p[4].write_bytes(b"fake")
+        self.assertEqual(X.write_config(e, t, say=lambda s: None), t["id"])
+        cfg = __import__("json").loads((self.root / "configs" / f"{t['id']}.json").read_text())
+        self.assertEqual(X.arg_of(cfg, "--engram-gguf"), str(t["parts"][0][4]))
+        self.assertNotIn("--ple-gguf", cfg["args"])
+
+    def test_the_engram_part_missing_beside_the_shards_writes_no_config(self):
+        self.release("deepseek41 deepseek41-engram")
+        e = X.variant("ds41-gsq")
+        t = self.size("ds41-gsq", "IQ2_XXS")
+        t["dir"].mkdir(parents=True, exist_ok=True)
+        for x in t["files"]:
+            (t["dir"] / x["name"]).write_bytes(b"fake")
+        said = []
+        self.assertIsNone(X.write_config(e, t, say=said.append))     # the table was not downloaded: no config
         self.assertIn("Engram", said[-1])
         self.assertFalse((self.root / "configs" / f"{t['id']}.json").exists())
 
@@ -679,6 +703,7 @@ class DeepSeek41(unittest.TestCase):
         self.assertIn("--mmap-experts", cfg["args"])
         self.assertIn("--expert-cache", cfg["args"])
         self.assertNotIn("--ple-gguf", cfg["args"])                  # the table is in the shards: the engine finds it
+        self.assertNotIn("--engram-gguf", cfg["args"])
         self.assertNotIn("--vision", cfg["args"])
         self.assertNotIn("parallel", cfg)
         self.assertEqual(cfg["sampling"], {"temperature": 1.0, "top_p": 1.0})

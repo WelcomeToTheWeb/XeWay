@@ -77,7 +77,7 @@ Auxiliary files (pinned in the catalog where used):
 
 | File | Size | SHA-256 | Use |
 |---|---:|---|---|
-| ISTA `DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL.gguf` | 110,595,290,720 | `ddac0174e07f396ddf1933e651b6e595681cadee1bb8719179ccae79fd3c214a` | the shared Engram table of the ISTA builds (`E2`: fetched, not loadable yet) |
+| ISTA `DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL.gguf` | 110,595,290,720 | `ddac0174e07f396ddf1933e651b6e595681cadee1bb8719179ccae79fd3c214a` | the shared Engram table of the ISTA builds, read by `--engram-gguf` (`E2`) |
 | unsloth `mmproj-BF16.gguf` | 972,208,288 | `22fac260c90f56b49f7395c53a039670e18c8add620fbc295419919d8aacf346` | vision projector (`E3`) |
 | ISTA `mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf` | 972,208,096 | `2ea2e7ba633ce29279d184392314874258cf34fb6d7f9be4572e2cc2e6f82cde` | vision projector (`E3`) |
 | AtomicChat `mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf` | 972,208,064 | not pinned (nothing fetches it) | vision projector (`E3`) |
@@ -99,7 +99,7 @@ The architecture is compiled into the engine's plain path.  Evidence, by file:
 | Block forward, KV/compressor/indexer/candidate state | `engine/src/core/plain_ds41.cpp`, `engine/src/kernels/xe/ds41.cpp` | `PASS` on 1017 (XeMaya: 16/16 forced tokens against llama.cpp, median 0.012) |
 | Kernel parity | `engine/src/kernels/ds41_parity.cpp` | `PASS` on 1017, 18/18 on the CPU device and each Arc card (`engine/xemaya/STATUS.md`) |
 | Chunked prompt | `engine/src/prefill/plain_prompt_ds41.cpp` | `PASS` on 1017 (prefill 36.3 tok/s at 576 tokens, 91.8 at 8,192 on B70+B65) |
-| Engram rows | `engine/src/core/plain_ds41.cpp:243` | `PASS` when the table is in the model's shards; `FAIL` when it is a file of its own (`E2`) |
+| Engram rows | `engine/src/core/plain_ds41.cpp:241-266` | `PASS` when the table is in the model's shards; `NOT BUILT HERE` when it is a file of its own (`--engram-gguf`, `E2`) |
 | KV a token | `plain_ds41.cpp:256-290`: rings bounded by the window, `cells/ratio + 1` rows of `(512 + 128)` floats for each of blocks 2/8/14 at 1/2 and block 20 at 1/1 | **6,400 B/token**, derived from the allocation; `--kv int8` refused (`load_ds41`) |
 | Serving | `engine/src/program/plain_generate.cpp` | `PARTIAL`: text, streaming, sampling, stop; one chat (`E5`) |
 
@@ -110,13 +110,19 @@ The architecture is compiled into the engine's plain path.  Evidence, by file:
   52 of its 120 expert tensors (their model card), so the file would be refused at load.  Consequence: `IQ1_S` is not
   listed (`xeway` pattern).  Fix: add the geometry (64 values → 9 bytes, read from the file's own offset brackets),
   a host dequantizer and the expert dot; requalify with `ds41_parity`.
-- **E2 — a separate Engram file cannot be passed.** `PlainModel::load_ds41` reads `per_layer_token_embd.weight` from
-  the `GgufModel` built from `--native`'s shards (`plain_ds41.cpp:243`), and `plain_main` has no option for a second
-  GGUF (`plain_generate.cpp:5225`; `--ple-gguf` exists only on the packed path, `generate.cpp:3748`).  ISTA-DASLab's
-  three builds keep the table in `DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL.gguf`, exactly as llama.cpp's `--ple` expects.
-  Consequence: `ds41-gsq` is listed and downloadable, but `xeway` writes no config for it (`config_gap`) until the
-  engine takes `--engram-gguf` — an option in `plain_main`, a second `GgufModel` in `PlainModel`, and the table's
-  pointer/type taken from it.  unsloth's and AtomicChat's builds carry the table in their shards and are unaffected.
+- **E2 — a separate Engram file: written, not yet built.** `--engram-gguf PATH` in `plain_main`
+  (`plain_generate.cpp:5096` the usage, `:5519` the parse, `:5769` a refusal on any architecture but `deepseek41`)
+  opens the second GGUF once in `PlainModel::load_ds41` (`plain_ds41.cpp:241-266`): the table's type, row bytes and
+  row count come from it, its bytes stay mapped through `engram_model_` (a member, so the mapping outlives the
+  block), and `d_eng_tab_` points into that file.  ISTA-DASLab's three builds keep the table in
+  `DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL.gguf`, exactly as llama.cpp's `--ple` expects; `xeway` now writes their
+  configs with `--engram-gguf <the downloaded part>`, and only against a release whose `BUILDINFO` lists
+  `deepseek41-engram` (`tools/make_release.sh` greps the binary for the option; the family's `config_needs`), so an
+  older release writes no config instead of one its engine would ignore.  **Not verified here:** this machine has no
+  SYCL compiler (`command -v clang++ icpx dpcpp` finds none) and `engine/third_party/main/llama.cpp` is absent, so the
+  engine was not built.  Not run: `engine/tools/lint/run.sh`, the build, `ds41_manifest_test`, a load of an ISTA file
+  with its part.  The root suite covers the `xeway` half (249 tests, 2026-12-23): the gate with and without the
+  feature, the argument pointing at the part, and a missing part writing no config.
 - **E3 — image input is off.** `plain_generate.cpp:5759` allows `--vision` for `qwen35`, `qwen35moe`,
   `sensenova_loop`, `inkling2_loop`, `muse-glimmer` and `nemochonk` only; `deepseek41` takes the fallback.  The
   manifest already knows the vision router bias (`exp_probs_b_vl.bias`), and all three repositories ship a 0.97 GB
@@ -191,7 +197,10 @@ The architecture is compiled into the engine's plain path.  Evidence, by file:
 Advertised: text generation on the unsloth and AtomicChat families, up to 1M tokens of context, one chat, one card or a
 layer split over N cards, any of their quants (5.7-15.7 GiB dense path; 60-289 GiB of experts in VRAM/RAM/SSD).
 
-Not advertised, each with an owner row: ISTA-DASLab's builds as configs (`E2`), Unsloth's and AtomicChat's projectors
+One row needs a newer release than the runner alone: ISTA-DASLab's builds get a config only from a release whose
+engine takes `--engram-gguf` (`BUILDINFO` feature `deepseek41-engram`, `E2`, written but unbuilt here).
+
+Not advertised, each with an owner row: Unsloth's and AtomicChat's projectors
 (`E3`), all three DSpark drafts (`E4`), more than one chat (`E5`), tool calls and thinking as qualified behaviour
 (`E6`), `--kv int8` (`E7`), and any throughput or long-context claim (`E8`).
 
@@ -225,14 +234,17 @@ python3 xeway sizes ds41        # dense + experts per quant, the recommended con
 ```
 
 What was run for this record: `tools/ds41_gguf_split.py` on every offered build (the table above), the metadata
-comparison of the three repositories, the 248-test root suite (248 passed, 33 s, this branch, 2026-12-23), and the CLI
-listings shown above.  No model file was downloaded, no GPU window was opened, and the production server was not
-touched.
+comparison of the three repositories, the 249-test root suite (249 passed, 34 s, this branch, 2026-12-23), and the CLI
+listings shown above.  The engine change behind `E2` was not compiled: no SYCL compiler and no
+`engine/third_party/main/llama.cpp` on this machine.  No model file was downloaded, no GPU window was opened, and the
+production server was not touched.
 
 ## Order of work from here
 
-1. **`E2`** — `--engram-gguf` in the plain path, so ISTA-DASLab's builds (the smallest, 121 GB + 110.6 GB) can load;
-   then drop `ds41-gsq`'s `config_gap`.
+1. **`E2`** — written, not yet built: build `strata` where the SYCL toolchain and `engine/third_party/main/llama.cpp`
+   are present (`engine/tools/lint/run.sh`, the build, `ds41_manifest_test`, then an ISTA `IQ2_XXS` load with its
+   Engram part).  That build is also what puts `deepseek41-engram` on a release's `BUILDINFO`; until one exists,
+   `ds41-gsq` writes no config.
 2. **`E1`** — `Q1_0` geometry, host decoder and expert dot; then offer ISTA's `IQ1_S` (103.8 GB backbone).
 3. **A 1214 run on this machine** — one unsloth `UD-IQ1_S` (217 GB, fits the free disk), `xeway get`, a GPU window with
    `xeway status` checked after it (`AGENTS.md`): tokenizer, template, greedy parity against llama.cpp for the same

@@ -17,13 +17,17 @@ Notable changes to XeWay by release. Measured numbers apply to the setup named o
 - **Measured, not guessed:** the dense/Engram/expert split of every size comes from the GGUFs' own tensor tables
   (`tools/ds41_gguf_split.py`, HTTP range reads, no weights), and reproduces each shard's size to the byte.
 - **Written configs** are the plain runner: `--native <first shard> --max-context 131072 --mmap-experts --expert-cache
-  auto --spec 0`, the model card's sampling (temperature 1.0, top_p 1.0), 1..N cards through the settings.
+  auto --spec 0`, the model card's sampling (temperature 1.0, top_p 1.0), 1..N cards through the settings. The ISTA
+  builds add `--engram-gguf <the downloaded Engram file>`, and only against a release whose `BUILDINFO` lists
+  `deepseek41-engram` (`tools/make_release.sh` detects it from the engine's `--engram-gguf`); an older release writes
+  no config rather than one its engine would ignore.
 - **Engine gaps recorded, not hidden** (`docs/DEEPSEEK_V41_FLASH_1214_IMPLEMENTATION.md`): `Q1_0` has no decoder, so
-  ISTA-DASLab's `IQ1_S` is not offered; the plain path reads the Engram table only from the model's own shards, so the
-  ISTA builds have no config yet (downloadable, refused with the reason); pictures are left out of the `--vision`
-  allowlist; no `--draft` value takes the DSpark file; the block has one set of state, so one chat at a time.
-- **Evidence:** the artifact and fit figures plus 9 catalog tests (`tests/test_catalog.py:DeepSeek41`); no 1214
-  build has been run here yet (the smallest is 217 GB), and the record says so. Host suite: 248 tests pass.
+  ISTA-DASLab's `IQ1_S` is not offered; pictures are left out of the `--vision` allowlist; no `--draft` value takes the
+  DSpark file; the block has one set of state, so one chat at a time. The separate-Engram gap (`E2`) is written closed
+  in the engine source (`--engram-gguf`: a second `GgufModel`, the table read from its mapping) but **not compiled or
+  run here**: this machine has no SYCL compiler and no `engine/third_party/main/llama.cpp`.
+- **Evidence:** the artifact and fit figures plus 10 catalog tests (`tests/test_catalog.py:DeepSeek41`); no 1214
+  build has been run here yet (the smallest is 217 GB), and the record says so. Host suite: 249 tests pass.
 
 ## 1.3.0 — 2026-12-21
 

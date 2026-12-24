@@ -145,7 +145,9 @@ server. The first download takes a while; later starts take seconds to a few min
 **DeepSeek-V4.1-Flash-1214 is gated behind `BUILDINFO` `deepseek41`** (auto-detected by `tools/make_release.sh`) and
 advertises text at up to 1M tokens on one chat; its projector, DSpark draft and multi-chat slots are engine gaps
 with tickets, listed in [MODELS.md](MODELS.md#deepseek-v41-flash-1214) and
-[docs/DEEPSEEK_V41_FLASH_1214_IMPLEMENTATION.md](docs/DEEPSEEK_V41_FLASH_1214_IMPLEMENTATION.md).
+[docs/DEEPSEEK_V41_FLASH_1214_IMPLEMENTATION.md](docs/DEEPSEEK_V41_FLASH_1214_IMPLEMENTATION.md). ISTA-DASLab's builds
+keep the Engram table in a file beside the shards and their configs need a release that also lists `deepseek41-engram`
+(`--engram-gguf`); that engine change is written but not yet compiled here.
 
 **Muse Glimmer 1.5 is gated behind `BUILDINFO` `glimmer` (and `glimmer-dflash` for DFlash2), emitted automatically by
 `tools/make_release.sh`.** On the reference Arc Pro B70 32 GB machine, the frozen release is fully qualified end to end

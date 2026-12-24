@@ -239,16 +239,29 @@ bool PlainModel::load_ds41(std::string& err) {
         if (b.eng >= 0) d_eng_local_.push_back(l);
     }
     if (!d_eng_local_.empty()) {   // the Engram tables: one tensor, read by row from the mapping
+        const GgufModel* em = &m;
+        if (!opt_.engram_gguf.empty()) {   // the table in a GGUF of its own (--engram-gguf, ISTA-DASLab's part)
+            try {
+                engram_model_ = std::make_unique<GgufModel>(GgufModel::open(opt_.engram_gguf));
+            } catch (const std::exception& e) {
+                err = std::string("plain model: --engram-gguf: ") + e.what();
+                return false;
+            }
+            em = engram_model_.get();
+        }
         size_t at = 0;
-        const TensorInfo* t = m.find("per_layer_token_embd.weight", &at);
-        if (t == nullptr || t->shape.size() != 2 || t->shape[0] != (uint64_t) s.engram_head_dim || !m.in_bounds(*t, at)) {
-            err = "plain model: per_layer_token_embd.weight is missing or of another width";
+        const TensorInfo* t = em->find("per_layer_token_embd.weight", &at);
+        if (t == nullptr || t->shape.size() != 2 || t->shape[0] != (uint64_t) s.engram_head_dim ||
+            !em->in_bounds(*t, at)) {
+            err = opt_.engram_gguf.empty()
+                      ? "plain model: per_layer_token_embd.weight is missing or of another width"
+                      : "plain model: --engram-gguf holds no per_layer_token_embd.weight of the model's width";
             return false;
         }
         d_eng_type_ = (int) t->type;
         d_eng_row_ = k::cpu::native_row_bytes(d_eng_type_, s.engram_head_dim);
         if (d_eng_row_ == 0) { err = "plain model: the Engram table's type has no host dequantizer"; return false; }
-        d_eng_tab_ = m.shard(at).tensor_data(*t);
+        d_eng_tab_ = em->shard(at).tensor_data(*t);
         d_eng_rows_n_ = t->shape[1];
     }
 

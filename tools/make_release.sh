@@ -83,6 +83,8 @@ features_of() {   # what xeway may offer for an engine folder (xeway release_has
     if grep -qa "a DeepSeek-V4.1-Flash shape this engine's kernels are not built for" "$d/xestrata-engine" && \
        [ -f "$E/serve/server.py" ]; then
         f="$f deepseek41"
+        # its Engram table in a GGUF of its own (--engram-gguf): ISTA-DASLab's GSQ-RCO part, read by row
+        grep -qa -- "--engram-gguf" "$d/xestrata-engine" && f="$f deepseek41-engram"
     fi
     if [ -x "$d/xestrata-engine-tp2" ]; then
         f="$f tensor-parallel"

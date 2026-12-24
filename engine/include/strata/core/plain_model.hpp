@@ -266,6 +266,9 @@ struct PlainOptions {
     /// XeMaya, Hy4-flash: the MTP draft block in a GGUF of its own, in the model's folder (--mtp-gguf; empty: the
     /// model's own block when it has one)
     std::string mtp_gguf;
+    /// DeepSeek-V4.1-Flash: its Engram table (per_layer_token_embd.weight) in a GGUF of its own (--engram-gguf), as
+    /// ISTA-DASLab's GSQ-RCO files ship it.  Empty: the table in the model's own shards.
+    std::string engram_gguf;
     /// The rope scaling, as llama.cpp's options: "yarn" / "linear" / "none" (empty: the file's), the factor (0: the
     /// file's), the trained context (0: the file's, else its context length).  llm-jp-4.1 at 256K: yarn, 4, 65536.
     std::string rope_scaling;
@@ -1982,9 +1985,12 @@ private:
     float *h_done_ = nullptr, *m_done_ = nullptr;     ///< mapped: (1, 0, 0, 0) a token: layer 0 reads stream 0
     std::vector<int64_t> d_eng_local_;                ///< the stage's Engram layers
     int d_eng_type_ = -1;
-    const uint8_t* d_eng_tab_ = nullptr;              ///< per_layer_token_embd in the mapping
+    const uint8_t* d_eng_tab_ = nullptr;              ///< per_layer_token_embd in the mapping (of engram_model_ with
+                                                      ///< --engram-gguf)
     size_t d_eng_row_ = 0;
     uint64_t d_eng_rows_n_ = 0;
+    std::unique_ptr<GgufModel> engram_model_;         ///< --engram-gguf: the model the table maps from (null: the
+                                                      ///< model's own shards)
     // the window's buffers (device)
     float *d_pre_[3] = {nullptr, nullptr, nullptr};
     float *d_qa_ = nullptr, *d_qr_ = nullptr, *d_q_ = nullptr, *d_kvr_ = nullptr, *d_kv_ = nullptr, *d_cv_ = nullptr,

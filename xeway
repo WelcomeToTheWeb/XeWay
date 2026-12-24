@@ -2034,7 +2034,7 @@ CATALOG = [
      "kind": "gguf", "title": "DeepSeek-V4.1-Flash-1214 (ISTA-DASLab GSQ-RCO)", "plain": True,
      "by": "DeepSeek; GSQ-RCO per-tensor quants by ISTA-DASLab; the Engram table a file of its own",
      "engine": "(XeWay: deepseek41 runner)",
-     "about": "non-uniform per-tensor quants of the 764B model; the Engram table is a separate file the engine cannot load yet",
+     "about": "non-uniform per-tensor quants of the 764B model; its Engram table is a download of its own, read by row",
      "repo": DS41_GSQ,
      # IQ1_S is left out: 52 of its 120 expert tensors are Q1_0, which this engine has no block geometry or decoder
      # for (engine/include/strata/artifact/gguf_reader.hpp:130-160), so the file would be refused at load.
@@ -2045,11 +2045,11 @@ CATALOG = [
      "tokenizer": "gguf", "license": "mit", "match": "ista-DeepSeek-V4.1", "args": DS41_ARGS,
      "sampling": {"temperature": 1.0, "top_p": 1.0},
      "split_gib": {"IQ1_M": (5.74, 0.0), "IQ2_XXS": (5.97, 0.0)},
-     # the table is not in the shards: llama.cpp takes it with --ple, and the engine's plain path reads it only from
-     # the model's own shards (plain_ds41.cpp:243).  Listed and downloadable; no config until the engine takes a file.
+     # the table is not in the shards: it is a part beside them, and the engine reads it by row from its own mapping
+     # (--engram-gguf, plain_ds41.cpp).  Only a release that lists "deepseek41-engram" is configured, and its config
+     # then names the downloaded part.
      "parts": [(DS41_GSQ, DS41_ENGRAM, DS41_ENGRAM_SIZE, DS41_ENGRAM_SHA)],
-     "config_gap": ("its Engram table is a separate file, and the engine reads the table only from the model's own "
-                    "shards: no config until it takes one (docs/DEEPSEEK_V41_FLASH_1214_IMPLEMENTATION.md, E2)"),
+     "engram_part": True, "config_needs": "deepseek41-engram",
      "quants": {"IQ1_M": "1.75 bpw per-tensor, the Engram file a download of its own",
                 "IQ2_XXS": "2.00 bpw per-tensor, the Engram file a download of its own"}},
     {"family": "ds41-atomic", "group": "ds41", "author": "AtomicChat (Uncensored)", "arch": "deepseek41",
@@ -3640,6 +3640,11 @@ def write_plain_config(e: dict, t: dict, say=print) -> str | None:
         say(f"no release under release/ lists BUILDINFO feature {e['needs']} for {e['title']}: no config written"
             if e.get("needs") else "no release under release/ to run it: no config written")
         return None
+    # A second capability the family's flags need (a part of its own read by a newer option): the release carrying
+    # the runner may predate it, and its engine would ignore the flag rather than read the part.
+    if e.get("config_needs") and not release_lists(rel, e["config_needs"]):
+        say(f"{rel.name} does not list BUILDINFO feature {e['config_needs']} for {e['title']}: no config written")
+        return None
     new, shards = t["id"], [t["dir"] / x["name"] for x in t["files"]]
     mx_ctx = e.get("max_ctx", 131072)          # unlisted: the big-context families' mid-range start
     # An unmeasured family gets its metadata ceiling as an explicit bring-up setting, not a validated recommendation.
@@ -3651,6 +3656,12 @@ def write_plain_config(e: dict, t: dict, say=print) -> str | None:
             say("the QSA indexer file is not beside the model: the config was not written")
             return None
         args += ["--qsa-indexer", str(idx), "--qsa", "on"]
+    if e.get("engram_part"):                  # the Engram table a part of its own: the engine reads it with a flag
+        eng = next((p[4] for p in t["parts"] if "Engram" in p[1]), None)
+        if eng is None or not eng.is_file():
+            say("the Engram table is not beside the model: the config was not written")
+            return None
+        args += ["--engram-gguf", str(eng)]
     args += e.get("args", [])
     if e.get("data"):
         import shutil

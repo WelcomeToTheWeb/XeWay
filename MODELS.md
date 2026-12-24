@@ -469,15 +469,16 @@ Eleven sizes, 233 GB to 699 GB on disk. Each shard set carries its own Engram ta
 
 `ds41-gsq` · by DeepSeek; GSQ-RCO per-tensor quants by ISTA-DASLab; the Engram table a file of its own · [huggingface.co/ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF) · MIT
 
-The smallest builds (121 GB and 139 GB backbones) plus one 110.6 GB Engram file that serves all of them. **XeWay lists
-them and can download them, but writes no config yet:** the engine's plain path reads the Engram table only from the
-model's own shards, and these keep it beside them (llama.cpp's `--ple`). `xeway sizes ds41-gsq` says so, and so does
-`xeway get`. The ticket is `E2` in the record.
+The smallest builds (121 GB and 139 GB backbones) plus one 110.6 GB Engram file that serves all of them. XeWay lists,
+downloads and configures them: the config names the Engram file with `--engram-gguf`, the engine reads the table from it
+by row instead of from the shards (llama.cpp's `--ple` does the same). That option is in the engine source as of 1.4.0
+and needs a release whose `BUILDINFO` lists `deepseek41-engram`; against an older release `xeway` writes no config
+rather than one its engine would ignore. The engine change is written but not yet compiled or run (`E2` in the record).
 
 | Quant | Backbone | Dense / Experts | One 32 GB card | Notes |
 | --- | ---: | --- | --- | --- |
-| IQ1_M | 121.0 GB | 5.7 / 107.0 GiB | ✓ 1M × 1 (once E2 lands) | + 110.6 GB Engram file; 2 GiB from the SSD |
-| IQ2_XXS | 138.8 GB | 6.0 / 123.3 GiB | ✓ 1M × 1 (once E2 lands) | + 110.6 GB; 18 GiB from the SSD |
+| IQ1_M | 121.0 GB | 5.7 / 107.0 GiB | ✓ 1M × 1 | + 110.6 GB Engram file; 2 GiB from the SSD |
+| IQ2_XXS | 138.8 GB | 6.0 / 123.3 GiB | ✓ 1M × 1 | + 110.6 GB; 18 GiB from the SSD |
 
 Its `IQ1_S` (103.8 GB) is not offered: 52 of its 120 expert tensors are `Q1_0`, a type this engine has no decoder for
 (`E1`).
