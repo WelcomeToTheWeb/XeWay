@@ -153,7 +153,7 @@ The architecture is compiled into the engine's plain path.  Evidence, by file:
   GPU window — and beyond that run the catalog needs a per-tier gate, since `config_needs` is one string per family
   today and `deepseek41-q1_0` has to hold this single size back while the family's other sizes (`IQ1_M`, `IQ2_XXS`)
   stay listed.  Any throughput or long-context claim needs that same run (`E8`).
-- **E2 — a separate Engram file: written, not yet built.** `--engram-gguf PATH` in `plain_main`
+- **E2 — a separate Engram file: built, not yet loaded.** `--engram-gguf PATH` in `plain_main`
   (`plain_generate.cpp:5096` the usage, `:5519` the parse, `:5769` a refusal on any architecture but `deepseek41`)
   opens the second GGUF once in `PlainModel::load_ds41` (`plain_ds41.cpp:241-266`): the table's type, row bytes and
   row count come from it, its bytes stay mapped through `engram_model_` (a member, so the mapping outlives the
@@ -161,9 +161,12 @@ The architecture is compiled into the engine's plain path.  Evidence, by file:
   `DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL.gguf`, exactly as llama.cpp's `--ple` expects; `xeway` now writes their
   configs with `--engram-gguf <the downloaded part>`, and only against a release whose `BUILDINFO` lists
   `deepseek41-engram` (`tools/make_release.sh` greps the binary for the option; the family's `config_needs`), so an
-  older release writes no config instead of one its engine would ignore.  **Not built as a binary here:** these
-  sources pass a `-fsyntax-only` check under icpx 2026.2, the toolchain that built `E1`'s kernels, but the `strata`
-  target itself was not built, so `ds41_manifest_test` and a load of an ISTA file with its part have not run.  The root suite covers the `xeway` half (249 tests, 2026-12-23): the gate with and without the
+  older release writes no config instead of one its engine would ignore.  **Built here** (2026-12-24, the same tree
+  and toolchain as `E1`): the `strata` target links `xestrata-engine`, the binary carries `--engram-gguf` and
+  `deepseek41` (what the release's grep reads), and `ds41_manifest_test` passes — 1,043 tensors, the count llama.cpp
+  reads off the GSQ-RCO file, with the compressors, the indexer queries and Engram on two layers.  **Not run:** a load
+  of an ISTA file with its separate part, because the `IQ2_XXS` set is 300.5 GB against 257 GB free here.  The root
+  suite covers the `xeway` half (249 tests, 2026-12-23/24): the gate with and without the
   feature, the argument pointing at the part, and a missing part writing no config.
 - **E3 — image input is off.** `plain_generate.cpp:5759` allows `--vision` for `qwen35`, `qwen35moe`,
   `sensenova_loop`, `inkling2_loop`, `muse-glimmer` and `nemochonk` only; `deepseek41` takes the fallback.  The
@@ -240,7 +243,8 @@ Advertised: text generation on the unsloth and AtomicChat families, up to 1M tok
 layer split over N cards, any of their quants (5.7-15.7 GiB dense path; 60-289 GiB of experts in VRAM/RAM/SSD).
 
 One row needs a newer release than the runner alone: ISTA-DASLab's builds get a config only from a release whose
-engine takes `--engram-gguf` (`BUILDINFO` feature `deepseek41-engram`, `E2`, written but unbuilt here).
+engine takes `--engram-gguf` (`BUILDINFO` feature `deepseek41-engram`, `E2`, built here but not yet loaded with a
+model).
 
 Not advertised, each with an owner row: Unsloth's and AtomicChat's projectors
 (`E3`), all three DSpark drafts (`E4`), more than one chat (`E5`), tool calls and thinking as qualified behaviour
@@ -286,15 +290,17 @@ lines), and the synthetic `q1_0/q1_0` pairs ran on one B70 at 2560/640 and 5120/
 under `E1`).  `E1` also ran on real weights: shard 2 of ISTA's `IQ1_S` backbone (20.67 GB, the one shard of the five
 with complete Q1_0 expert triples) was downloaded to `/home/webadmin/.cache/ds41-iq1s` — machine-local, not part of
 this record's artifacts — and `native_expert_parity` passed on its layers 0-3, as did `ds41_parity` (`--selftest` and
-the full run) on one B70.  `E2`'s sources were not built as the `strata` binary, only checked with `-fsyntax-only`.  No
+the full run) on one B70.  `E2`'s `strata` binary was built here too — `xestrata-engine` links and `ds41_manifest_test` passes (1,043
+tensors) — but no ISTA file with a separate Engram part has been loaded.  No
 whole model file was downloaded and no GPU window was opened: production kept serving, and the parity runs held a few
 MB to a few hundred MB of VRAM beside it.
 
 ## Order of work from here
 
-1. **`E2`** — written, not yet built: build `strata` (`engine/tools/lint/run.sh`, the build, `ds41_manifest_test`, then
-   an ISTA `IQ2_XXS` load with its Engram part).  That build is also what puts `deepseek41-engram` on a release's
-   `BUILDINFO`; until one exists, `ds41-gsq` writes no config.
+1. **`E2`** — built (2026-12-24): `strata` links, the binary carries `--engram-gguf` (so a release built from this
+   tree puts `deepseek41-engram` on its `BUILDINFO`) and `ds41_manifest_test` passes.  Owed: an ISTA load with its
+   separate part, which needs the 300.5 GB `IQ2_XXS` set against 257 GB free here — the `IQ1_S` backbone's
+   103.83 GB plus its 110.6 GB Engram file is the shape that fits, and that run closes `E1`'s last item too.
 2. **`E1`** — engine evidence complete: built, and its parity passes on synthetic weights (both pair widths), on
    ISTA's real rows (layers 0-3 of shard 2) and in `ds41_parity`.  The size is held out of the catalog by decision
    until a whole-model run (103.83 GB backbone + 110.6 GB Engram file, then a GPU window); its per-tier

@@ -33,8 +33,9 @@ Notable changes to XeWay by release. Measured numbers apply to the setup named o
   five with complete `Q1_0` expert triples, and its layers 0-3 run with 0 failures, as does `ds41_parity` (the DS4.1
   attention and cache kernels) in both forms. `IQ1_S` is still unlisted by decision rather than for an engine reason:
   it waits for a whole-model run here (103.83 GB backbone plus the 110.6 GB Engram file, then a GPU window), and after
-  that run the catalog needs a per-tier gate, as `config_needs` is one string per family. `E2`'s sources are still
-  syntax-checked only, as the `strata` binary was not built.
+  that run the catalog needs a per-tier gate, as `config_needs` is one string per family. `E2`'s binary builds here
+  too (`xestrata-engine` links and `ds41_manifest_test` passes over 1,043 tensors), though no ISTA file with a
+  separate Engram part has been loaded yet, as its `IQ2_XXS` set is 300.5 GB against 257 GB free.
 - **Evidence:** the artifact and fit figures plus 10 catalog tests (`tests/test_catalog.py:DeepSeek41`); no 1214
   build has been run here yet (the smallest is 217 GB), and the record says so. Host suite: 249 tests pass.
 
