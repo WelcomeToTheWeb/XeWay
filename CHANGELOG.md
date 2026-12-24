@@ -35,7 +35,8 @@ Notable changes to XeWay by release. Measured numbers apply to the setup named o
   it waits for a whole-model run here (103.83 GB backbone plus the 110.6 GB Engram file, then a GPU window), and after
   that run the catalog needs a per-tier gate, as `config_needs` is one string per family. `E2`'s binary builds here
   too (`xestrata-engine` links and `ds41_manifest_test` passes over 1,043 tensors), though no ISTA file with a
-  separate Engram part has been loaded yet, as its `IQ2_XXS` set is 300.5 GB against 257 GB free.
+  separate Engram part has been loaded yet: on this 2-card rig its `IQ2_XXS` set (300.5 GB) does not fit the free
+  disk, while the `IQ1_S` shape does. That is a limit of this machine, not of the engine or of the families.
 - **Evidence:** the artifact and fit figures plus 10 catalog tests (`tests/test_catalog.py:DeepSeek41`); no 1214
   build has been run here yet (the smallest is 217 GB), and the record says so. Host suite: 249 tests pass.
 
