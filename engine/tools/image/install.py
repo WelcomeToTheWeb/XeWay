@@ -54,6 +54,9 @@ def main(argv=None) -> int:
     ap.add_argument("--models-dir", help="where the model files go (default: the data folder's models)")
     ap.add_argument("--config", help="a run config (xestrata-<model>.json) to write the \"images\" section into")
     ap.add_argument("--gpu-policy", choices=option_values.GPU_POLICIES, default=S.OPTION["image-gpu-policy"]["default"])
+    ap.add_argument("--image-vram", choices=list(QI.VRAM_KEEP),
+                    help="as setup's --image-vram: the VRAM the image model keeps while the text model is loaded "
+                         "(default: the config's own choice, else none)")
     ap.add_argument("--ssd-offload", choices=["on", "off"],
                     help="on: keep the size even when the RAM is short (the rest read from the SSD)")
     ap.add_argument("--model", default=QI.DEFAULT_MODEL,
@@ -128,6 +131,9 @@ def main(argv=None) -> int:
     else:
         model = next((m for m in sorted(S.MODELS, key=len, reverse=True) if m.lower() in name), None)
         text_gb = S.text_ram_gb(args, S.ram_gb(), model) if cfg else None
+    if a.image_vram is None and isinstance(cfg.get("images"), dict):   # the choice this config had
+        a.image_vram = cfg["images"].get("keep_vram")
+    ns.image_vram = a.image_vram or QI.VRAM_KEEP_DEFAULT
     got = S.setup_images(ns, gpu, Path(a.models_dir), eng, text_gb, native)
     if got is None:
         return 1

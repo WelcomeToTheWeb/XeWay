@@ -64,6 +64,7 @@ xestrata --setup --images no
 | `--image-dit-keep on\|off` | `on` | Keep inactive Mage-Flow DiT in RAM |
 | `--image-gpu-policy auto\|keep\|shrink\|unload` | `auto` | How to handle the text model when sharing a GPU |
 | `--image-gpu auto\|same\|<PCI>` | `auto` | GPU used for image jobs |
+| `--image-vram none\|streamed\|resident` | `none` | VRAM the image model keeps while the text model is loaded (see [Sharing the GPU's memory](#sharing-the-gpus-memory)) |
 | `--image-lora-training` | `off` | Also fetch base weights needed for LoRA training ([LORA_TRAIN](LORA_TRAIN.md)) |
 
 ### Main config JSON keys (`"images"`)
@@ -76,6 +77,7 @@ xestrata --setup --images no
 | `reload` | `lazy` | When to reload text model after `unload` (`lazy` / `eager`) |
 | `crop_edit` / `lora_bake` | `true` / `true` | Crop-and-paste mask editing / bake LoRAs into weights |
 | `lora_dir` | `<data>/models/loras` | Shared LoRA directory |
+| `keep_vram` | `none` | setup's `--image-vram` choice; `streamed`/`resident` also make setup write `"gpu_policy": "keep"`, and `resident` the text engine's `--vram-reserve-mib` (or `--vram-reserve-later-mib` on a later card) |
 
 ## Web UI, chat, and skills
 
@@ -129,6 +131,14 @@ The **Video** tab runs SeedVR2 video upscaling and SAM 3.1 video object tracking
 - **Separate GPU (`--image-gpu auto`):** assigns image jobs to an unused discrete GPU so chat stays responsive. If a
   second GPU serves as a helper expert cache, it releases in tens of milliseconds for the image job and re-attaches
   afterward.
+- **Leaving VRAM for the image model (`--image-vram`, the section's `keep_vram`):** three choices, each read at job
+  time by the same policy ladder. `none` (the default) reserves nothing: an image that does not fit beside the text
+  model unloads it and loads it again after the image. `streamed` writes `"gpu_policy": "keep"`, so the text model
+  stays loaded and the image works in the VRAM that is free, streaming the layers that do not fit from RAM: no
+  reload, slower images. `resident` also keeps the image model's own need free - the engine's `NEED` for a
+  1024 x 1024 image, asked at setup - through the text engine's `--vram-reserve-mib` (or
+  `--vram-reserve-later-mib`), so images run at full speed; that VRAM is expert cache the text model gives up, and
+  setup warns when the reserve leaves the model reading experts from RAM.
 - **Same GPU (`--image-gpu-policy`):**
 
 | Policy | Behavior |

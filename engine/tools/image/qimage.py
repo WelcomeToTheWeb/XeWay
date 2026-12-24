@@ -1937,3 +1937,115 @@ def image_config(quant: str, exe: Path, models_dir: Path, *, model: str = DEFAUL
             "vision": str(local_path(models_dir, "mmproj")),
             "gpu_policy": policy, "uma": bool(uma),
             "ssd_offload": bool(ssd_offload)}
+
+
+# ---- the VRAM the image model keeps while the chat model is loaded (setup --image-vram) --------------
+# The "images" section's "keep_vram", read by setup with --image-vram: how much VRAM the setup leaves on the card
+# the image jobs run on while the chat model stays loaded.
+#   none      nothing: an image job takes the VRAM when it runs, and the text engine is unloaded for it when the
+#             image does not fit beside it (serve/images.py's policy ladder), then loaded again after it.
+#   streamed  nothing either, but the text engine stays loaded ("gpu_policy": keep) and the image works in the VRAM
+#             that is free, streaming the layers that do not fit from RAM: slower images, no reload.
+#   resident  the image model's own need (its engine's NEED: every DiT block resident, the VAE in one piece) plus
+#             its reserve, kept free by the text engine (--vram-reserve-mib, or --vram-reserve-later-mib on a
+#             later card of a layer split): full-speed images, that VRAM taken from the expert cache.
+VRAM_KEEP = ("none", "streamed", "resident")
+VRAM_KEEP_DEFAULT = "none"
+RESERVE_MIB = 512          # serve/images.py's "reserve_mib": the VRAM the image engine leaves free when it sizes itself
+PROBE_BUDGET_MIB = 512     # the probe's --budget-mib: NEED reads the files' shapes, and a small budget leaves a
+                           # running server's VRAM alone
+
+
+def vram_need(cfg: Mapping, *, width: int = 1024, height: int = 1024, tokens: int = 256, timeout: float = 180.0,
+              env: Mapping | None = None, cwd: str | Path | None = None, log: str | Path | None = None
+              ) -> dict[str, int] | None:
+    """What an "images" section's model needs on the GPU for one `width` x `height` image with `tokens` prompt ids:
+    the image engine's own NEED (`xestrata-image --serve`, the same line serve/images.py asks: least_mib, the image
+    with its layers streamed; full_mib, every DiT block resident and the VAE in one piece), started for this one
+    question with a PROBE_BUDGET_MIB budget and ended.  None when the engine cannot be asked - missing, no GPU it
+    can open, or it ended first - so the caller knows no number instead of a guessed one.  `env` adds to this
+    process's (GPU_PCI and the card's selectors pick the card); `log` keeps the engine's stderr."""
+    import contextlib
+    import queue
+    import subprocess
+    import threading
+    import time
+
+    exe = str(cfg.get("exe") or "")
+    if not exe or not Path(exe).is_file():
+        return None
+    try:                                    # the argument list the server builds, one reading of both
+        from serve import images as images_api
+        cmd = images_api.ImageEngine(dict(cfg), dict(env or {}), Path(log or os.devnull), lambda _t: None).command()
+    except (KeyError, TypeError, ValueError):
+        return None
+    cmd = cmd[:-1] + ["--budget-mib", str(PROBE_BUDGET_MIB), "--serve"] if cmd and cmd[-1] == "--serve" else cmd
+    full_env = {**os.environ, **{str(k): str(v) for k, v in (env or {}).items()}}
+    log_fh = open(log, "ab") if log is not None else None
+    try:
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=log_fh if log_fh is not None else subprocess.DEVNULL, text=True,
+                                encoding="utf-8", errors="replace", bufsize=1, env=full_env,
+                                cwd=str(cwd) if cwd else None)
+    except OSError:
+        return None
+    finally:
+        if log_fh is not None:
+            log_fh.close()
+    if proc.stdin is None or proc.stdout is None:     # PIPE asked for both: not a state to go on from
+        with contextlib.suppress(OSError, ValueError):
+            proc.kill()
+        return None
+    stdin, out = proc.stdin, proc.stdout
+
+    lines: queue.Queue = queue.Queue()
+
+    def pump() -> None:
+        try:
+            for line in out:
+                lines.put(line.rstrip("\r\n"))
+        except (OSError, ValueError):
+            pass
+        lines.put(None)
+
+    threading.Thread(target=pump, daemon=True).start()
+    deadline = time.monotonic() + timeout
+    asked = False
+    try:
+        while True:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return None
+            try:
+                line = lines.get(timeout=min(left, 10.0))
+            except queue.Empty:
+                continue
+            if line is None:
+                return None
+            if not asked and line.startswith("READY"):
+                stdin.write(f"NEED {int(width)} {int(height)} {max(1, int(tokens))}\n")
+                stdin.flush()
+                asked = True
+                continue
+            if asked and line.startswith("NEED "):
+                need: dict[str, int] = {}
+                for word in line.split()[1:]:
+                    key, _, value = word.partition("=")
+                    if value.isdigit():
+                        need[key] = int(value)
+                return need if need.get("least_mib") and need.get("full_mib") else None
+    finally:
+        with contextlib.suppress(OSError, ValueError):
+            proc.kill()
+        with contextlib.suppress(OSError, ValueError, subprocess.TimeoutExpired):
+            proc.wait(timeout=10)
+
+
+def keep_reserve_mib(choice: str, need: Mapping | None, reserve_mib: int = RESERVE_MIB) -> int:
+    """The VRAM (MiB) setup keeps free on the image card for `choice` (VRAM_KEEP): 0 for none and streamed (they
+    reserve nothing: the text engine keeps its cache, and only the policy differs), the image model's whole need
+    plus its own reserve for resident; 0 when the need is not known (nothing is reserved on a guess)."""
+    if choice != "resident" or not need:
+        return 0
+    full = int(need.get("full_mib") or 0)
+    return full + max(0, int(reserve_mib)) if full > 0 else 0

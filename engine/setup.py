@@ -41,7 +41,10 @@ system prompt, no text encoder; moss-image-sft|moss-image-base[-uncensored]: MOS
 encoder Qwen3.5-9B; moss-image-sft-4-step[-uncensored]: MOSS-Image with akhaliq's 4-step LoRA;
 --image-quant Q4_K_M|Q6_K|Q8_0 (Qwen-Image) or w4a8|int8 (HunyuanImage 3.0), --image-dit-q8
 auto|on|off (Mage-Flow, MOSS-Image) and --image-dit-keep on|off (Mage-Flow), --image-ssd-offload on|off,
---image-gpu-policy auto|keep|shrink|unload, --image-gpu auto|same|PCI).
+--image-gpu-policy auto|keep|shrink|unload, --image-gpu auto|same|PCI, --image-vram
+none|streamed|resident (the VRAM the image model keeps while the text model is loaded: none takes it when it runs,
+the text model unloaded for an image that does not fit beside it; streamed keeps the text model loaded and streams
+the image's layers; resident keeps the image model's own need free, so images run at full speed).
 
 Setup recommends, it never forces: the recommended answers are the defaults (--yes, or Enter), and a bigger choice
 than it recommends - a longer context, a size it thinks will not fit - is kept, with what it risks.  With --yes, an
@@ -8655,6 +8658,10 @@ def setup_images(a, gpu: dict, models_dir: Path, eng: Path, text_gb: float | Non
     training = getattr(a, "image_lora_training", None)
     if training is None and not a.yes and not JSON_OUT:
         training = ask_option("image-lora-training", False)
+    keep_vram = getattr(a, "image_vram", None)
+    if keep_vram is None and not a.yes and not JSON_OUT:
+        keep_vram = ask_option("image-vram", False)
+    a.image_vram = keep_vram or QI.VRAM_KEEP_DEFAULT
     for c, _ in choices:
         if c.startswith(QI.ANIMA_USER):
             path = models_dir / QI.ANIMA_DIR / (c[len(QI.ANIMA_USER):] + ".safetensors")
@@ -8714,6 +8721,7 @@ def setup_images(a, gpu: dict, models_dir: Path, eng: Path, text_gb: float | Non
             for key in ("edit_model", "edit_steps", "edit_lora", "edit_adapter", "edit_adapters"):
                 cfg.pop(key, None)
         cfg["setup_choice"] = p["choice"] + ((":" + p["requested_size"]) if p["requested_size"] else "")
+        cfg["keep_vram"] = getattr(a, "image_vram", None) or QI.VRAM_KEEP_DEFAULT
         if p["lowered"]:
             cfg["quant_lowered"] = p["lowered"]
         cfgs.append(cfg)
@@ -8811,6 +8819,80 @@ def image_gpu(a, cfg: dict) -> str | None:
     return max(free, key=lambda x: x["vram_gb"])["pci"]
 
 
+def image_keep_vram(a, cfg: dict) -> None:
+    """--image-vram (qimage.VRAM_KEEP): the "images" section's "keep_vram" and what setup does for it.
+    streamed: the section's "gpu_policy" becomes keep, so the text model stays loaded while an image is made and
+    the image works in the VRAM that is free beside it.  resident: the image model's own need, asked of its engine
+    (qimage.vram_need), stays free on the card its jobs use (--vram-reserve-mib, or --vram-reserve-later-mib on a
+    later card of a layer split), so images run at full speed with the text model loaded.  none: nothing - an image
+    job takes the VRAM when it runs, and the text engine is unloaded for it when the image does not fit beside it
+    (serve/images.py's policy ladder)."""
+    QI = _qimage()
+    want = getattr(a, "image_vram", None) or QI.VRAM_KEEP_DEFAULT
+    imgs = cfg.get("images")
+    if not isinstance(imgs, dict):
+        return
+    if want not in QI.VRAM_KEEP:
+        fail(f"--image-vram {want}: choose one of {', '.join(QI.VRAM_KEEP)}")
+    others = [s for s in cfg.get("image_models") or [] if isinstance(s, dict)]
+    for one in [imgs, *others]:                     # the choice is the config's: every model the server may run
+        one["keep_vram"] = want
+    if want == "none":
+        return
+    policy = imgs.get("gpu_policy") or "auto"
+    if policy not in ("auto", "keep"):
+        warn(f'--image-vram {want}: the images\' "gpu_policy" is {policy}, so the text model gives its VRAM back '
+             f"(or is unloaded) for an image whatever is reserved; kept as you chose")
+        return
+    for one in [imgs, *others]:
+        one["gpu_policy"] = "keep"
+    if want == "streamed":
+        ok("images: the text model stays loaded while an image is made; the image works in the VRAM that is free "
+           "beside it and streams the rest from RAM (slower images, no reload)")
+        return
+    # resident: the number is the image engine's own need at 1024 x 1024 with 256 prompt ids (the size most
+    # requests ask for; a bigger image keeps more free at job time and may fall back to loading the model)
+    cards = [str(p).lower() for p in (cfg.get("gpu_pci"), *(cfg.get("split_pci") or [])) if p]
+    args = list(cfg.get("args") or [])
+    if "--split-device" in args:                      # a split named in the args (an older setup, or an edit)
+        at = args.index("--split-device")
+        if at + 1 < len(args):
+            cards += [p.strip().lower() for p in str(args[at + 1]).split(",") if p.strip() not in ("", "0")]
+    pci = str(imgs.get("gpu_pci") or "").lower()
+    if pci and pci not in cards:
+        ok(f"images: the image model is on {pci}, a card of its own: the text model keeps every card it has")
+        return                                        # the image card is not a text card: nothing to reserve there
+    need = QI.vram_need(imgs, env={"GPU_PCI": pci} if pci else None, cwd=cfg.get("cwd"))
+    reserve = QI.keep_reserve_mib("resident", need, int(imgs.get("reserve_mib") or QI.RESERVE_MIB))
+    if not reserve:
+        imgs["keep_vram"] = "streamed"
+        warn("--image-vram resident: the image engine could not be asked what it needs (it did not answer; run "
+             "the image engine once to see why); the image streams beside the text model instead, which stays "
+             "loaded - rerun setup when the engine can run, or write the reserve into the config's args by hand")
+        return
+    flag = "--vram-reserve-later-mib" if pci and pci in cards[1:] else "--vram-reserve-mib"
+    had = 0
+    if flag in args and args.index(flag) + 1 < len(args) and str(args[args.index(flag) + 1]).isdigit():
+        had = int(args[args.index(flag) + 1])
+    keep = max(reserve, had)
+    if flag in args and args.index(flag) + 1 < len(args):
+        args[args.index(flag) + 1] = str(keep)
+    else:
+        args += [flag, str(keep)]
+    cfg["args"] = args
+    total = sum(float(g.get("vram_gb") or 0) for g in gpus() if str(g.get("pci") or "").lower() in set(cards))
+    model_gb = float(cfg.get("model_gb") or 0)
+    if total and model_gb and keep / 1024 + model_gb > total:
+        warn(f"--image-vram resident: {keep} MiB kept free for the image plus the model's {model_gb:.0f} GB on "
+             f"{total:.0f} GB of VRAM: the engine reads part of the experts from RAM, so answers are slower - "
+             f"--image-vram streamed keeps the text model's speed instead")
+    there = pci or "the text model's card"
+    said = (f"images: {keep} MiB of VRAM stay free on {there} for the image model"
+            f" ({int(need.get('least_mib') or 0)} MiB streams it, {int(need.get('full_mib') or 0)} MiB holds it "
+            f"resident); the text model's expert cache is that much smaller")
+    ok(said + (f" ({had} MiB was already kept free there, more than the image needs)" if had > reserve else ""))
+
+
 def place_images(a, cfg: dict) -> None:
     """The "images" section's card (image_gpu), said as setup chose it."""
     if not isinstance(cfg.get("images"), dict):
@@ -8829,6 +8911,7 @@ def place_images(a, cfg: dict) -> None:
         g = next(x for x in gpus() if x["pci"] == pci)
         cfg["images"]["gpu_pci"] = pci
         ok(f"image GPU: {gpu_name(g)}, apart from the text model's: the images are made beside the chat")
+    image_keep_vram(a, cfg)
 
 
 # ------------------------------------------------------------------------------------------------ translation
@@ -10044,6 +10127,8 @@ def choices_from_config(cfg_path: Path) -> dict:
             # #493: --vram-reserve-mib given at setup (images write the default 700 themselves)
             "vram_reserve_mib": reserve if reserve is not None and (
                 vis is None or reserve != VISION["gpu"]["reserve_mib"]) else None,
+            "keep_vram": ((cfg.get("images") or {}).get("keep_vram")
+                          if isinstance(cfg.get("images"), dict) else None),
             "ram_reserve_gib": int(rr) / 1024 if rr.isdigit() and int(rr) > 0 else None}
 
 
@@ -12704,6 +12789,20 @@ OPTIONS = [
                      [OV.GPU_POLICIES[1], "Keep it loaded"], [OV.GPU_POLICIES[2], "Give VRAM back for the image"],
                      [OV.GPU_POLICIES[3], "Unload it, its conversation restored afterwards"]],
             default="auto", when=["images"]),
+    _option("image-vram", "The VRAM the image model keeps while the chat model is loaded",
+            "how much VRAM setup leaves on the card the image jobs use (default none: nothing - an image job takes "
+            "it when it runs, and the text model is unloaded for it when the image does not fit beside it, then "
+            "loaded again after it); streamed: the text model stays loaded and the image works in the VRAM that is "
+            "free, streaming its layers from RAM (slower images, no reload); resident: the image model's own need "
+            "(its engine's need at setup) is kept free, so images run at full speed and the text model's expert "
+            "cache gives that VRAM up",
+            place="images",
+            choices=[["none", "None: the text model may be unloaded for an image and loaded again after it"],
+                     ["streamed", "Keep the text model loaded; the image streams (slower, no reload)"],
+                     ["resident", "Keep the image model resident: full-speed images, less VRAM for the text "
+                                  "model"]],
+            default="none", when=["images"],
+            question="  The VRAM the image model keeps while the chat model is loaded?", cli={"default": None}),
     # ---- the translation model (serve/translate.py's MODELS)
     _option("translate", "Translation: a model of its own for the translation APIs and the web page's Translate tab "
             "(PLaMo 3 Translate, under the PLaMo Community License)",
@@ -13825,6 +13924,8 @@ def main() -> int:
                     a.vram_reserve_mib = ch.get("vram_reserve_mib")
                 if a.ram_reserve_gib is None:
                     a.ram_reserve_gib = ch.get("ram_reserve_gib")
+                if a.image_vram is None:            # the image model's VRAM, as this install had it
+                    a.image_vram = ch.get("keep_vram")
                 by_pci = {x["pci"]: x["index"] for x in gpus()}
                 if ch.get("split_pci") and all(pci in by_pci for pci in ch["split_pci"]):
                     # a layer split: set up across the same cards again

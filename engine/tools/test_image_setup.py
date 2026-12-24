@@ -299,3 +299,150 @@ class TrainingBases(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class KeepVram(unittest.TestCase):
+    """qimage's VRAM keep choices (setup --image-vram): the reserve, and the engine's own NEED line."""
+
+    def test_none_and_streamed_reserve_nothing(self):
+        need = {"least_mib": 2714, "full_mib": 12619}
+        self.assertEqual(QI.keep_reserve_mib("none", need), 0)
+        self.assertEqual(QI.keep_reserve_mib("streamed", need), 0)
+
+    def test_resident_reserves_the_whole_need_and_the_engines_own_reserve(self):
+        self.assertEqual(QI.keep_reserve_mib("resident", {"least_mib": 2714, "full_mib": 12619}, 512), 13131)
+
+    def test_no_number_reserves_nothing(self):
+        self.assertEqual(QI.keep_reserve_mib("resident", None), 0)
+        self.assertEqual(QI.keep_reserve_mib("resident", {"least_mib": 2714}), 0)
+
+    def _engine(self, text: str) -> Path:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        exe = Path(tmp.name) / QI.IMAGE_EXE
+        exe.write_text(text, encoding="utf-8")
+        exe.chmod(0o755)
+        return exe
+
+    @unittest.skipIf(sys.platform == "win32", "a stand-in engine is a script")
+    def test_the_engines_own_need_line(self):
+        exe = self._engine(
+            "#!/usr/bin/env python3\n"
+            "import sys\n"
+            "sys.stdout.write('READY budget_mib=512\\n')\n"
+            "sys.stdout.flush()\n"
+            "for line in sys.stdin:\n"
+            "    if line.startswith('NEED '):\n"
+            "        sys.stdout.write('NEED least_mib=2714 full_mib=12619 held_mib=0 free_mib=1429 cap_mib=32665 "
+            "host_mib=0\\n')\n"
+            "        sys.stdout.flush()\n")
+        need = QI.vram_need({"exe": str(exe), "diffusion_model": "d.gguf", "vae": "v.safetensors"}, timeout=60)
+        self.assertIsNotNone(need)
+        self.assertEqual(need["least_mib"], 2714)
+        self.assertEqual(need["full_mib"], 12619)
+
+    @unittest.skipIf(sys.platform == "win32", "a stand-in engine is a script")
+    def test_an_engine_that_never_answers_is_no_number(self):
+        exe = self._engine("#!/usr/bin/env python3\nimport time\ntime.sleep(60)\n")
+        self.assertIsNone(QI.vram_need({"exe": str(exe), "diffusion_model": "d.gguf", "vae": "v.safetensors"},
+                                       timeout=2))
+
+
+class ImageKeepVram(unittest.TestCase):
+    """setup --image-vram: the section's keep_vram, the policy, and the reserve in the text engine's args."""
+
+    def setUp(self):
+        import setup
+        self.setup = setup
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.cfg = {"gpu_pci": "0000:03:00.0", "split_pci": ["0000:07:00.0"], "model_gb": 60.0,
+                    "args": ["--native", "model.gguf"],
+                    "images": {"diffusion_model": "d.gguf", "vae": "v.safetensors", "gpu_policy": "auto"}}
+
+    def args(self) -> argparse.Namespace:
+        return argparse.Namespace(image_vram="none")
+
+    def gpus(self):
+        return [{"pci": "0000:03:00.0", "vram_gb": 31.9}, {"pci": "0000:07:00.0", "vram_gb": 31.9}]
+
+    def test_none_leaves_the_policy_and_the_args_alone(self):
+        with mock.patch.object(self.setup, "gpus", self.gpus):
+            self.setup.image_keep_vram(self.args(), self.cfg)
+        self.assertEqual(self.cfg["images"]["keep_vram"], "none")
+        self.assertEqual(self.cfg["images"]["gpu_policy"], "auto")
+        self.assertEqual(self.cfg["args"], ["--native", "model.gguf"])
+
+    def test_streamed_keeps_the_text_model_loaded_without_reserving(self):
+        a = argparse.Namespace(image_vram="streamed")
+        with mock.patch.object(self.setup, "gpus", self.gpus):
+            self.setup.image_keep_vram(a, self.cfg)
+        self.assertEqual(self.cfg["images"]["keep_vram"], "streamed")
+        self.assertEqual(self.cfg["images"]["gpu_policy"], "keep")
+        self.assertEqual(self.cfg["args"], ["--native", "model.gguf"])
+
+    def test_a_policy_that_gives_the_vram_back_is_kept_and_said(self):
+        self.cfg["images"]["gpu_policy"] = "unload"
+        a = argparse.Namespace(image_vram="resident")
+        with mock.patch.object(self.setup, "gpus", self.gpus):
+            self.setup.image_keep_vram(a, self.cfg)
+        self.assertEqual(self.cfg["images"]["gpu_policy"], "unload")
+        self.assertNotIn("--vram-reserve-mib", self.cfg["args"])
+
+    def test_resident_reserves_on_the_first_card(self):
+        need = {"least_mib": 2714, "full_mib": 12619}
+        with mock.patch.object(self.setup, "gpus", self.gpus), \
+                mock.patch.object(self.setup._qimage(), "vram_need", return_value=need):
+            self.setup.image_keep_vram(argparse.Namespace(image_vram="resident"), self.cfg)
+        args = self.cfg["args"]
+        self.assertEqual(args[args.index("--vram-reserve-mib") + 1], "13131")
+        self.assertNotIn("--vram-reserve-later-mib", args)
+        self.assertEqual(self.cfg["images"]["gpu_policy"], "keep")
+
+    def test_resident_on_a_later_card_reserves_that_card(self):
+        self.cfg["images"]["gpu_pci"] = "0000:07:00.0"
+        need = {"least_mib": 2714, "full_mib": 12619}
+        with mock.patch.object(self.setup, "gpus", self.gpus), \
+                mock.patch.object(self.setup._qimage(), "vram_need", return_value=need):
+            self.setup.image_keep_vram(argparse.Namespace(image_vram="resident"), self.cfg)
+        args = self.cfg["args"]
+        self.assertEqual(args[args.index("--vram-reserve-later-mib") + 1], "13131")
+        self.assertNotIn("--vram-reserve-mib", args)
+
+    def test_an_image_card_of_its_own_takes_no_reserve(self):
+        self.cfg["images"]["gpu_pci"] = "0000:09:00.0"
+        with mock.patch.object(self.setup, "gpus", self.gpus):
+            self.setup.image_keep_vram(argparse.Namespace(image_vram="resident"), self.cfg)
+        self.assertEqual(self.cfg["args"], ["--native", "model.gguf"])
+        self.assertEqual(self.cfg["images"]["keep_vram"], "resident")
+
+    def test_a_probe_with_no_answer_falls_back_to_streaming(self):
+        with mock.patch.object(self.setup, "gpus", self.gpus), \
+                mock.patch.object(self.setup._qimage(), "vram_need", return_value=None):
+            self.setup.image_keep_vram(argparse.Namespace(image_vram="resident"), self.cfg)
+        self.assertEqual(self.cfg["images"]["keep_vram"], "streamed")
+        self.assertEqual(self.cfg["images"]["gpu_policy"], "keep")
+        self.assertNotIn("--vram-reserve-mib", self.cfg["args"])
+
+    def test_a_bigger_reserve_already_there_is_kept(self):
+        self.cfg["args"] += ["--vram-reserve-mib", "14000"]
+        need = {"least_mib": 2714, "full_mib": 12619}
+        with mock.patch.object(self.setup, "gpus", self.gpus), \
+                mock.patch.object(self.setup._qimage(), "vram_need", return_value=need):
+            self.setup.image_keep_vram(argparse.Namespace(image_vram="resident"), self.cfg)
+        args = self.cfg["args"]
+        self.assertEqual(args[args.index("--vram-reserve-mib") + 1], "14000")
+
+    def test_the_choice_reaches_every_model_the_server_may_run(self):
+        self.cfg["image_models"] = [{"diffusion_model": "d2.gguf", "gpu_policy": "auto"}]
+        with mock.patch.object(self.setup, "gpus", self.gpus):
+            self.setup.image_keep_vram(argparse.Namespace(image_vram="streamed"), self.cfg)
+        self.assertEqual(self.cfg["image_models"][0]["keep_vram"], "streamed")
+        self.assertEqual(self.cfg["image_models"][0]["gpu_policy"], "keep")
+
+    def test_place_images_applies_the_choice(self):
+        a = argparse.Namespace(image_gpu="same", image_vram="streamed")
+        cfg = {"images": {}}
+        with mock.patch.object(self.setup, "image_keep_vram") as keep:
+            self.setup.place_images(a, cfg)
+        keep.assert_called_once_with(a, cfg)
