@@ -1,17 +1,19 @@
 # DeepSeek-V4.1-Flash-1214 capability record
 
-Updated: 2026-12-23. This is the implementation record `docs/MODEL_IMPLEMENTATION.md` requires for a new model. Status
+Updated: 2026-12-24. This is the implementation record `docs/MODEL_IMPLEMENTATION.md` requires for a new model. Status
 meanings are `PASS` (the exact advertised configuration passes end to end), `PARTIAL` (some paths work, the advertised
 capability is incomplete or untested), `FAIL` (required and currently failing), `UNKNOWN` (no adequate evidence) and
 `N/A` (evidence-backed absence or agreed out-of-scope). `PARTIAL`, `FAIL` and `UNKNOWN` block the advertisement of the
 row they belong to and keep the optimization gate locked.
 
-**Where this record stands (2026-12-23):** phase 0 (contract) is written and phase 3 has started on the product side —
+**Where this record stands (2026-12-24):** phase 0 (contract) is written and phase 3 has started on the product side —
 the XeWay catalog, fetch plan, per-machine fit and config writer — while four engine rows are still open (`E1`-`E4`
 below).  No DeepSeek-V4.1-Flash-1214 file has been run on this machine: the smallest offered build is 217 GB (unsloth
 `UD-IQ1_S`) against 259 GB free, and the engine-side gaps would stop two of the three repositories before a prompt.
 The engine-side evidence cited here is from upstream XeMaya's runs of the **1017** release of the same architecture
-(`engine/xemaya/STATUS.md`, `engine/xemaya/benchmarks/`), which says the code path works, not that 1214 works.
+(`engine/xemaya/STATUS.md`, `engine/xemaya/benchmarks/`), which says the code path works, not that 1214 works; the
+exception is `E1`'s `Q1_0` row code, which is built and parity-run on this machine's own toolchain (synthetic weights,
+no 1214 file).
 
 ## Contract
 
@@ -106,17 +108,17 @@ The architecture is compiled into the engine's plain path.  Evidence, by file:
 
 ### Open engine rows
 
-- **E1 — `Q1_0`'s row code is written, not built.** ggml type 41 is 128 values in 18 bytes: an FP16
-  scale and 16 bytes of sign bits, each value `+d` or `-d` (`dequantize_row_q1_0`, and the block in
-  `engine/third_party/main/ggml/ggml-common.h:180-185`).  At the pinned ggml (`3cf03257`) both host traits exist —
-  `to_float` in `ggml.c`'s type table and `vec_dot = ggml_vec_dot_q1_0_q8_0` with Q8_0 activations in `ggml-cpu.c`'s —
-  so `native_row_bytes`/`native_row_to_float`/`native_fmt` already take the type: **no new host decoder is needed**.
+- **E1 — `Q1_0`'s row code is built and its synthetic parity passes; a real `IQ1_S` layer is still owed.** ggml type
+  41 is 128 values in 18 bytes: an FP16 scale and 16 bytes of sign bits, each value `+d` or `-d`
+  (`dequantize_row_q1_0`, and the block in `engine/third_party/main/ggml/ggml-common.h:180-185`).  At the pinned ggml
+  (`3cf03257`) both host traits exist — `to_float` in `ggml.c`'s type table and `vec_dot = ggml_vec_dot_q1_0_q8_0`
+  with Q8_0 activations in `ggml-cpu.c`'s — so `native_row_bytes`/`native_row_to_float`/`native_fmt` already take the
+  type: **no new host decoder is needed**, and a CPU-tier expert of this type runs on ggml's own rows.
   `block_geometry` now has case 41 (`engine/include/strata/artifact/gguf_reader.hpp:236-240`), which two load-time
   checks needed: a Q1_0 tensor measured 0 bytes, so `expert_layout_from_gguf`'s `in_bounds` called the shard
   truncated (`expert_source.cpp:5737`), and a Q1_0 tensor that is a shard's last refused the file outright
   (`gguf_reader.hpp:629-633`).
-  The device side is written now too, and **not compiled here** (no SYCL compiler, no
-  `engine/third_party/main/llama.cpp`): `Split<41>`/`Fmt<41>` give the row dot its per-32-value sum (the block's sign
+  The device side: `Split<41>`/`Fmt<41>` give the row dot its per-32-value sum (the block's sign
   bytes as one 32-bit word, the plain 32-step loop for now), `dq_q1_0` decodes a 256-value piece for the prompt's F16
   route (`dequant_bf16.cpp`'s `geometry()` and `launch()`, `iq_kernels.cpp`'s `dq_dispatch`), `dq_covered` widens the
   five F16-route dequantizers' `is_iq` guard to it, `iq_row_bytes` sizes its rows, and `native_expert_supported` plus
@@ -125,10 +127,22 @@ The architecture is compiled into the engine's plain path.  Evidence, by file:
   and `native_mmvq` (that one is the dense GEMV and never sees an expert row).  The DS4.1 window path is
   `native_expert_grouped` through `MoeWindow::experts` (`engine/src/core/moe_window.cpp:710-795`); its `fused_gu` and
   `lds_down` modes stay off for this type, so the grouped `seg_dot_multi` and the plain down kernel carry it.
-  Qualify it before offering `IQ1_S`, in this order: `engine/tools/lint/run.sh`; the build; then on a card
-  `native_expert_parity --synthetic q1_0/q1_0@5120x1024` (the host format and the grouped kernel against
-  `ggml_vec_dot_q1_0_q8_0`), a real ISTA `IQ1_S` layer (`native_expert_parity <shard> <layer>`), and `ds41_parity`.
-  `IQ1_S` stays unlisted until that has run.
+  **Built and run here** (2026-12-23/24): icpx 2026.2 with `-DXEMAYA_ALLOW_ICPX=ON`, llama.cpp `3cf03257f` fetched by
+  CMake; `strata_kernels` and `native_expert_parity` link, and `native_expert_parity --synthetic` passes at both
+  widths — 2560/640: `cpu rel 1.23e-02  gpu rel 1.40e-02  cpu-gpu 1.57e-02`, gate and down dequant `0 of 1638400
+  values differ`; 5120/2304 (DS4.1's own hidden and expert width): `cpu rel 1.16e-02  gpu rel 1.33e-02  cpu-gpu
+  1.46e-02`, `0 of 11796480 values differ`, 0 failures at both.  `q4_K/q8_0` re-ran unchanged (0 failures) as the
+  control.  The bit-exact claim is the f32 dequantizer's against ggml's `dequantize_row_q1_0`; the row sums are held
+  to the harness's 3e-2 against the float reference, because `canon_layer` is false for this type — the CPU leg is
+  ggml's `ggml_vec_dot_q1_0_q8_0`, not a canon CPU kernel, so its sums are not bit-comparable to the grouped
+  kernel's.  Both pairs are registered in `engine/CMakeLists.txt` (`q1_0/q1_0`, `q1_0/q1_0@5120x2304`), and the run
+  fixed one gap it found: `iq_dequant_f32`'s guard (`embed_type_supported`, the embedding's i-quant and BF16) refused
+  type 41 before `dq_dispatch` was reached.  Two environment facts for anyone repeating it: the device link writes a
+  196 MB `sycl-device/strata_kernels.pic.o`, so `TMPDIR` has to be off this machine's tmpfs (mounted `usrquota`, and
+  the link failed with `Disk quota exceeded` twice before the build tree moved to a real disk); and the binary needs
+  `LD_LIBRARY_PATH` = a release's `engine/lib` plus the compiler's `lib`, with `ONEAPI_DEVICE_SELECTOR=level_zero:N`.
+  Still owed before offering `IQ1_S`: a real ISTA `IQ1_S` layer through `native_expert_parity <shard> <layer>` and
+  `ds41_parity`, which need the 103.83 GB backbone.  `IQ1_S` stays unlisted until those have run.
 - **E2 — a separate Engram file: written, not yet built.** `--engram-gguf PATH` in `plain_main`
   (`plain_generate.cpp:5096` the usage, `:5519` the parse, `:5769` a refusal on any architecture but `deepseek41`)
   opens the second GGUF once in `PlainModel::load_ds41` (`plain_ds41.cpp:241-266`): the table's type, row bytes and
@@ -137,10 +151,9 @@ The architecture is compiled into the engine's plain path.  Evidence, by file:
   `DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL.gguf`, exactly as llama.cpp's `--ple` expects; `xeway` now writes their
   configs with `--engram-gguf <the downloaded part>`, and only against a release whose `BUILDINFO` lists
   `deepseek41-engram` (`tools/make_release.sh` greps the binary for the option; the family's `config_needs`), so an
-  older release writes no config instead of one its engine would ignore.  **Not verified here:** this machine has no
-  SYCL compiler (`command -v clang++ icpx dpcpp` finds none) and `engine/third_party/main/llama.cpp` is absent, so the
-  engine was not built.  Not run: `engine/tools/lint/run.sh`, the build, `ds41_manifest_test`, a load of an ISTA file
-  with its part.  The root suite covers the `xeway` half (249 tests, 2026-12-23): the gate with and without the
+  older release writes no config instead of one its engine would ignore.  **Not built as a binary here:** these
+  sources pass a `-fsyntax-only` check under icpx 2026.2, the toolchain that built `E1`'s kernels, but the `strata`
+  target itself was not built, so `ds41_manifest_test` and a load of an ISTA file with its part have not run.  The root suite covers the `xeway` half (249 tests, 2026-12-23): the gate with and without the
   feature, the argument pointing at the part, and a missing part writing no config.
 - **E3 — image input is off.** `plain_generate.cpp:5759` allows `--vision` for `qwen35`, `qwen35moe`,
   `sensenova_loop`, `inkling2_loop`, `muse-glimmer` and `nemochonk` only; `deepseek41` takes the fallback.  The
@@ -255,19 +268,24 @@ python3 xeway sizes ds41        # dense + experts per quant, the recommended con
 What was run for this record: `tools/ds41_gguf_split.py` on every offered build (the table above; `IQ1_S` too, for
 `E1`: a 103.83 GB backbone = 5.74 GiB dense + 90.97 GiB of experts, 33.12 GB of them Q1_0, the tool's byte total
 matching the five shards to the 5.85 MB of headers), the metadata comparison of the three repositories, the 249-test
-root suite (249 passed, 34 s, this branch, 2026-12-23), and the CLI listings shown above.  The engine changes behind
-`E1` and `E2` were not compiled: no SYCL compiler and no `engine/third_party/main/llama.cpp` on this machine.  No model
-file was downloaded, no GPU window was opened, and the production server was not touched.
+root suite (249 passed, 34 s, this branch, 2026-12-23), and the CLI listings shown above.  For `E1`, the engine was
+built here on 2026-12-23/24 with icpx 2026.2 and the CMake-fetched llama.cpp `3cf03257f`
+(`native_expert_parity`, and `engine/tools/lint/run.sh` over the changed files: no finding of its own, the two that
+remain are in lines HEAD already carries — the `STRATA_DOWN_GRID` name from XPUWay 1.0 and seven long `CMakeLists`
+lines), and the synthetic `q1_0/q1_0` pairs ran on one B70 at 2560/640 and 5120/2304 with 0 failures (the numbers are
+under `E1`).  `E2`'s sources were not built as the `strata` binary, only checked with `-fsyntax-only`.  No model file
+was downloaded, no GPU window was opened, and the production server was not touched: the parity runs held a few MB of
+VRAM beside it.
 
 ## Order of work from here
 
-1. **`E2`** — written, not yet built: build `strata` where the SYCL toolchain and `engine/third_party/main/llama.cpp`
-   are present (`engine/tools/lint/run.sh`, the build, `ds41_manifest_test`, then an ISTA `IQ2_XXS` load with its
-   Engram part).  That build is also what puts `deepseek41-engram` on a release's `BUILDINFO`; until one exists,
-   `ds41-gsq` writes no config.
-2. **`E1`** — written, not yet built: build `strata`, then `native_expert_parity --synthetic q1_0/q1_0@5120x1024`, a
-   real ISTA `IQ1_S` layer, and `ds41_parity` against llama.cpp.  Only after those pass, offer `IQ1_S` (103.8 GB
-   backbone + the same 110.6 GB Engram file) and add its `deepseek41-q1_0` `BUILDINFO` marker.
+1. **`E2`** — written, not yet built: build `strata` (`engine/tools/lint/run.sh`, the build, `ds41_manifest_test`, then
+   an ISTA `IQ2_XXS` load with its Engram part).  That build is also what puts `deepseek41-engram` on a release's
+   `BUILDINFO`; until one exists, `ds41-gsq` writes no config.
+2. **`E1`** — its device code is built and the synthetic parity passes (both registered pair widths).  Owed: a real
+   ISTA `IQ1_S` layer through `native_expert_parity <shard> <layer>` and `ds41_parity` against llama.cpp, which need
+   the 103.83 GB backbone.  Only after those pass, offer `IQ1_S` (103.8 GB backbone + the same 110.6 GB Engram file)
+   and add its `deepseek41-q1_0` `BUILDINFO` marker.
 3. **A 1214 run on this machine** — one unsloth `UD-IQ1_S` (217 GB, fits the free disk), `xeway get`, a GPU window with
    `xeway status` checked after it (`AGENTS.md`): tokenizer, template, greedy parity against llama.cpp for the same
    build, a needle at 0.9 × 131072, and a measured high-water mark against this record's estimates.  `E8` closes.

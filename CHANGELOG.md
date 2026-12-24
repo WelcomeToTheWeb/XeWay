@@ -21,13 +21,16 @@ Notable changes to XeWay by release. Measured numbers apply to the setup named o
   builds add `--engram-gguf <the downloaded Engram file>`, and only against a release whose `BUILDINFO` lists
   `deepseek41-engram` (`tools/make_release.sh` detects it from the engine's `--engram-gguf`); an older release writes
   no config rather than one its engine would ignore.
-- **Engine gaps recorded, not hidden** (`docs/DEEPSEEK_V41_FLASH_1214_IMPLEMENTATION.md`): `Q1_0`'s row code is
-  written but unbuilt, so ISTA-DASLab's `IQ1_S` is not listed; pictures are left out of the `--vision` allowlist; no
-  `--draft` value takes the DSpark file; the block has one set of state, so one chat at a time. Both engine gaps (`E1`,
-  `E2`) are closed in the engine source — `--engram-gguf` for the separate Engram table, and `Q1_0`'s geometry, host
-  row dot, FP16 dequant route and grouped gate/up and down decode for `IQ1_S`'s experts — but **not compiled or run
-  here**: this machine has no SYCL compiler and no `engine/third_party/main/llama.cpp`. The record lists the parity
-  runs that must precede offering `IQ1_S`.
+- **Engine gaps recorded, not hidden** (`docs/DEEPSEEK_V41_FLASH_1214_IMPLEMENTATION.md`): pictures are left out of the
+  `--vision` allowlist, no `--draft` value takes the DSpark file, and the block has one set of state, so one chat at a
+  time. Both engine gaps (`E1`, `E2`) are closed in the engine source — `--engram-gguf` for the separate Engram table,
+  and `Q1_0`'s geometry, host row dot, FP16 dequant route and grouped gate/up and down decode for `IQ1_S`'s experts —
+  and `E1`'s device code is now built and parity-run here (icpx 2026.2 with the CMake-fetched llama.cpp `3cf03257f`):
+  at the default 2560/640 and at DS4.1's own 5120/2304 the GPU's `Q1_0` dequantizer matches ggml's
+  `dequantize_row_q1_0` bit for bit (0 of 11,796,480 values differ at the wide shape) and the grouped kernel sits
+  inside the harness's tolerance of the float reference against `ggml_vec_dot_q1_0_q8_0`, 0 failures, with both pairs
+  registered in CTest. `IQ1_S` stays unlisted until a real ISTA layer and `ds41_parity` pass, which need the 103.8 GB
+  backbone; `E2`'s sources are still syntax-checked only, as the `strata` binary was not built.
 - **Evidence:** the artifact and fit figures plus 10 catalog tests (`tests/test_catalog.py:DeepSeek41`); no 1214
   build has been run here yet (the smallest is 217 GB), and the record says so. Host suite: 249 tests pass.
 

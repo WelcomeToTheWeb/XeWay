@@ -4304,7 +4304,9 @@ void iq_dequant_f16(int t, const void* src, int64_t n, uint16_t* dst, void* stre
 }
 
 void iq_dequant_f32(int t, const void* src, int64_t n, float* dst, void* stream) {
-    require(n % 256 == 0 && embed_type_supported(t), "iq_dequant_f32");
+    // Q1_0 beside the embedding's types: an expert row's f32 dequant (native_expert_parity's bit-for-bit check
+    // against ggml's dequantize_row_q1_0); the embedding table itself stays i-quant and BF16
+    require(n % 256 == 0 && (embed_type_supported(t) || t == 41), "iq_dequant_f32");
     sync_if_needed(stream, launch_dequant_flat<float>(queue_for(stream), t, src, n, dst), "iq_dequant_f32");
 }
 

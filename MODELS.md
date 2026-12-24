@@ -481,8 +481,8 @@ rather than one its engine would ignore. The engine change is written but not ye
 | IQ2_XXS | 138.8 GB | 6.0 / 123.3 GiB | ✓ 1M × 1 | + 110.6 GB; 18 GiB from the SSD |
 
 Its `IQ1_S` (103.8 GB backbone: 5.74 GiB dense, 90.97 GiB of experts, 33.12 GB of them `Q1_0`) is not listed yet: the
-engine's `Q1_0` row code is written (`E1`) but no build has run it, so the size stays out of the catalog until a
-qualified release carries it.
+engine's `Q1_0` row code is built and passes its synthetic parity (`E1`, 2560/640 and 5120/2304), but no real `IQ1_S`
+layer has run here, so the size stays out of the catalog until a qualified release carries it.
 
 ### DeepSeek-V4.1-Flash-1214 Uncensored (AtomicChat)
 
