@@ -31,10 +31,10 @@ Notable changes to XeWay by release. Measured numbers apply to the setup named o
   inside the harness's tolerance of the float reference against `ggml_vec_dot_q1_0_q8_0`, 0 failures, with both pairs
   registered in CTest. On ISTA's own weights it passes too: shard 2 of the `IQ1_S` backbone is the one shard of the
   five with complete `Q1_0` expert triples, and its layers 0-3 run with 0 failures, as does `ds41_parity` (the DS4.1
-  attention and cache kernels) in both forms. `IQ1_S` is still unlisted for a catalog reason rather than an engine one:
-  `config_needs` is one string per family, and the type marker has to hold this single size back while the family's
-  `IQ1_M` and `IQ2_XXS` stay listed. `E2`'s sources are still syntax-checked only, as the `strata` binary was not
-  built.
+  attention and cache kernels) in both forms. `IQ1_S` is still unlisted by decision rather than for an engine reason:
+  it waits for a whole-model run here (103.83 GB backbone plus the 110.6 GB Engram file, then a GPU window), and after
+  that run the catalog needs a per-tier gate, as `config_needs` is one string per family. `E2`'s sources are still
+  syntax-checked only, as the `strata` binary was not built.
 - **Evidence:** the artifact and fit figures plus 10 catalog tests (`tests/test_catalog.py:DeepSeek41`); no 1214
   build has been run here yet (the smallest is 217 GB), and the record says so. Host suite: 249 tests pass.
 

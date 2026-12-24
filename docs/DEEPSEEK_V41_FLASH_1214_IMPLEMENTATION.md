@@ -148,10 +148,11 @@ The architecture is compiled into the engine's plain path.  Evidence, by file:
   passes too, `--selftest` and the full run, on one B70.  Its own header offers `ONEAPI_DEVICE_SELECTOR=opencl:cpu
   XEMAYA_CPU_DEVICE=1` for a host whose cards are leased, but nothing in this tree reads `XEMAYA_CPU_DEVICE` and the
   engine refuses a device list without a GPU, so that recipe does not work and the run needs a card.
-  With these green, the parity gate this record set for offering `IQ1_S` is met.  What the offer still needs is the
-  catalog's per-tier gate: `config_needs` is one string per family today, and `deepseek41-q1_0` has to hold this
-  single size back while the family's other sizes (`IQ1_M`, `IQ2_XXS`) stay listed — a `xeway` change with its own
-  tests.  Any throughput or long-context claim still needs a whole-model run (`E8`).
+  With these green, the parity gate this record set for offering `IQ1_S` is met.  The size still stays unlisted by
+  decision (2026-12-24): it waits for a whole-model run — the 103.83 GB backbone plus the 110.6 GB Engram file, then a
+  GPU window — and beyond that run the catalog needs a per-tier gate, since `config_needs` is one string per family
+  today and `deepseek41-q1_0` has to hold this single size back while the family's other sizes (`IQ1_M`, `IQ2_XXS`)
+  stay listed.  Any throughput or long-context claim needs that same run (`E8`).
 - **E2 — a separate Engram file: written, not yet built.** `--engram-gguf PATH` in `plain_main`
   (`plain_generate.cpp:5096` the usage, `:5519` the parse, `:5769` a refusal on any architecture but `deepseek41`)
   opens the second GGUF once in `PlainModel::load_ds41` (`plain_ds41.cpp:241-266`): the table's type, row bytes and
@@ -294,10 +295,10 @@ MB to a few hundred MB of VRAM beside it.
 1. **`E2`** — written, not yet built: build `strata` (`engine/tools/lint/run.sh`, the build, `ds41_manifest_test`, then
    an ISTA `IQ2_XXS` load with its Engram part).  That build is also what puts `deepseek41-engram` on a release's
    `BUILDINFO`; until one exists, `ds41-gsq` writes no config.
-2. **`E1`** — done as evidence: built, and its parity passes on synthetic weights (both pair widths), on ISTA's real
-   rows (layers 0-3 of shard 2) and in `ds41_parity`.  Next: offer `IQ1_S` (103.8 GB backbone + the same 110.6 GB
-   Engram file), which needs the catalog's per-tier gate for `deepseek41-q1_0` — a `xeway` change with its own tests —
-   and, for any speed claim, a whole-model run.
+2. **`E1`** — engine evidence complete: built, and its parity passes on synthetic weights (both pair widths), on
+   ISTA's real rows (layers 0-3 of shard 2) and in `ds41_parity`.  The size is held out of the catalog by decision
+   until a whole-model run (103.83 GB backbone + 110.6 GB Engram file, then a GPU window); its per-tier
+   `config_needs` follows only if that run passes, and any speed figure comes from it too.
 3. **A 1214 run on this machine** — one unsloth `UD-IQ1_S` (217 GB, fits the free disk), `xeway get`, a GPU window with
    `xeway status` checked after it (`AGENTS.md`): tokenizer, template, greedy parity against llama.cpp for the same
    build, a needle at 0.9 × 131072, and a measured high-water mark against this record's estimates.  `E8` closes.
