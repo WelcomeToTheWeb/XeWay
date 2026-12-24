@@ -8852,16 +8852,12 @@ def image_keep_vram(a, cfg: dict) -> None:
         return
     # resident: the number is the image engine's own need at 1024 x 1024 with 256 prompt ids (the size most
     # requests ask for; a bigger image keeps more free at job time and may fall back to loading the model)
-    cards = [str(p).lower() for p in (cfg.get("gpu_pci"), *(cfg.get("split_pci") or [])) if p]
-    args = list(cfg.get("args") or [])
-    if "--split-device" in args:                      # a split named in the args (an older setup, or an edit)
-        at = args.index("--split-device")
-        if at + 1 < len(args):
-            cards += [p.strip().lower() for p in str(args[at + 1]).split(",") if p.strip() not in ("", "0")]
-    pci = str(imgs.get("gpu_pci") or "").lower()
-    if pci and pci not in cards:
+    flag = QI.reserve_flag(cfg)
+    pci = QI.image_card(cfg)
+    if not flag:
         ok(f"images: the image model is on {pci}, a card of its own: the text model keeps every card it has")
         return                                        # the image card is not a text card: nothing to reserve there
+    args = list(cfg.get("args") or [])
     need = QI.vram_need(imgs, env={"GPU_PCI": pci} if pci else None, cwd=cfg.get("cwd"))
     reserve = QI.keep_reserve_mib("resident", need, int(imgs.get("reserve_mib") or QI.RESERVE_MIB))
     if not reserve:
@@ -8870,7 +8866,6 @@ def image_keep_vram(a, cfg: dict) -> None:
              "the image engine once to see why); the image streams beside the text model instead, which stays "
              "loaded - rerun setup when the engine can run, or write the reserve into the config's args by hand")
         return
-    flag = "--vram-reserve-later-mib" if pci and pci in cards[1:] else "--vram-reserve-mib"
     had = 0
     if flag in args and args.index(flag) + 1 < len(args) and str(args[args.index(flag) + 1]).isdigit():
         had = int(args[args.index(flag) + 1])
@@ -8880,7 +8875,10 @@ def image_keep_vram(a, cfg: dict) -> None:
     else:
         args += [flag, str(keep)]
     cfg["args"] = args
-    total = sum(float(g.get("vram_gb") or 0) for g in gpus() if str(g.get("pci") or "").lower() in set(cards))
+    if keep == reserve:                 # a figure this wrote: xeway image-vram can take exactly it back
+        QI.note_reserve(imgs, flag, keep, had)
+    cards = set(QI.text_cards(cfg))
+    total = sum(float(g.get("vram_gb") or 0) for g in gpus() if str(g.get("pci") or "").lower() in cards)
     model_gb = float(cfg.get("model_gb") or 0)
     if total and model_gb and keep / 1024 + model_gb > total:
         warn(f"--image-vram resident: {keep} MiB kept free for the image plus the model's {model_gb:.0f} GB on "

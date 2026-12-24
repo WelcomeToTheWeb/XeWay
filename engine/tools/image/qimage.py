@@ -1952,8 +1952,8 @@ def image_config(quant: str, exe: Path, models_dir: Path, *, model: str = DEFAUL
 VRAM_KEEP = ("none", "streamed", "resident")
 VRAM_KEEP_DEFAULT = "none"
 RESERVE_MIB = 512          # serve/images.py's "reserve_mib": the VRAM the image engine leaves free when it sizes itself
-PROBE_BUDGET_MIB = 512     # the probe's --budget-mib: NEED reads the files' shapes, and a small budget leaves a
-                           # running server's VRAM alone
+# the probe's --budget-mib: NEED reads the files' shapes, and a small budget leaves a running server's VRAM alone
+PROBE_BUDGET_MIB = 512
 
 
 def vram_need(cfg: Mapping, *, width: int = 1024, height: int = 1024, tokens: int = 256, timeout: float = 180.0,
@@ -2049,3 +2049,66 @@ def keep_reserve_mib(choice: str, need: Mapping | None, reserve_mib: int = RESER
         return 0
     full = int(need.get("full_mib") or 0)
     return full + max(0, int(reserve_mib)) if full > 0 else 0
+
+
+def text_cards(cfg: Mapping) -> list[str]:
+    """The PCI addresses the text engine's cards have: the config's "gpu_pci" and "split_pci", and a layer split
+    named in its args instead ("--split-device 0000:03:00.0,0000:07:00.0", which older configs carry)."""
+    cards = [str(p).lower() for p in (cfg.get("gpu_pci"), *(cfg.get("split_pci") or [])) if p]
+    args = [str(a) for a in cfg.get("args") or []]
+    if "--split-device" in args:
+        at = args.index("--split-device")
+        if at + 1 < len(args):
+            cards += [p.strip().lower() for p in args[at + 1].split(",") if p.strip() not in ("", "0")]
+    return cards
+
+
+def image_card(cfg: Mapping) -> str:
+    """The card the image jobs use: the "images" section's "gpu_pci", or "" for the text model's first card."""
+    imgs = cfg.get("images")
+    return str((imgs or {}).get("gpu_pci") or "").lower() if isinstance(imgs, Mapping) else ""
+
+
+def reserve_flag(cfg: Mapping) -> str:
+    """The text engine's VRAM reserve flag for the card the image jobs use: --vram-reserve-later-mib when that card
+    is a later one of a layer split, --vram-reserve-mib on the first, and "" when the image model has a card of its
+    own (nothing of the text engine's is there to keep free)."""
+    cards = text_cards(cfg)
+    pci = image_card(cfg)
+    if not cards:
+        return "--vram-reserve-mib"            # one card, or a config that names none: the image shares it
+    if pci and pci not in cards:
+        return ""
+    return "--vram-reserve-later-mib" if pci and pci in cards[1:] else "--vram-reserve-mib"
+
+
+KEEP_RESERVE_KEY = "keep_vram_reserve"     # an "images" section's record of the reserve this feature wrote
+
+
+def note_reserve(imgs, flag: str, mib: int, had: int) -> None:
+    """Record on an "images" section the reserve this feature wrote for --image-vram resident (KEEP_RESERVE_KEY, a
+    dict: "mib" what was written, "flag" where, "had" what was there before it).  When `had` is the number a record
+    already names as its own, that record's "had" is kept - the figure from before the feature, not the one a rewrite
+    of it left - so taking the reserve back gives the config exactly what it had, whether setup or xeway wrote it and
+    how many times."""
+    if not isinstance(imgs, dict):
+        return
+    prev = imgs.get(KEEP_RESERVE_KEY)
+    before = had
+    if isinstance(prev, Mapping) and str(prev.get("mib")) == str(had) and str(prev.get("flag") or "") == flag:
+        before = int(prev.get("had") or 0)
+    imgs[KEEP_RESERVE_KEY] = {"mib": int(mib), "had": int(before or 0), "flag": flag}
+
+
+def recorded_reserve(cfg: Mapping) -> tuple[str, int, int]:
+    """The reserve an "images" section records as written by this feature (KEEP_RESERVE_KEY): (the flag, the number
+    written, what was there before), or ("", 0, 0) when it records none."""
+    imgs = cfg.get("images")
+    if not isinstance(imgs, Mapping):
+        return ("", 0, 0)
+    rec = imgs.get(KEEP_RESERVE_KEY)
+    if not isinstance(rec, Mapping):
+        return ("", 0, 0)
+    flag = str(rec.get("flag") or "")
+    mib = int(rec.get("mib") or 0)
+    return (flag, mib, int(rec.get("had") or 0)) if flag and mib > 0 else ("", 0, 0)
