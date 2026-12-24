@@ -355,13 +355,14 @@ class Page(unittest.TestCase):
     @unittest.skipUnless(shutil.which("node"), "node is not installed")
     def test_expert_heat_brightens_with_use_and_keeps_zero_visible(self):
         line = re.search(r"const expertHeat = .*?;", self.JS, re.S).group(0)
-        calls = "[[null, null, 0, 8], [null, null, 7, 8], [0, 100, 0, 8], [25, 100, 0, 8], [100, 100, 0, 8]]"
+        calls = "[[null, null, 0, 8], [null, null, 7, 8], [0, 100, 0, 8], [25, 100, 0, 8], [50, 100, 0, 8], [100, 100, 0, 8]]"
         out = subprocess.run(["node", "-e", f"{line}console.log(JSON.stringify({calls}.map((a) => expertHeat(...a))))"],
                              capture_output=True, text=True, check=True).stdout
-        best_rank, last_rank, zero, quarter, peak = json.loads(out)
+        best_rank, last_rank, zero, quarter, half, peak = json.loads(out)
         self.assertEqual((best_rank, last_rank, zero, peak), (1, 0.12, 0.12, 1))
-        self.assertGreater(quarter, zero)
-        self.assertLess(quarter, peak)
+        # use maps to brightness as a share of the busiest cell, so barely-used experts stay at the muted end
+        self.assertAlmostEqual(quarter, zero + (peak - zero) / 4, places=6)
+        self.assertAlmostEqual(half, zero + (peak - zero) / 2, places=6)
 
     @unittest.skipUnless(shutil.which("node"), "node is not installed")
     def test_only_new_expert_use_counts_towards_a_flash(self):
@@ -417,15 +418,30 @@ console.log(JSON.stringify([
         self.assertIn("const units = x.units?.length ? unitsOnCard(x, i) : null;", die)
         self.assertIn("if (x.whole && !units)", die)
 
+    def test_an_unused_expert_group_sits_on_a_muted_grey_of_each_theme(self):
+        light = re.search(r":root\{([^}]*)\}", self.CSS).group(1)
+        dark = re.search(r'\[data-theme="dark"\]\{([^}]*)\}', self.CSS).group(1)
+        mute = re.compile(r"--expert-muted:#([0-9a-f]{6})")
+        a, b = mute.search(light).group(1), mute.search(dark).group(1)
+        self.assertNotEqual(a, b)                       # each theme picks its own cold end
+        for hexed in (a, b):
+            rgb = [int(hexed[i:i + 2], 16) for i in (0, 2, 4)]
+            self.assertLess(max(rgb) - min(rgb), 64)    # a grey, not a second blue
+        group = re.search(r"\.die \.expert-group\{([^}]*)\}", self.CSS).group(1)
+        self.assertNotIn("opacity", group)              # cold cells keep their own colour, not the card's
+        flash = re.search(r"@keyframes expert-use\{(.*?)\}\}", self.CSS, re.S).group(1)
+        self.assertNotIn("opacity", flash)              # settling must not dim a cell below its own mix
+
     def test_new_use_flashes_and_reduced_motion_uses_a_static_highlight(self):
-        self.assertIn("min-width:0;opacity:var(--heat,1)", self.CSS)
+        self.assertIn("min-width:0;background:color-mix(in oklab,var(--vram) calc(var(--heat,1)*100%),"
+                      "var(--expert-muted))", self.CSS)
         self.assertIn(
             ".die .expert-group.in-use{position:relative;z-index:1;animation:expert-use "
             "calc(.55s + .55s * var(--flash,1)) ease-out}", self.CSS)
-        self.assertIn("@keyframes expert-use{0%{opacity:1;filter:brightness(calc(1.2 + .6 * var(--flash,1)))", self.CSS)
-        self.assertIn("100%{opacity:var(--heat);", self.CSS)
+        self.assertIn("@keyframes expert-use{0%{filter:brightness(calc(1.2 + .6 * var(--flash,1)))", self.CSS)
+        self.assertIn("100%{filter:brightness(1);", self.CSS)
         reduced = self.CSS.split("@media (prefers-reduced-motion:reduce){", 1)[1]
-        self.assertIn(".die .expert-group.in-use{animation:none;opacity:1;"
+        self.assertIn(".die .expert-group.in-use{animation:none;"
                       "filter:brightness(calc(1.15 + .5 * var(--flash,1)))", reduced)
 
     @unittest.skipUnless(shutil.which("node"), "node is not installed")

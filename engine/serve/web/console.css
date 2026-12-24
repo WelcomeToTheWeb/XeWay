@@ -1,15 +1,15 @@
 /* SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors */
 /* SPDX-License-Identifier: LGPL-3.0-or-later */
-/* The web console, in the logo's colours: a black ground and blue secondary light.  Expert heat cells brighten with
-   use; the host's placement scale stays VRAM, RAM, disk.  Sky is reading, blue is writing.  Green, amber and red only
-   ever mean a status.  Every connection is drawn as lines between pins, as the logo's chip has them.
-   Dark is the default, light is <html data-theme="light">. */
+/* The web console, in the logo's colours: a black ground and blue secondary light.  Expert heat cells warm from a
+   muted grey to the VRAM blue with use; the host's placement scale stays VRAM, RAM, disk.  Sky is reading, blue is
+   writing.  Green, amber and red only ever mean a status.  Every connection is drawn as lines between pins, as the
+   logo's chip has them.  Dark is the default, light is <html data-theme="light">. */
 /* Outfit (SIL Open Font License 1.1, third_party/main/outfit/OFL.txt) */
 @font-face{font-family:"Outfit";src:url("../fonts/outfit-latin-wght.woff2") format("woff2");font-weight:100 900;font-display:swap}
 :root{
   --bg:#f3f6fd; --board:#dfe9fc; --glow:#c3d8fb; --raised:#fff; --line:#cbd6ee; --ink:#0a1a45; --soft:#4d5f8c; --accent:#1b5fd6; --tint:#e3ecfd;
   --ok:#00805a; --warn:#8a5300; --bad:#b3261e; --bad-tint:#fdeaea;
-  --pin-a:#1b5fd6; --pin-b:#4f9cf0; --vram:#2f80ed; --ram:#93a9d8; --disk:#cdd8ef; --track:#d3def4; --trace:#a9bce4;
+  --pin-a:#1b5fd6; --pin-b:#4f9cf0; --vram:#2f80ed; --expert-muted:#b9c4d6; --ram:#93a9d8; --disk:#cdd8ef; --track:#d3def4; --trace:#a9bce4;
   --read:#4a9df0; --write:#1b5fd6;
   --mono:ui-monospace,"SF Mono","Cascadia Code",Consolas,"Liberation Mono",monospace;
   color-scheme:light;
@@ -17,7 +17,7 @@
 [data-theme="dark"]{
   --bg:#000; --board:#02050c; --glow:#062a55; --raised:#050a14; --line:#12263f; --ink:#edf4ff; --soft:#91a4c2; --accent:#62b0ff; --tint:rgba(40,130,246,.16);
   --ok:#2fe0a0; --warn:#ffc74d; --bad:#ff9490; --bad-tint:rgba(255,95,95,.13);
-  --pin-a:#1769e0; --pin-b:#55b8ff; --vram:#2f80ed; --ram:#1d3657; --disk:#070d18; --track:#0b1628; --trace:#173a63;
+  --pin-a:#1769e0; --pin-b:#55b8ff; --vram:#2f80ed; --expert-muted:#182742; --ram:#1d3657; --disk:#070d18; --track:#0b1628; --trace:#173a63;
   --read:#55b8ff; --write:#2f80ed;
   color-scheme:dark;
 }
@@ -94,9 +94,9 @@ main{flex:1;min-width:0;display:flex;flex-direction:column}
 .die .expert-grid{width:100%;overflow:visible;display:grid;gap:3px;align-content:start;padding:1px}
 .die .expert-groups{grid-auto-flow:column;grid-auto-columns:minmax(0,1fr)}
 .die .expert{display:block;aspect-ratio:1;min-width:5px;border:1px solid var(--line);border-radius:2px;background:var(--vram)}
-.die .expert-group{aspect-ratio:auto;width:100%;height:14px;min-width:0;opacity:var(--heat,1)}
+.die .expert-group{aspect-ratio:auto;width:100%;height:14px;min-width:0;background:color-mix(in oklab,var(--vram) calc(var(--heat,1)*100%),var(--expert-muted))}
 .die .expert-group.in-use{position:relative;z-index:1;animation:expert-use calc(.55s + .55s * var(--flash,1)) ease-out}
-@keyframes expert-use{0%{opacity:1;filter:brightness(calc(1.2 + .6 * var(--flash,1)));box-shadow:0 0 0 2px var(--pin-b),0 0 calc(5px + 9px * var(--flash,1)) var(--pin-b)}100%{opacity:var(--heat);filter:brightness(1);box-shadow:0 0 0 0 transparent,0 0 0 0 transparent}}
+@keyframes expert-use{0%{filter:brightness(calc(1.2 + .6 * var(--flash,1)));box-shadow:0 0 0 2px var(--pin-b),0 0 calc(5px + 9px * var(--flash,1)) var(--pin-b)}100%{filter:brightness(1);box-shadow:0 0 0 0 transparent,0 0 0 0 transparent}}
 .die .expert:hover{outline:2px solid var(--ink);outline-offset:1px}
 .die .layer-grid{grid-auto-flow:column;grid-auto-columns:minmax(8px,1fr);grid-template-rows:repeat(5,14px)}
 .die .layer{aspect-ratio:auto;width:100%;height:14px;min-width:0}
@@ -235,5 +235,5 @@ footer{position:sticky;bottom:0;display:flex;gap:24px;justify-content:space-betw
   .host{gap:8px 20px}.host .note{margin-left:0}#sum{display:none}
 }
 @keyframes run-down{to{background-position:0 24px}}
-@media (prefers-reduced-motion:reduce){.trace.on i{animation:none;background:var(--pin-b)}.die .expert-group.in-use{animation:none;opacity:1;filter:brightness(calc(1.15 + .5 * var(--flash,1)));box-shadow:0 0 0 2px var(--pin-b),0 0 calc(4px + 8px * var(--flash,1)) var(--pin-b)}}
+@media (prefers-reduced-motion:reduce){.trace.on i{animation:none;background:var(--pin-b)}.die .expert-group.in-use{animation:none;filter:brightness(calc(1.15 + .5 * var(--flash,1)));box-shadow:0 0 0 2px var(--pin-b),0 0 calc(4px + 8px * var(--flash,1)) var(--pin-b)}}
 @media (forced-colors:active){.die i,.host i,.bar i,.bars i,.split i,.trace i,.link i{forced-color-adjust:none}}

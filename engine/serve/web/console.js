@@ -162,9 +162,10 @@ const expertsOf = (c, i) => {
   const totals = tr("c.expertTotals", "expert totals · no usage ranking");
   return x.tensor ? `${layersOf(c, i)} · ${totals}` : totals;
 };
+// the heat is a share of the busiest cell's use: 0.12 is the muted grey of an unused cell, 1 the VRAM blue at the peak
 const expertHeat = (uses, peak, rank, ranked) => uses == null
   ? Math.max(0.12, 1 - 0.88 * rank / Math.max(1, ranked - 1))
-  : uses > 0 && peak > 0 ? 0.2 + 0.8 * Math.sqrt(uses / peak) : 0.12;
+  : uses > 0 && peak > 0 ? 0.12 + 0.88 * uses / peak : 0.12;
 // 160 cells make at most 32 columns at five rows; a cell holds a band of the existing expert ranking.
 const groupUnits = (units, target = 160) => { const size = Math.max(1, Math.ceil(units.length / target)); return Array.from({length: Math.ceil(units.length / size)}, (_, k) => units.slice(k * size, (k + 1) * size)); };
 // every grid is five rows: more cells become columns, fewer leave the grid's last rows out
@@ -196,7 +197,8 @@ const linkOf = (c) => (c.link_gen ? `Gen${c.link_gen} x${c.link_width}` : null);
 const bar = (v) => el("div", {class: "bar"}, el("i", {style: {width: Math.max(0, Math.min(100, (v || 0) * 100)) + "%"}}));
 const gauge = (name, v, words) => el("div", {class: "gauge"}, el("span", null, name), bar(v), el("span", null, words));
 
-// a chip's core: resident experts as a heat grid, brighter with real use (or with rank when counts are unavailable)
+// a chip's core: resident experts as a heat grid, muted grey when cold and VRAM blue with real use (or with rank when
+// counts are unavailable)
 function die(i) {
   const x = S.experts, c = x?.cards?.[i] || x?.cards?.[0], vram = x?.cards?.length || 0;
   if (!x?.known) return el("span", {class: "none"}, x ? tr("c.noExperts", "This engine reports no expert placement.") : "");
