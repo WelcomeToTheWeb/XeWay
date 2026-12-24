@@ -77,7 +77,8 @@ xestrata --setup --images no
 | `reload` | `lazy` | When to reload text model after `unload` (`lazy` / `eager`) |
 | `crop_edit` / `lora_bake` | `true` / `true` | Crop-and-paste mask editing / bake LoRAs into weights |
 | `lora_dir` | `<data>/models/loras` | Shared LoRA directory |
-| `keep_vram` | `none` | setup's `--image-vram` choice; `streamed`/`resident` also make setup write `"gpu_policy": "keep"`, and `resident` the text engine's `--vram-reserve-mib` (or `--vram-reserve-later-mib` on a later card) |
+| `keep_vram` | `none` | setup's `--image-vram` choice, or `xeway image-vram`'s; `streamed`/`resident` also write `"gpu_policy": "keep"`, and `resident` the text engine's `--vram-reserve-mib` (or `--vram-reserve-later-mib` on a later card) |
+| `keep_vram_reserve` | — | `resident`'s record of that reserve (`mib` written, `flag` where, `had` what was there before), so `xeway image-vram none\|streamed` gives back exactly what the feature took |
 
 ## Web UI, chat, and skills
 
@@ -138,7 +139,10 @@ The **Video** tab runs SeedVR2 video upscaling and SAM 3.1 video object tracking
   reload, slower images. `resident` also keeps the image model's own need free - the engine's `NEED` for a
   1024 x 1024 image, asked at setup - through the text engine's `--vram-reserve-mib` (or
   `--vram-reserve-later-mib`), so images run at full speed; that VRAM is expert cache the text model gives up, and
-  setup warns when the reserve leaves the model reading experts from RAM.
+  setup warns when the reserve leaves the model reading experts from RAM. `xeway image-vram <choice>` applies the
+  choice to every config with image generation (the TUI wizard's **Image gen** step has the same row), and takes back
+  a reserve the feature wrote earlier; a reserve it did not write stays, and the server reads the choice at its next
+  start.
 - **Same GPU (`--image-gpu-policy`):**
 
 | Policy | Behavior |

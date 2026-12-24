@@ -395,7 +395,8 @@ class Wizard:
                         "shared": False,
                         "ple": None, "extra": "", "options": {},
                         "vision": "off", "video": dict(getattr(X, "VIDEO_DEFAULT", {})),
-                        "images": None, "uncensored": True, "port": str(self.free_port()), "network": False,
+                        "images": None, "img_vram": None, "uncensored": True, "port": str(self.free_port()),
+                        "network": False,
                         "api_key": False, "key": "", "aliases": "", "save": True,
                         "name": self.preset_name or "", "start": True}
         self.had_images = False
@@ -463,7 +464,7 @@ class Wizard:
         if step == "vision":
             return f["vision"]
         if step == "images":
-            return f["images"] or "off"
+            return f["images"] + f" (vram {f.get('img_vram') or 'none'})" if f["images"] else "off"
         if step == "access":
             return f"{'network' if f['network'] else 'local'} :{f['port']}" + (" key" if f["api_key"] else "")
         if step == "review":
@@ -581,6 +582,7 @@ class Wizard:
             self.f["split_at"] = None
             self.f["vision"] = "images" if self.e.get("vision") else "off"
             self.f["images"] = None
+            self.f["img_vram"] = None
             self.had_images = False
         self.go(1)
 
@@ -612,7 +614,8 @@ class Wizard:
             "api_key": bool(p.get("api_key", key)), "key": key, "kv": p.get("kv") or X.arg_of(cfg, "--kv"),
             "extra": p.get("extra_args") if isinstance(p.get("extra_args"), str) else
             (cfg.get("xeway") or {}).get("extra_args", ""),
-            "images": (cfg.get("images") or {}).get("quant") or ("Q8_0" if cfg.get("images") else None)})
+            "images": (cfg.get("images") or {}).get("quant") or ("Q8_0" if cfg.get("images") else None),
+            "img_vram": X.image_vram_of(cfg) if cfg.get("images") and hasattr(X, "image_vram_of") else None})
         if self.f["api_key"] and not key:            # a preset that wants one, on a model that has none yet
             self.f["key"] = X.new_api_key()
         self.had_images = bool(cfg.get("images"))
@@ -1000,6 +1003,10 @@ class Wizard:
             out.append((f"Add image generation ({f['images']}, ~{IMAGE_GB.get(f['images'], 20)} GB)", "text"))
         elif not f["images"] and self.had_images:
             out.append(("Disable image generation (files kept)", "text"))
+        was_vram = X.image_vram_of(self.m["cfg"]) if self.m else "none"
+        if f["images"] and (not self.had_images or (f.get("img_vram") or "none") != was_vram):
+            out.append((f"Image model's VRAM {f.get('img_vram') or 'none'}, for every config with image generation",
+                        "text"))
         if f["save"]:
             out.append((f"Save preset presets/{f['name'] or '?'}.json", "text"))
         if f["start"]:

@@ -1109,7 +1109,16 @@ def wiz_rows(app, wz) -> list[dict]:
         rows += [
             {"key": "images", "label": "Image generation", "value": f"{g.left} {on or 'off'} {g.right}",
              "style": "text", "kind": "cycle",
-             "help": "Adds POST /v1/images/generations beside chat (reserves ~5.5 GiB VRAM)."},
+             "help": "Adds POST /v1/images/generations beside chat (what it keeps in VRAM is the choice below)."},
+            {"key": "img_vram", "label": "Image VRAM beside chat",
+             "value": f"{g.left} {f.get('img_vram') or 'none'} {g.right}",
+             "style": "text" if on else "mute", "kind": "cycle",
+             "help": "What the image model keeps in VRAM while the text model is loaded. none: an image job unloads "
+                     "the text model when the image does not fit beside it, then loads it again. streamed: the text "
+                     "model stays loaded and the image streams what does not fit from RAM (slower images, no "
+                     "reload). resident: the image model's need stays free on its card, out of the text model's "
+                     "expert cache (full-speed images). Applies to every config with image generation; the server "
+                     "reads it at its next start."},
             {"key": "uncensored", "label": "Uncensored build", "value": "yes" if f["uncensored"] else "no",
              "style": "text" if on else "mute", "kind": "toggle", "help": "Uncensored fine-tune or original build."},
             cont]

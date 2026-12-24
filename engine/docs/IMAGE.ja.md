@@ -68,7 +68,8 @@ xestrata --setup --images no
 | `reload` | `lazy` | `unload` 後のテキストモデル復帰タイミング（`lazy` / `eager`） |
 | `crop_edit` / `lora_bake` | `true` / `true` | マスク領域の切り出し拡大編集 / LoRA の重み焼き込み |
 | `lora_dir` | `<data>/models/loras` | LoRA 配置ディレクトリ（全モデル共有） |
-| `keep_vram` | `none` | setup の `--image-vram` の記録。`streamed`/`resident` では `"gpu_policy": "keep"` も書き、`resident` ではテキストエンジンの `--vram-reserve-mib`（後のカードなら `--vram-reserve-later-mib`）も書く |
+| `keep_vram` | `none` | setup の `--image-vram`（または `xeway image-vram`）の記録。`streamed`/`resident` では `"gpu_policy": "keep"` も書き、`resident` ではテキストエンジンの `--vram-reserve-mib`（後のカードなら `--vram-reserve-later-mib`）も書く |
+| `keep_vram_reserve` | — | `resident` が書いた予約の記録（書いた `mib`、`flag`、それ以前の `had`）。`xeway image-vram none\|streamed` は、この機能が取った分だけを正確に戻す |
 
 ## Web UI・チャット・スキル
 
@@ -116,7 +117,7 @@ vLLM-Omni / OpenAI 互換の画像・動画 API を提供します。認証は�
 ## GPU のメモリの分け合い
 
 - **別 GPU（`--image-gpu auto`）**: テキストモデルが使っていない単体 GPU に画像処理を割り当て、画像生成中もチャットを止めません。2 枚構成で 2 枚目を補助エキスパートキャッシュにしている場合は、画像ジョブの間だけ数十 ms で一時解放して終了後に復帰します。
-- **画像モデルのために VRAM を残す（`--image-vram`、設定の `keep_vram`）**: 3 つの選択肢で、いずれも実行時に同じポリシー判定を通る。`none`（既定）は何も残さず、テキストモデルの隣に収まらない画像はモデルを解放して画像の後に読み込み直す。`streamed` は `"gpu_policy": "keep"` を書き、テキストモデルを読み込んだまま空き VRAM で画像を動かし、収まらない層を RAM からストリーミングする（再読み込みなし、画像は遅い）。`resident` はさらに画像モデル自身の必要量（setup 時に聞く 1024 x 1024 の `NEED`）を空けておき、テキストエンジンの `--vram-reserve-mib`（後のカードなら `--vram-reserve-later-mib`）で維持するので画像は最高速度で動く。その VRAM はテキストモデルが手放すエキスパートキャッシュであり、確保後にモデルがエキスパートを RAM から読むことになる場合は setup が警告する。
+- **画像モデルのために VRAM を残す（`--image-vram`、設定の `keep_vram`）**: 3 つの選択肢で、いずれも実行時に同じポリシー判定を通る。`none`（既定）は何も残さず、テキストモデルの隣に収まらない画像はモデルを解放して画像の後に読み込み直す。`streamed` は `"gpu_policy": "keep"` を書き、テキストモデルを読み込んだまま空き VRAM で画像を動かし、収まらない層を RAM からストリーミングする（再読み込みなし、画像は遅い）。`resident` はさらに画像モデル自身の必要量（setup 時に聞く 1024 x 1024 の `NEED`）を空けておき、テキストエンジンの `--vram-reserve-mib`（後のカードなら `--vram-reserve-later-mib`）で維持するので画像は最高速度で動く。その VRAM はテキストモデルが手放すエキスパートキャッシュであり、確保後にモデルがエキスパートを RAM から読むことになる場合は setup が警告する。`xeway image-vram <選択肢>` は画像生成を持つすべての設定に同じ選択を適用し（TUI ウィザードの **Image gen** ステップにも同じ行がある）、この機能が以前に書いた予約は取り戻す。この機能が書いていない予約はそのまま残り、選択はサーバーの次回起動時に読まれる。
 - **同一 GPU（`--image-gpu-policy`）**:
 
 | ポリシー | 動作 |

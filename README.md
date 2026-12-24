@@ -279,6 +279,8 @@ xeway set ID apikey on             # make an API key (printed) and require it; o
 xeway set ID kv int8               # KV cache type: int8 | fp16 | q4_0 | k8v4 (Qwen families)
 xeway set ID flags "--prefill 2048" # custom engine flags; "-" removes them again
 xeway set ID images on Q8_0        # add Qwen-Image-2.1-Turbo image generation (off removes it)
+xeway image-vram streamed          # image model's VRAM beside the loaded text model: none | streamed | resident,
+                                   # for every config with image generation (setup's --image-vram; reads at start)
 ```
 
 Before opening a server to your network, turn on an API key (`xeway set ID apikey on`, or the setup's Access step).

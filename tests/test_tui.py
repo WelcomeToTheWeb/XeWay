@@ -108,6 +108,7 @@ def fake_backend(running=True, presets=True):
     X.quant_of = lambda m: "UD-IQ3_XXS" if m.get("cfg") is cfg else ""
     X.model_groups = lambda ms: [{"base": m, "layouts": [], "ids": {m["id"]}} for m in ms]
     X.images_supported = lambda cfg=None, e=None: "" if (e or {}).get("arch", "qwen") == "qwen" else "not here"
+    X.image_vram_of = lambda cfg: (cfg.get("images") or {}).get("keep_vram") or "none"
     X.vision_modes = lambda c: (["off", "images", "video"], "")
     X.vision_mode = lambda c: "images"
     X.config_key = lambda c: (c or {}).get("api_key") if isinstance((c or {}).get("api_key"), str) else None
@@ -177,7 +178,7 @@ def fake_backend(running=True, presets=True):
             return ret
         return f
     for n in ("start", "stop", "delete_preset", "save_preset", "remove_model", "apply_settings", "images_on",
-              "images_off"):
+              "images_off", "images_vram"):
         setattr(X, n, record(n))
     def fetch(e, t, say=print, progress=None):
         X.calls.append("fetch")
@@ -448,6 +449,28 @@ class Wizard(Fixture):
         self.wait_jobs()
         self.assertEqual(self.X.calls[:3], ["fetch", "apply_settings", "save_preset"])
         self.assertIn("start", self.X.calls)
+
+    def test_image_vram_row_and_finish(self):
+        self.X.images_vram = lambda choice, say=print, skip=None: self.X.calls.append(
+            ("images_vram", choice, skip)) or True
+        self.app.open_wizard(model=self.app.live_view["models"][0])
+        wz = self.app.wizard
+        self.walk_to("images")
+        rows = V.wiz_rows(self.app, wz)
+        r = next(x for x in rows if x["key"] == "img_vram")
+        self.assertIn("none", r["value"])
+        self.assertEqual(r["style"], "mute")                  # no image generation yet
+        wz.idx = rows.index(r)
+        self.keys("RIGHT")
+        self.assertEqual(wz.f["img_vram"], "streamed")
+        wz.f["images"] = "Q8_0"                               # images already here: the choice, applied at Finish
+        wz.had_images = True
+        self.walk_to("finish")
+        r = next(x for x in V.wiz_rows(self.app, wz) if x["key"] == "do")
+        wz.idx = V.wiz_rows(self.app, wz).index(r)
+        self.keys("ENTER")
+        self.wait_jobs()
+        self.assertIn(("images_vram", "streamed", None), self.X.calls)
 
     def test_engine_options_step(self):
         opts = [{"key": "prefill", "flag": "--prefill", "title": "Prompt chunk size", "accuracy": "bits",

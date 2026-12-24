@@ -849,6 +849,9 @@ class App:
             f["video"][name] = choices[(i + d) % len(choices)]
         elif key == "images":
             wz.cycle("images", [None] + list(X.IMAGE_QUANTS[::-1]), d)
+        elif key == "img_vram":
+            f["img_vram"] = f.get("img_vram") or "none"
+            wz.cycle("img_vram", list(getattr(X, "IMG_VRAM", ("none", "streamed", "resident"))), d)
         elif key == "uncensored":
             f["uncensored"] = not f["uncensored"]
         elif key == "network":
@@ -914,6 +917,7 @@ class App:
         settings, preset = wz.settings(), wz.settings(for_preset=True)
         name = f["name"] if f["save"] else None
         images, unc, had = f["images"], f["uncensored"], wz.had_images
+        vram = f.get("img_vram") or "none"
         start = f["start"]
 
         def job(say, progress):
@@ -931,10 +935,17 @@ class App:
             except (ValueError, OSError) as ex:
                 return ("err", f"settings not saved: {ex}")
             if images and not had:
-                if not X.images_on(m, images, unc, say=say, progress=progress):
+                if not X.images_on(m, images, unc, vram=vram, say=say, progress=progress):
                     return ("err", "image generation was not added: see the Log")
             elif not images and had:
                 X.images_off(m)
+            if images and hasattr(X, "images_vram"):   # the choice is the machine's, not one model's
+                if not had:                     # the installer wrote it here; every other config gets the same
+                    progress(f"image model VRAM: {vram}, for every config with image generation")
+                    X.images_vram(vram, say=say, skip=m["id"])
+                elif vram != X.image_vram_of(m["cfg"]):
+                    progress(f"image model VRAM: {vram}, for every config with image generation")
+                    X.images_vram(vram, say=say)
             if name:
                 try:
                     X.save_preset(name, {**preset, "model": m["id"]})

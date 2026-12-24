@@ -38,6 +38,14 @@
                            release: at each start a model moves to the newest release built for its shape, a newer
                            engine too (follow, the default); should it not start there it goes back and that release
                            is not tried again for it. pin keeps its release; follow tries the skipped ones again
+    xeway image-vram none|streamed|resident
+                           what the image model keeps in VRAM while the text model is loaded, for every config that has
+                           image generation (the same choice as setup's --image-vram): none - an image job gets the
+                           VRAM when it runs, and the text model is unloaded for it when the image does not fit
+                           beside it, then loaded again after; streamed - the text model stays loaded and the image
+                           streams what does not fit from RAM (slower images, no reload); resident - the image
+                           model's need for a 1024 x 1024 image stays free on its card, out of the text model's
+                           expert cache (full-speed images).  Takes effect at the server's next start
     xeway set ID layout one|split[:N|auto]|tensor|replicas|helper[:MiB]
                            how a Qwen4-35B-A3B model uses two cards: its layers split between them (the default), or
                            tensor parallel (both cards run every layer, each half of it: faster decode up to four
@@ -98,6 +106,7 @@ full-system-monitoring stack, with Grafana at XEWAY_GRAFANA, default http://loca
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import shutil
@@ -4967,9 +4976,10 @@ def layout_cfg(cfg: dict, layout: str, split_at=None, helper_mib: int | None = N
         prof = arg_of(cfg, "--expert-profile-save")
         conv = arg_of(cfg, "--conversation-save")
         res = arg_of(cfg, "--vram-reserve-mib") or "512"
+        img_res = image_reserve_of(cfg)             # what the pictures keep free beside the replica on their card
         reps = []
         for i, pci in enumerate(cards):
-            r = str(IMAGE_RESERVE_MIB) if cfg.get("images") and i == 0 else ("512" if cfg.get("images") else res)
+            r = str(img_res) if cfg.get("images") and i == 0 else ("512" if cfg.get("images") else res)
             a = ["--batch", str(par), "--vram-reserve-mib", r]
             if prof:
                 pp = Path(prof)
@@ -5042,7 +5052,11 @@ def layout_cfg(cfg: dict, layout: str, split_at=None, helper_mib: int | None = N
         if "--no-prefill-borrow" not in cfg.get("args", []):
             rs.setdefault("flags_added", []).append("--no-prefill-borrow")
             cfg["args"].append("--no-prefill-borrow")
-        if arg_of(cfg, "--vram-reserve-mib") == str(IMAGE_RESERVE_MIB):   # the pictures' VRAM goes with them
+        # the pictures' VRAM goes with them: the number their choice recorded, or what images_on writes (a vision
+        # encoder's own reserve stays)
+        img_res = image_reserve_of(cfg)
+        held = arg_of(cfg, "--vram-reserve-mib") or "0"
+        if held.isdigit() and int(held) > 512 and int(held) in {img_res, IMAGE_RESERVE_MIB}:
             if cfg.get("images"):
                 arg("--vram-reserve-mib", "512")       # (back with the pictures when the layout is undone)
             else:
@@ -5650,11 +5664,14 @@ def images_supported(cfg: dict | None = None, e: dict | None = None) -> str:
     return ""
 
 
-def images_on(m: dict, quant: str = "Q8_0", uncensored: bool = True, say=print, progress=None) -> bool:
+def images_on(m: dict, quant: str = "Q8_0", uncensored: bool = True, vram: str | None = None, say=print,
+              progress=None) -> bool:
     """Add image generation to model `m`: the engine's installer (engine/tools/image/install.py) downloads and checks
     Qwen-Image-2.1-Turbo (about 20 GB at Q8_0) and writes the config's "images" section; then the image engine is the
     release's.  Qwen expert-cache models keep VRAM reserved on the card (gpu_policy=keep); other architectures use
-    gpu_policy=auto (separate unused GPU, free VRAM, or unload/reload around the image job)."""
+    gpu_policy=auto (separate unused GPU, free VRAM, or unload/reload around the image job).  `vram` (IMG_VRAM) is the
+    image model's VRAM while the text model is loaded, as setup's --image-vram: the installer writes it and the
+    reserve, so none of the family's own choice above is applied."""
     why = images_supported(m["cfg"])
     if why:
         say(f"! {why}")
@@ -5662,13 +5679,19 @@ def images_on(m: dict, quant: str = "Q8_0", uncensored: bool = True, say=print, 
     if quant not in IMAGE_QUANTS:
         say(f"! the image model's size is one of {', '.join(IMAGE_QUANTS)}")
         return False
+    if vram is not None and vram not in IMG_VRAM:
+        say(f"! the image model's VRAM is one of {', '.join(IMG_VRAM)}")
+        return False
     rel = release_of(m["cfg"])
     keep_beside = (family_of(m) or {}).get("arch") == "qwen"
+    policy = ("keep" if vram in ("streamed", "resident") else "auto") if vram else ("keep" if keep_beside else "auto")
     py = rel / ".venv/bin/python"
     cmd = [str(py if py.exists() else sys.executable), str(HERE / "engine/tools/image/install.py"),
            "--config", str(m["path"]), "--model", "qwen-image-turbo" + ("-uncensored" if uncensored else ""),
-           "--quant", quant, "--gpu", "same", "--gpu-policy", "keep" if keep_beside else "auto",
+           "--quant", quant, "--gpu", "same", "--gpu-policy", policy,
            "--ssd-offload", "on", "--tools", "no", "--sam3-license", "no", "--yes"]
+    if vram:
+        cmd += ["--image-vram", vram]
     if progress:
         progress("downloading the image model (Qwen-Image-2.1-Turbo)")
     pr = subprocess.Popen(cmd, cwd=str(HERE / "engine"), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
@@ -5690,13 +5713,17 @@ def images_on(m: dict, quant: str = "Q8_0", uncensored: bool = True, say=print, 
         say("! the image installer wrote no \"images\" section")
         return False
     if keep_beside:
-        im.update({"exe": str(rel / "engine/xestrata-image"), "ssd_offload": False, "gpu_policy": "keep"})
-        res = arg_of(cfg, "--vram-reserve-mib")
-        if not (res and res.isdigit() and int(res) >= IMAGE_RESERVE_MIB):
-            set_arg(cfg, "--vram-reserve-mib", str(IMAGE_RESERVE_MIB))
-        cfg["vram_elastic"] = False
+        im.update({"exe": str(rel / "engine/xestrata-image"), "ssd_offload": False})
+        if vram is None:
+            im["gpu_policy"] = "keep"
+            res = arg_of(cfg, "--vram-reserve-mib")
+            if not (res and res.isdigit() and int(res) >= IMAGE_RESERVE_MIB):
+                set_arg(cfg, "--vram-reserve-mib", str(IMAGE_RESERVE_MIB))
+            cfg["vram_elastic"] = False
     else:
-        im.update({"exe": str(rel / "engine/xestrata-image"), "ssd_offload": True, "gpu_policy": "auto"})
+        im.update({"exe": str(rel / "engine/xestrata-image"), "ssd_offload": True})
+        if vram is None:
+            im["gpu_policy"] = "auto"
     path.write_text(json.dumps(cfg, indent=2))
     m["cfg"] = cfg
     say(f"image generation added to {m['id']} ({im.get('model_name', 'qwen-image')}, {quant})")
@@ -5704,13 +5731,13 @@ def images_on(m: dict, quant: str = "Q8_0", uncensored: bool = True, say=print, 
 
 
 def images_off(m: dict) -> None:
-    """Take image generation out of model `m`'s config (its files stay) and give the card's VRAM back."""
+    """Take image generation out of model `m`'s config (its files stay) and give the card's VRAM back: the reserve the
+    images' VRAM choice recorded, or the one images_on writes."""
     path = Path(m["path"])
     cfg = json.loads(path.read_text())
+    take_back_image_reserve(cfg)
     cfg.pop("images", None)
     cfg.pop("image_models", None)
-    if arg_of(cfg, "--vram-reserve-mib") == str(IMAGE_RESERVE_MIB):
-        set_arg(cfg, "--vram-reserve-mib", "512")
     rs = (cfg.get("xeway") or {}).get("layout_restore") or {}    # a layout that took them out: not back with it
     if (rs.get("keys") or {}).get("images"):
         rs["keys"]["images"] = None
@@ -5719,6 +5746,247 @@ def images_off(m: dict) -> None:
         rs["args"]["--vram-reserve-mib"] = "512"
     path.write_text(json.dumps(cfg, indent=2))
     m["cfg"] = cfg
+
+
+# ---- the VRAM the image model keeps, for every config that has images (xeway image-vram) -------------
+IMG_VRAM = ("none", "streamed", "resident")
+IMG_VRAM_WORDS = {
+    "none": "an image job takes the VRAM when it runs: the text model is unloaded for it when the image does not fit "
+            "beside it, then loaded again after",
+    "streamed": "the text model stays loaded; the image works in the VRAM that is free and streams the rest from RAM "
+                "(slower images, no reload)",
+    "resident": "the image model's need stays free on its card beside the text model (full-speed images, that much "
+                "less expert cache)",
+}
+_IMG_NEED: dict[str, dict | None] = {}      # an images section's key -> the engine's NEED, asked once a run
+
+
+@contextlib.contextmanager
+def image_path():
+    """engine/ and engine/tools/image on sys.path while the image setup's own module is used (qimage, and serve/ what
+    it asks the image engine with), taken off again after."""
+    added = [str(p) for p in (HERE / "engine", HERE / "engine/tools/image") if str(p) not in sys.path]
+    sys.path[:0] = added
+    try:
+        yield
+    finally:
+        for p in added:
+            with contextlib.suppress(ValueError):
+                sys.path.remove(p)
+
+
+def image_tools():
+    """engine/tools/image/qimage.py, the image setup's own pieces (VRAM_KEEP, vram_need, reserve_flag), or None when
+    the checkout has none."""
+    with image_path():
+        try:
+            import qimage
+        except ImportError:
+            return None
+    return qimage
+
+
+def image_sections(cfg: dict) -> list[dict]:
+    """A config's images sections: "images", and the entries of "image_models" (a second model, an edit model)."""
+    out = []
+    for key in ("images", "image_models"):
+        v = cfg.get(key)
+        for sec in (v if isinstance(v, list) else [v]):
+            if isinstance(sec, dict):
+                out.append(sec)
+    return out
+
+
+def image_vram_of(cfg: dict) -> str:
+    """The image model's VRAM a config records (its first images section's "keep_vram"): one of IMG_VRAM, "none" when
+    it names none (a config from before the choice existed)."""
+    secs = image_sections(cfg)
+    choice = str((secs[0].get("keep_vram") if secs else "") or "")
+    return choice if choice in IMG_VRAM else "none"
+
+
+def image_reserve_of(cfg: dict) -> int:
+    """The VRAM a config's image generation keeps free on the card its jobs use: the number an apply recorded
+    (qimage.recorded_reserve: "mib" of its "keep_vram_reserve"); 512 for a config that recorded a choice but no
+    number (none and streamed set nothing aside); IMAGE_RESERVE_MIB for a config from before the choice existed
+    (what images_on writes)."""
+    secs = image_sections(cfg)
+    if not secs:
+        return 0
+    QI = image_tools()
+    if QI is not None:
+        flag, mib, _had = QI.recorded_reserve(cfg)
+        if mib > 0 and arg_of(cfg, flag) == str(mib):   # still in force: what the config keeps free today
+            return mib
+    return 512 if any(s.get("keep_vram") for s in secs) else IMAGE_RESERVE_MIB
+
+
+def image_need_mib(cfg: dict, say=None) -> dict | None:
+    """What the config's image model needs for one 1024 x 1024 image with 256 prompt ids (the image engine's own NEED:
+    least_mib streamed, full_mib resident), asked of the engine once a run.  None when it cannot be asked."""
+    secs = image_sections(cfg)
+    imgs = cfg.get("images") if isinstance(cfg.get("images"), dict) else (secs[0] if secs else None)
+    QI = image_tools()
+    if not imgs or QI is None:
+        return None
+    pci = QI.image_card(cfg)
+    key = "|".join(str(x or "") for x in (imgs.get("exe"), imgs.get("model_name"), pci))
+    if key not in _IMG_NEED:
+        if say:
+            say("asking the image engine what it needs (it starts for the question and ends)")
+        with image_path():
+            _IMG_NEED[key] = QI.vram_need(imgs, env={"GPU_PCI": pci} if pci else None, cwd=cfg.get("cwd"))
+    return _IMG_NEED[key]
+
+
+def take_back_image_reserve(cfg: dict) -> int:
+    """Give the text engine back the VRAM the image feature reserved on its card: lower --vram-reserve-mib (or the
+    layer split's --vram-reserve-later-mib) when its value is one this feature wrote - the reserve a config records
+    (qimage.recorded_reserve), taken back to the figure that was there before it, or IMAGE_RESERVE_MIB that images_on
+    writes, taken back to 512.  A vision encoder's own reserve, or a figure the owner wrote, stays.  Returns the MiB
+    given back."""
+    QI = image_tools()
+    rec_flag, rec_mib, rec_had = QI.recorded_reserve(cfg) if QI is not None else ("", 0, 0)
+    plans: list[tuple[str, int]] = []      # flag -> the figure to put back there
+    for f in ("--vram-reserve-mib", "--vram-reserve-later-mib"):
+        have = arg_of(cfg, f)
+        if not (have and have.isdigit()):
+            continue
+        if f == rec_flag and int(have) == rec_mib:
+            plans.append((f, max(512, rec_had)))     # what this feature wrote, back to what was there before it
+        elif int(have) == IMAGE_RESERVE_MIB:         # what images_on writes
+            plans.append((f, 512))
+    given = 0
+    rs = (cfg.get("xeway") or {}).get("layout_restore") or {}
+    for f, want in plans:
+        have = arg_of(cfg, f) or "0"
+        if int(have) <= want:
+            continue
+        given += int(have) - want
+        set_arg(cfg, f, str(want))
+        if (rs.get("args") or {}).get(f) == have:
+            rs["args"][f] = str(want)
+    if given:                           # the record named what it wrote, which no longer holds: gone with it
+        for sec in image_sections(cfg):
+            if QI is not None:
+                sec.pop(QI.KEEP_RESERVE_KEY, None)
+    return given
+
+
+def set_image_vram(cfg: dict, choice: str, need: dict | None = None, say=None) -> dict:
+    """Write the image model's VRAM choice (`choice`, one of IMG_VRAM) into every images section of `cfg`, as setup's
+    --image-vram does: "keep_vram" on each section, "gpu_policy": keep for streamed and resident (none hands the cards
+    back to the policy ladder), and for resident the image model's own need kept free by the text engine.  A reserve
+    an earlier choice wrote is taken back first (take_back_image_reserve).  resident asks the image engine what it
+    needs when `need` is not given.  Returns {"mib", "flag", "given", "why"}: what stays free, by which flag, what was
+    given back, and what could not be done ("" when all was)."""
+    QI = image_tools()
+    if QI is None:
+        raise ValueError("no image setup in this checkout (engine/tools/image/qimage.py): run ./install.sh")
+    if choice not in IMG_VRAM:
+        raise ValueError(f"image-vram {choice}: choose one of {', '.join(IMG_VRAM)}")
+    secs = image_sections(cfg)
+    if not secs:
+        return {"mib": 0, "flag": "", "given": 0, "why": "no images section"}
+    args_before = list(cfg.get("args") or [])
+
+    def done(out: dict) -> dict:
+        if list(cfg.get("args") or []) == args_before:  # taken back and written again: the expert cache keeps it
+            out["given"] = 0
+        return out
+
+    was = {str(s.get("keep_vram") or "") for s in secs}
+    for sec in secs:
+        sec["keep_vram"] = choice
+    for sec in secs:                # keep: the text model stays loaded; auto: the ladder unloads it when it must
+        pol = str(sec.get("gpu_policy") or "auto")
+        if choice in ("streamed", "resident"):
+            if pol in ("auto", "keep"):
+                sec["gpu_policy"] = "keep"
+        elif pol == "keep" and was & {"streamed", "resident"}:
+            sec["gpu_policy"] = "auto"
+    given = take_back_image_reserve(cfg)
+    out = {"mib": 0, "flag": "", "given": given, "why": ""}
+    if choice == "none":
+        return done(out)
+    imgs = cfg["images"] if isinstance(cfg.get("images"), dict) else secs[0]
+    pol = str(imgs.get("gpu_policy") or "auto")
+    if pol not in ("auto", "keep"):
+        out["why"] = (f'the images\' "gpu_policy" is {pol}: the text model gives its VRAM back (or is unloaded) for '
+                      f"an image whatever is reserved here")
+        return done(out)
+    if choice == "streamed":
+        return done(out)
+    flag = QI.reserve_flag(cfg)
+    pci = QI.image_card(cfg)
+    if not flag:                    # the image card is no text card: nothing of the text engine's to keep free
+        out["why"] = f"the image model is on {pci}, a card of its own: the text model keeps every card it has"
+        return done(out)
+    need = need or image_need_mib(cfg, say=say)
+    reserve = QI.keep_reserve_mib("resident", need, int(imgs.get("reserve_mib") or QI.RESERVE_MIB))
+    if not reserve:
+        for sec in secs:
+            sec["keep_vram"] = "streamed"
+        out["why"] = ("the image engine could not be asked what it needs, so the image streams beside the text model "
+                      "instead (run the image engine once to see why)")
+        return done(out)
+    have = arg_of(cfg, flag)
+    had = int(have) if have and have.isdigit() else 0
+    keep = max(reserve, had)
+    set_arg(cfg, flag, str(keep))
+    if keep == reserve:             # a figure this wrote, so a later choice can take exactly it back
+        QI.note_reserve(imgs, flag, keep, had)
+    out.update({"mib": keep, "flag": flag})
+    if keep > reserve:
+        out["why"] = f"{had} MiB was already kept free there, more than the image needs ({reserve})"
+    elif need:
+        out["why"] = (f"{int(need.get('least_mib') or 0)} MiB streams it, {int(need.get('full_mib') or 0)} MiB holds "
+                      f"it resident")
+    return done(out)
+
+
+def images_vram(choice: str, say=print, skip: str | None = None) -> bool:
+    """Apply the image model's VRAM choice (`choice`: none, streamed or resident) to every config with image
+    generation, as setup's --image-vram writes it (all but the model named `skip`, which has it already).  True when a
+    config was written; takes effect at a server's next start."""
+    if choice not in IMG_VRAM:
+        say(f"! the image model's VRAM is one of {', '.join(IMG_VRAM)}")
+        return False
+    QI = image_tools()
+    if QI is None:
+        say("! no image setup in this checkout (engine/tools/image/qimage.py): run ./install.sh")
+        return False
+    todo = [m for m in models() if not m.get("error") and m["id"] != skip and image_sections(m["cfg"])]
+    if not todo:
+        say(("no other config has image generation" if skip else "no config has image generation")
+            + " to set it for (xeway set ID images on)")
+        return False
+    wrote = 0
+    for m in todo:
+        path = Path(m["path"])
+        cfg = json.loads(path.read_text())
+        before = json.dumps(cfg, sort_keys=True)
+        try:
+            res = set_image_vram(cfg, choice, say=lambda s, _id=m["id"]: say(f"  {_id}: {s}"))
+        except ValueError as e:
+            say(f"! {m['id']}: {e}")
+            continue
+        if json.dumps(cfg, sort_keys=True) != before:
+            path.write_text(json.dumps(cfg, indent=2))
+            m["cfg"] = cfg
+            wrote += 1
+        bits = [f"{m['id']}: {choice}"]
+        if res["mib"]:
+            bits.append(f"{res['mib']} MiB stays free on {QI.image_card(cfg) or 'the first card'}")
+        if res["given"]:
+            bits.append(f"{res['given']} MiB given back to the expert cache")
+        say(f"{bits[0]} ({', '.join(bits[1:])})" if len(bits) > 1 else bits[0])
+        if res["why"]:
+            say(f"  {res['why']}")
+    if wrote:
+        say(f"image model VRAM: {IMG_VRAM_WORDS[choice]} - {wrote} config{'s' if wrote != 1 else ''} written; a "
+            f"running server reads it at its next start")
+    return wrote > 0
 
 
 def previewed(m: dict, p: dict) -> dict:
@@ -6461,6 +6729,12 @@ def main(argv: list[str]) -> int:
         except (ValueError, RuntimeError, OSError) as e:
             print(f"! {e}")
             return 1
+    if cmd in ("image-vram", "images-vram"):
+        if len(argv) < 3 or argv[2] not in IMG_VRAM:
+            print(f"usage: xeway image-vram {'|'.join(IMG_VRAM)}"
+                  "   (what the image model keeps in VRAM while the text model is loaded, for every config with images)")
+            return 2
+        return 0 if images_vram(argv[2]) else 1
     if cmd == "set":
         if len(argv) < 5 or argv[3] not in ("port", "alias", "access", "context", "concurrency", "gpus", "card",
                                             "cards", "vision", "apikey", "images", "kv", "flags", "layout", "shared",
