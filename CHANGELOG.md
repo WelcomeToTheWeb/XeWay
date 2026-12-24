@@ -29,8 +29,12 @@ Notable changes to XeWay by release. Measured numbers apply to the setup named o
   at the default 2560/640 and at DS4.1's own 5120/2304 the GPU's `Q1_0` dequantizer matches ggml's
   `dequantize_row_q1_0` bit for bit (0 of 11,796,480 values differ at the wide shape) and the grouped kernel sits
   inside the harness's tolerance of the float reference against `ggml_vec_dot_q1_0_q8_0`, 0 failures, with both pairs
-  registered in CTest. `IQ1_S` stays unlisted until a real ISTA layer and `ds41_parity` pass, which need the 103.8 GB
-  backbone; `E2`'s sources are still syntax-checked only, as the `strata` binary was not built.
+  registered in CTest. On ISTA's own weights it passes too: shard 2 of the `IQ1_S` backbone is the one shard of the
+  five with complete `Q1_0` expert triples, and its layers 0-3 run with 0 failures, as does `ds41_parity` (the DS4.1
+  attention and cache kernels) in both forms. `IQ1_S` is still unlisted for a catalog reason rather than an engine one:
+  `config_needs` is one string per family, and the type marker has to hold this single size back while the family's
+  `IQ1_M` and `IQ2_XXS` stay listed. `E2`'s sources are still syntax-checked only, as the `strata` binary was not
+  built.
 - **Evidence:** the artifact and fit figures plus 10 catalog tests (`tests/test_catalog.py:DeepSeek41`); no 1214
   build has been run here yet (the smallest is 217 GB), and the record says so. Host suite: 249 tests pass.
 

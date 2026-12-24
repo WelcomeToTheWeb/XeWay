@@ -108,8 +108,8 @@ The architecture is compiled into the engine's plain path.  Evidence, by file:
 
 ### Open engine rows
 
-- **E1 — `Q1_0`'s row code is built and its synthetic parity passes; a real `IQ1_S` layer is still owed.** ggml type
-  41 is 128 values in 18 bytes: an FP16 scale and 16 bytes of sign bits, each value `+d` or `-d`
+- **E1 — `Q1_0`'s row code is built, and its parity passes on synthetic weights and on ISTA-DASLab's real rows.** ggml
+  type 41 is 128 values in 18 bytes: an FP16 scale and 16 bytes of sign bits, each value `+d` or `-d`
   (`dequantize_row_q1_0`, and the block in `engine/third_party/main/ggml/ggml-common.h:180-185`).  At the pinned ggml
   (`3cf03257`) both host traits exist — `to_float` in `ggml.c`'s type table and `vec_dot = ggml_vec_dot_q1_0_q8_0`
   with Q8_0 activations in `ggml-cpu.c`'s — so `native_row_bytes`/`native_row_to_float`/`native_fmt` already take the
@@ -141,8 +141,17 @@ The architecture is compiled into the engine's plain path.  Evidence, by file:
   196 MB `sycl-device/strata_kernels.pic.o`, so `TMPDIR` has to be off this machine's tmpfs (mounted `usrquota`, and
   the link failed with `Disk quota exceeded` twice before the build tree moved to a real disk); and the binary needs
   `LD_LIBRARY_PATH` = a release's `engine/lib` plus the compiler's `lib`, with `ONEAPI_DEVICE_SELECTOR=level_zero:N`.
-  Still owed before offering `IQ1_S`: a real ISTA `IQ1_S` layer through `native_expert_parity <shard> <layer>` and
-  `ds41_parity`, which need the 103.83 GB backbone.  `IQ1_S` stays unlisted until those have run.
+  On the real thing: shard 2 of ISTA's `IQ1_S` backbone (20.67 GB of the 103.83 GB set) is the only shard carrying
+  complete Q1_0 expert triples, and `native_expert_parity <that shard> 0 1 2 3` reports `cpu rel 1.14e-02 .. 1.22e-02`,
+  `gpu rel 1.33e-02 .. 1.38e-02`, 0 failures on all four layers.  `ds41_parity` — the DS4.1 kernel set around the
+  experts (MQA with sinks on the matrix engines, the compressed caches at ratios 1, 2 and 3, the block selections) —
+  passes too, `--selftest` and the full run, on one B70.  Its own header offers `ONEAPI_DEVICE_SELECTOR=opencl:cpu
+  XEMAYA_CPU_DEVICE=1` for a host whose cards are leased, but nothing in this tree reads `XEMAYA_CPU_DEVICE` and the
+  engine refuses a device list without a GPU, so that recipe does not work and the run needs a card.
+  With these green, the parity gate this record set for offering `IQ1_S` is met.  What the offer still needs is the
+  catalog's per-tier gate: `config_needs` is one string per family today, and `deepseek41-q1_0` has to hold this
+  single size back while the family's other sizes (`IQ1_M`, `IQ2_XXS`) stay listed — a `xeway` change with its own
+  tests.  Any throughput or long-context claim still needs a whole-model run (`E8`).
 - **E2 — a separate Engram file: written, not yet built.** `--engram-gguf PATH` in `plain_main`
   (`plain_generate.cpp:5096` the usage, `:5519` the parse, `:5769` a refusal on any architecture but `deepseek41`)
   opens the second GGUF once in `PlainModel::load_ds41` (`plain_ds41.cpp:241-266`): the table's type, row bytes and
@@ -273,19 +282,22 @@ built here on 2026-12-23/24 with icpx 2026.2 and the CMake-fetched llama.cpp `3c
 (`native_expert_parity`, and `engine/tools/lint/run.sh` over the changed files: no finding of its own, the two that
 remain are in lines HEAD already carries — the `STRATA_DOWN_GRID` name from XPUWay 1.0 and seven long `CMakeLists`
 lines), and the synthetic `q1_0/q1_0` pairs ran on one B70 at 2560/640 and 5120/2304 with 0 failures (the numbers are
-under `E1`).  `E2`'s sources were not built as the `strata` binary, only checked with `-fsyntax-only`.  No model file
-was downloaded, no GPU window was opened, and the production server was not touched: the parity runs held a few MB of
-VRAM beside it.
+under `E1`).  `E1` also ran on real weights: shard 2 of ISTA's `IQ1_S` backbone (20.67 GB, the one shard of the five
+with complete Q1_0 expert triples) was downloaded to `/home/webadmin/.cache/ds41-iq1s` — machine-local, not part of
+this record's artifacts — and `native_expert_parity` passed on its layers 0-3, as did `ds41_parity` (`--selftest` and
+the full run) on one B70.  `E2`'s sources were not built as the `strata` binary, only checked with `-fsyntax-only`.  No
+whole model file was downloaded and no GPU window was opened: production kept serving, and the parity runs held a few
+MB to a few hundred MB of VRAM beside it.
 
 ## Order of work from here
 
 1. **`E2`** — written, not yet built: build `strata` (`engine/tools/lint/run.sh`, the build, `ds41_manifest_test`, then
    an ISTA `IQ2_XXS` load with its Engram part).  That build is also what puts `deepseek41-engram` on a release's
    `BUILDINFO`; until one exists, `ds41-gsq` writes no config.
-2. **`E1`** — its device code is built and the synthetic parity passes (both registered pair widths).  Owed: a real
-   ISTA `IQ1_S` layer through `native_expert_parity <shard> <layer>` and `ds41_parity` against llama.cpp, which need
-   the 103.83 GB backbone.  Only after those pass, offer `IQ1_S` (103.8 GB backbone + the same 110.6 GB Engram file)
-   and add its `deepseek41-q1_0` `BUILDINFO` marker.
+2. **`E1`** — done as evidence: built, and its parity passes on synthetic weights (both pair widths), on ISTA's real
+   rows (layers 0-3 of shard 2) and in `ds41_parity`.  Next: offer `IQ1_S` (103.8 GB backbone + the same 110.6 GB
+   Engram file), which needs the catalog's per-tier gate for `deepseek41-q1_0` — a `xeway` change with its own tests —
+   and, for any speed claim, a whole-model run.
 3. **A 1214 run on this machine** — one unsloth `UD-IQ1_S` (217 GB, fits the free disk), `xeway get`, a GPU window with
    `xeway status` checked after it (`AGENTS.md`): tokenizer, template, greedy parity against llama.cpp for the same
    build, a needle at 0.9 × 131072, and a measured high-water mark against this record's estimates.  `E8` closes.
