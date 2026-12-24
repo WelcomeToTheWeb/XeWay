@@ -480,8 +480,9 @@ rather than one its engine would ignore. The engine change is written but not ye
 | IQ1_M | 121.0 GB | 5.7 / 107.0 GiB | ✓ 1M × 1 | + 110.6 GB Engram file; 2 GiB from the SSD |
 | IQ2_XXS | 138.8 GB | 6.0 / 123.3 GiB | ✓ 1M × 1 | + 110.6 GB; 18 GiB from the SSD |
 
-Its `IQ1_S` (103.8 GB) is not offered: 52 of its 120 expert tensors are `Q1_0`, a type this engine has no decoder for
-(`E1`).
+Its `IQ1_S` (103.8 GB backbone: 5.74 GiB dense, 90.97 GiB of experts, 33.12 GB of them `Q1_0`) is not listed yet: the
+engine's `Q1_0` row code is written (`E1`) but no build has run it, so the size stays out of the catalog until a
+qualified release carries it.
 
 ### DeepSeek-V4.1-Flash-1214 Uncensored (AtomicChat)
 

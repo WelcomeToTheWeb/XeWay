@@ -54,6 +54,14 @@ inline void group32(const uint8_t* row_blocks, int gi_in_row, int groups_per_row
             const int q = (b[2 + e / 4] >> ((e % 4) * 2)) & 3;
             put(out, j, (float) (q - 1) * d);
         }
+    } else if constexpr (TYPE == 41) {                            // Q1_0: 128 per block of 18 B, +d or -d
+        const uint8_t* b = row_blocks + (size_t) (gi_in_row / 4) * 18;
+        const float d = h2f(b);
+        const int e0 = (gi_in_row % 4) * 32;
+        for (int j = 0; j < 32; ++j) {
+            const int e = e0 + j;
+            put(out, j, ((b[2 + e / 8] >> (e % 8)) & 1) ? d : -d);
+        }
     } else if constexpr (TYPE == 40) {                             // NVFP4: 64 per block of 36 B (two 16-elem sub-blocks)
         const uint8_t* b = row_blocks + (size_t) (gi_in_row / 2) * 36;
         const int sb0 = (gi_in_row & 1) * 2;
@@ -281,6 +289,7 @@ bool geometry(int type, int& block_elems, int& block_bytes) {
     case kNativeQ8Rows: block_elems = 64; block_bytes = 68; return true;
     case 23: block_elems = 256; block_bytes = 136; return true;
     case 40: block_elems = 64; block_bytes = 36; return true;
+    case 41: block_elems = 128; block_bytes = 18; return true;   // Q1_0
     case 42: block_elems = 64; block_bytes = 18; return true;
     case 142: block_elems = 128; block_bytes = 34; return true;
     case 30: case 1: block_elems = 32; block_bytes = 64; return true;   // BF16 or F16, in 32-value pieces
@@ -316,6 +325,7 @@ void launch(int type, const void* blocks, int64_t row0, int64_t rows, int64_t co
     case 23: STRATA_DQ(23);
     case 40: STRATA_DQ(40);
     case 42: STRATA_DQ(42);
+    case 41: STRATA_DQ(41);
     case 142: STRATA_DQ(142);
     case 30: STRATA_DQ(30);
     case 1: STRATA_DQ(1);

@@ -106,7 +106,7 @@ The architecture is compiled into the engine's plain path.  Evidence, by file:
 
 ### Open engine rows
 
-- **E1 — `Q1_0`'s GPU kernels are missing (the host side is ready).** ggml type 41 is 128 values in 18 bytes: an FP16
+- **E1 — `Q1_0`'s row code is written, not built.** ggml type 41 is 128 values in 18 bytes: an FP16
   scale and 16 bytes of sign bits, each value `+d` or `-d` (`dequantize_row_q1_0`, and the block in
   `engine/third_party/main/ggml/ggml-common.h:180-185`).  At the pinned ggml (`3cf03257`) both host traits exist —
   `to_float` in `ggml.c`'s type table and `vec_dot = ggml_vec_dot_q1_0_q8_0` with Q8_0 activations in `ggml-cpu.c`'s —
@@ -115,23 +115,20 @@ The architecture is compiled into the engine's plain path.  Evidence, by file:
   checks needed: a Q1_0 tensor measured 0 bytes, so `expert_layout_from_gguf`'s `in_bounds` called the shard
   truncated (`expert_source.cpp:5737`), and a Q1_0 tensor that is a shard's last refused the file outright
   (`gguf_reader.hpp:629-633`).
-  What still refuses ISTA-DASLab's `IQ1_S` is the device side.  The DS4.1 window path is `native_expert_grouped`
-  through `MoeWindow::experts` (`engine/src/core/moe_window.cpp:710-795`), not `native_mmvq` (that one is the dense
-  GEMV): `native_expert_supported` (`engine/src/kernels/xe/iq_kernels.cpp:4527-4553`) lists no 41 among its gate/up or
-  down types, so `native_layer_problems` ends the load with "which this engine has no GPU kernels for"
-  (`engine/src/core/expert_source.cpp:5801-5816`).  Behind that gate sit the grouped gate/up and down dispatch
-  (`iq_kernels.cpp:4692-4703`, `:4800-4837`, refusing at `:1798`/`:4839`), the row bytes `iq_row_bytes` (`:3174`), the
-  prompt's dequantizers (`dequant_bf16.cpp:268` `geometry()` and `:292-329` `launch()`, `iq_kernels.cpp:2637`
-  `dq_dispatch`), the MMQ eligibility (`iq_kernels.cpp:3151` `in_iq_gemm`, `iq_mmq.cpp:600` `iq_mmq_type_ok`) and the
-  `native_expert_supported` entry itself.  No existing decoder has the arithmetic — `dq_iq1_s`/`dq_iq1_m`
-  (`iq_kernels.cpp:2295-2328`) pick a grid entry by sign bits, the trellis types a codebook — so each site needs new
-  row code; only the wiring follows the trellis family (`tq_supported`, `iq_kernels.cpp:2661`, `:3199`, `:4543`,
-  `:4692`, `launch_gu_rows:1788`).
-  The arithmetic to port: a block's `d` (fp16) and its 16 bytes; value `j` is `+d` when bit `j % 8` of byte `j / 8`
-  is set, else `-d`; the dot with Q8_0 activations is `d * (2 * Σ_{set} q - Σ_{all} q)` over the block's 128 values.
-  Qualify it the way the trellis types were: a synthetic block from `quantize_row_q1_0_ref`, the dot against
-  `ggml_vec_dot_q1_0_q8_0`, then a DS4.1 layer's gate/up and down rows against llama.cpp (`native_expert_parity`'s
-  pattern).  Consequence: `IQ1_S` stays unlisted until a release carries those kernels and a GPU window has run them.
+  The device side is written now too, and **not compiled here** (no SYCL compiler, no
+  `engine/third_party/main/llama.cpp`): `Split<41>`/`Fmt<41>` give the row dot its per-32-value sum (the block's sign
+  bytes as one 32-bit word, the plain 32-step loop for now), `dq_q1_0` decodes a 256-value piece for the prompt's F16
+  route (`dequant_bf16.cpp`'s `geometry()` and `launch()`, `iq_kernels.cpp`'s `dq_dispatch`), `dq_covered` widens the
+  five F16-route dequantizers' `is_iq` guard to it, `iq_row_bytes` sizes its rows, and `native_expert_supported` plus
+  the grouped gate/up and down dispatch (`launch_gu_rows`, the down switch) take it.  Left out on purpose:
+  `in_iq_gemm` and `iq_mmq_type_ok` (the int8 MMQ route keeps its types, so a Q1_0 layer takes the F16 dequant route),
+  and `native_mmvq` (that one is the dense GEMV and never sees an expert row).  The DS4.1 window path is
+  `native_expert_grouped` through `MoeWindow::experts` (`engine/src/core/moe_window.cpp:710-795`); its `fused_gu` and
+  `lds_down` modes stay off for this type, so the grouped `seg_dot_multi` and the plain down kernel carry it.
+  Qualify it before offering `IQ1_S`, in this order: `engine/tools/lint/run.sh`; the build; then on a card
+  `native_expert_parity --synthetic q1_0/q1_0@5120x1024` (the host format and the grouped kernel against
+  `ggml_vec_dot_q1_0_q8_0`), a real ISTA `IQ1_S` layer (`native_expert_parity <shard> <layer>`), and `ds41_parity`.
+  `IQ1_S` stays unlisted until that has run.
 - **E2 — a separate Engram file: written, not yet built.** `--engram-gguf PATH` in `plain_main`
   (`plain_generate.cpp:5096` the usage, `:5519` the parse, `:5769` a refusal on any architecture but `deepseek41`)
   opens the second GGUF once in `PlainModel::load_ds41` (`plain_ds41.cpp:241-266`): the table's type, row bytes and
@@ -268,10 +265,9 @@ file was downloaded, no GPU window was opened, and the production server was not
    are present (`engine/tools/lint/run.sh`, the build, `ds41_manifest_test`, then an ISTA `IQ2_XXS` load with its
    Engram part).  That build is also what puts `deepseek41-engram` on a release's `BUILDINFO`; until one exists,
    `ds41-gsq` writes no config.
-2. **`E1`** — `Q1_0`'s device row code: `iq_row_bytes`, `dequant_bf16`'s `geometry()`/`launch()`, `dq_dispatch`, the
-   grouped gate/up and down dispatch, `in_iq_gemm`/`iq_mmq_type_ok`, then the `native_expert_supported` entry that
-   opens the load.  The geometry and the host dot are already there.  Then offer ISTA's `IQ1_S` (103.8 GB backbone +
-   the same 110.6 GB Engram file) and run `ds41_parity` against llama.cpp on a Q1_0 layer.
+2. **`E1`** — written, not yet built: build `strata`, then `native_expert_parity --synthetic q1_0/q1_0@5120x1024`, a
+   real ISTA `IQ1_S` layer, and `ds41_parity` against llama.cpp.  Only after those pass, offer `IQ1_S` (103.8 GB
+   backbone + the same 110.6 GB Engram file) and add its `deepseek41-q1_0` `BUILDINFO` marker.
 3. **A 1214 run on this machine** — one unsloth `UD-IQ1_S` (217 GB, fits the free disk), `xeway get`, a GPU window with
    `xeway status` checked after it (`AGENTS.md`): tokenizer, template, greedy parity against llama.cpp for the same
    build, a needle at 0.9 × 131072, and a measured high-water mark against this record's estimates.  `E8` closes.

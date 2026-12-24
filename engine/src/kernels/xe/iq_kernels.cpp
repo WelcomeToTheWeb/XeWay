@@ -201,6 +201,44 @@ template<> struct Split<42> {   // Q2_0
     }
 };
 
+template<> struct Split<41> {   // Q1_0: 128 values = an FP16 d and 16 sign bytes, +d or -d (dequantize_row_q1_0)
+    struct W { uint32_t bits; float d; };   // one 32-value piece: its 4 sign bytes, LSB the piece's first value
+    static W load(const void* vbq, int kbx, int iqs) {
+        const block_q1_0* bq1_0 = (const block_q1_0*) vbq + kbx;
+        const uint8_t* q = bq1_0->qs + (ptrdiff_t) iqs * 4;
+        W r{};
+        r.bits = (uint32_t) q[0] | ((uint32_t) q[1] << 8) | ((uint32_t) q[2] << 16) | ((uint32_t) q[3] << 24);
+        r.d = (float) bq1_0->d;
+        return r;
+    }
+    static void parts(const W& r, const block_q8_1* bq8_1, int iqs, float& c, int& s) {
+        const block_q8_1* chunk = bq8_1 + iqs;
+        int sumi = 0;
+        // the plain 32-step sum (value j is +q when bit j is set): the sign bytes as int8 masks through dp4a are the
+        // tuning step, after the parity runs this type still owes
+        for (int j = 0; j < 32; ++j) {
+            const int q = (int) (int8_t) chunk->qs[j];
+            sumi += ((r.bits >> j) & 1u) ? q : -q;
+        }
+        s = sumi;
+        c = r.d * low_half(chunk->ds);
+    }
+    // the products' order an expert's row takes on every device and on the CPU (canon_math.hpp, seg_dot_multi)
+    static constexpr bool kParts = true;
+    // the calls in a row that share one activation scale (their integer sums add before the scale)
+    static constexpr int kGroup = 1;
+    // the fixed-point sums (seg_dot_canon_fx): the sum is whole, the block's d, the activation scale a call reads
+    static constexpr int kFxLog2 = 0;
+    static float block_d(const void* blk) { return (float) static_cast<const block_q1_0*>(blk)->d; }
+    static float act_d(const block_q8_1* bq8_1, int iqs) { return low_half(bq8_1[iqs].ds); }
+    static float apply(const W& r, const block_q8_1* bq8_1, int iqs) {
+        float c;
+        int s;
+        parts(r, bq8_1, iqs, c, s);
+        return c * (float) s;
+    }
+};
+
 // IQ2_XXS, IQ3_XXS, IQ3_S: eight signed grid words, one 32-value sub-block
 struct SignedGrid { int v[8]; int ls; float d; };
 inline int signed_sum(const SignedGrid& r, const block_q8_1* q8) {
@@ -1123,6 +1161,7 @@ template<> struct Fmt<23> : FmtOf<23, (int) sizeof(block_iq4_xs), 256, 8, 4> {};
 template<> struct Fmt<19> : FmtOf<19, (int) sizeof(block_iq1_s), 256, 8, 1> {};
 template<> struct Fmt<29> : FmtOf<29, (int) sizeof(block_iq1_m), 256, 8, 1> {};
 template<> struct Fmt<42> : FmtOf<42, (int) sizeof(block_q2_0), 64, 2, 1> {};
+template<> struct Fmt<41> : FmtOf<41, (int) sizeof(block_q1_0), 128, 4, 1> {};   // Q1_0: four 32-value pieces a block
 template<> struct Fmt<12> : FmtOf<12, (int) sizeof(block_q4_K), 256, QI4_K / VDR_Q4_K, VDR_Q4_K> {};
 template<> struct Fmt<13> : FmtOf<13, (int) sizeof(block_q5_K), 256, QI5_K / VDR_Q5_K, VDR_Q5_K> {};
 template<> struct Fmt<7> : FmtOf<7, (int) sizeof(block_q5_1), 32, QI5_1 / VDR_Q5_1, VDR_Q5_1> {};
@@ -1791,7 +1830,8 @@ void launch_gu_rows(sycl::queue& q, int ty, size_t cg, const unsigned long long*
 #define EDGE_GU_TYPE(T) case T: launch_native_gu_tuned<T>(q, cg, ptr, starts, count, toks, x, L, gate, up, part, lpr, ne); return
     switch (ty) {
         EDGE_GU_TYPE(16); EDGE_GU_TYPE(17); EDGE_GU_TYPE(18); EDGE_GU_TYPE(21); EDGE_GU_TYPE(22); EDGE_GU_TYPE(23);
-        EDGE_GU_TYPE(29); EDGE_GU_TYPE(19); EDGE_GU_TYPE(42); EDGE_GU_TYPE(12); EDGE_GU_TYPE(13); EDGE_GU_TYPE(8);
+        EDGE_GU_TYPE(29); EDGE_GU_TYPE(19); EDGE_GU_TYPE(42); EDGE_GU_TYPE(41); EDGE_GU_TYPE(12); EDGE_GU_TYPE(13);
+        EDGE_GU_TYPE(8);
         EDGE_GU_TYPE(6); EDGE_GU_TYPE(2); EDGE_GU_TYPE(3); EDGE_GU_TYPE(14); EDGE_GU_TYPE(10); EDGE_GU_TYPE(11);
         EDGE_GU_TYPE(144); EDGE_GU_TYPE(145); EDGE_GU_TYPE(146); EDGE_GU_TYPE(147); EDGE_GU_TYPE(148); EDGE_GU_TYPE(149);
         EDGE_GU_TYPE(40); EDGE_GU_TYPE(kNativeMxfp4);
@@ -2404,6 +2444,18 @@ void dq_q2_0(const void* vx, int64_t ibs, const Out& o, int tid) {
     for (int j = 0; j < 8; ++j) v[j] = d * (float) ((int) ((codes >> (2 * j)) & 3) - 1);
     o.template put<8>(b * 64 + part * 8, v);
 }
+template<typename Out>
+void dq_q1_0(const void* vx, int64_t ibs, const Out& o, int tid) {
+    // one "superblock" = 256 values = 2 blocks of 128; thread tid writes 8 values, one byte of sign bits
+    // (ggml's dequantize_row_q1_0: bit j of the byte is value j, +d when set)
+    const block_q1_0* x = (const block_q1_0*) vx + ibs * 2;
+    const int b = tid / 16, part = tid % 16;          // block 0..1, its byte part 0..15
+    const float d = (float) x[b].d;
+    const uint8_t bits = x[b].qs[part];
+    float v[8];
+    for (int j = 0; j < 8; ++j) v[j] = ((bits >> j) & 1u) ? d : -d;
+    o.template put<8>(b * 128 + part * 8, v);
+}
 
 // UD-Q4_K_XL's formats (upstream efeffd8): llama.cpp's dequantize_block_q4_K / q5_K and dequantize_q5_1 / q8_0, one
 // 256-value piece a 32-work-item call like the others (Q5_1 and Q8_0: eight 32-value blocks).
@@ -2648,6 +2700,7 @@ inline void dq_dispatch(int ty, const void* vx, int64_t ibs, const Out& o, int t
         case 11: dq_q3_k(vx, ibs, o, tid); break;
         case 10: dq_q2_k(vx, ibs, o, tid); break;
         case 42: dq_q2_0(vx, ibs, o, tid); break;
+        case 41: dq_q1_0(vx, ibs, o, tid); break;
         case 40: dq_nvfp4(vx, ibs, o, tid); break;
         case 30: dq_bf16(vx, ibs, o, tid); break;   // the token embedding only (embed_type_supported)
         case 12: dq_q4_k(vx, ibs, o, tid); break;
@@ -3185,6 +3238,7 @@ size_t iq_row_bytes(int t, int64_t n) noexcept {
         case 10: return (size_t) (n / 256) * sizeof(block_q2_K);
         case 11: return (size_t) (n / 256) * sizeof(block_q3_K);
         case 42: return (size_t) (n / 64) * sizeof(block_q2_0);
+        case 41: return (size_t) (n / 128) * sizeof(block_q1_0);
         case 40: return (size_t) (n / 64) * sizeof(block_nvfp4);
         case kNativeMxfp4: return (size_t) (n / 256) * sizeof(mxfp4::BlockX8);
         case 12: return (size_t) (n / 256) * sizeof(block_q4_K);
@@ -4236,8 +4290,15 @@ template void iq_gemv<21>(const void*, const void*, float*, int, int, int, void*
 template void iq_gemv<22>(const void*, const void*, float*, int, int, int, void*);
 template void iq_gemv<29>(const void*, const void*, float*, int, int, int, void*);
 
+namespace {
+// The types dq_dispatch decodes a 256-value piece of (the F16 route's dequantizers: iq_dequant_f16,
+// iq_dequant_gu_f16, iq_dequant_expert_f16 and the two batch forms): the i-quants and the K-quants is_iq names, Q1_0
+// (DeepSeek-V4.1-Flash's ISTA IQ1_S experts) and the trellis types.
+bool dq_covered(int t) { return is_iq(t) || is_tq(t) || t == 41; }
+}  // namespace
+
 void iq_dequant_f16(int t, const void* src, int64_t n, uint16_t* dst, void* stream) {
-    require(n % 256 == 0 && is_iq(t), "iq_dequant_f16");
+    require(n % 256 == 0 && dq_covered(t), "iq_dequant_f16");
     sync_if_needed(stream, launch_dequant_flat<sycl::half>(queue_for(stream), t, src, n, reinterpret_cast<sycl::half*>(dst)),
                    "iq_dequant_f16");
 }
@@ -4301,7 +4362,7 @@ void embed_rows(const EmbedTable& tb, const int32_t* ids, int64_t token, int64_t
 void iq_dequant_gu_f16(int t, const void* gate, const void* up, int64_t n_ff, int64_t n_embd, uint16_t* dst, void* stream,
                        int up_type) {
     const int ut = up_type >= 0 ? up_type : t;
-    require(n_embd % 256 == 0 && is_iq(t) && is_iq(ut), "iq_dequant_gu_f16");
+    require(n_embd % 256 == 0 && dq_covered(t) && dq_covered(ut), "iq_dequant_gu_f16");
     const int64_t per_row = n_embd / 256;
     auto* y = reinterpret_cast<sycl::half*>(dst);
     const int64_t nsb = n_ff * per_row;   // superblocks per matrix, eight a work-group
@@ -4321,7 +4382,7 @@ void iq_dequant_gu_f16(int t, const void* gate, const void* up, int64_t n_ff, in
 void iq_dequant_expert_f16(int t, const void* gate, const void* up, int64_t n_ff, int64_t n_embd, uint16_t* gu_dst,
                            int dt, const void* down, uint16_t* d_dst, void* stream, int up_type) {
     const int ut = up_type >= 0 ? up_type : t;
-    require(n_embd % 256 == 0 && is_iq(t) && is_iq(ut) && is_iq(dt), "iq_dequant_expert_f16");
+    require(n_embd % 256 == 0 && dq_covered(t) && dq_covered(ut) && dq_covered(dt), "iq_dequant_expert_f16");
     const int64_t per_row = n_embd / 256;
     auto* y = reinterpret_cast<sycl::half*>(gu_dst);
     auto* yd = reinterpret_cast<sycl::half*>(d_dst);
@@ -4370,7 +4431,8 @@ void iq_dequant_experts_f16_batch(int gu_type, int d_type, const uint8_t* const*
                                   size_t down_off, int64_t n_ff, int64_t n_embd, uint16_t* gu_dst, int64_t gu_stride,
                                   uint16_t* d_dst, int64_t d_stride, const int32_t* bounds, void* stream) {
     if (G <= 0) return;
-    require(n_embd % 256 == 0 && is_iq(gu_type) && is_iq(d_type) && wtab != nullptr, "iq_dequant_experts_f16_batch");
+    require(n_embd % 256 == 0 && dq_covered(gu_type) && dq_covered(d_type) && wtab != nullptr,
+            "iq_dequant_experts_f16_batch");
     const int64_t per_row = n_embd / 256;
     const int64_t nsb = n_ff * per_row;
     auto* y0 = reinterpret_cast<sycl::half*>(gu_dst);
@@ -4402,7 +4464,8 @@ void iq_dequant_experts_f16_batch_host(int gu_type, int d_type, const void* cons
                                        size_t down_off, int64_t n_ff, int64_t n_embd, uint16_t* gu_dst,
                                        int64_t gu_stride, uint16_t* d_dst, int64_t d_stride, void* stream) {
     if (G <= 0) return;
-    require(n_embd % 256 == 0 && is_iq(gu_type) && is_iq(d_type) && blobs != nullptr && G <= kIqDequantBatchMax,
+    require(n_embd % 256 == 0 && dq_covered(gu_type) && dq_covered(d_type) && blobs != nullptr &&
+                G <= kIqDequantBatchMax,
             "iq_dequant_experts_f16_batch_host");
     IqDequantPtrs ptrs{};
     for (int e = 0; e < G; ++e) ptrs.p[e] = static_cast<const uint8_t*>(blobs[e]);
@@ -4535,15 +4598,15 @@ bool native_expert_supported(int gu_type, int d_type, int64_t n_embd, int64_t n_
     const bool gu = in_iq_gemm(gu_type) ? gu_type != 20
                                         : gu_type == 12 || gu_type == 13 || gu_type == 14 || gu_type == 8 ||
                                           gu_type == 6 || gu_type == 2 || gu_type == 3 || gu_type == 10 || gu_type == 11 ||
-                                          gu_type == nvfp4::kType || gu_type == kNativeMxfp4;
-    const bool d = d_type == 20 || d_type == 23 || d_type == 42 || d_type == 6 || d_type == 7 || d_type == 8 ||
-                   d_type == nvfp4::kType || d_type == kNativeMxfp4 ||
+                                          gu_type == 41 || gu_type == nvfp4::kType || gu_type == kNativeMxfp4;
+    const bool d = d_type == 20 || d_type == 23 || d_type == 42 || d_type == 41 || d_type == 6 || d_type == 7 ||
+                   d_type == 8 || d_type == nvfp4::kType || d_type == kNativeMxfp4 ||
                    d_type == 2 || d_type == 3 || d_type == 14 || d_type == 10 || d_type == 11 || d_type == 12 ||
                    d_type == 13 || d_type == 16 || d_type == 17 || d_type == 18 || d_type == 19 || d_type == 21 ||
                    d_type == 22 || d_type == 29 || is_tq(d_type);
     const auto qk = [](int t) {
         return t == 20 || t == 6 || t == 7 || t == 8 || t == 2 || t == 3 ? 32
-               : t == 42 || t == nvfp4::kType ? 64 : is_tq(t) ? 128 : 256;
+               : t == 42 || t == nvfp4::kType ? 64 : (t == 41 || is_tq(t)) ? 128 : 256;
     };
     // QK=32 formats (Q4_0/Q4_1/Q5_0/Q5_1/Q8_0/IQ4_NL) dequantize in 32-value blocks via dequant_f16; other formats
     // require n_embd % 256 == 0 for the 256-value superblock dequantizers.
@@ -4798,6 +4861,10 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
             else e = launch_native_down<23, down_lpr<23>()>(q, cg, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
             break;
         case 42: e = launch_native_down<42, down_lpr<42>()>(q, cg, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
+        // Q1_0 (DeepSeek-V4.1-Flash's ISTA IQ1_S experts): 128 values an FP16 d and 16 sign bytes
+        case 41:
+            e = launch_native_down<41, down_lpr<41>()>(q, cg, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+            break;
         case 7: e = launch_native_down<7, down_lpr<7>()>(q, cg, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
         case 8: e = launch_native_down<8, down_lpr<8>()>(q, cg, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
         case 6: e = launch_native_down<6, down_lpr<6>()>(q, cg, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;

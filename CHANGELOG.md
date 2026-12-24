@@ -21,11 +21,13 @@ Notable changes to XeWay by release. Measured numbers apply to the setup named o
   builds add `--engram-gguf <the downloaded Engram file>`, and only against a release whose `BUILDINFO` lists
   `deepseek41-engram` (`tools/make_release.sh` detects it from the engine's `--engram-gguf`); an older release writes
   no config rather than one its engine would ignore.
-- **Engine gaps recorded, not hidden** (`docs/DEEPSEEK_V41_FLASH_1214_IMPLEMENTATION.md`): `Q1_0` has no decoder, so
-  ISTA-DASLab's `IQ1_S` is not offered; pictures are left out of the `--vision` allowlist; no `--draft` value takes the
-  DSpark file; the block has one set of state, so one chat at a time. The separate-Engram gap (`E2`) is written closed
-  in the engine source (`--engram-gguf`: a second `GgufModel`, the table read from its mapping) but **not compiled or
-  run here**: this machine has no SYCL compiler and no `engine/third_party/main/llama.cpp`.
+- **Engine gaps recorded, not hidden** (`docs/DEEPSEEK_V41_FLASH_1214_IMPLEMENTATION.md`): `Q1_0`'s row code is
+  written but unbuilt, so ISTA-DASLab's `IQ1_S` is not listed; pictures are left out of the `--vision` allowlist; no
+  `--draft` value takes the DSpark file; the block has one set of state, so one chat at a time. Both engine gaps (`E1`,
+  `E2`) are closed in the engine source — `--engram-gguf` for the separate Engram table, and `Q1_0`'s geometry, host
+  row dot, FP16 dequant route and grouped gate/up and down decode for `IQ1_S`'s experts — but **not compiled or run
+  here**: this machine has no SYCL compiler and no `engine/third_party/main/llama.cpp`. The record lists the parity
+  runs that must precede offering `IQ1_S`.
 - **Evidence:** the artifact and fit figures plus 10 catalog tests (`tests/test_catalog.py:DeepSeek41`); no 1214
   build has been run here yet (the smallest is 217 GB), and the record says so. Host suite: 249 tests pass.
 
