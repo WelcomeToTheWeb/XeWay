@@ -233,6 +233,11 @@ inline bool block_geometry(uint32_t t, int& elems, int& bytes) {
         elems = 64;
         bytes = 36;
         return true;
+    case 41:   // Q1_0: 128 values = an FP16 scale + 16 bytes of sign bits, +d or -d (ggml's block_q1_0; ISTA's IQ1_S
+               // experts).  ggml-cpu's traits take the dot with Q8_0 activations
+        elems = 128;
+        bytes = 18;
+        return true;
     case 42:
         elems = 64;
         bytes = 18;

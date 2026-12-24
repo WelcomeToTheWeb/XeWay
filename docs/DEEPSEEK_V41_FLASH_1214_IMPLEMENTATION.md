@@ -64,6 +64,7 @@ found for 1017).
 | unsloth `UD-Q8_K_XL` | 508.4 GB | 15.68 GiB | 183.11 GiB (FP8) | 268.95 GiB |
 | unsloth `Q8_0` | 514.5 GB | 15.68 GiB | 194.56 GiB | 268.95 GiB |
 | unsloth `BF16` | 698.8 GB | 15.68 GiB | 366.22 GiB | 268.95 GiB |
+| ISTA `IQ1_S` | 103.8 GB + 110.6 GB Engram | 5.74 GiB | — (separate file) | 90.97 GiB |
 | ISTA `IQ1_M` | 121.0 GB + 110.6 GB Engram | 5.74 GiB | — (separate file) | 106.98 GiB |
 | ISTA `IQ2_XXS` | 138.8 GB + 110.6 GB Engram | 5.97 GiB | — (separate file) | 123.30 GiB |
 | AtomicChat `IQ1_M` | 231.5 GB | 5.88 GiB | 103.00 GiB | 106.69 GiB |
@@ -105,11 +106,19 @@ The architecture is compiled into the engine's plain path.  Evidence, by file:
 
 ### Open engine rows
 
-- **E1 — `Q1_0` has no decoder.** `engine/include/strata/artifact/gguf_reader.hpp:102` names ggml type 41 `Q1_0`, but
-  `block_geometry` has no case 41 and no host or device dequantizer takes it.  ISTA-DASLab's `IQ1_S` uses `Q1_0` in
-  52 of its 120 expert tensors (their model card), so the file would be refused at load.  Consequence: `IQ1_S` is not
-  listed (`xeway` pattern).  Fix: add the geometry (64 values → 9 bytes, read from the file's own offset brackets),
-  a host dequantizer and the expert dot; requalify with `ds41_parity`.
+- **E1 — `Q1_0`'s GPU kernels are missing (the host side is ready).** ggml type 41 is 128 values in 18 bytes: an FP16
+  scale and 16 bytes of sign bits, each value `+d` or `-d` (`dequantize_row_q1_0`, and the block in
+  `engine/third_party/main/ggml/ggml-common.h:180-185`).  At the pinned ggml (`3cf03257`) both host traits exist —
+  `to_float` in `ggml.c`'s type table and `vec_dot = ggml_vec_dot_q1_0_q8_0` with Q8_0 activations in `ggml-cpu.c`'s —
+  so `native_row_bytes`/`native_row_to_float`/`native_fmt` already take the type: **no new host decoder is needed**.
+  `block_geometry` now has case 41 (`engine/include/strata/artifact/gguf_reader.hpp:236-240`), which the byte
+  accounting needed: before it, a Q1_0 tensor measured 0 bytes and `in_bounds` called the file truncated.  What still
+  refuses ISTA-DASLab's `IQ1_S` is the device side: `native_expert_supported`
+  (`engine/src/kernels/xe/iq_kernels.cpp:4527-4552`) lists no 41 in its `gu`/`d` sets, so the load ends at
+  "which this engine has no GPU kernels for" (`engine/src/core/expert_source.cpp:5801-5822`); Q1_0 would also need the
+  grouped gate/up and down kernels (`launch_native_gu_fused`, `launch_native_down`), the prompt's dequantizer
+  (`dequant_bf16.cpp`'s `geometry()`), and a `native_mmvq` traits entry for the VRAM tier.  Consequence: `IQ1_S` stays
+  unlisted until those kernels exist and a GPU window has run them against llama.cpp's own numbers.
 - **E2 — a separate Engram file: written, not yet built.** `--engram-gguf PATH` in `plain_main`
   (`plain_generate.cpp:5096` the usage, `:5519` the parse, `:5769` a refusal on any architecture but `deepseek41`)
   opens the second GGUF once in `PlainModel::load_ds41` (`plain_ds41.cpp:241-266`): the table's type, row bytes and
@@ -233,11 +242,12 @@ python3 xeway families          # the ds41 group
 python3 xeway sizes ds41        # dense + experts per quant, the recommended context, the disk it needs
 ```
 
-What was run for this record: `tools/ds41_gguf_split.py` on every offered build (the table above), the metadata
-comparison of the three repositories, the 249-test root suite (249 passed, 34 s, this branch, 2026-12-23), and the CLI
-listings shown above.  The engine change behind `E2` was not compiled: no SYCL compiler and no
-`engine/third_party/main/llama.cpp` on this machine.  No model file was downloaded, no GPU window was opened, and the
-production server was not touched.
+What was run for this record: `tools/ds41_gguf_split.py` on every offered build (the table above; `IQ1_S` too, for
+`E1`: a 103.83 GB backbone = 5.74 GiB dense + 90.97 GiB of experts, 33.12 GB of them Q1_0, the tool's byte total
+matching the five shards to the 5.85 MB of headers), the metadata comparison of the three repositories, the 249-test
+root suite (249 passed, 34 s, this branch, 2026-12-23), and the CLI listings shown above.  The engine changes behind
+`E1` and `E2` were not compiled: no SYCL compiler and no `engine/third_party/main/llama.cpp` on this machine.  No model
+file was downloaded, no GPU window was opened, and the production server was not touched.
 
 ## Order of work from here
 
@@ -245,7 +255,9 @@ production server was not touched.
    are present (`engine/tools/lint/run.sh`, the build, `ds41_manifest_test`, then an ISTA `IQ2_XXS` load with its
    Engram part).  That build is also what puts `deepseek41-engram` on a release's `BUILDINFO`; until one exists,
    `ds41-gsq` writes no config.
-2. **`E1`** — `Q1_0` geometry, host decoder and expert dot; then offer ISTA's `IQ1_S` (103.8 GB backbone).
+2. **`E1`** — `Q1_0`'s device kernels (grouped gate/up and down, the prompt's dequantizer, `native_mmvq` traits) and
+   the `native_expert_supported` entry; the geometry and the host dot are already there.  Then offer ISTA's `IQ1_S`
+   (103.8 GB backbone + the same 110.6 GB Engram file) and run `ds41_parity` against llama.cpp on a Q1_0 layer.
 3. **A 1214 run on this machine** — one unsloth `UD-IQ1_S` (217 GB, fits the free disk), `xeway get`, a GPU window with
    `xeway status` checked after it (`AGENTS.md`): tokenizer, template, greedy parity against llama.cpp for the same
    build, a needle at 0.9 × 131072, and a measured high-water mark against this record's estimates.  `E8` closes.
