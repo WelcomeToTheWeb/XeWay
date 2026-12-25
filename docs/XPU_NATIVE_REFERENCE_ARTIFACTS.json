@@ -1,0 +1,1278 @@
+{
+ "schema": "xeway.xpu-native-reference-artifacts.v1",
+ "updated": "2026-12-25",
+ "status": "native regular files and 33 main shards verified; pinned native load reached forward but was kernel-blocked; base weights, successful forward, numerical parity, runtime capability, and throughput UNKNOWN",
+ "base_model": {
+  "repository": "Qwen/Qwen4-35B-A3B",
+  "revision": "c93e56b88723044caa5fb44d752795e41f7a0cc8",
+  "role": "reference_base",
+  "created_at": "2026-12-03T02:45:46.000Z",
+  "last_modified": "2026-12-08T06:25:25.000Z",
+  "declared_transformers_version": "5.26.0.dev0",
+  "tree": {
+   "pages": 2,
+   "entries": 56,
+   "files": 55,
+   "directories": 1,
+   "lfs_files": 35,
+   "safetensors_files": 33,
+   "safetensors_bytes": 113646722552
+  },
+  "content_verification": {
+   "date": "2026-12-25",
+   "method": "HTTPS content streams; SHA-256 and git blob SHA-1 computed in memory",
+   "files": 20,
+   "bytes": 10878886,
+   "all_sizes_match": true,
+   "all_git_oids_match": true
+  },
+  "contract_defaults": {
+   "required_or_optional": "TBD",
+   "fetch_test": "Phase 1; not run",
+   "integrity_test": "Regular-file content SHA-256 verified 2026-12-25; verify LFS pins on fetch; lifecycle integrity tests not run",
+   "update_test": "Phase 1; not run",
+   "reinstall_test": "Phase 1; not run",
+   "evidence_path": "UNKNOWN; Phase 1 evidence required"
+  },
+  "files": [
+   {
+    "path": ".gitattributes",
+    "role": "repository_metadata",
+    "bytes": 2348,
+    "sha256": "5d76896964ae0c772979e2b81e46f0b3721c7a1c34339b0d96f2a933bac2279c",
+    "phase0_use": "reference-base inventory; weights not downloaded",
+    "owner": "docs/review",
+    "provenance": {
+     "kind": "git",
+     "git_oid": "f86614cec87bb7df834db8dcd6501bc6dd7641ae",
+     "lfs_oid": null
+    }
+   },
+   {
+    "path": "LICENSE",
+    "role": "license",
+    "bytes": 11544,
+    "sha256": "bbedc3fda3305820b977265f01b8619d87570a6739de3a5582c3464840f1e57a",
+    "phase0_use": "reference-base inventory; weights not downloaded",
+    "owner": "docs/review",
+    "provenance": {
+     "kind": "git",
+     "git_oid": "f938136e3adacfd92be087f6e113b5d6d97f678f",
+     "lfs_oid": null
+    }
+   },
+   {
+    "path": "README-tokenizer.md",
+    "role": "documentation",
+    "bytes": 7431,
+    "sha256": "2470b1f6cfb53ba6315270c97cf290e8cd5458a491cc5cd5a47c64709428df75",
+    "phase0_use": "reference-base inventory; weights not downloaded",
+    "owner": "docs/review",
+    "provenance": {
+     "kind": "git",
+     "git_oid": "109b640233124ac245ae381c287fe2cbb6dbda92",
+     "lfs_oid": null
+    }
+   },
+   {
+    "path": "README.md",
+    "role": "documentation",
+    "bytes": 16181,
+    "sha256": "eed00fb5a379276532f6441312e56ef0d80d1c51d429e72a1438cec40048db42",
+    "phase0_use": "reference-base inventory; weights not downloaded",
+    "owner": "docs/review",
+    "provenance": {
+     "kind": "git",
+     "git_oid": "f66bd49773b49f1914bf958fffbf86686f688ac2",
+     "lfs_oid": null
+    }
+   },
+   {
+    "path": "config.json",
+    "role": "config",
+    "bytes": 3831,
+    "sha256": "14f1a7430d1af641c545ad54bff3c0541994dc5a8061cd58245ff6f484a0b1ba",
+    "phase0_use": "reference-base inventory; weights not downloaded",
+    "owner": "artifacts/engine",
+    "provenance": {
+     "kind": "git",
+     "git_oid": "9158e5703f20a821b60b0b32ee7f56c228a4ca29",
+     "lfs_oid": null
+    }
+   },
+   {
+    "path": "configuration.json",
+    "role": "config",
+    "bytes": 29,
+    "sha256": "8fa209ef18ac53dea0c47cf8d6f4e92c907565a4971bee413c1772e314a251fa",
+    "phase0_use": "reference-base inventory; weights not downloaded",
+    "owner": "artifacts/engine",
+    "provenance": {
+     "kind": "git",
+     "git_oid": "d2e70990713c4a50ee19edb60b99d85c658bea95",
+     "lfs_oid": null
+    }
+   },
+   {
+    "path": "encoding_qwen4.py",
+    "role": "tokenizer_reference_code",
+    "bytes": 32745,
+    "sha256": "65b904c1196040fce39387469b9c94a80d005a031eef441fdcdc282f2ee50ad7",
+    "phase0_use": "reference-base inventory; weights not downloaded",
+    "owner": "serving/tokenizer",
+    "provenance": {
+     "kind": "git",
+     "git_oid": "ab094b2bfaa3c499007664ae8722eeaac3740ed6",
+     "lfs_oid": null
+    }
+   },
+   {
+    "path": "generation_config.json",
+    "role": "config",
+    "bytes": 201,
+    "sha256": "fd7aeda4b1c5c23c80381ab32a06bde66a1da9a0266a3ae75eff7395c83a09fc",
+    "phase0_use": "reference-base inventory; weights not downloaded",
+    "owner": "artifacts/engine",
+    "provenance": {
+     "kind": "git",
+     "git_oid": "8fd7f7dbbded6006f8dd45e83fca0bafe48f4a04",
+     "lfs_oid": null
+    }
+   },
+   {
+    "path": "model-00001-of-00033.safetensors",
+    "role": "main_shard",
+    "bytes": 3840087952,
+    "sha256": "8c92922add67a7155277f19a690a2c55714d8076cacfee9d773be4a81c1d8980",
+    "phase0_use": "reference-base inventory; weights not downloaded",
+    "owner": "artifacts/engine",
+    "provenance": {
+     "kind": "lfs",
+     "git_oid": "67232ffa9571a538cba8e1e2e668774e28c908c1",
+     "lfs_oid": "8c92922add67a7155277f19a690a2c55714d8076cacfee9d773be4a81c1d8980"
+    }
+   },
+   {
+    "path": "model-00002-of-00033.safetensors",
+    "role": "main_shard",
+    "bytes": 3840087968,
+    "sha256": "d2a8ff40a2b7c3b35748dea244a2ccd6e39a8cb7a9fffa27d5bf7e1afd40fefb",
+    "phase0_use": "reference-base inventory; weights not downloaded",
+    "owner": "artifacts/engine",
+    "provenance": {
+     "kind": "lfs",
+     "git_oid": "60f060d1506342d05b8e3c5a337aef64c5c7aef6",
+     "lfs_oid": "d2a8ff40a2b7c3b35748dea244a2ccd6e39a8cb7a9fffa27d5bf7e1afd40fefb"
+    }
+   },
+   {
+    "path": "model-00003-of-00033.safetensors",
+    "role": "main_shard",
+    "bytes": 3840087968,
+    "sha256": "cfd22a6460b68b546f030d45ec2b3aadb8533ec7bf892ec7465f5fb17eaebe71",
+    "phase0_use": "reference-base inventory; weights not downloaded",
+    "owner": "artifacts/engine",
+    "provenance": {
+     "kind": "lfs",
+     "git_oid": "fe06655f3500bf0219d2a637545a3ff2f5ea0aca",
+     "lfs_oid": "cfd22a6460b68b546f030d45ec2b3aadb8533ec7bf892ec7465f5fb17eaebe71"
+    }
+   },
+   {
+    "path": "model-00004-of-00033.safetensors",
+    "role": "main_shard",
+    "bytes": 3840087968,
+    "sha256": "04315039a4bf4e8db8015ea58252997982064e70ff1c05de0f8b012d99e3b1be",
+    "phase0_use": "reference-base inventory; weights not downloaded",
+    "owner": "artifacts/engine",
+    "provenance": {
+     "kind": "lfs",
+     "git_oid": "d253cdabf4dc674e12bc56db454322e59e19aeae",
+     "lfs_oid": "04315039a4bf4e8db8015ea58252997982064e70ff1c05de0f8b012d99e3b1be"
+    }
+   },
+   {
+    "path": "model-00005-of-00033.safetensors",
+    "role": "main_shard",
+    "bytes": 3840087968,
+    "sha256": "41d12065433d708ff932f6afab0023fdf7a11cb739ed48cafd683614f583a044",
+    "phase0_use": "reference-base inventory; weights not downloaded",
+    "owner": "artifacts/engine",
+    "provenance": {
+     "kind": "lfs",
+     "git_oid": "8268c2890f57a6cb89739d4a903fb941432c8907",
+     "lfs_oid": "41d12065433d708ff932f6afab0023fdf7a11cb739ed48cafd683614f583a044"
+    }
+   },
+   {
+    "path": "model-00006-of-00033.safetensors",
+    "role": "main_shard",
+    "bytes": 3840087968,
+    "sha256": "d1ed925b6c04a25805199b398ddc6b36c13a65fe533a1d5760b98c3e6918fdce",
+    "phase0_use": "reference-base inventory; weights not downloaded",
+    "owner": "artifacts/engine",
+    "provenance": {
+     "kind": "lfs",
+     "git_oid": "6fad2fb526d636f2bfa968886d95091d2f376bed",
+     "lfs_oid": "d1ed925b6c04a25805199b398ddc6b36c13a65fe533a1d5760b98c3e6918fdce"
+    }
+   },
+   {
+    "path": "model-00007-of-00033.safetensors",
+    "role": "main_shard",
+    "bytes": 3840087968,
+    "sha256": "0bd48269eebf069e28e7ae44f1b63313e10a69c2bcfa1319d2240d3a2d892751",
+    "phase0_use": "reference-base inventory; weights not downloaded",
+    "owner": "artifacts/engine",
+    "provenance": {
+     "kind": "lfs",
+     "git_oid": "b99c35668b19e4604a62b848589b09ecba5c981e",
+     "lfs_oid": "0bd48269eebf069e28e7ae44f1b63313e10a69c2bcfa1319d2240d3a2d892751"
+    }
+   },
+   {
+    "path": "model-00008-of-00033.safetensors",
+    "role": "main_shard",
+    "bytes": 3840087968,
+    "sha256": "c1db7c60efe11de5d13915f2fb76cbaff5377fc10ec1888aaf800c36cb893779",
+    "phase0_use": "reference-base inventory; weights not downloaded",
+    "owner": "artifacts/engine",
+    "provenance": {
+     "kind": "lfs",
+     "git_oid": "c3961f82eaa23c3200a2d6579c3d088bce8fd183",
+     "lfs_oid": "c1db7c60efe11de5d13915f2fb76cbaff5377fc10ec1888aaf800c36cb893779"
+    }
+   },
+   {
+    "path": "model-00009-of-00033.safetensors",
+    "role": "main_shard",
+    "bytes": 3840087976,
+    "sha256": "e46d2f21ee3bacce976e531a09bc08b37609e9ed4c4929cf9b973592b9efe640",
+    "phase0_use": "reference-base inventory; weights not downloaded",
+    "owner": "artifacts/engine",
+    "provenance": {
+     "kind": "lfs",
+     "git_oid": "da8e4cd16f342614f6a0fde8173feee26aa00078",
+     "lfs_oid": "e46d2f21ee3bacce976e531a09bc08b37609e9ed4c4929cf9b973592b9efe640"
+    }
+   },
+   {
+    "path": "model-00010-of-00033.safetensors",
+    "role": "main_shard",
+    "bytes": 3840087976,
+    "sha256": "5351b09ce9de1f430a3c50b90a1b6b6c17eef3b3299d8468ffc378b0908a5017",
+    "phase0_use": "reference-base inventory; weights not downloaded",
+    "owner": "artifacts/engine",
+    "provenance": {
+     "kind": "lfs",
+     "git_oid": "adcdade7ebef4f40d515d79e2fbbda7e0685ff14",
+     "lfs_oid": "5351b09ce9de1f430a3c50b90a1b6b6c17eef3b3299d8468ffc378b0908a5017"
+    }
+   },
+   {
+    "path": "model-00011-of-00033.safetensors",
+    "role": "main_shard",
+    "bytes": 3657863056,
+    "sha256": "fffcdb3f48d07ba205a2c268e33de09fdbe8e6f84134a84f61c2f24bba984e81",
+    "phase0_use": "reference-base inventory; weights not downloaded",
+    "owner": "artifacts/engine",
+    "provenance": {
+     "kind": "lfs",
+     "git_oid": "88378821d8760034cab4bc45477c4db92c111f0c",
+     "lfs_oid": "fffcdb3f48d07ba205a2c268e33de09fdbe8e6f84134a84f61c2f24bba984e81"
+    }
+   },
+   {
+    "path": "model-00012-of-00033.safetensors",
+    "role": "main_shard",
+    "bytes": 3758097088,
+    "sha256": "40d540e2978e05d088f83514012da5d0af293fc93bfb6805922915eddc41bbfd",
+    "phase0_use": "reference-base inventory; weights not downloaded",
+    "owner": "artifacts/engine",
+    "provenance": {
+     "kind": "lfs",
+     "git_oid": "a385e212bc4946669a6c1c7a9657fb12a6131886",
+     "lfs_oid": "40d540e2978e05d088f83514012da5d0af293fc93bfb6805922915eddc41bbfd"
+    }
+   },
+   {
+    "path": "model-00013-of-00033.safetensors",
+    "role": "main_shard",
+    "bytes": 3221226048,
+    "sha256": "9f0e53b093e383e5094d78776288912ddd6f22cb455ae11911167e207d6f6561",
+    "phase0_use": "reference-base inventory; weights not downloaded",
+    "owner": "artifacts/engine",
+    "provenance": {
+     "kind": "lfs",
+     "git_oid": "1ecd31218cf50f03f789ac60758d3b0b586af95f",
+     "lfs_oid": "9f0e53b093e383e5094d78776288912ddd6f22cb455ae11911167e207d6f6561"
+    }
+   },
+   {
+    "path": "model-00014-of-00033.safetensors",
+    "role": "main_shard",
+    "bytes": 3221226048,
+    "sha256": "b90ae5dfa42b65d406537bf7325bf66e2458e535271c8988b259ee7705d56cb0",
+    "phase0_use": "reference-base inventory; weights not downloaded",
+    "owner": "artifacts/engine",
+    "provenance": {
+     "kind": "lfs",
+     "git_oid": "765bf5c5036eeadebadbc478a0f319dfb8dc787e",
+     "lfs_oid": "b90ae5dfa42b65d406537bf7325bf66e2458e535271c8988b259ee7705d56cb0"
+    }
+   },
+   {
+    "path": "model-00015-of-00033.safetensors",
+    "role": "main_shard",
+    "bytes": 3221226048,
+    "sha256": "c7981bd332476b6f129b9b06a082b5200792eaa23c78a8f66c45c78b601c93e0",
+    "phase0_use": "reference-base inventory; weights not downloaded",
+    "owner": "artifacts/engine",
+    "provenance": {
+     "kind": "lfs",
+     "git_oid": "309785a8373c9e557199bc1d4d3cbfcb2808832b",
+     "lfs_oid": "c7981bd332476b6f129b9b06a082b5200792eaa23c78a8f66c45c78b601c93e0"
+    }
+   },
+   {
+    "path": "model-00016-of-00033.safetensors",
+    "role": "main_shard",
+    "bytes": 3221226048,
+    "sha256": "d16bc0f0645b20b3e69b62c9b0ad70464cf4507158da52af3d4a41dbcea16eb6",
+    "phase0_use": "reference-base inventory; weights not downloaded",
+    "owner": "artifacts/engine",
+    "provenance": {
+     "kind": "lfs",
+     "git_oid": "e8af525742099705afa0a8e4f8d7a8a95b190279",
+     "lfs_oid": "d16bc0f0645b20b3e69b62c9b0ad70464cf4507158da52af3d4a41dbcea16eb6"
+    }
+   },
+   {
+    "path": "model-00017-of-00033.safetensors",
+    "role": "main_shard",
+    "bytes": 3221291720,
+    "sha256": "29ff0d4b9865f8f3eb8f9b880838d694784f2d30e073ce9778db59d221be74bb",
+    "phase0_use": "reference-base inventory; weights not downloaded",
+    "owner": "artifacts/engine",
+    "provenance": {
+     "kind": "lfs",
+     "git_oid": "8938ba3128b5267244027ef28930dd7a6aca71d1",
+     "lfs_oid": "29ff0d4b9865f8f3eb8f9b880838d694784f2d30e073ce9778db59d221be74bb"
+    }
+   },
+   {
+    "path": "model-00018-of-00033.safetensors",
+    "role": "main_shard",
+    "bytes": 3221226048,
+    "sha256": "a09b09057cdb1621da2715158b94b9f90ba69aec5ca7e2e854fdd0ef7e3bab2a",
+    "phase0_use": "reference-base inventory; weights not downloaded",
+    "owner": "artifacts/engine",
+    "provenance": {
+     "kind": "lfs",
+     "git_oid": "54d00f02e97c027d9f4681bb26d4191579447a5f",
+     "lfs_oid": "a09b09057cdb1621da2715158b94b9f90ba69aec5ca7e2e854fdd0ef7e3bab2a"
+    }
+   },
+   {
+    "path": "model-00019-of-00033.safetensors",
+    "role": "main_shard",
+    "bytes": 3238003400,
+    "sha256": "3aef173e0c7d7d9d57cad34ca7fd8ddf25cd388d954b66584351a1cbe1477ee8",
+    "phase0_use": "reference-base inventory; weights not downloaded",
+    "owner": "artifacts/engine",
+    "provenance": {
+     "kind": "lfs",
+     "git_oid": "dd4753d710dfd9a5deb21dea33e278dfde7aa0d0",
+     "lfs_oid": "3aef173e0c7d7d9d57cad34ca7fd8ddf25cd388d954b66584351a1cbe1477ee8"
+    }
+   },
+   {
+    "path": "model-00020-of-00033.safetensors",
+    "role": "main_shard",
+    "bytes": 3223389032,
+    "sha256": "5fe2bf09c2b79565ba1e7ca0b9073696b2c7f640c4fbae14ea764b7e1cfaee29",
+    "phase0_use": "reference-base inventory; weights not downloaded",
+    "owner": "artifacts/engine",
+    "provenance": {
+     "kind": "lfs",
+     "git_oid": "8d44a91ce699c59dbca2ddd6179c37f82dcb3d7e",
+     "lfs_oid": "5fe2bf09c2b79565ba1e7ca0b9073696b2c7f640c4fbae14ea764b7e1cfaee29"
+    }
+   },
+   {
+    "path": "model-00021-of-00033.safetensors",
+    "role": "main_shard",
+    "bytes": 3225420512,
+    "sha256": "3ce355340220964cec43e80402abdead97509ced363795275813aa17111f0607",
+    "phase0_use": "reference-base inventory; weights not downloaded",
+    "owner": "artifacts/engine",
+    "provenance": {
+     "kind": "lfs",
+     "git_oid": "2307f0af25307064f9a44ba4630ce5ba8656e5cb",
+     "lfs_oid": "3ce355340220964cec43e80402abdead97509ced363795275813aa17111f0607"
+    }
+   },
+   {
+    "path": "model-00022-of-00033.safetensors",
+    "role": "main_shard",
+    "bytes": 3221226048,
+    "sha256": "f3c4b078e4cbe7922797294fbabe4a2c9d53c86dce2f1248a7efbbe6e1120e84",
+    "phase0_use": "reference-base inventory; weights not downloaded",
+    "owner": "artifacts/engine",
+    "provenance": {
+     "kind": "lfs",
+     "git_oid": "720cecd9c14913935928ca7602721d2ac08ebd2e",
+     "lfs_oid": "f3c4b078e4cbe7922797294fbabe4a2c9d53c86dce2f1248a7efbbe6e1120e84"
+    }
+   },
+   {
+    "path": "model-00023-of-00033.safetensors",
+    "role": "main_shard",
+    "bytes": 3221242576,
+    "sha256": "87a0ffac7540780cd412f98ffffd4036b1f944699bd59c8fea445e3f24eac4a4",
+    "phase0_use": "reference-base inventory; weights not downloaded",
+    "owner": "artifacts/engine",
+    "provenance": {
+     "kind": "lfs",
+     "git_oid": "3c689e6e1b5c72d784b434b30432bd56859d7a1a",
+     "lfs_oid": "87a0ffac7540780cd412f98ffffd4036b1f944699bd59c8fea445e3f24eac4a4"
+    }
+   },
+   {
+    "path": "model-00024-of-00033.safetensors",
+    "role": "main_shard",
+    "bytes": 3221226048,
+    "sha256": "47f2123ba0debbacf836e9eba9c14b41455f1ffb9a290e55938900f8436a4285",
+    "phase0_use": "reference-base inventory; weights not downloaded",
+    "owner": "artifacts/engine",
+    "provenance": {
+     "kind": "lfs",
+     "git_oid": "ab645c6eed569f32437d4ac492606520b03fc46c",
+     "lfs_oid": "47f2123ba0debbacf836e9eba9c14b41455f1ffb9a290e55938900f8436a4285"
+    }
+   },
+   {
+    "path": "model-00025-of-00033.safetensors",
+    "role": "main_shard",
+    "bytes": 3222274752,
+    "sha256": "6431fbd1cc52602fb46e742c2a216522212ed3ba4cebc157a107b0251bcb86be",
+    "phase0_use": "reference-base inventory; weights not downloaded",
+    "owner": "artifacts/engine",
+    "provenance": {
+     "kind": "lfs",
+     "git_oid": "66d26116c19af2d6796f1a9dc7fdbc75558113e4",
+     "lfs_oid": "6431fbd1cc52602fb46e742c2a216522212ed3ba4cebc157a107b0251bcb86be"
+    }
+   },
+   {
+    "path": "model-00026-of-00033.safetensors",
+    "role": "main_shard",
+    "bytes": 3221226048,
+    "sha256": "8c23f517390f25e7c0055f106d3e62617f36a8e8155c4b11564d1ff1713baba8",
+    "phase0_use": "reference-base inventory; weights not downloaded",
+    "owner": "artifacts/engine",
+    "provenance": {
+     "kind": "lfs",
+     "git_oid": "a49fcce25bc961965c2b6bcee69a86dc7ed2b430",
+     "lfs_oid": "8c23f517390f25e7c0055f106d3e62617f36a8e8155c4b11564d1ff1713baba8"
+    }
+   },
+   {
+    "path": "model-00027-of-00033.safetensors",
+    "role": "main_shard",
+    "bytes": 3292529656,
+    "sha256": "eaa49b3fea36f5f95493041e681e93bb87b593a5e96d64a852cc7200bb0c2f3a",
+    "phase0_use": "reference-base inventory; weights not downloaded",
+    "owner": "artifacts/engine",
+    "provenance": {
+     "kind": "lfs",
+     "git_oid": "e6213ad38eedfbda3890c94dd71389914a57201b",
+     "lfs_oid": "eaa49b3fea36f5f95493041e681e93bb87b593a5e96d64a852cc7200bb0c2f3a"
+    }
+   },
+   {
+    "path": "model-00028-of-00033.safetensors",
+    "role": "main_shard",
+    "bytes": 3223323344,
+    "sha256": "bc0b4441e9367b0bac72c40d5dc34ae289237c9bb9890f1c7d5e74f87f655990",
+    "phase0_use": "reference-base inventory; weights not downloaded",
+    "owner": "artifacts/engine",
+    "provenance": {
+     "kind": "lfs",
+     "git_oid": "9609608f0f1c82cbc5f5650d6448c8d7b830048a",
+     "lfs_oid": "bc0b4441e9367b0bac72c40d5dc34ae289237c9bb9890f1c7d5e74f87f655990"
+    }
+   },
+   {
+    "path": "model-00029-of-00033.safetensors",
+    "role": "main_shard",
+    "bytes": 3221291736,
+    "sha256": "52b574aedde474bc0628d10f5ba200cc7940ae6827ca9925ec438ef0fc058e4c",
+    "phase0_use": "reference-base inventory; weights not downloaded",
+    "owner": "artifacts/engine",
+    "provenance": {
+     "kind": "lfs",
+     "git_oid": "3dfc1f683e16b4b4d0668aea2a383dc09ee37e60",
+     "lfs_oid": "52b574aedde474bc0628d10f5ba200cc7940ae6827ca9925ec438ef0fc058e4c"
+    }
+   },
+   {
+    "path": "model-00030-of-00033.safetensors",
+    "role": "main_shard",
+    "bytes": 3221242576,
+    "sha256": "e740b7b0c20952d7b1469da82fe041473f8e5527b93f71781b4c894050ffc865",
+    "phase0_use": "reference-base inventory; weights not downloaded",
+    "owner": "artifacts/engine",
+    "provenance": {
+     "kind": "lfs",
+     "git_oid": "0d7998f1212fabfd8b85813bc6c7a57618b492e1",
+     "lfs_oid": "e740b7b0c20952d7b1469da82fe041473f8e5527b93f71781b4c894050ffc865"
+    }
+   },
+   {
+    "path": "model-00031-of-00033.safetensors",
+    "role": "main_shard",
+    "bytes": 3990681344,
+    "sha256": "666d902ca53b8fe0be9053cb79a30337ded64a500432c16094e75c77c9e0f0b3",
+    "phase0_use": "reference-base inventory; weights not downloaded",
+    "owner": "artifacts/engine",
+    "provenance": {
+     "kind": "lfs",
+     "git_oid": "64415a22629c3ef7f8e3674a6cfed5648f0b6d3f",
+     "lfs_oid": "666d902ca53b8fe0be9053cb79a30337ded64a500432c16094e75c77c9e0f0b3"
+    }
+   },
+   {
+    "path": "model-00032-of-00033.safetensors",
+    "role": "main_shard",
+    "bytes": 3983571640,
+    "sha256": "38bdaf8a27f15e6d82ae29932db913535edf8cff958e08f18d55a12726930a24",
+    "phase0_use": "reference-base inventory; weights not downloaded",
+    "owner": "artifacts/engine",
+    "provenance": {
+     "kind": "lfs",
+     "git_oid": "bb66b21d153f7dad896f4d8bd15b4aa6610a10d6",
+     "lfs_oid": "38bdaf8a27f15e6d82ae29932db913535edf8cff958e08f18d55a12726930a24"
+    }
+   },
+   {
+    "path": "model-00033-of-00033.safetensors",
+    "role": "main_shard",
+    "bytes": 1775812056,
+    "sha256": "2d1211f241b8887c6b9cd19a67b52e0ddb8d5d23dc33d9fbb9e6dd9e09c1de6e",
+    "phase0_use": "reference-base inventory; weights not downloaded",
+    "owner": "artifacts/engine",
+    "provenance": {
+     "kind": "lfs",
+     "git_oid": "208b97cfe6241324312f929e078ac4cc136ff3d9",
+     "lfs_oid": "2d1211f241b8887c6b9cd19a67b52e0ddb8d5d23dc33d9fbb9e6dd9e09c1de6e"
+    }
+   },
+   {
+    "path": "model.safetensors.index.json",
+    "role": "main_index",
+    "bytes": 150088,
+    "sha256": "0e83dee470bca51ebfd44394ac57cd7136e3ce497660af7c47c171348242e947",
+    "phase0_use": "reference-base inventory; weights not downloaded",
+    "owner": "artifacts/engine",
+    "provenance": {
+     "kind": "git",
+     "git_oid": "c6393039cad71006c1fdad8ff242c781b32f6cde",
+     "lfs_oid": null
+    }
+   },
+   {
+    "path": "preprocessor_config.json",
+    "role": "vision_processor_or_reference_code",
+    "bytes": 476,
+    "sha256": "87f21cf5bc2c54d3932ae6f9c1a7a7bae4fa08f622a78b92242ff291f1aaad3b",
+    "phase0_use": "reference-base inventory; weights not downloaded",
+    "owner": "reference/QA",
+    "provenance": {
+     "kind": "git",
+     "git_oid": "5193406987c561d139035b002868f738fa857545",
+     "lfs_oid": null
+    }
+   },
+   {
+    "path": "processing_qwen4.py",
+    "role": "vision_processor_or_reference_code",
+    "bytes": 31336,
+    "sha256": "8dc71255f89c3011b1b5ff58fc273b924c758a7cc08b80655a319d41b582bef8",
+    "phase0_use": "reference-base inventory; weights not downloaded",
+    "owner": "reference/QA",
+    "provenance": {
+     "kind": "git",
+     "git_oid": "19d817396734e30033ec18022359490cedc1b7bb",
+     "lfs_oid": null
+    }
+   },
+   {
+    "path": "processor_config.json",
+    "role": "vision_processor_or_reference_code",
+    "bytes": 132,
+    "sha256": "7d9a7834fe6f1b1510142f99002d51cef1654761976925642f08997b4dc276af",
+    "phase0_use": "reference-base inventory; weights not downloaded",
+    "owner": "reference/QA",
+    "provenance": {
+     "kind": "git",
+     "git_oid": "dc4d03544015ebe91c93fe9c47d093045e9e6fa5",
+     "lfs_oid": null
+    }
+   },
+   {
+    "path": "qwen4_detector.py",
+    "role": "vision_processor_or_reference_code",
+    "bytes": 7781,
+    "sha256": "c2d6667ed07497bda43030ad7e5b971d5248dd36a1e95f85fa2d80c8f42c3e05",
+    "phase0_use": "reference-base inventory; weights not downloaded",
+    "owner": "reference/QA",
+    "provenance": {
+     "kind": "git",
+     "git_oid": "d8513248d12ac2913c5acd0a9f47e6dd1de9b3fe",
+     "lfs_oid": null
+    }
+   },
+   {
+    "path": "tiktoken.model",
+    "role": "tokenizer",
+    "bytes": 4827458,
+    "sha256": "0962a705e31bbe4a227efd28017240ad97378a5aeb16ea0fa0b818048dda7315",
+    "phase0_use": "reference-base inventory; weights not downloaded",
+    "owner": "serving/tokenizer",
+    "provenance": {
+     "kind": "lfs",
+     "git_oid": "6a395406223c9ce71ea8c1866f5af005cc1da53c",
+     "lfs_oid": "0962a705e31bbe4a227efd28017240ad97378a5aeb16ea0fa0b818048dda7315"
+    }
+   },
+   {
+    "path": "tokenization_qwen4.py",
+    "role": "tokenizer_reference_code",
+    "bytes": 14766,
+    "sha256": "ce4252e2cbc736892abbb28b20270c3aa72246c42699367d926de1128e6eaa18",
+    "phase0_use": "reference-base inventory; weights not downloaded",
+    "owner": "serving/tokenizer",
+    "provenance": {
+     "kind": "git",
+     "git_oid": "b2dbd06411f0e0de33f78b4f2e3bd649dc60f638",
+     "lfs_oid": null
+    }
+   },
+   {
+    "path": "tokenizer-compat/chat_template.jinja",
+    "role": "chat_template",
+    "bytes": 11897,
+    "sha256": "33d8fe1cbc49b3320af4afe54b00b9cb14dbf26745e2284fa601bbf46eb958e0",
+    "phase0_use": "reference-base inventory; weights not downloaded",
+    "owner": "serving/tokenizer",
+    "provenance": {
+     "kind": "git",
+     "git_oid": "b197b4ac286fe3d94b5958305738eb4467f7fd0c",
+     "lfs_oid": null
+    }
+   },
+   {
+    "path": "tokenizer-compat/merges.txt",
+    "role": "tokenizer",
+    "bytes": 3600846,
+    "sha256": "c816d8f77053cf52c4e3f7eca130460b3f6cc72c1eac31bb0251db38a86a75dd",
+    "phase0_use": "reference-base inventory; weights not downloaded",
+    "owner": "serving/tokenizer",
+    "provenance": {
+     "kind": "git",
+     "git_oid": "082fa0b34cdf962184f3a67d538477c5dc2ee7d8",
+     "lfs_oid": null
+    }
+   },
+   {
+    "path": "tokenizer-compat/tokenizer.json",
+    "role": "tokenizer",
+    "bytes": 13305274,
+    "sha256": "acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e",
+    "phase0_use": "reference-base inventory; weights not downloaded",
+    "owner": "serving/tokenizer",
+    "provenance": {
+     "kind": "lfs",
+     "git_oid": "8821d31d718833ee360d57813b5663bf3b73a2f5",
+     "lfs_oid": "acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e"
+    }
+   },
+   {
+    "path": "tokenizer-compat/tokenizer_config.json",
+    "role": "tokenizer",
+    "bytes": 8645,
+    "sha256": "316eca8075beddb07a7b31357de252d0a208b9e550d44ec723459e46c8dafda9",
+    "phase0_use": "reference-base inventory; weights not downloaded",
+    "owner": "serving/tokenizer",
+    "provenance": {
+     "kind": "git",
+     "git_oid": "3d4cff7c4b6ccdd4b1eecebdd23568b6508997ca",
+     "lfs_oid": null
+    }
+   },
+   {
+    "path": "tokenizer-compat/vocab.json",
+    "role": "tokenizer",
+    "bytes": 6970804,
+    "sha256": "af00aa80af1c7596b813f6f4123ffc70791aeafcf903f66dc5506cf8d93b7b42",
+    "phase0_use": "reference-base inventory; weights not downloaded",
+    "owner": "serving/tokenizer",
+    "provenance": {
+     "kind": "git",
+     "git_oid": "c36b3f76fb349636411f482a284d25df1bf7fdd1",
+     "lfs_oid": null
+    }
+   },
+   {
+    "path": "tokenizer_config.json",
+    "role": "tokenizer",
+    "bytes": 7334,
+    "sha256": "905ca410d792e6ac350c8b3047f49ea51ab5e9a2e83f054226a68cf458112d15",
+    "phase0_use": "reference-base inventory; weights not downloaded",
+    "owner": "serving/tokenizer",
+    "provenance": {
+     "kind": "git",
+     "git_oid": "2b41c8b4e2d42db09607c728785cb5e2bb47b60a",
+     "lfs_oid": null
+    }
+   },
+   {
+    "path": "video_preprocessor_config.json",
+    "role": "vision_processor_or_reference_code",
+    "bytes": 471,
+    "sha256": "c84e9c5e79d3d05b7cdd19362a03d9b41cc1cc1af4c41b7ddabe399c1628a85a",
+    "phase0_use": "reference-base inventory; weights not downloaded",
+    "owner": "reference/QA",
+    "provenance": {
+     "kind": "git",
+     "git_oid": "99c30fc9460d75518770fbbb0f3804d77f671896",
+     "lfs_oid": null
+    }
+   }
+  ]
+ },
+ "reference_source": {
+  "repository": "huggingface/transformers",
+  "revision": "71365fe15f003d4a0b405d9b2587bc7b6934e279",
+  "role": "reference_source",
+  "commit_date": "2026-12-08T06:03:51Z",
+  "version": "5.28.0.dev0",
+  "selection_reason": "Latest upstream commit before the pinned base revision at 2026-12-08T06:25:25Z; includes the 2026-12-07 Qwen4 MTP and CPU/disk-offload fixes",
+  "version_relationship": "Checkpoint config declares 5.26.0.dev0; candidate source reports 5.28.0.dev0; compatibility is UNKNOWN: the native load reached forward but was kernel-blocked, and no successful forward or parity evidence exists",
+  "current_main": {
+   "commit": "f49b28caecaa62d8ada68f639d06aad8b2aea7b6",
+   "version": "5.28.0.dev0",
+   "modeling_sha256": "9ff17dd92320b081b148e2352faa71d75ced1ae7f091bd5929bbba84869bc947",
+   "substituted": false,
+   "reason": "Current main modeling content differs from the candidate; requalification is required before substitution"
+  },
+  "inventory_scope": "Selected oracle source files, not a full dependency or environment lock",
+  "content_verification": {
+   "date": "2026-12-25",
+   "method": "HTTPS content streams; SHA-256 and git blob SHA-1 computed in memory",
+   "files": 24,
+   "bytes": 1746116,
+   "all_sizes_match": true,
+   "all_git_oids_match": true
+  },
+  "contract_defaults": {
+   "required_or_optional": "TBD",
+   "fetch_test": "Phase 1; not run",
+   "integrity_test": "Regular-file content SHA-256 verified 2026-12-25; verify LFS pins on fetch; lifecycle integrity tests not run",
+   "update_test": "Phase 1; not run",
+   "reinstall_test": "Phase 1; not run",
+   "evidence_path": "UNKNOWN; Phase 1 evidence required"
+  },
+  "files": [
+   {
+    "path": "src/transformers/__init__.py",
+    "role": "version_reference",
+    "bytes": 39166,
+    "sha256": "d0e785206e6c6374e4ecf26e96f33a15928b26575cc2b0ee7239acdb1a989122",
+    "phase0_use": "reference-oracle source pin; not executed",
+    "owner": "reference/QA",
+    "provenance": {
+     "kind": "git",
+     "git_oid": "aed46361cde07dc1dc91dc6f096fdd4140397d46",
+     "lfs_oid": null
+    }
+   },
+   {
+    "path": "src/transformers/cache_utils.py",
+    "role": "mtp_or_loading_reference",
+    "bytes": 133065,
+    "sha256": "4c0c83de117eecae4a64e0274274323f43d929fbdc399d1d1bd5509c1103c3ee",
+    "phase0_use": "reference-oracle source pin; not executed",
+    "owner": "reference/QA",
+    "provenance": {
+     "kind": "git",
+     "git_oid": "7f72b53ec9fd820d6d242a264770571cc5185861",
+     "lfs_oid": null
+    }
+   },
+   {
+    "path": "src/transformers/configuration_utils.py",
+    "role": "mtp_or_loading_reference",
+    "bytes": 82768,
+    "sha256": "ac4e4e6de5c632185ceb7445d2a3d51d39ff10dcf9ee683a38a3ccc49463bcf5",
+    "phase0_use": "reference-oracle source pin; not executed",
+    "owner": "reference/QA",
+    "provenance": {
+     "kind": "git",
+     "git_oid": "30b0c47b031aa81acbdd7aa46ac297aad7d11efd",
+     "lfs_oid": null
+    }
+   },
+   {
+    "path": "src/transformers/conversion_mapping.py",
+    "role": "mtp_or_loading_reference",
+    "bytes": 173521,
+    "sha256": "603b9847d2e582bfed8c445a1b24f9b122f79c02c13b98984fe42224cca74a4c",
+    "phase0_use": "reference-oracle source pin; not executed",
+    "owner": "reference/QA",
+    "provenance": {
+     "kind": "git",
+     "git_oid": "edc7d57c8c23a6a64b7afb6bb670241bb3a7d4f4",
+     "lfs_oid": null
+    }
+   },
+   {
+    "path": "src/transformers/core_model_loading.py",
+    "role": "mtp_or_loading_reference",
+    "bytes": 96535,
+    "sha256": "0459b1b4999d142cd76b3ce8c6abb41cfc85d5e0cfc3a3ca0ab4998abb821bcc",
+    "phase0_use": "reference-oracle source pin; not executed",
+    "owner": "reference/QA",
+    "provenance": {
+     "kind": "git",
+     "git_oid": "a945d3631c26284417c696400b0e4c465dfc3476",
+     "lfs_oid": null
+    }
+   },
+   {
+    "path": "src/transformers/generation/candidate_generator.py",
+    "role": "mtp_or_loading_reference",
+    "bytes": 93718,
+    "sha256": "efe130ac89c22825236f5e8225cde751ca884385e970aca80a6fbb0fa6b71bfd",
+    "phase0_use": "reference-oracle source pin; not executed",
+    "owner": "reference/QA",
+    "provenance": {
+     "kind": "git",
+     "git_oid": "bfe3befd88049171f6fe37c26d0f629bf0b09b36",
+     "lfs_oid": null
+    }
+   },
+   {
+    "path": "src/transformers/generation/configuration_utils.py",
+    "role": "mtp_or_loading_reference",
+    "bytes": 105632,
+    "sha256": "2305fb3b8d58ce1f8dcfd74335a5329884d66ac0c58c6e6934b08b3c227c83ad",
+    "phase0_use": "reference-oracle source pin; not executed",
+    "owner": "reference/QA",
+    "provenance": {
+     "kind": "git",
+     "git_oid": "3fda4f53fb6fa015b6ec13e1051ad6c82a43156d",
+     "lfs_oid": null
+    }
+   },
+   {
+    "path": "src/transformers/generation/utils.py",
+    "role": "mtp_or_loading_reference",
+    "bytes": 249146,
+    "sha256": "850fc81bfd0acb78117fff08a8c208bf98c06ee7e99384d3622ebb1b19bd2e45",
+    "phase0_use": "reference-oracle source pin; not executed",
+    "owner": "reference/QA",
+    "provenance": {
+     "kind": "git",
+     "git_oid": "1130cf34e90ead84ea9bbdf3d000efae3f04933b",
+     "lfs_oid": null
+    }
+   },
+   {
+    "path": "src/transformers/modeling_layers.py",
+    "role": "mtp_or_loading_reference",
+    "bytes": 37968,
+    "sha256": "4c1e5d80842595ad8bc0758f382fc97a4dbfcf0bbe071defc385dc7b307e656f",
+    "phase0_use": "reference-oracle source pin; not executed",
+    "owner": "reference/QA",
+    "provenance": {
+     "kind": "git",
+     "git_oid": "8a548c2c5f0c29a6253e6863ac0f06babd37d406",
+     "lfs_oid": null
+    }
+   },
+   {
+    "path": "src/transformers/models/qwen4_moe/__init__.py",
+    "role": "qwen4_reference",
+    "bytes": 1818,
+    "sha256": "7524bdd57c893b02cf441595d3333596995a08444e83e9f5fd2f5b835894ba31",
+    "phase0_use": "reference-oracle source pin; not executed",
+    "owner": "reference/QA",
+    "provenance": {
+     "kind": "git",
+     "git_oid": "04787f72ac16c6ff947a3dcdb17495649d1500ad",
+     "lfs_oid": null
+    }
+   },
+   {
+    "path": "src/transformers/models/qwen4_moe/configuration_qwen4_moe.py",
+    "role": "qwen4_reference",
+    "bytes": 16872,
+    "sha256": "5d714f2a1eed524da9b0d74daf425641733fb5028efb2868760b60660fd7334a",
+    "phase0_use": "reference-oracle source pin; not executed",
+    "owner": "reference/QA",
+    "provenance": {
+     "kind": "git",
+     "git_oid": "6b251a72b9257a7e69fd58592b93f8fccd6116a3",
+     "lfs_oid": null
+    }
+   },
+   {
+    "path": "src/transformers/models/qwen4_moe/modeling_qwen4_moe.py",
+    "role": "qwen4_reference",
+    "bytes": 128141,
+    "sha256": "6e0bac4c340c90ece8ecfceb5e7ce461266c76c5ea762546377bbf83dee0d9ce",
+    "phase0_use": "reference-oracle source pin; not executed",
+    "owner": "reference/QA",
+    "provenance": {
+     "kind": "git",
+     "git_oid": "24925750f88ca2b5887164335cdaf8fa989c921e",
+     "lfs_oid": null
+    }
+   },
+   {
+    "path": "src/transformers/models/qwen4_moe/modular_qwen4_moe.py",
+    "role": "qwen4_reference",
+    "bytes": 7821,
+    "sha256": "54fbb694745434bb0245852188d113eaf741ac17ee1e93593bdc911222e6c827",
+    "phase0_use": "reference-oracle source pin; not executed",
+    "owner": "reference/QA",
+    "provenance": {
+     "kind": "git",
+     "git_oid": "9f23dada150f5eb469c061716d86c6737a88483f",
+     "lfs_oid": null
+    }
+   },
+   {
+    "path": "src/transformers/integrations/finegrained_fp8.py",
+    "role": "fp8_reference",
+    "bytes": 58299,
+    "sha256": "406589422f191ab3dc4df5811e8768e61b07db2ccc3dbe5c3c53dd7899f420d6",
+    "phase0_use": "reference-oracle source pin; not executed",
+    "owner": "reference/QA",
+    "provenance": {
+     "kind": "git",
+     "git_oid": "74582abdf49f184b13801fc123b9f2b1aa1be2b8",
+     "lfs_oid": null
+    }
+   },
+   {
+    "path": "src/transformers/quantizers/auto.py",
+    "role": "fp8_reference",
+    "bytes": 16154,
+    "sha256": "b96ac9142742cb47f9fb00a7d8f7773936d3f1ffdc4bd380a54aeeb6aec6f70a",
+    "phase0_use": "reference-oracle source pin; not executed",
+    "owner": "reference/QA",
+    "provenance": {
+     "kind": "git",
+     "git_oid": "f5dc3fe5d5d8b466eff629ce0b7d6e74082c6752",
+     "lfs_oid": null
+    }
+   },
+   {
+    "path": "src/transformers/quantizers/base.py",
+    "role": "fp8_reference",
+    "bytes": 19443,
+    "sha256": "8e69fa66eff57861c4f813bab614fa8d70d54834929294df2a58d3ba00c1cd9c",
+    "phase0_use": "reference-oracle source pin; not executed",
+    "owner": "reference/QA",
+    "provenance": {
+     "kind": "git",
+     "git_oid": "04e9acdd33d405c3a44de79dac686dc63d19cb98",
+     "lfs_oid": null
+    }
+   },
+   {
+    "path": "src/transformers/quantizers/quantizer_compressed_tensors.py",
+    "role": "fp8_reference",
+    "bytes": 7706,
+    "sha256": "c93393b7ed7781ca632f3c9bae552b1bba34b20ee731af474e9094967fbcc5ae",
+    "phase0_use": "reference-oracle source pin; not executed",
+    "owner": "reference/QA",
+    "provenance": {
+     "kind": "git",
+     "git_oid": "6f6644c23fa80cc6e9e82a859f9ef3ebe33e7014",
+     "lfs_oid": null
+    }
+   },
+   {
+    "path": "src/transformers/quantizers/quantizer_fbgemm_fp8.py",
+    "role": "fp8_reference",
+    "bytes": 6286,
+    "sha256": "6aa3dae760ab2b0d7211f0989b0b5bb73dc07202ed0796ff28e2675da8181d78",
+    "phase0_use": "reference-oracle source pin; not executed",
+    "owner": "reference/QA",
+    "provenance": {
+     "kind": "git",
+     "git_oid": "2980696894c644801cee1858388cc00e8a213cb0",
+     "lfs_oid": null
+    }
+   },
+   {
+    "path": "src/transformers/quantizers/quantizer_finegrained_fp8.py",
+    "role": "fp8_reference",
+    "bytes": 8583,
+    "sha256": "f4519d56dbfc6f75d081570bbb1bd5043bae7232075bfd2446ae6107cff503f2",
+    "phase0_use": "reference-oracle source pin; not executed",
+    "owner": "reference/QA",
+    "provenance": {
+     "kind": "git",
+     "git_oid": "08566cabb7c7ce02dbeefbfea8ddcdae6f8081c5",
+     "lfs_oid": null
+    }
+   },
+   {
+    "path": "src/transformers/utils/output_capturing.py",
+    "role": "mtp_or_loading_reference",
+    "bytes": 18087,
+    "sha256": "490d80437aac0387d7bf7ad7e8056864181b0ea6bc3c9f3bc77eec5cf3ae0474",
+    "phase0_use": "reference-oracle source pin; not executed",
+    "owner": "reference/QA",
+    "provenance": {
+     "kind": "git",
+     "git_oid": "3ca060ab7c226d55c4d1cba3d6e1d68bad332375",
+     "lfs_oid": null
+    }
+   },
+   {
+    "path": "src/transformers/utils/quantization_config.py",
+    "role": "fp8_reference",
+    "bytes": 94710,
+    "sha256": "2895b777a4d7a88d71839cdb0b8e749f5c377c4da0e9c7f955ec90489f2693f8",
+    "phase0_use": "reference-oracle source pin; not executed",
+    "owner": "reference/QA",
+    "provenance": {
+     "kind": "git",
+     "git_oid": "7e53e144e92e1fee8bfcd68a3a692352e592c1fb",
+     "lfs_oid": null
+    }
+   },
+   {
+    "path": "tests/models/qwen4_moe/test_modeling_qwen4_moe.py",
+    "role": "reference_test",
+    "bytes": 21079,
+    "sha256": "a324beecfbba38d450c0618527df16d90863d4f3acfc4c5e1e8bbccab2b567a2",
+    "phase0_use": "reference-oracle source pin; not executed",
+    "owner": "reference/QA",
+    "provenance": {
+     "kind": "git",
+     "git_oid": "36d023e17225a43624336b0a6191e4eeaadfb23b",
+     "lfs_oid": null
+    }
+   },
+   {
+    "path": "tests/generation/test_utils.py",
+    "role": "reference_test",
+    "bytes": 327981,
+    "sha256": "082ae9866744c04389b057d5eb5613771df97824a2a4e9e221c1b41e55bfbff1",
+    "phase0_use": "reference-oracle source pin; not executed",
+    "owner": "reference/QA",
+    "provenance": {
+     "kind": "git",
+     "git_oid": "135765afdc41ce687f5661aa9bb8920bf34e9537",
+     "lfs_oid": null
+    }
+   },
+   {
+    "path": "docs/source/en/model_doc/qwen4_moe.md",
+    "role": "reference_documentation",
+    "bytes": 1617,
+    "sha256": "f807c8b50bdce76be9423f1a5817db749cfe61d34ad4da9a7c3d986887f58339",
+    "phase0_use": "reference-oracle source pin; not executed",
+    "owner": "reference/QA",
+    "provenance": {
+     "kind": "git",
+     "git_oid": "fa73def54d95407021dd2fdb366ca2cc3695b560",
+     "lfs_oid": null
+    }
+   }
+  ]
+ },
+ "index_comparison": {
+  "method": "model.safetensors.index.json weight_map key sets; metadata only, no weight tensors read",
+  "base": {
+   "total_keys": 1466,
+   "packed_expert_tensors": 82,
+   "per_expert_weight_and_scale_keys": 0,
+   "per_expert_weight_keys": 0,
+   "per_expert_scale_keys": 0,
+   "mtp_keys": 31,
+   "ple_shard_keys": 128,
+   "ple_scale_keys": [],
+   "vision_keys": 333
+  },
+  "native": {
+   "total_keys": 64361,
+   "packed_expert_tensors": 0,
+   "per_expert_weight_and_scale_keys": 62976,
+   "per_expert_weight_keys": 31488,
+   "per_expert_scale_keys": 31488,
+   "mtp_keys": 1565,
+   "ple_shard_keys": 128,
+   "ple_scale_keys": [
+    "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.weight_scale"
+   ],
+   "vision_keys": 333
+  },
+  "comparison": {
+   "shared_keys": 1384,
+   "base_only_keys": 82,
+   "native_only_keys": 62977,
+   "shared_mtp_keys": 29,
+   "base_only_mtp_keys": 2,
+   "native_only_mtp_keys": 1536
+  },
+  "reference_mapping_evidence": [
+   {
+    "path": "src/transformers/conversion_mapping.py",
+    "lines": "1540-1553",
+    "evidence": "Per-expert gate/up and down projection stacking"
+   },
+   {
+    "path": "src/transformers/conversion_mapping.py",
+    "lines": "2626-2669",
+    "evidence": "MTP prefix removal and Qwen4 projection/hyper-connection mapping"
+   },
+   {
+    "path": "src/transformers/quantizers/base.py",
+    "lines": "316-370",
+    "evidence": "Quantizer scale-conversion hook and expert scale handling"
+   },
+   {
+    "path": "src/transformers/configuration_utils.py",
+    "lines": "1602-1648",
+    "evidence": "MTP config creation and no PLE in MTP layers"
+   }
+  ],
+  "load_status": "UNKNOWN"
+ },
+ "oracle": {
+  "status": "UNKNOWN",
+  "weights_downloaded": true,
+  "small_regular_files_fetched": true,
+  "reference_load_run": true,
+  "numerical_tolerances": "UNKNOWN",
+  "tokenizer": {
+   "repository": "Qwen/Qwen4-35B-A3B",
+   "revision": "c93e56b88723044caa5fb44d752795e41f7a0cc8",
+   "trust_remote_code": true,
+   "applies_to": [
+    "AutoTokenizer",
+    "AutoProcessor"
+   ],
+   "compat_jinja_token_ids_may_differ": true,
+   "required_evidence": "Reference token-ID and formatted-text goldens; evaluate the compatibility Jinja path separately"
+  },
+  "memory": {
+   "ple_embedding": {
+    "status": "config/source-derived; tensor headers and runtime placement not measured",
+    "scope": "ngram_embedding weight only; excludes scales, projections, and runtime activations",
+    "padded_vocab_size": 160003584,
+    "heads": 16,
+    "head_width": 128,
+    "parameters": 20480458752,
+    "native_fp8_weight_bytes": 20480458752,
+    "native_fp8_weight_gib": 19.07391357421875,
+    "base_bf16_weight_bytes": 40960917504,
+    "base_bf16_weight_gib": 38.1478271484375,
+    "supersedes_approx_gib": 95,
+    "correction": "The earlier approximately 95 GiB estimate did not match this checkpoint's config or pinned index totals"
+   },
+   "index_total_size_bytes": {
+    "native_fp8": 60156564986,
+    "base": 113646523896
+   },
+   "fit_calculator_status": "Generic model-can-it-fit weight verdicts are not usable for Qwen4 PLE/MTP; use pinned index totals and measured runtime memory",
+   "base_safetensors_gib": 105.84,
+   "native_fp8_safetensors_gib": 56.03,
+   "local_ram_gib": 91.7,
+   "reference_handling": "conversion_mapping.py:2616-2623 uses Concatenate(force_cpu=True); modeling_qwen4_moe.py marks the PLE weight as _no_placement_params",
+   "constraint": "Full base weights are not RAM-resident on this machine from raw bytes alone; an offload or different-hardware plan is required"
+  },
+  "required_before_parity": [
+   "Explicit authorization for base weights, any required kernel artifacts, and further compute",
+   "Resolve checkpoint 5.26.0.dev0 versus source 5.28.0.dev0 compatibility and assign a named reference/QA owner",
+   "Base and native FP8 reference loads with complete tensor-mapping reports and successful forward execution",
+   "Repeated reference outputs and pre-registered logits, KL, and greedy tolerances",
+   "Reference tokenizer/processor goldens and MTP draft/rollback evidence"
+  ],
+  "base_weights_downloaded": false,
+  "weight_download_scope": "Native FP8 only: 33 main shards plus 20 regular files; no tokenizer.json, tiktoken.model, or other non-main LFS artifacts",
+  "reference_load_scope": "Native FP8 with the pinned Transformers source; the base model was not downloaded or loaded",
+  "reference_load_status": "MODEL_LOADED; FORWARD_SMOKE_ERROR",
+  "forward_smoke_run": true,
+  "forward_smoke_status": "ERROR: Version 4 of 'kernels-community/finegrained-fp8' was unavailable in the offline cache"
+ },
+ "gpu_window": {
+  "authorization": "Native FP8 only, approved 2026-12-25; no base oracle, parity claim, engine edit, or throughput gate",
+  "fetch_evidence": "/home/webadmin/model-staging/Qwen4-35B-A3B-FP8-96ea0a85/FETCH_OK.json",
+  "environment_lock": {
+   "path": "/tmp/opencode/gpu-plan/environment-lock.json",
+   "image": "vllm/vllm-openai-xpu:nightly",
+   "image_digest": "vllm/vllm-openai-xpu@sha256:2bc19772cd5db314baa35f49767cba2feb484bda3ce8920614e99ea0f4f93e03",
+   "python": "3.14.10",
+   "torch": "2.15.0+xpu",
+   "installed_transformers": "5.24.1",
+   "pinned_source_transformers": "5.28.0.dev0",
+   "source_commit": "71365fe15f003d4a0b405d9b2587bc7b6934e279",
+   "package_installation_performed": false
+  },
+  "attempts": [
+   {
+    "attempt": 1,
+    "finished_at": "2026-12-25T06:17:39.600254+00:00",
+    "result": "ERROR_BEFORE_FORWARD",
+    "error": "Version 2 of 'kernels-community/activation' was unavailable in the local cache while the Hub was offline",
+    "evidence": [
+     "/tmp/opencode/gpu-plan/results/attempt1-native-load-result.json",
+     "/tmp/opencode/gpu-plan/results/attempt1-native-load.log",
+     "/tmp/opencode/gpu-plan/results/attempt1-window.log"
+    ],
+    "production_restored": true
+   },
+   {
+    "attempt": 2,
+    "finished_at": "2026-12-25T06:28:20.727027+00:00",
+    "result": "MODEL_LOADED_FORWARD_ERROR",
+    "weight_groups_loaded": 1389,
+    "weight_groups_total": 1389,
+    "error": "Version 4 of 'kernels-community/finegrained-fp8' was unavailable in the local cache while the Hub was offline",
+    "device_map": {
+     "0": 4,
+     "1": 29,
+     "cpu": 42
+    },
+    "device_map_evidence": "/tmp/opencode/gpu-plan/results/attempt2-device-map.json",
+    "evidence": [
+     "/tmp/opencode/gpu-plan/results/attempt2-native-load-result.json",
+     "/tmp/opencode/gpu-plan/results/attempt2-native-load.log",
+     "/tmp/opencode/gpu-plan/results/attempt2-window.log",
+     "/tmp/opencode/gpu-plan/results/attempt2-device-map.json"
+    ],
+    "production_restored": true,
+    "parity_claim": false,
+    "throughput_claim": false,
+    "limitation": "Most modules mapped to CPU; the exception handler overwrote the richer pre-forward LOADED result with failure-only JSON"
+   }
+  ],
+  "production_restoration": {
+   "config": "xeway-nemochonk-unbound-mxfp4-moe",
+   "status": "ready",
+   "port": 33123,
+   "in_flight": 0,
+   "evidence": "python3 /home/webadmin/XeWay/xeway status after both attempts and again during evidence closeout"
+  },
+  "remaining_authorization": "Base weights, excluded tokenizer/other LFS artifacts, kernels-community/activation v2 and kernels-community/finegrained-fp8 v4, further compute, parity, and throughput gates"
+ }
+}
