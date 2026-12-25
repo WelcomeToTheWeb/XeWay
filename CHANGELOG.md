@@ -32,13 +32,18 @@ Notable changes to XeWay by release. Measured numbers apply to the setup named o
   registered in CTest. On ISTA's own weights it passes too: shard 2 of the `IQ1_S` backbone is the one shard of the
   five with complete `Q1_0` expert triples, and its layers 0-3 run with 0 failures, as does `ds41_parity` (the DS4.1
   attention and cache kernels) in both forms. `IQ1_S` is still unlisted by decision rather than for an engine reason:
-  it waits for a whole-model run here (103.83 GB backbone plus the 110.6 GB Engram file, then a GPU window), and after
-  that run the catalog needs a per-tier gate, as `config_needs` is one string per family. `E2`'s binary builds here
-  too (`xestrata-engine` links and `ds41_manifest_test` passes over 1,043 tensors), though no ISTA file with a
-  separate Engram part has been loaded yet: on this 2-card rig its `IQ2_XXS` set (300.5 GB) does not fit the free
-  disk, while the `IQ1_S` shape does. That is a limit of this machine, not of the engine or of the families.
-- **Evidence:** the artifact and fit figures plus 10 catalog tests (`tests/test_catalog.py:DeepSeek41`); no 1214
-  build has been run here yet (the smallest is 217 GB), and the record says so. Host suite: 249 tests pass.
+  it waited for a whole-model run here (103.83 GB backbone plus the 110.6 GB Engram file, then a GPU window), and that
+  run happened on 2026-12-24: the set loaded and generated its 24 tokens, so listing it now waits on the catalog's
+  per-tier gate (`config_needs` is one string per family) and on the owner's call. The run found three defects the
+  parity runs could not: the Engram part was validated as a whole model (`GgufModel::part()` reads a part now),
+  `dequant_f16` routed every i-quant but `IQ1_S`'s type 19 to `iq_kernels` (`iq_only` lists it now), and `load_ds41`
+  sized four of the eleven window-slot vectors `stage_forward` checks, so the first one-row window refused to run
+  (`init_exec_slots()` sizes them all now). The `IQ2_XXS` set (300.5 GB) has somewhere to land on this rig now — a
+  2.2 TB staging share at `/home/webadmin/model-staging` — so what is left there is the download and a window.
+- **Evidence:** the artifact and fit figures plus 10 catalog tests (`tests/test_catalog.py:DeepSeek41`). The one 1214
+  build run here is that `IQ1_S` set (214.4 GB): 4.06 s for a five-token prompt and 7.24 s for 24 greedy tokens on two
+  B70 with the experts read from the SSD, the text in the record; the other sizes have not been run. Host suite: 249
+  tests pass.
 
 ## 1.3.0 — 2026-12-21
 

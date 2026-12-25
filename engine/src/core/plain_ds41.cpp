@@ -242,7 +242,10 @@ bool PlainModel::load_ds41(std::string& err) {
         const GgufModel* em = &m;
         if (!opt_.engram_gguf.empty()) {   // the table in a GGUF of its own (--engram-gguf, ISTA-DASLab's part)
             try {
-                engram_model_ = std::make_unique<GgufModel>(GgufModel::open(opt_.engram_gguf));
+                // ISTA-DASLab publish the table as a sixth file whose split keys (split.count 6, split.no 5, 1,043
+                // tensors) describe a set the five published backbone shards (split.count 5, 1,042 tensors) do not
+                // form: it is read as a part of its own, and in_bounds still holds its bytes to this file
+                engram_model_ = std::make_unique<GgufModel>(GgufModel::part(opt_.engram_gguf));
             } catch (const std::exception& e) {
                 err = std::string("plain model: --engram-gguf: ") + e.what();
                 return false;
@@ -361,10 +364,10 @@ bool PlainModel::load_ds41(std::string& err) {
     xq_ = g_xq_;   // the head's q8_1 rows (head_logits)
     if (!strata::gpu::stream_sync(cs_)) { err = "plain model: the uploads failed"; return false; }
     if (!open_experts(err)) return false;
-    exec_.assign((size_t) opt_.max_t + 1, nullptr);
-    segs_.assign((size_t) opt_.max_t + 1, {});
-    mexec_.assign((size_t) opt_.max_t + 1, nullptr);
-    msegs_.assign((size_t) opt_.max_t + 1, {});
+    // every window slot the generic loaders size (stage_forward checks all eleven): sizing four here
+    // left sexec_, ssegs_, rexec_, mrexec_, exec_tw_, rexec_tw_ and sexec_qsa_mode_ empty, so the first
+    // one-row window failed with "window graph slots are not initialized for T=1"
+    init_exec_slots();
     if (root_ == this) {
         int64_t n_kv = 0, n_idx = 0;
         for (int64_t l = 0; l < L; ++l) {

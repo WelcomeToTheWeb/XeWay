@@ -762,17 +762,20 @@ public:
         if (paths.empty()) throw std::runtime_error("GGUF: a model needs at least one shard");
         for (const auto& p : paths) shards_.push_back(std::make_unique<GgufFile>(p));
         validate_split();
-        for (size_t i = 0; i < shards_.size(); ++i)
-            for (const auto& t : shards_[i]->tensors()) {
-                const auto ins = index_.emplace(t.name, std::make_pair(i, &t));
-                if (!ins.second)
-                    throw std::runtime_error("GGUF: tensor " + t.name + " is in two shards (" +
-                                             shards_[ins.first->second.first]->path() + " and " +
-                                             shards_[i]->path() + ")");
-            }
+        index_tensors();
     }
     /// Opens every shard of the model that `any_shard` belongs to (throws when one is missing).
     static GgufModel open(const std::string& any_shard) { return GgufModel(gguf_split_paths(any_shard)); }
+    /// A file that is a part of a split, read on its own: DeepSeek-V4.1-Flash's Engram table is published as one more
+    /// file whose keys name a six-file set (split.count 6, split.no 5, split.tensors.count 1,043) that the published
+    /// backbone does not form (five files, split.count 5, 1,042 tensors), so those keys cannot be checked against the
+    /// model's shards.  Its own tensors are indexed without them; `in_bounds` still holds every byte read to its file.
+    static GgufModel part(const std::string& path) {
+        GgufModel m;
+        m.shards_.push_back(std::make_unique<GgufFile>(path));
+        m.index_tensors();
+        return m;
+    }
 
     size_t size() const { return shards_.size(); }
     const GgufFile& shard(size_t i) const { return *shards_[i]; }
@@ -794,6 +797,17 @@ public:
     }
 
 private:
+    GgufModel() = default;
+    void index_tensors() {
+        for (size_t i = 0; i < shards_.size(); ++i)
+            for (const auto& t : shards_[i]->tensors()) {
+                const auto ins = index_.emplace(t.name, std::make_pair(i, &t));
+                if (!ins.second)
+                    throw std::runtime_error("GGUF: tensor " + t.name + " is in two shards (" +
+                                             shards_[ins.first->second.first]->path() + " and " +
+                                             shards_[i]->path() + ")");
+            }
+    }
     void validate_split() const {
         const size_t n = shards_.size();
         const MetaValue* count0 = shards_[0]->get("split.count");

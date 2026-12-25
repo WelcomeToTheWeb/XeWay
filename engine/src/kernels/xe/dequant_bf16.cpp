@@ -343,8 +343,10 @@ bool dequant_bf16_supported(int ggml_type) noexcept {
 }
 
 namespace {
-// plan v0.3 P6: the i-quant formats (llama.cpp's dequantizers, iq_kernels.cu)
-bool iq_only(int t) { return t == 16 || t == 17 || t == 18 || t == 21 || t == 22 || t == 29; }
+// plan v0.3 P6: the i-quant formats (llama.cpp's dequantizers, iq_kernels.cu). IQ1_S (19) is here for
+// DeepSeek-V4.1-Flash's ISTA IQ1_S experts: the down rows are type 19, and plain prompt's expert dequant
+// (prefill/plain_prompt.cpp) reads them through dequant_f16.
+bool iq_only(int t) { return t == 16 || t == 17 || t == 18 || t == 19 || t == 21 || t == 22 || t == 29; }
 }  // namespace
 
 void dequant_bf16(int ggml_type, const void* blocks, int64_t row0, int64_t rows, int64_t cols, uint16_t* out,

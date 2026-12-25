@@ -102,7 +102,7 @@ The architecture is compiled into the engine's plain path.  Evidence, by file:
 | Block forward, KV/compressor/indexer/candidate state | `engine/src/core/plain_ds41.cpp`, `engine/src/kernels/xe/ds41.cpp` | `PASS` on 1017 (XeMaya: 16/16 forced tokens against llama.cpp, median 0.012) |
 | Kernel parity | `engine/src/kernels/ds41_parity.cpp` | `PASS` on 1017, 18/18 on the CPU device and each Arc card (`engine/xemaya/STATUS.md`) |
 | Chunked prompt | `engine/src/prefill/plain_prompt_ds41.cpp` | `PASS` on 1017 (prefill 36.3 tok/s at 576 tokens, 91.8 at 8,192 on B70+B65) |
-| Engram rows | `engine/src/core/plain_ds41.cpp:241-266` | `PASS` when the table is in the model's shards; `NOT BUILT HERE` when it is a file of its own (`--engram-gguf`, `E2`) |
+| Engram rows | `engine/src/core/plain_ds41.cpp:241-266` | `PASS` when the table is in the model's shards, and `PASS` when it is a file of its own (`--engram-gguf` with `GgufModel::part`, loaded and generated on 2026-12-24: `E2`) |
 | KV a token | `plain_ds41.cpp:256-290`: rings bounded by the window, `cells/ratio + 1` rows of `(512 + 128)` floats for each of blocks 2/8/14 at 1/2 and block 20 at 1/1 | **6,400 B/token**, derived from the allocation; `--kv int8` refused (`load_ds41`) |
 | Serving | `engine/src/program/plain_generate.cpp` | `PARTIAL`: text, streaming, sampling, stop; one chat (`E5`) |
 
@@ -148,11 +148,14 @@ The architecture is compiled into the engine's plain path.  Evidence, by file:
   passes too, `--selftest` and the full run, on one B70.  Its own header offers `ONEAPI_DEVICE_SELECTOR=opencl:cpu
   XEMAYA_CPU_DEVICE=1` for a host whose cards are leased, but nothing in this tree reads `XEMAYA_CPU_DEVICE` and the
   engine refuses a device list without a GPU, so that recipe does not work and the run needs a card.
-  With these green, the parity gate this record set for offering `IQ1_S` is met.  The size still stays unlisted by
-  decision (2026-12-24): it waits for a whole-model run — the 103.83 GB backbone plus the 110.6 GB Engram file, then a
-  GPU window — and beyond that run the catalog needs a per-tier gate, since `config_needs` is one string per family
-  today and `deepseek41-q1_0` has to hold this single size back while the family's other sizes (`IQ1_M`, `IQ2_XXS`)
-  stay listed.  Any throughput or long-context claim needs that same run (`E8`).
+  With these green, the parity gate this record set for offering `IQ1_S` is met.  The size stays unlisted by decision
+  (2026-12-24) until a whole-model run exists: that run happened the same day (the 103.83 GB backbone plus the 110.6 GB
+  Engram file, `E2`), so listing it now waits only on the catalog's per-tier gate — `config_needs` is one string per
+  family today and `deepseek41-q1_0` has to hold this single size back while the family's other sizes (`IQ1_M`,
+  `IQ2_XXS`) stay listed — and on the owner's call.  Any throughput or long-context claim needs that run's own numbers
+  (`E8`).  One gap stays open in this row: `iq_parity`'s fixture set (`tools/iq_fixture.py`) has no `IQ1_S` fixture,
+  because the repository it reads carries none, so `dq_iq1_s` is exercised by the model run and by the down experts'
+  dequant, not by a fixture comparison.
 - **E2 — a separate Engram file: built, not yet loaded.** `--engram-gguf PATH` in `plain_main`
   (`plain_generate.cpp:5096` the usage, `:5519` the parse, `:5769` a refusal on any architecture but `deepseek41`)
   opens the second GGUF once in `PlainModel::load_ds41` (`plain_ds41.cpp:241-266`): the table's type, row bytes and
@@ -164,8 +167,24 @@ The architecture is compiled into the engine's plain path.  Evidence, by file:
   older release writes no config instead of one its engine would ignore.  **Built here** (2026-12-24, the same tree
   and toolchain as `E1`): the `strata` target links `xestrata-engine`, the binary carries `--engram-gguf` and
   `deepseek41` (what the release's grep reads), and `ds41_manifest_test` passes — 1,043 tensors, the count llama.cpp
-  reads off the GSQ-RCO file, with the compressors, the indexer queries and Engram on two layers.  **Not run:** a load
-  of an ISTA file with its separate part, because the `IQ2_XXS` set is 300.5 GB against 257 GB free here.  The root
+  reads off the GSQ-RCO file, with the compressors, the indexer queries and Engram on two layers.  **Run here, twice,
+  on the real set** (2026-12-24, ISTA `IQ1_S` backbone 103.84 GB + `Engram-IQ4_NL` 110.6 GB = 214.4 GB, one window
+  each, production stopped and restored both times):
+  the first load refused the Engram part in 9 s — `GgufModel`'s constructor validates a whole model's split keys, and
+  ISTA's Engram file declares `split.count 6 / split.no 5 / split.tensors.count 1043` while its backbone declares
+  `count 5 / 1042`, so no set either file names exists.  A part is not a model: `GgufModel::part(path)` now reads one
+  file's own tensors without whole-model validation, and `--engram-gguf` opens the part with it.  The second load then
+  passed everything the table needs — 40 blocks, 384 experts, 2 Engram layers, a window of 131072, `READY 131072` and
+  `RESUME 0` — and failed on the first prompt at `dequant: unsupported type 19` (5120 x 2304), the IQ1_S down experts
+  reaching `dequant_f16` through `prefill/plain_prompt.cpp:1901` while `iq_only` in `kernels/xe/dequant_bf16.cpp`
+  listed every i-quant except 19, even though `iq_kernels` implements `dq_iq1_s`.  Type 19 is in that list now.  The
+  third load passed that and stopped at `window graph slots are not initialized for T=1`, `load_ds41` having sized four
+  of the eleven slot vectors `stage_forward` bounds-checks; it calls `init_exec_slots()` now.  The fourth load generated
+  its 24 tokens (`DONE 24 5 4055.3 7241.5`; the text is under Evidence), so `E2`'s row is closed as far as this rig can
+  take it: the part reads, the table pages in, and the decode runs.  What it does not carry is parity — no llama.cpp
+  run of the same set was made.
+  **Not yet run:** the `IQ2_XXS` set (300.5 GB), which the 2.2 TB staging share (`/home/webadmin/model-staging`,
+  2.2 TB free, 234 MB/s write and 274 MB/s read) now has room for: its download and a window.  The root
   suite covers the `xeway` half (249 tests, 2026-12-23/24): the gate with and without the
   feature, the argument pointing at the part, and a missing part writing no config.
 - **E3 — image input is off.** `plain_generate.cpp:5759` allows `--vision` for `qwen35`, `qwen35moe`,
@@ -288,19 +307,35 @@ built here on 2026-12-23/24 with icpx 2026.2 and the CMake-fetched llama.cpp `3c
 remain are in lines HEAD already carries — the `STRATA_DOWN_GRID` name from XPUWay 1.0 and seven long `CMakeLists`
 lines), and the synthetic `q1_0/q1_0` pairs ran on one B70 at 2560/640 and 5120/2304 with 0 failures (the numbers are
 under `E1`).  `E1` also ran on real weights: shard 2 of ISTA's `IQ1_S` backbone (20.67 GB, the one shard of the five
-with complete Q1_0 expert triples) was downloaded to `/home/webadmin/.cache/ds41-iq1s` — machine-local, not part of
-this record's artifacts — and `native_expert_parity` passed on its layers 0-3, as did `ds41_parity` (`--selftest` and
-the full run) on one B70.  `E2`'s `strata` binary was built here too — `xestrata-engine` links and `ds41_manifest_test` passes (1,043
-tensors) — but no ISTA file with a separate Engram part has been loaded.  No
-whole model file was downloaded and no GPU window was opened: production kept serving, and the parity runs held a few
-MB to a few hundred MB of VRAM beside it.
+with complete Q1_0 expert triples), then the whole set — the five backbone shards and the separate Engram file,
+214,435,721,541 bytes, every file byte-exact against the Hub — went to `/home/webadmin/.cache/ds41-iq1s` (machine-local;
+the rig's 2.2 TB staging share at `/home/webadmin/model-staging` is the long-term home for sets this size), and
+`native_expert_parity` passed on the backbone's layers 0-3, as did `ds41_parity` (`--selftest` and the full run) on
+one B70.  `E2`'s `strata` binary was built here too: `xestrata-engine` links and `ds41_manifest_test` passes (1,043
+tensors).  Four GPU windows were opened on 2026-12-24, each stopping production and restarting it through the script's `EXIT`
+trap (`python3 xeway status` ready afterwards, every time).  The 19:41 one closed in nine seconds: `--engram-gguf`
+refused its part, which declares itself shard 6 of a six-file split (1,043 tensors) while the published backbone
+declares five (1,042), so no set either file names exists; `GgufModel::part()` reads one file's own tensors instead.
+The 20:15 one loaded the whole 214.4 GB set — `READY 131072`, `RESUME 0`, 3,997 of 15,360 expert slots in VRAM, 19 CPU
+workers — and stopped at `dequant: unsupported type 19`: IQ1_S down experts reaching `prefill/plain_prompt.cpp:1901`,
+where `iq_only` (`kernels/xe/dequant_bf16.cpp`) listed every i-quant but 19 although `iq_kernels` implements
+`dq_iq1_s`.  The 20:24 one loaded and stopped at `window graph slots are not initialized for T=1`: `load_ds41` sized
+four of the eleven slot vectors `stage_forward` bounds-checks, and calls `init_exec_slots()` now.  The 20:28 one
+generated: prompt `The capital of France is` (ids 671 6102 294 8760 344), 24 greedy tokens
+`11111 16 455 4787 13769 46012 54994 1060 270 41638 6397 16 455 6102 294 8760 344 11111 16 455 4787 13769 46012 54994`,
+which decode to ` Paris. The quick brown fox jumps over the lazy dog. The capital of France is Paris. The quick brown
+fox jumps` — the right first token, then the loop a one-bit quant falls into when decoded greedily.  Its own line,
+`DONE 24 5 4055.3 7241.5`, times 4.06 s for the five-token prompt and 7.24 s for the 24 tokens (302 ms a token) with
+the experts streamed from the SSD through 3,997 slots.  What this does not show is parity: no llama.cpp run of the
+same set was made, so the tokens prove the path works end to end, not that its logits match a reference.
 
 ## Order of work from here
 
 1. **`E2`** — built (2026-12-24): `strata` links, the binary carries `--engram-gguf` (so a release built from this
    tree puts `deepseek41-engram` on its `BUILDINFO`) and `ds41_manifest_test` passes.  Owed: an ISTA load with its
-   separate part, which needs the 300.5 GB `IQ2_XXS` set against 257 GB free here — the `IQ1_S` backbone's
-   103.83 GB plus its 110.6 GB Engram file is the shape that fits, and that run closes `E1`'s last item too.
+   separate part: its 300.5 GB `IQ2_XXS` set fits the rig's 2.2 TB staging share now, so the cost is download time
+   and a window.  The `IQ1_S` backbone (103.83 GB plus its 110.6 GB Engram file) is already here and closes `E1`'s
+   last item first.
 2. **`E1`** — engine evidence complete: built, and its parity passes on synthetic weights (both pair widths), on
    ISTA's real rows (layers 0-3 of shard 2) and in `ds41_parity`.  The size is held out of the catalog by decision
    until a whole-model run (103.83 GB backbone + 110.6 GB Engram file, then a GPU window); its per-tier
