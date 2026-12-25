@@ -45,3 +45,8 @@ Production serves from this machine (`LOCAL.md`). A benchmark that needs the car
 must start it again, also when the benchmark fails: a `trap` on EXIT whose start runs in its own
 `systemd-run --user --scope` (a start inside the job's own scope dies with the job). Check `python3 xeway status`
 after every window.
+
+Long work — a build, a fetch, a window — belongs in a `systemd-run --user --unit=...` unit, not in a shell the agent
+owns: an app server restart kills every child it started, and jobs have died that way. Where the machine keeps a probe
+that samples those units and raises an alert, read its events after a crash before deciding what to retry; `LOCAL.md`
+names it.
