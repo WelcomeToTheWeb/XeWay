@@ -596,6 +596,20 @@ class Wizard(Fixture):
         self.assertEqual(wz.f["port"], "32124")
         self.assertEqual(wz.f["kv"], "int8")
 
+    def test_picking_a_third_card_keeps_that_card(self):
+        third = "0000:0d:00.0"
+        cards = [*CARDS, (third, "/sys/c")]
+        self.X._intel_cards = lambda: list(cards)
+        self.X.card_name = lambda p: f"xe{[c for c, _ in cards].index(p)}" if p in [c for c, _ in cards] else p
+        self.app._cards_cache = None
+        self.app.open_wizard(model=self.app.live_view["models"][0])
+        wz = self.app.wizard
+        rows = V.wiz_rows(self.app, wz)
+        r = next(x for x in rows if "xe2" in x["label"])
+        wz.idx = rows.index(r)
+        self.keys("ENTER")
+        self.assertEqual((wz.f["card"], wz.settings()["card"]), (third, third))
+
     def test_does_not_fit_blocks_continue(self):
         self.keys("n")
         self.walk_to("params")

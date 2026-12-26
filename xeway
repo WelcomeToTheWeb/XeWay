@@ -4497,7 +4497,9 @@ def apply_settings(m: dict, p: dict, say=None, progress=None) -> None:
         else:
             set_layout(m, p["layout"], split_at=p.get("split_at"), helper_mib=p.get("helper_mib"), cards=cards)
             m["cfg"] = json.loads(Path(m["path"]).read_text())      # in place: previewed() reads it back
-            p = {k: v for k, v in p.items() if k not in ("gpus", "card", "cards", "split_at")}
+            # the layout write names a multi-card layout's cards; a one-card model's card is still the one asked for
+            # below (set_layout("one") keeps the config's old card, so dropping it here lost the choice)
+            p = {k: v for k, v in p.items() if k not in ("gpus", "cards", "split_at")}
             cards = None
     gpus = p.get("gpus") or gpus_of(all_cards_cfg(m["cfg"]))
     host = None
@@ -6810,8 +6812,9 @@ def main(argv: list[str]) -> int:
                 cl = card_list(val)
                 lay = layout_of(m["cfg"])
                 if len(cl) == 1:
-                    save_run_settings(m, gpus=1, card=cl[0]) if layout_style(m["cfg"]) == "split" else \
-                        set_layout(m, "one")
+                    if layout_style(m["cfg"]) != "split":
+                        set_layout(m, "one")            # set_layout keeps the old card: pin the one named
+                    save_run_settings(m, gpus=1, card=cl[0])
                 else:
                     set_layout(m, lay["layout"] if lay["layout"] != "one" else "split", cards=cl,
                                split_at=None, helper_mib=lay["helper_mib"])

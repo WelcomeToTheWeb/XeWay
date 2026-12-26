@@ -835,3 +835,53 @@ class TpStartFailure(unittest.TestCase):
 
     def test_split_layout_never_falls_back(self):
         self.assertIsNone(X.tp_start_failure(base_cfg()))
+
+
+class OneCardPick(unittest.TestCase):
+    """A one-card model's card is the one the settings pick (apply_settings), also out of a split, and a start on a
+    free third card then stops nothing.  The pick used to be dropped by the layout write, so it landed on the card the
+    config already had - a busy one - and the start asked to stop the model running there."""
+
+    def setUp(self):
+        self.cards, self.layers, self.host_memory = X._intel_cards, X.model_layers, X.host_memory
+        X._intel_cards = lambda: [(A, "/sys/a"), (B, "/sys/b"), (C, "/sys/c")]
+        X.model_layers = lambda cfg: 40
+        X.host_memory = lambda cards=None: {"cards": 3, "card_vram": 32 * GiB, "vram": 96 * GiB,
+                                           "vram_use": 90 * GiB, "ram": 96 * GiB, "ram_use": 80 * GiB}
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+
+    def tearDown(self):
+        X._intel_cards, X.model_layers, X.host_memory = self.cards, self.layers, self.host_memory
+
+    def model(self, cfg):
+        path = Path(self.dir.name) / "cfg.json"
+        path.write_text(json.dumps(cfg))
+        return {"id": "xeway-pick", "path": str(path), "cfg": json.loads(path.read_text())}
+
+    def test_the_picked_card_is_written(self):
+        m = self.model(dict(base_cfg(), gpu_pci=A))                  # on xe0
+        X.apply_settings(m, {"layout": "one", "gpus": 1, "card": C, "context": 131072, "concurrency": 2})
+        now = json.loads(Path(m["path"]).read_text())
+        self.assertEqual((now["gpu_pci"], X.cards_of(now)), (C, [C]))
+
+    def test_out_of_a_split_the_picked_card_is_written(self):
+        m = self.model(X.layout_cfg(base_cfg(), "split", split_at=20, cards=[A, B]))
+        X.apply_settings(m, {"layout": "one", "gpus": 1, "card": C, "context": 131072, "concurrency": 2})
+        now = json.loads(Path(m["path"]).read_text())
+        self.assertEqual((X.layout_of(now)["layout"], X.cards_of(now)), ("one", [C]))
+
+    def test_starting_on_the_free_card_stops_nothing(self):
+        m = self.model(dict(base_cfg(), gpu_pci=A))
+        X.apply_settings(m, {"layout": "one", "gpus": 1, "card": C, "context": 131072, "concurrency": 2})
+        other = {"id": "xeway-other", "pid": 1, "port": 32999, "cards": [A, B], "engines": [], "procs": [],
+                 "config": str(Path(self.dir.name) / "other.json")}
+        with contextlib.ExitStack() as st:
+            for name, value in (("servers", [other]), ("orphans", []), ("port_busy", False), ("answering", True),
+                                ("state_paths", set()), ("start_ram", 4 * GiB), ("server_ram", 0),
+                                ("conv_room", 0), ("mem_available", 90 * GiB)):
+                st.enter_context(mock.patch.object(X, name, (lambda v: (lambda *a, **k: v))(value)))
+            plan = X.start_plan(m)
+        self.assertEqual((plan["cards"], plan["stop"], [sv["id"] for sv in plan["keep"]]),
+                         ([C], [], ["xeway-other"]))
+        self.assertEqual(plan["error"], "")
