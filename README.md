@@ -159,8 +159,9 @@ sampled generation, SSE streaming + stop sequences, all four reasoning efforts (
 invalid effort), tool calls and multi-turn tool results, `json_object` and strict `json_schema` output, 2.5K-token
 needle recall past the 512-token sliding window with prefix-cache reuse (3.3 s vs 110.9 s cold) and disk save, over-limit 400 refusal, concurrent request queueing + mid-stream cancellation
 recovery, and Anthropic `/v1/messages`. Benchmarked on local NVMe (32K context, 1 chat, unprofiled): on **3× Arc Pro B70** with `--resident-experts` (17.13 GiB
-page-locked RAM complement, zero expert file reads), **20–22 tok/s** 128-token decode (up to **30.3 tok/s** warm) and
-**333–397 tok/s** prefill (23K prompt in 60 s); on **2× Arc Pro B70**, **12.4–13.4 tok/s** decode with
+page-locked RAM complement, zero expert file reads), **20–22 tok/s** base decode (**22.6–25.7 tok/s** with quantized
+`Q8e5` MTP sidecar drafting behind `BUILDINFO` `hy4flash-mtp`, up to **42.9 tok/s** on warm turns, 60–62.5% acceptance)
+and **321–397 tok/s** prefill (23K prompt in 60–63 s); on **2× Arc Pro B70**, **12.4–13.4 tok/s** decode with
 `--resident-experts` or **6–8 tok/s** (**40–97.5 tok/s** prefill, 84 s load) with `--mmap-experts`. Card scaling is dynamic across 1..N cards (`Q4_K_M` resident excluding the 59.01 GiB streamed Engram table is
 97.78 GiB, fitting 2+ cards with RAM/file spill and 4+ cards all-VRAM). **Q3_K** passes the static trunk gate only
 (unmeasured at runtime); **IQ2_AH** and **IQ2_CH** remain blocked (BF16 ordinary trunk projections); **SPARK** is

@@ -2421,6 +2421,26 @@ With a third Intel Arc Pro B70 installed (`xe0` PCIe 4.0 x16 + `xe1` PCIe 4.0 x4
 | Prefill 5,756–5,758 tok (decode 16 tok) | 204.3 tok/s, 28.18 s (27.33 tok/s) | 397.4 tok/s, 14.49 s (30.32 tok/s) |
 | Prefill 23,082–23,084 tok (decode 16 tok) | 212.7 tok/s, 108.54 s (27.02 tok/s) | 382.4 tok/s, 60.36 s (25.99 tok/s) |
 
+### 8.8 MTP / NextN sidecar drafting qualification & benchmark (2026-12-26)
+
+- **Converter (`engine/tools/hy4flash_mtp_q8.py`, unit tests `engine/tools/test_hy4flash_mtp_q8.py`):** extracts embedded BF16 `blk.42.*` from shard 1 into a 2.44 GiB `Q8e5` GGUF sidecar (`Hy4.1-flash-Q4_K_M-mtp-Q8e5.gguf`, 2,623,458,880 B, Q8_0 projections + Q5_0 experts — verified byte-for-byte identical to ggml Q5_0 against Maya's `Hy4-Flash-mtp-Q8e5.gguf`, correlation 1.0).
+- **Engine fix (`engine/src/core/expert_source.cpp:5786-5790`):** `expert_layout_from_gguf()` now prefers an explicit `--mtp-gguf` sidecar over any embedded same-index block in shard 1, eliminating BF16 fallback on `blk.42`, saving 4.43 GiB VRAM on `xe2`, shrinking max exchange blob from 14.16 MB to 4.87 MB, and keeping INT8 prompt expert kernels (`XMX SG16`) active across all 41 trunk layers.
+- **Release & XeWay integration:** `tools/make_release.sh` emits `BUILDINFO` feature `hy4flash-mtp`; `xeway` automatically builds (`build_hy4_mtp_sidecar`) and configures (`apply_hy4_mtp`: `--mtp-gguf <sidecar> --draft auto --spec 3`) the sidecar when `hy4flash-mtp` is present, falling back cleanly to `--draft off --spec 0` otherwise. Rebuilt and installed `release/xeway-1.3.2-hy41` (`xestrata-engine` SHA-256 `249a4479a692c02080ccc4489754c57680517f17796a524d66760e9b715817d8`, `552/552` `MANIFEST.sha256` verified).
+- **Live 3× Arc Pro B70 qualification & benchmark (local NVMe, `--resident-experts --resident-budget-gib 42 --max-context 32768 --layer-split auto --split-device 1,2`, `xeway-1.3.2-hy41`, evidence `engine/data/records/hy41flash-mtp-3gpu-bench-2026-12-26.json`):**
+  - Acceptance (128-tok Gold prompt): `60.0–62.5%` (2.19–2.23 tok/window at `--spec 3`, both `Q5_0` and `Q8_0`).
+  - Capabilities with MTP `--spec 3`: greedy prefix parity (116–127 chars exact match before normal `T=3` vs `T=1` tie-break), sampled decode (`23.0 tok/s`, `--spec 4`: `25.69 tok/s`), thinking (`24.23 tok/s`), tool calls + multi-turn tool results (`PASS`, `42.1 tok/s` turn 2), strict JSON Schema (`PASS`), 2.5K needle recall + prefix cache reuse (`PASS`, `6.69 s → 0.48 s`, `42.9 tok/s`), prefill ladder `320.7 tok/s` (743 tok) / `378.9 tok/s` (5.8K) / `365.7 tok/s` (23K), 0 B swap.
+
+| Metric (3× B70, local NVMe, `--resident-experts`) | Baseline (`--spec 0`) | MTP Q8e5 (`--spec 3`) | MTP Q8e5 (`--spec 4`) |
+| --- | ---: | ---: | ---: |
+| Load time | 156.05 s | 158.05 s | 158.05 s |
+| Warmup | 22.39 tok/s | 26.57 tok/s | 25.84 tok/s |
+| Decode 128 tok, greedy #1 | 20.70 tok/s (TTFT 0.56 s) | 22.61 tok/s (TTFT 0.59 s) | 18.71 tok/s (TTFT 0.67 s) |
+| Decode 128 tok, greedy #2 | 21.69 tok/s (TTFT 0.49 s) | 24.80 tok/s (TTFT 0.52 s) | 22.91 tok/s (TTFT 0.54 s) |
+| Decode 128 tok, sampled (`temp=0.7`) | 21.66 tok/s | 23.00 tok/s (TTFT 0.53 s) | 25.69 tok/s (TTFT 0.55 s) |
+| Decode 128 tok, thinking (`effort=high`) | 19.85 tok/s | 24.23 tok/s (TTFT 0.66 s) | 23.78 tok/s (TTFT 0.64 s) |
+| Warm QA / tool turns | 30.32 tok/s | 39.3–42.9 tok/s | — |
+| Prefill 743 / 5,758 / 23,083 tok | 333 / 397 / 382 tok/s | 321 / 379 / 366 tok/s | — |
+
 ### 8.5 Updated release-gate summary (Q4_K_M text backbone)
 
 - [x] Capability contract, pinned revision, exact SHA-256 artifact pins, and Engram streamed accounting verified.

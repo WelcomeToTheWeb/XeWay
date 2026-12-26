@@ -5782,10 +5782,12 @@ bool expert_layout_from_gguf(const std::string& gguf, const std::vector<int64_t>
             const std::string bp = "blk." + std::to_string(moe_blocks[(size_t) l]) + ".";
             const strata::TensorInfo* t[3] = {};
             size_t shard[3] = {};
-            // XeMaya: a block the model lacks is read from `extra`
+            // XeMaya: an explicit sidecar (`extra`, e.g. --mtp-gguf) overrides any embedded block of the same index
+            // in the main shard (Hy4.1-Flash bundles BF16 blk.42 in shard 1 while --mtp-gguf supplies Q5_0/Q8_0).
             from = &model;
-            if (extra_model != nullptr && model.find(bp + "ffn_gate_exps.weight") == nullptr &&
-                model.find(bp + "ffn_up_exps.weight") == nullptr && model.find(bp + "ffn_gate_up_exps.weight") == nullptr)
+            if (extra_model != nullptr && (extra_model->find(bp + "ffn_gate_exps.weight") != nullptr ||
+                                           extra_model->find(bp + "ffn_up_exps.weight") != nullptr ||
+                                           extra_model->find(bp + "ffn_gate_up_exps.weight") != nullptr))
                 from = extra_model.get();
             bool fused_gu = false;
             bool has_gate = true;

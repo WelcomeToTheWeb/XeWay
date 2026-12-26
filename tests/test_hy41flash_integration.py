@@ -1166,6 +1166,31 @@ class Hy41FlashIntegration(unittest.TestCase):
                 self.assertIn("unmeasured", xp["memory_status"])
                 self.assertEqual(xp["tokenizer"]["suffix"], SUFFIX)
 
+    def test_mtp_sidecar_configures_draft_when_release_and_sidecar_present(self):
+        t = self.tiers["Q4_K_M"]
+        self.normalized_tokenizer(t)
+        sidecar = t["dir"] / "Hy4.1-flash-Q4_K_M-mtp-Q8e5.gguf"
+        sidecar.parent.mkdir(parents=True, exist_ok=True)
+        sidecar.write_bytes(b"GGUF-mtp-fixture")
+        # Without hy4flash-mtp feature on the release, --mtp-gguf stays off
+        cfg_no_feat = {"exe": self.feature_exe, "args": ["--native", "m.gguf", "--draft", "off", "--spec", "0"],
+                       "xeway": {}}
+        X.apply_hy4_mtp(self.e, t, cfg_no_feat, X.release_of(cfg_no_feat))
+        self.assertIsNone(X.arg_of(cfg_no_feat, "--mtp-gguf"))
+        self.assertEqual(X.arg_of(cfg_no_feat, "--draft"), "off")
+        # With hy4flash-mtp feature on the release, --mtp-gguf/--draft auto/--spec 3 are wired cleanly
+        mtp_rel = self.release_fixture("xeway-hy41-mtp", "shared-pass hy4flash hy4flash-mtp", 300)
+        cfg_with_feat = {"exe": str(mtp_rel / "engine" / "strata"),
+                         "args": ["--native", "m.gguf", "--draft", "off", "--spec", "0"], "xeway": {}}
+        X.apply_hy4_mtp(self.e, t, cfg_with_feat, mtp_rel)
+        self.assertEqual(X.arg_of(cfg_with_feat, "--mtp-gguf"), str(sidecar))
+        self.assertEqual(X.arg_of(cfg_with_feat, "--draft"), "auto")
+        self.assertEqual(X.arg_of(cfg_with_feat, "--spec"), "3")
+        err = X.capability_metadata(self.e, t, cfg_with_feat)
+        self.assertEqual(err, "")
+        self.assertEqual(cfg_with_feat["xeway"]["capability"]["embedded_nextn"], "sidecar")
+        self.assertEqual(cfg_with_feat["xeway"]["capability"]["mtp_sidecar"], sidecar.name)
+
     def test_config_requires_a_validated_tokenizer(self):
         error = X.capability_metadata(self.e, self.tiers["Q3_K"], {"args": []})
         self.assertIn("has not been validated and recorded", error)

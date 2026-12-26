@@ -5247,6 +5247,10 @@ def _fetch(e: dict, t: dict, say=print, progress=None) -> str | None:
     if drafter_error:
         say(drafter_error)
         return None
+    hy4_mtp_error = build_hy4_mtp_sidecar(e, t, rel, say, progress)
+    if hy4_mtp_error:
+        say(hy4_mtp_error)
+        return None
     if e.get("tokenizer") or t["pack"] is None:
         tokenizer_error = build_tokenizer(e, t, rel, say, progress)
         if tokenizer_error:
@@ -5526,6 +5530,65 @@ def build_drafter_pack(e: dict, t: dict, rel: Path, say=print, progress=None) ->
     return None
 
 
+def hy4_mtp_sidecar(e: dict, t: dict) -> Path | None:
+    """Return a regular Hy4.1-Flash quantized MTP sidecar beside shard 1, or None."""
+    if not _is_hy41_family(e):
+        return None
+    tier = str(t.get("tier") or "")
+    d = Path(t["dir"])
+    for tag in ("Q8e5", "Q8_0"):
+        cand = d / f"Hy4.1-flash-{tier}-mtp-{tag}.gguf"
+        if _regular_artifact_size(cand) is not None:
+            return cand
+    return None
+
+
+def build_hy4_mtp_sidecar(e: dict, t: dict, rel: Path, say=print, progress=None) -> str | None:
+    """Extract and requantize Hy4.1-Flash's embedded BF16 blk.42 into a Q8e5 MTP sidecar beside shard 1."""
+    if not _is_hy41_family(e) or capability_error(e, t):
+        return None
+    if not release_lists(rel, "hy4flash-mtp"):
+        return None
+    tool = rel / "tools/hy4flash_mtp_q8.py"
+    if _path_state(tool)[0] != "regular":
+        return None
+    if hy4_mtp_sidecar(e, t) is not None:
+        return None
+    tier = str(t.get("tier") or "")
+    src = Path(t["dir"]) / t["files"][0]["name"]
+    if _path_state(src)[0] != "regular":
+        return None
+    dst = Path(t["dir"]) / f"Hy4.1-flash-{tier}-mtp-Q8e5.gguf"
+    if progress:
+        progress(f"preparing {t['label']}'s MTP draft block (Q8e5)")
+    py = rel / ".venv/bin/python"
+    py_exe = str(py if _path_state(py)[0] == "regular" else sys.executable)
+    cmd = [py_exe, "-I", str(tool), str(src), str(dst), "--expert-type", "q5_0", "--quiet"]
+    try:
+        r = subprocess.run(cmd, cwd=str(rel), capture_output=True, text=True, timeout=1800)
+    except (OSError, subprocess.TimeoutExpired) as ex:
+        return f"the Hy4.1-Flash MTP sidecar failed: {ex}"
+    if r.returncode != 0:
+        lines = (r.stderr or r.stdout).strip().splitlines()
+        return f"the Hy4.1-Flash MTP sidecar failed: {lines[-1] if lines else 'converter failed'}"
+    if _regular_artifact_size(dst) is None:
+        return f"the Hy4.1-Flash MTP sidecar {dst} was not written as a regular file"
+    say(f"MTP sidecar: {dst}")
+    return None
+
+
+def apply_hy4_mtp(e: dict, t: dict, cfg: dict, rel: Path | None) -> None:
+    """Enable --mtp-gguf/--draft auto/--spec 3 for Hy4.1-Flash when a sidecar and hy4flash-mtp release are present."""
+    if not _is_hy41_family(e) or rel is None or not release_lists(rel, "hy4flash-mtp"):
+        return
+    sidecar = hy4_mtp_sidecar(e, t)
+    if sidecar is None:
+        return
+    set_arg(cfg, "--mtp-gguf", str(sidecar))
+    set_arg(cfg, "--draft", "auto")
+    set_arg(cfg, "--spec", "3")
+
+
 def capability_metadata(e: dict, t: dict, cfg: dict) -> str:
     """Record artifact revision and evidence boundaries in a generated config; return an error, or "" when ready."""
     if e.get("serve_arch"):
@@ -5543,7 +5606,12 @@ def capability_metadata(e: dict, t: dict, cfg: dict) -> str:
         xp["capability"] = {"status": capability.get("status"), "detail": capability.get("reason"),
                             "runtime_support": runtime_support}
         if e.get("serve_arch") == "hy_v4_flash":
-            xp["capability"]["embedded_nextn"] = "off"
+            mtp_arg = arg_of(cfg, "--mtp-gguf")
+            if mtp_arg:
+                xp["capability"]["embedded_nextn"] = "sidecar"
+                xp["capability"]["mtp_sidecar"] = Path(mtp_arg).name
+            else:
+                xp["capability"]["embedded_nextn"] = "off"
     record = CONFIGS / t["id"] / "tokenizer" / HY4_SUFFIX_FILE
     record_state = _path_state(record)[0]
     if e.get("tokenizer_suffix") and record_state == "absent":
@@ -5675,6 +5743,7 @@ def write_plain_config(e: dict, t: dict, say=print) -> str | None:
             cfg["xeway"]["vision_off"] = cfg.pop("vision")
     elif vision_on_write(e, t, cfg, shards[0], say):      # pictures, where the family has a vision encoder and this
         args.append("--vision")                           # host has the picture reader
+    apply_hy4_mtp(e, t, cfg, release_of(cfg))
     error = capability_metadata(e, t, cfg)
     if error:
         say(error)
@@ -6060,6 +6129,7 @@ def write_config(e: dict, t: dict, say=print) -> str | None:
     elif tok_dst_state not in ("absent", "directory"):
         raise ArtifactStateError(f"unsafe config tokenizer {tok_dst}: expected a directory or absent path, "
                                  f"found {tok_dst_state}")
+    apply_hy4_mtp(e, t, cfg, release_of(cfg))
     error = capability_metadata(e, t, cfg)
     if error:
         say(error)
