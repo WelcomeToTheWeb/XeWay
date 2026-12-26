@@ -57,7 +57,7 @@ class Qwen4Variants(unittest.TestCase):
         self.models = Path(tmp.name) / "models"
         self.models.mkdir()
         for name, val in (("MODELS_DIR", self.models), ("PACKS_DIR", Path(tmp.name) / "packs"),
-                          ("hf_files", lambda repo, refresh=False: HUB[repo]), ("models", list)):
+                          ("hf_files", lambda repo, refresh=False, revision=None: HUB[repo]), ("models", list)):
             p = mock.patch.object(X, name, val)
             p.start()
             self.addCleanup(p.stop)
@@ -75,6 +75,25 @@ class Qwen4Variants(unittest.TestCase):
             e = X.variant(fam)
             self.assertNotIn("max_par", e, fam)
             self.assertEqual(X.par_cap(e), X.CONCURRENCY[-1], fam)
+
+    def test_update_pin_provenance_separates_generic_listings_from_catalog_pins(self):
+        t = self.size(self.gsq, "IQ3_S")
+        self.assertTrue(t["files"])
+        self.assertFalse(any(x["pin_required"] for x in t["files"]))
+        files = X.hub_files_of(self.gsq, t)
+        self.assertTrue(files)
+        main = [x for x in files if x["main_file"]]
+        auxiliary = [x for x in files if not x["main_file"]]
+        self.assertTrue(main and not any(x["pin_required"] for x in main))
+        self.assertTrue(auxiliary and all(x["pin_required"] for x in auxiliary))
+
+        path = t["files"][0]["path"]
+        size, sha256 = t["files"][0]["size"], t["files"][0]["sha256"]
+        with mock.patch.dict(self.gsq, {"pin": {path: (size, sha256)}}):
+            pinned = self.size(self.gsq, "IQ3_S")
+            by_path = {x["path"]: x for x in pinned["files"]}
+            self.assertTrue(by_path[path]["pin_required"])
+            self.assertFalse(any(x["pin_required"] for p, x in by_path.items() if p != path))
 
     def test_templates_do_not_hardcode_a_local_cpu_worker_count(self):
         # AGENTS.md "design for all hardware sizes": a template may not carry this host's --pool-workers; setup adds
@@ -198,7 +217,7 @@ class NemoChonk(unittest.TestCase):
             (self.root / d).mkdir()
         for name, val in (("HERE", self.root), ("MODELS_DIR", self.root / "models"), ("CONFIGS", self.root / "configs"),
                           ("STATE", self.root / "state"), ("models", list),
-                          ("hf_files", lambda repo, refresh=False: NEMO_HUB[repo])):
+                          ("hf_files", lambda repo, refresh=False, revision=None: NEMO_HUB[repo])):
             p = mock.patch.object(X, name, val)
             p.start()
             self.addCleanup(p.stop)
@@ -379,7 +398,7 @@ class MuseGlimmer(unittest.TestCase):
         for name, val in (("HERE", self.root), ("MODELS_DIR", self.root / "models"),
                           ("PACKS_DIR", self.root / "packs"), ("CONFIGS", self.root / "configs"),
                           ("STATE", self.root / "state"), ("models", list), ("template_for", lambda e: None),
-                          ("hf_files", lambda repo, refresh=False: G_HUB[repo])):
+                          ("hf_files", lambda repo, refresh=False, revision=None: G_HUB[repo])):
             p = mock.patch.object(X, name, val)
             p.start()
             self.addCleanup(p.stop)

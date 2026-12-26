@@ -6193,6 +6193,18 @@ int64_t PlainModel::swaps() const {
     return n;
 }
 
+int64_t PlainModel::fills_deduped() const {
+    int64_t n = fills_deduped_;
+    for (const auto& st : next_) n += st->fills_deduped();
+    return n;
+}
+
+int64_t PlainModel::fills_chunks() const {
+    int64_t n = fills_chunks_;
+    for (const auto& st : next_) n += st->fills_chunks();
+    return n;
+}
+
 PlainModel::KvPtrs PlainModel::kv_ptrs(size_t a, int slot) const {
     KvPtrs p;
     if (slot >= 0) {
@@ -12618,7 +12630,9 @@ bool PlainModel::adapt(std::string& err, int64_t max_swaps, int64_t max_evict) {
             if (!st->settle_swaps(true, err)) return false;
         }
     if (!settle_swaps(max_swaps > 0, err)) return false;
-    if (!pending_.empty()) return true;   // the last round's copies are still landing: no new round yet
+    // a round starts only once every fill it issued has landed: the window is empty, so no expert is in flight from
+    // two rounds at once (fill_gate.hpp)
+    if (!pending_.empty() || !fills_.idle()) return true;   // the last round's copies are still landing: no new round yet
     using Swap = TierSwap;   // out < 0: a free slot
     const bool use_lecar = expert_evict_lecar();
     if (use_lecar) {
@@ -12674,6 +12688,11 @@ bool PlainModel::adapt(std::string& err, int64_t max_swaps, int64_t max_evict) {
         fill_batch_ = nullptr;   // no pinned room: one at a time
     const bool batched = fill_batched_ && fill_batch_ != nullptr;
     for (const Swap& w : swaps) {
+        const FillKey key{(int32_t) w.layer, (int32_t) w.in};
+        if (fills_.in_flight(key)) {   // one expert once: a fill already in flight is waited for, not copied again
+            ++fills_deduped_;
+            continue;
+        }
         if (w.out < 0) {
             if (free_[(size_t) w.layer].empty()) continue;
         } else {   // the evicted expert's slot becomes the layer's free one, which the fill takes
@@ -12685,16 +12704,31 @@ bool PlainModel::adapt(std::string& err, int64_t max_swaps, int64_t max_evict) {
         // from the pinned RAM copy on the copy stream, beside the next windows: the evicted expert is out of the plan
         // already, and the new one goes in once the copy is done (settle_swaps); else read into a slot and wait
         const uint8_t* hb = src_->transient(w.layer, w.in) ? nullptr : src_->blob(w.layer, w.in);
-        if (hb != nullptr && (strata::gpu::is_host_usm(hb) || (dev_ >= 0 && src_->registered_on(dev_)))) {
+        // ONLY FROM MEMORY WHOSE RESIDENCY IS CONFIRMED.  `registered_on` alone is not that: it says the source has
+        // some registration on this device, not that this pointer lies inside it, and `blob` answers the file mapping
+        // for an expert the RAM copy does not hold.  Handing that to the copy engine is what faulted the B70's under
+        // RAM pressure, where the same bytes from page-locked memory passed (gpu.hpp's copies_read_mapped_files); those
+        // go through fill_slot's pinned staging below, as they did before this test named the memory.
+        const int64_t bytes = (int64_t) k::cpu::expert_layout().blob_bytes(w.layer);
+        if (hb != nullptr && src_->blob_copy_safe(w.layer, w.in, hb, dev_)) {
+            if (fills_.ask(key, bytes, true) == FillVerdict::OverBudget) {
+                // the window is full: drain this round's copies, then take the next chunk - a round larger than the
+                // window is paced, not queued behind everything before it (fill_gate.hpp)
+                if (!settle_swaps(true, err)) return false;
+                ++fills_chunks_;
+            }
             auto& f = free_[(size_t) w.layer];
             const int32_t slot = f.back();
-            if (!strata::gpu::copy_async(cache_.device_slot(slot), hb, k::cpu::expert_layout().blob_bytes(w.layer),
-                                         swap_cs_)) {
+            if (!strata::gpu::copy_async(cache_.device_slot(slot), hb, bytes, swap_cs_)) {
                 err = std::string("plain model: the adaptive tier's copy: ") + strata::gpu::last_error();
                 return false;
             }
             f.pop_back();
             pending_.push_back({w.layer, w.in, slot});
+            if (!fills_.submitted(key, bytes)) {   // `ask` had room and nothing changed since: never silently over it
+                err = "plain model: the fill window refused a copy it had room for";
+                return false;
+            }
         } else if (batched) {   // the slot fill_slot would take, filled with its batch
             auto& f = free_[(size_t) w.layer];
             if (f.empty()) { err = "plain model: no free slot in the layer"; return false; }
@@ -12744,6 +12778,7 @@ bool PlainModel::settle_window(std::string& err) {
 
 bool PlainModel::settle_swaps(bool wait, std::string& err) {
     if (pending_.empty()) {   // a round of blocking fills: their copies have landed
+        fills_.settle_all();
         if (complement_ != nullptr) complement_->commit_exchanges();
         return true;
     }
@@ -12754,6 +12789,7 @@ bool PlainModel::settle_swaps(bool wait, std::string& err) {
     }
     for (const PendingSwap& p : pending_) res_[(size_t) (p.layer * spec_.n_expert + p.expert)] = p.slot;
     pending_.clear();
+    fills_.settle_all();   // every fill of the round was submitted on swap_cs_ before swap_ev_'s mark
     if (complement_ != nullptr) complement_->commit_exchanges();
     return true;
 }

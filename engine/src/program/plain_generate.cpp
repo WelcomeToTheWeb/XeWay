@@ -6538,11 +6538,12 @@ int plain_main(int argc, char** argv) {
     const double pp = std::chrono::duration<double>(t2 - t1).count(), tg = std::chrono::duration<double>(t3 - t2).count();
     const int64_t routed = model.hits() + model.misses();
     std::fprintf(stderr, "xestrata (%s): load %.1f s, prompt %zu tokens %.2f s (%.1f tok/s), %zu generated %.2f s (%.2f tok/s); "
-                         "VRAM tier %lld of %lld slots filled, %.1f%% of routed experts hit, %lld swaps\n",
+                         "VRAM tier %lld of %lld slots filled, %.1f%% of routed experts hit, %lld swaps (%lld fills "
+                         "deduped, %lld rounds drained)\n",
                  arch.c_str(), load_s, prompt.size(), pp, (double) prompt.size() / pp, produced.size() - 1, tg,
                  (double) (produced.size() - 1) / (tg > 0 ? tg : 1), (long long) model.resident(),
                  (long long) model.slots(), routed > 0 ? 100.0 * (double) model.hits() / (double) routed : 0.0,
-                 (long long) model.swaps());
+                 (long long) model.swaps(), (long long) model.fills_deduped(), (long long) model.fills_chunks());
     if (!model.on_cpu())
         std::fprintf(stderr, "xestrata (%s): below the VRAM tier: %lld routed entries read over PCIe; experts taken "
                              "from RAM %lld, from the files %lld (%.1f MB)\n", arch.c_str(), (long long) model.offloaded(),

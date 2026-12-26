@@ -1055,6 +1055,17 @@ int32_t ExpertCache::admit(int64_t layer, int64_t expert) {
     return (int32_t) next_free_++;
 }
 
+bool ExpertCache::has_room(int64_t layer) const {
+    if (layer < 0 || layer >= n_layers_) return false;
+    if (per_layer_) {
+        if (layer_next_.empty()) return false;
+        int64_t lo = 0, hi = 0;
+        layer_slot_range(layer, lo, hi);
+        return (int64_t) layer_next_[(size_t) layer] < hi;
+    }
+    return next_free_ < live_slots_;
+}
+
 void ExpertCache::replace_resident(int32_t out, int32_t in, int32_t slot) {
     if (out != in && residency_[(size_t) out] == slot && residency_[(size_t) in] == kNotResident) {
         residency_[(size_t) out] = kNotResident;

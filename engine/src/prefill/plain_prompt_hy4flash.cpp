@@ -16,6 +16,7 @@
 #include "strata/core/plain_model.hpp"
 
 #include "strata/core/gpu.hpp"
+#include "strata/core/progress.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
 #include "strata/kernels/cpu/native_expert.hpp"
 #include "strata/kernels/ds41.hpp"
@@ -507,6 +508,7 @@ bool PlainModel::prompt_chunks_hy4flash(const int32_t* tokens, int64_t n, int64_
                          routes.empty() || ml < 0 ? nullptr : routes.data() + ml * P.T * K))
                     return false;
                 k::glm5_hc_post(P.moe_out, P.g_hs, P.g_post, P.g_comb, P.g_hs, N, T, cs);
+                progress_tick();   // the serve watchdog: cold file-tier expert reads across 42 layers are slow, not stuck
             }
             if (!last() && !strata::gpu::copy_async(hand, P.g_hs, (size_t) (T * kHC * N) * 4, cs)) {
                 err = std::string("plain prompt: the rows to the next GPU: ") + strata::gpu::last_error();
@@ -571,6 +573,7 @@ bool PlainModel::prompt_chunks_hy4flash(const int32_t* tokens, int64_t n, int64_
                 err = std::string("plain prompt: ") + strata::gpu::last_error();
                 return false;
             }
+            progress_beat();
             mark(13);
             if (!routes.empty()) {   // the prompt's routings, as plain_prompt.cpp counts them (the trunk's layers)
                 for (int64_t ml : moe_local_) {

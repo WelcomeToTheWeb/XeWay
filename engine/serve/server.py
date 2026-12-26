@@ -8464,7 +8464,8 @@ class Service:
         tmpl_thinking = getattr(self.template, "thinking", None)
         if isinstance(tmpl_thinking, dict) and not tmpl_thinking.get("levels"):
             return ids, False, max_new
-        return ids, kwargs.get("enable_thinking", True) is not False, max_new
+        no_think = kwargs.get("enable_thinking", True) is False or kwargs.get("reasoning_effort") == "no_think"
+        return ids, not no_think, max_new
 
     PREFIX_END = "\u0001strata-prefix-end\u0001"   # where a message's shared part ends in the rendered prompt
 
@@ -8504,7 +8505,8 @@ class Service:
             marked, marked_tools, changed = mark_think_literals(msgs, tools, literals)
             effort = kwargs.get("reasoning_effort")
             qwen4 = getattr(self.template, "qwen4_efforts", False)
-            off = kwargs.get("enable_thinking") is False or (qwen4 and effort == "off")
+            off = (kwargs.get("enable_thinking") is False or effort == "no_think"
+                   or (qwen4 and effort == "off"))
             default_efforts = (None, "", "high") if qwen4 else (None, "", "xhigh", "high")
             kw = ({k: v for k, v in kwargs.items() if k not in ("reasoning_effort", "enable_thinking", "reasoning")}
                   if self.effort_end and (getattr(self, "inkling", False) or off
@@ -17238,6 +17240,13 @@ def _run_main(state: dict[str, Any], stop_requested: threading.Event) -> int:
             print("[xestrata] this pack has no Muse Glimmer ATEM chat template; using the owned Glimmer template",
                   flush=True)
         template = ChatTemplate(tpl)
+    elif frontend_api.is_hy41flash(cfg):
+        try:
+            hy_tpl = frontend_api.hy41flash_template_path(cfg, tpath)
+        except ValueError as ex:
+            ap.error(str(ex))
+        assert hy_tpl is not None
+        template = ChatTemplate(hy_tpl)
     elif has_rad:
         import strata_tokenizer as ST
         rad_tpl = ST.rad_chat_template(tpath)
@@ -17529,8 +17538,11 @@ def _run_main(state: dict[str, Any], stop_requested: threading.Event) -> int:
         raise SystemExit(f"[xestrata] config \"env_to_user\" must be true or false, not {etu!r}")
     import serve.frontend as _frontend
     _frontend.ENV_TO_USER = etu
-    _frontend.set_family(("glimmer" if getattr(svc.template, "glimmer_pinned", True) else "glimmer_upstream")
-                         if svc.glimmer else "inkling2" if svc.inkling else None)
+    family = (("glimmer" if getattr(svc.template, "glimmer_pinned", True) else "glimmer_upstream")
+              if svc.glimmer else "inkling2" if svc.inkling else None)
+    if getattr(svc.template, "hy4_four_efforts", False):
+        family = frontend_api.HY41FLASH_FAMILY
+    _frontend.set_family(family)
     rs = cfg.get("repeat_stop_tokens", REPEAT_STOP_TOKENS)   # #606: opt-out with 0
     if isinstance(rs, bool) or not isinstance(rs, int) or rs < 0:
         raise SystemExit(f"[xestrata] config \"repeat_stop_tokens\" must be a whole number >= 0 (0 = off), not {rs!r}")

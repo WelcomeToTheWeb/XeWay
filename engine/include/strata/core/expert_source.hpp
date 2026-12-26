@@ -26,6 +26,7 @@
 
 #include "strata/core/expert_cache.hpp"
 #include "strata/core/exchange_storage.hpp"
+#include "strata/core/fill_gate.hpp"
 #include "strata/core/hit_hook.hpp"
 #include "strata/kernels/cpu/pool.hpp"
 
@@ -194,6 +195,18 @@ public:
     /// Plan v0.3 P5: whether `blob(layer, expert)` lies in page-locked, CUDA-registered memory, so an
     /// asynchronous host-to-device copy can DMA it directly (no staging copy on the CPU).
     virtual bool pinned(int64_t layer, int64_t expert) const { (void) layer; (void) expert; return false; }
+
+    /// Whether `blob(layer, expert)` may be handed to device `device`'s copy engine as it is: host USM of this
+    /// runtime, or page-locked memory the device's DMA can read.  A file mapping is neither, and this driver's
+    /// copies of one fault the copy engine under RAM pressure (gpu.hpp's `copies_read_mapped_files`), so a fill path
+    /// takes the `Stage` verdict of fill_gate.hpp for those and copies from `fill_stage()` instead.
+    virtual bool blob_copy_safe(int64_t layer, int64_t expert, const uint8_t* b, int device) const;
+    /// A page-locked, one-blob staging buffer for a fill whose bytes are not `blob_copy_safe`, or null while the last
+    /// staged fill is still in flight or when there is no pinned room: such a fill then waits for a later round
+    /// rather than being handed over from the mapping.
+    virtual uint8_t* fill_stage() { return nullptr; }
+    /// The copy out of `fill_stage()` was submitted on `s`: the buffer is free again when it lands.
+    virtual void fill_stage_submitted(void* s) { (void) s; }
 
     /// Called once before the first expert of a layer.  A source that reads from disk wants to start the read
     /// here so it overlaps the quantisation, and a prefetching source in Phase 3 wants the ids.
@@ -490,6 +503,12 @@ struct ExpertDispatch {
     /// add a stale buffer into `parts`.
     bool hit_pending = false;
     const char* hit_fail = nullptr;
+    /// The fill window these hits share (fill_gate.hpp): one expert once, a bounded number of bytes in flight, and a
+    /// sourcing rule - a blob read from the file mapping is staged through `fill_stage()` first, never handed to the
+    /// copy engine as it is.  Settled when `hit_done` comes back, which marks the stream after every fill of the layer.
+    FillGate fill_gate;
+    int64_t fills_deduped = 0;   ///< fills left to one already in flight (a second copy of the same expert refused)
+    int64_t fills_deferred = 0;  ///< fills left to a later round (the window was full, or no staging buffer was free)
 
     /// Whether the hit path is wired up.  All of it or none of it: a half-configured hit path would compute
     /// some experts twice and others not at all, which is a wrong token rather than an error.
@@ -749,6 +768,11 @@ public:
     /// reserve_exchanges); released by close().
     bool register_on(int device, std::string& err) override;
     bool registered_on(int device) const override;
+    /// The RAM copy and the registered exchange buffers are page-locked; the file mapping is not, so a blob read
+    /// from it is staged first (fill_gate.hpp's `Stage`).
+    bool blob_copy_safe(int64_t layer, int64_t expert, const uint8_t* b, int device) const override;
+    uint8_t* fill_stage() override;
+    void fill_stage_submitted(void* s) override;
     FileExpertSource() = default;
     ~FileExpertSource() override;
     FileExpertSource(const FileExpertSource&) = delete;
@@ -1258,6 +1282,9 @@ private:
     int64_t exchanges_ = 0;
     std::atomic<int64_t> file_reads_{0};
     int64_t reads_ = 0;
+    uint8_t* fill_stage_ = nullptr;           ///< one blob, page-locked: a fill from the mapping is read into it first
+    void* fill_stage_ev_ = nullptr;           ///< its copy's event: the buffer is free again once that has landed
+    bool fill_stage_busy_ = false;
     int fd_ = -1;
 };
 

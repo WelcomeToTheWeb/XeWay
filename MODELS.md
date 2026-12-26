@@ -16,8 +16,9 @@ machine). From the command line: `xeway families`, `xeway sizes FAMILY` and `xew
   the suggested start: context × chats at once. **✓** everything in VRAM; **~** it runs, with part of the experts in
   RAM (slower); **✗** it does not fit, and why. The suggestion is conservative (the KV cache kept to a small share of
   VRAM); the setup's Parameters step shows what more context or more chats would cost.
-- A dash means the model does not run that way (Hy4 always splits across two cards; the plain-engine families run on
-  one).
+- A dash means no supported or measured layout is listed. Card counts are fit decisions, not fixed architecture
+  rules; a newly offered count is a host-fit candidate until that runtime layout is qualified. Benchmark rows name
+  only the setups actually measured.
 
 **The benchmark tables:**
 
@@ -39,7 +40,8 @@ machine). From the command line: `xeway families`, `xeway sizes FAMILY` and `xew
 | [Qwen4-35B-A3B](#qwen4-35b-a3b) | `engine-qwen4_35b_a3b/` | 1 | 32 GB+ | 118–128 tok/s (MTP) | 3,273 tok/s | images + video | 1M |
 | [Qwen3.6-35B-A3B](#qwen36-35b-a3b) | `engine/` | 1 | 32 GB+ | 116–118 sampled, 178–189 greedy | 2,680–2,885 tok/s | images | 256K |
 | [Qwen3.8 Flash-Next](#qwen38-flash-next) | `engine/` | 1–2 | 48–64 GB | 71–94 tok/s (MTP) | 1,567–1,700 tok/s | images + video* | 256K |
-| [Hy4-Flash (Maya)](#hy4-flash-maya) | `engine/` | 2 | 64 GB+ | 41–44 tok/s | 644–669 tok/s | — | 1M |
+| [Hy4-Flash (Maya)](#hy4-flash-maya) | `engine/` | 2 (measured) | 64 GB+ | 41–44 tok/s | 644–669 tok/s | — | 1M |
+| [Hy4.1-Flash (AngelSlim)](#hy41-flash-angelslim) | `engine/` (`xeway-1.3.2-hy41`, BUILDINFO `hy4flash`) | 2+ (dynamic 1..N fit) | 64–96 GB+ | 2–17 tok/s (SMB staging, 2× B70, `--mmap-experts`)* | staging only* | blocked: no pinned projector | 32K verified (1M metadata) |
 | [NemoChonk Nano](#nemochonk-nano) | `engine/` (1.2.0+) | 2 | 16 GB+ | 79–93 tok/s (MTP; +5–13% in 1.3.0) | 2,146–2,929 tok/s | — | 128K |
 | [Muse Glimmer 1.5](#muse-glimmer-15-experimental) (experimental) | `engine/` (1.3.0, BUILDINFO `glimmer`) | 1–2 | 32 GB+ | 31–35 tok/s base, 36–48 tok/s (DFlash2) | 1,370–1,510 tok/s (19K–125K) | images + video (GPU/dynamic) | 128K verified (1M metadata) |
 | [Inkling-2-Mini](#inkling-2-mini) | `engine/` | 1 | 16 GB+ | 26–29 tok/s | 150–171 tok/s | — | 32K |
@@ -443,10 +445,37 @@ Text only (no vision tower); its MTP drafter is the sub-variant's file; Strata o
 | Maya-M IQ3_XXS | 131.8 GB | 63.7 GiB | ~ 512K × 1 | IQ3_XXS, 68.4 + 63.4 GB |
 | Maya-L IQ4_XS | 152.9 GB | 83.4 GiB | ~ 512K × 1 | IQ4_XS, 89.5 + 63.4 GB |
 
-**Needs:** two 32 GB cards and 64 GB or more of RAM.
+**Measured setup:** two 32 GB cards and 64 GB or more of RAM. The catalog no longer imposes an architecture-wide
+two-card minimum; other counts are dynamic host-fit candidates until their runtime layout is measured.
 
 **Measured** (Maya-M, 2 cards, MTP drafter Q8, `--spec 3`): layer split 23 gave prefill 652–669 tok/s and decode
 41 tok/s; split 24 gave 644 tok/s and 44 tok/s. A 2-hour soak test served 384 requests with no failures.
+
+## Hy4.1-Flash (AngelSlim)
+
+`hy41flash-angelslim` · text-backbone GGUFs by AngelSlim · [huggingface.co/AngelSlim/Hy4.1-flash-GGUF](https://huggingface.co/AngelSlim/Hy4.1-flash-GGUF) · Tencent Hy License 1.0
+
+Pinned revision: `68a67da720ac2fe79f950a713855cbf538ee4915`. Requires a release whose `BUILDINFO` lists `hy4flash`
+(emitted by `tools/make_release.sh` from the unique native projection-gate marker). Installed release
+`xeway-1.3.2-hy41` (`engine` SHA-256 `15a2626b33637a16dceb3266b208b5fc618e3ff9d249f5cdbff34d7b6f80836e`, 546/546
+`MANIFEST.sha256` verified) qualifies **Q4_K_M** end to end on 2× Intel Arc Pro B70.
+
+| Build | Exact pinned files (bytes each) | Total bytes | Resident (excl. streamed Engram) | Current status |
+| --- | --- | ---: | ---: | --- |
+| IQ2_AH | `Hy4.1-flash-IQ2_AH-00001-of-00002.gguf` (71,635,656,736); `Hy4.1-flash-IQ2_AH-00002-of-00002.gguf` (63,360,616,128) | 134,996,272,864 | — | **BLOCKED:** BF16 ordinary trunk projections refused |
+| IQ2_CH | `Hy4.1-flash-IQ2_CH-00001-of-00002.gguf` (62,736,392,224); `Hy4.1-flash-IQ2_CH-00002-of-00002.gguf` (63,360,616,128) | 126,097,008,352 | — | **BLOCKED:** BF16 ordinary trunk projections refused |
+| Q3_K | `Hy4.1-flash-Q3_K-00001-of-00002.gguf` (92,010,389,536); `Hy4.1-flash-Q3_K-00002-of-00002.gguf` (63,360,616,128) | 155,371,005,664 | unpromoted (full bytes) | Static trunk gate passed only; real-weight runtime **UNVERIFIED** |
+| Q4_K_M | `Hy4.1-flash-Q4_K_M-00001-of-00002.gguf` (104,986,517,536); `Hy4.1-flash-Q4_K_M-00002-of-00002.gguf` (63,360,616,128) | 168,347,133,664 | 104,986,517,728 (97.78 GiB) | **QUALIFIED** text backbone (`xeway-1.3.2-hy41`, 32K ctx, `max_par=1`, NextN off) |
+| SPARK | `Hy4.1-flash-SPARK-4Bit.gguf` (162,509,777,344) | 162,509,777,344 | — | **BLOCKED:** Nvidia DGX Spark only (not an Intel Arc/XPU candidate) |
+
+**Live qualification (2026-12-26, `xeway-1.3.2-hy41`, Q4_K_M, 2× Arc Pro B70, 91.7 GiB RAM, SMB staging, `--max-context 32768 --layer-split auto --split-device 1 --draft off --spec 0 --mmap-experts`):**
+- **14/14 checks passed** through `serve/server.py --engine strata`: CLI refusal gates (`--batch 2`, `--kv int8`, BF16 NextN `--spec 2`), `/health`, `/v1/models`, greedy repeatability (identical `"The capital of France is Paris."`), sampled output, SSE streaming + stop sequences, all four reasoning efforts (`none`, `low`, `high`, `max` + HTTP 400 invalid effort), tool calls (`<tool_calls>`/`<tool_call>`) + multi-turn tool results, `json_object` and strict `json_schema` (xgrammar), 2,543-token needle recall past the 512-token SWA window (`COBALT-FALCON-9472`) + 34× prefix-cache speedup on follow-up (3.29 s vs 110.88 s cold) + 169 MiB `.xsp` disk save + >32K HTTP 400 refusal, concurrent 2-request queueing on single slot (`max_par=1`) + mid-stream cancel recovery, and Anthropic `/v1/messages`.
+- **Memory & scaling:** The 59.01 GiB Engram table (`per_layer_token_embd.weight`, 63,360,615,936 B) streams on demand from mmap; resident remainder for Q4_K_M is 97.78 GiB. Measured KV+indexer cost is `~41.1 KB/tok` (matching the exact 12-sparse-layer engine allocation of `41,476 B/tok` plus `70.8 MiB` fixed 30-layer SWA rings; 2,577-token snapshot = 177.68 MB). Peak VRAM at 32K context on 2× B70 was ~31.02 GiB on `xe0` (blocks 0..31, 6,125 expert slots = 197/layer) and ~24.05 GiB on `xe1` (blocks 32..41, 5,120 slots = 100% resident); minimum `MemAvailable` was 29.16 GiB. Card choices scale dynamically across 1..N cards (4+ 32 GB cards hold all resident weights in VRAM).
+- **Staging speed note (\*):** Warm decode on 2× B70 over SMB staging with `--mmap-experts` ranged 2.1–17.2 tok/s (74–92% expert cache hit). Per project policy, SMB staging runs are qualification evidence only, not local-NVMe benchmarks.
+- **Explicit limitations:** Embedded `blk.42` NextN is BF16 and stays off (`--draft off --spec 0`); `--batch` and `--kv int8` are explicitly refused (`max_par=1`); vision is blocked because the pinned GGUF repository ships no `mmproj` projector; Q3_K is unmeasured at runtime; IQ2_AH, IQ2_CH, and SPARK (Nvidia DGX Spark only) remain blocked. The pinned `:6124c78e` tokenizer/template is normalized in place to bare control tokens (24/24 mappings, 100% token-ID parity with `llama.cpp`) with a hash-verified sidecar, and a missing template refuses rather than falling back to Qwen.
+
+Full contract, live pins, parity results, high-water marks, and release-gate checklist:
+[docs/HY41FLASH_IMPLEMENTATION.md](docs/HY41FLASH_IMPLEMENTATION.md).
 
 ## NemoChonk Nano
 

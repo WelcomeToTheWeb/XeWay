@@ -191,7 +191,9 @@ class Catalog:
                 s = self.X.hf_sizes(e, refresh)
                 res = {"state": "ok", "sizes": s, "err": ""}
             except Exception as ex:
-                res = {"state": "error", "sizes": got["sizes"], "err": f"Hugging Face: {ex}"}    # the last list stays
+                local_type = getattr(self.X, "ArtifactStateError", ())
+                origin = "local installed state" if isinstance(ex, local_type) else "Hugging Face"
+                res = {"state": "error", "sizes": got["sizes"], "err": f"{origin}: {ex}"}    # the last list stays
             with self.lock:
                 self.sizes[e["family"]] = res
         threading.Thread(target=load, daemon=True, name="xeway-hf").start()
@@ -250,16 +252,15 @@ def features(X, e: dict) -> list[tuple[str, bool]]:
 
 
 def card_counts(X, e: dict, n_cards: int) -> list[int]:
-    """The card counts a family can run on, before a config exists."""
+    """The card counts a family can run on, before a config exists; fit logic chooses among them."""
     if n_cards <= 0:
         return []
-    if e.get("memory_unknown"):
+    if e.get("memory_unknown") and not e.get("artifact_bytes_fit"):
         return [1]
-    if n_cards <= 1:
-        return [] if e.get("arch") == "hy4" else ([1] if n_cards == 1 else [])
-    if e.get("arch") == "hy4":
-        return list(range(2, n_cards + 1))
-    if e.get("arch") in ("qwen", "nemochonk") or (e.get("plain") and e.get("kind") == "gguf"):
+    if n_cards == 1:
+        return [1]
+    if (e.get("artifact_bytes_fit") or e.get("arch") in ("qwen", "nemochonk", "hy4") or
+            (e.get("plain") and e.get("kind") == "gguf")):
         return list(range(1, n_cards + 1))
     return [1]
 
@@ -269,11 +270,39 @@ def need_of(e: dict, t: dict) -> dict:
     return {"family": e, "resident": t.get("resident", 0), "download": t.get("download", 0), "conv_cache": 0}
 
 
+def quant_counts(X, e: dict, t: dict, host: dict) -> tuple[list[int], str]:
+    """The counts a particular quant may choose, with a capability or artifact-byte gate where one applies."""
+    counts = card_counts(X, e, host.get("cards", 0))
+    why = X.capability_error(e, t) if hasattr(X, "capability_error") else ""
+    if why:
+        return [], why
+    if e.get("artifact_bytes_fit"):
+        need = need_of(e, t)
+        counts = [n for n in counts if X.artifact_fit(need, host, n)["fits"]]
+        if not counts and host.get("cards", 0) > 0:
+            return [], "the GGUF bytes do not fit this machine's VRAM + RAM; runtime memory is unmeasured"
+    return counts, why
+
+
 def quant_fit(X, e: dict, t: dict, host: dict) -> dict:
     """Whether quant `t` fits this host, and how best: {"sym", "style", "short", "words", "gpus", "ctx", "par"}.
     GPU before RAM, whatever the machine: tried on 1 card, 2, ... up to every card; the fewest cards that hold it all
     in VRAM win (the others stay free), else the count that leaves the least of it in RAM (every card, as a rule)."""
     n_cards = host.get("cards", 0)
+    counts, count_why = quant_counts(X, e, t, host)
+    if (t.get("capability") or {}).get("status") == "blocked":
+        return {"sym": "no", "style": "bad", "short": "gated", "words": count_why,
+                "gpus": 0, "ctx": 0, "par": 0}
+    if e.get("artifact_bytes_fit"):
+        if not counts:
+            return {"sym": "no", "style": "bad", "short": "no cards" if n_cards < 1 else "too big",
+                    "words": count_why or "no GPU available", "gpus": 0, "ctx": 0, "par": 0}
+        need = need_of(e, t)
+        candidates = [(n, X.artifact_fit(need, host, n)) for n in counts]
+        n, ft = min(candidates, key=lambda item: (item[1]["tier"], item[1]["over"], item[0]))
+        where = "1 card" if n == 1 else f"{n} cards"
+        return {"sym": "?", "style": "warn", "short": where if ft["tier"] == 0 else f"{where}+RAM",
+                "words": f"{where}: {ft['words']}", "gpus": n, "ctx": 0, "par": 0}
     if e.get("memory_unknown"):
         if n_cards < 1:
             return {"sym": "no", "style": "bad", "short": "no cards", "words": "no GPU available",
@@ -301,12 +330,11 @@ def quant_fit(X, e: dict, t: dict, host: dict) -> dict:
                 "gpus": 0, "ctx": 0, "par": 0}
 
     need = need_of(e, t)
-    counts = card_counts(X, e, n_cards)
     if not counts:
         if n_cards < 1:
             return {"sym": "no", "style": "bad", "short": "no cards", "words": "no GPU available",
                     "gpus": 0, "ctx": 0, "par": 0}
-        return {"sym": "no", "style": "bad", "short": "needs 2 cards", "words": "requires at least 2 cards",
+        return {"sym": "no", "style": "bad", "short": "no fit", "words": count_why or "no supported card count",
                 "gpus": 0, "ctx": 0, "par": 0}
     best = None
     for n in counts:
@@ -384,6 +412,7 @@ class Wizard:
         self.idx = 0                    # the row under the cursor in the current step
         self.err = ""
         self._disk = None               # (key, time, X.disk_need) - Wizard.disk keeps it a few seconds
+        self._need_error = ""           # visible model_need/artifact inspection failure; Finish stays blocked
         self.edit = None                # (field, buffer) while a text field is typed
         self.gi = self.vi = self.ti = 0
         self.e: dict | None = None
@@ -573,7 +602,7 @@ class Wizard:
         else:
             self.m = None
             fit = quant_fit(X, self.e, t, self.host)
-            counts = card_counts(X, self.e, len(self.cards))
+            counts, _why = quant_counts(X, self.e, t, self.host)
             self.f["gpus"] = fit["gpus"] if fit["gpus"] in counts else (counts[0] if counts else 0)
             self.f["ctx"], self.f["par"] = (fit["ctx"], fit["par"]) if fit["ctx"] else (32768, 1)
             self.f["card"] = self.best_card()
@@ -671,10 +700,12 @@ class Wizard:
 
     def need(self) -> dict | None:
         """What the model needs here; image generation keeps VRAM of its own on the card."""
+        self._need_error = ""
         if self.m is not None:
             try:
                 need = self.X.model_need(self.m)
-            except Exception:
+            except Exception as ex:
+                self._need_error = f"could not inspect model memory state: {ex}"
                 need = None
         else:
             need = need_of(self.e, self.t) if self.e and self.t else None
@@ -684,12 +715,21 @@ class Wizard:
         return need
 
     def fit_ok(self, ft: dict | None) -> bool:
-        """Whether a fit() result may be used; an unknown fit still needs an explicit context and concurrency."""
-        return ft is None or ft.get("unknown") or (ft["tier"] < 3 and (ft.get("fits", True) or self.fit_gpus() != 1))
+        """Whether a fit() result may be used; unknown runtime memory still needs an explicit choice, but an
+        artifact-byte fit must actually fit."""
+        if ft is None:
+            return True
+        if ft.get("artifact"):
+            return ft["tier"] < 3 and bool(ft.get("fits"))
+        if ft.get("unknown"):
+            return True
+        return ft["tier"] < 3 and (ft.get("fits", True) or self.fit_gpus() != 1)
 
     def fit_gpus(self) -> int:
         """The cards one copy of the model has: a copy per card and the helper layout fit the model on one, the
         tensor layout on a pair (on four cards and more, each pair a copy)."""
+        if self.f["layout"] == "one":
+            return 1
         if self.f["layout"] == "tensor":
             return min(2, self.f["gpus"])
         return 1 if self.f["layout"] in ("replicas", "helper") else self.f["gpus"]
@@ -702,6 +742,23 @@ class Wizard:
         """The layouts on offer for this model here (xeway's layout_choices; before it is installed, the family's)."""
         X = self.X
         e = self.e or {}
+
+        def one_split(counts: list[int]) -> list[str]:
+            return (["one"] if 1 in counts else []) + (["split"] if any(n > 1 for n in counts) else [])
+
+        if self.m is None and self.t is not None and (
+                e.get("artifact_bytes_fit") or (hasattr(X, "capability_error") and X.capability_error(e, self.t))):
+            counts, _why = quant_counts(X, e, self.t, self.host)
+            if not counts:
+                return []
+            if e.get("artifact_bytes_fit"):
+                return one_split(counts)
+        if self.m is not None and e.get("artifact_bytes_fit"):
+            need = self.need()
+            if need is None:
+                return []
+            counts, _why = X.gpu_choices(self.m["cfg"], need, self.host)
+            return one_split(counts)
         if e.get("arch") == "nemochonk":
             if self.m is not None and hasattr(X, "layout_choices"):
                 return X.layout_choices(self.m)[0]
@@ -714,8 +771,7 @@ class Wizard:
             return X.layout_choices(self.m)[0]
         if e.get("one_card") and e.get("arch") == "qwen":
             return list(X.LAYOUTS)
-        return ["one", "split"] if 2 in card_counts(X, e, len(self.cards)) or len(self.cards) in \
-            card_counts(X, e, len(self.cards)) else ["one"]
+        return one_split(card_counts(X, e, len(self.cards)))
 
     def layers(self) -> int | None:
         if self.m is not None and hasattr(self.X, "model_layers"):
@@ -727,6 +783,8 @@ class Wizard:
         X, need = self.X, self.need()
         if self.m is not None:
             counts, why = X.gpu_choices(self.m["cfg"], need, self.host)
+        elif self.t is not None:
+            counts, why = quant_counts(X, self.e, self.t, self.host)
         else:
             counts, why = card_counts(X, self.e, len(self.cards)), ""
         out = []
@@ -795,6 +853,8 @@ class Wizard:
         need = self.need()
         if need is None or not self.f["gpus"]:
             return None
+        if (self.e or {}).get("artifact_bytes_fit"):
+            return self.X.artifact_fit(need, self.host, self.fit_gpus())
         # The params view's KV gauge needs numbers; an unmeasured family gets its warning in the review instead.
         if ((self.e or {}).get("memory_unknown") or need.get("memory_unknown") or
                 (need.get("family") or {}).get("memory_unknown")):
@@ -816,6 +876,8 @@ class Wizard:
 
     def concurrencies(self) -> list[int]:
         e = self.e or {}
+        if e.get("memory_unknown"):
+            return [1]                 # no measured KV or slot overhead: do not offer an invented batch capacity
         if e.get("arch") == "nemochonk" and hasattr(self.X, "par_cap"):
             mx = self.X.par_cap(e)      # the engine's NC_SLOTS slots (1 or 2), not a memory question
         else:
@@ -878,8 +940,8 @@ class Wizard:
             return self._disk[2]
         try:
             need = X.disk_need(self.e, self.t, extra=extra)
-        except (OSError, ValueError, KeyError):
-            need = None
+        except (OSError, ValueError, KeyError) as ex:
+            need = {"error": f"could not inspect download planning state: {ex}"}
         self._disk = (key, now, need)
         return need
 
@@ -888,13 +950,26 @@ class Wizard:
         f, X = self.f, self.X
         if self.e is None or (self.m is None and self.t is None):
             return "pick a family, a model and a quant first"
+        if self.m is None and self.t is not None and hasattr(X, "capability_error"):
+            gate = X.capability_error(self.e, self.t)
+            if gate:
+                return f"{self.t['label']}: discovery only: {gate}"
         if self.e.get("needs") and hasattr(X, "release_for") and X.release_for(self.e) is None:
             return f"no installed release supports {self.e['title']}"
+        self.need()
+        if self._need_error:
+            return self._need_error
         need = self.disk()
         if need is not None and X.disk_error(need):
             return X.disk_error(need)
+        if need is not None and need.get("warnings"):
+            return "warning: " + "; ".join(need["warnings"]) + "; resolve the record warning before downloading"
         if not f["gpus"]:
             return "no card can run this model here"
+        if f["layout"] == "one" and f["gpus"] != 1:
+            return "one-card layout needs exactly 1 card"
+        if f["layout"] == "split" and f["gpus"] < 2:
+            return "a layer split needs at least 2 cards"
         if not (f["ctx"] > 0 and f["par"] > 0):
             return "choose a context and concurrency"
         if not f["port"].isdigit() or not 1024 <= int(f["port"]) <= 65535:
@@ -931,9 +1006,13 @@ class Wizard:
             if err:
                 return err
         any_style = not hasattr(X, "layout_style") or self.m is None or X.layout_style(self.m["cfg"]) == "any"
-        if self.m is not None and f["layout"] == "one" or (self.m is not None and not any_style and
-                                                           f["gpus"] != X.gpus_of(self.m["cfg"])):
-            err = X.gpus_error(self.m["cfg"], self.need(), self.host, f["gpus"], f["ctx"], f["par"])
+        check_gpus = self.m is None and self.t is not None and hasattr(X, "gpus_error")
+        if self.m is not None:
+            check_gpus = (self.e.get("artifact_bytes_fit") or f["layout"] == "one" or
+                          (not any_style and f["gpus"] != X.gpus_of(self.m["cfg"])))
+        if check_gpus:
+            cfg = self.m["cfg"] if self.m is not None else {"args": [], "xeway": {"family": self.e.get("family")}}
+            err = X.gpus_error(cfg, self.need(), self.host, f["gpus"], f["ctx"], f["par"])
             if err:
                 return err
         ft = self.fit_now()

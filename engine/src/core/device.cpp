@@ -1147,7 +1147,7 @@ Runtime::~Runtime() {
 
 Runtime::CopyWatch::CopyWatch(Runtime& runtime, const char* what, uint64_t bytes, int layer) : runtime_(runtime) {
     record_gpu_launch(what, layer, static_cast<int32_t>(std::min<uint64_t>(bytes, static_cast<uint64_t>(INT32_MAX))),
-                      0, 0, 0, 0, 0, 0, runtime.ordinal());
+                      0, 0, 0, 0, 0, 0, runtime.ordinal(), bytes);
     std::lock_guard<std::mutex> lock(runtime_.watch_mutex_);
     entry_ = &*runtime_.waiters_.insert(runtime_.waiters_.end(),
         Waiter{std::chrono::steady_clock::now(), what, bytes, {}, true, layer});
@@ -1168,6 +1168,7 @@ void Runtime::watch() {
     constexpr auto copy_limit = std::chrono::seconds(60);
     constexpr auto repeat = std::chrono::minutes(5);
     while (!watch_cv_.wait_for(lock, std::chrono::seconds(1), [this] { return stop_; })) {
+        launch_ring_tick();
         const auto now = std::chrono::steady_clock::now();
         for (Waiter& w : waiters_) {
             const auto elapsed = now - w.since;

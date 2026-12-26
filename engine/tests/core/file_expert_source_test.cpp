@@ -22,6 +22,7 @@
 #include <fstream>
 #include <iostream>
 #include <limits>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <system_error>
@@ -84,6 +85,128 @@ void check_file_size_rejection(strata::core::FileExpertSource& source, const fs:
     err.clear();
     require(!source.open(dir.string(), layers, experts, err), "an oversized expert file was accepted");
     require(!source.mapped() && !err.empty(), "oversized-file rejection left the source mapped or unreported");
+}
+
+/// A source of its own memory: the residency answer the prompt path's returns take, without a GPU.  `locked` is a
+/// page-locked copy the source holds itself; `assembling` is a transient expert read into a short-lived pageable
+/// buffer (`transient`), which no copy engine may be handed.
+struct FauxSource : strata::core::ExpertSource {
+    const uint8_t* memory = nullptr;
+    bool locked = false;
+    bool assembling = false;
+
+    const uint8_t* blob(int64_t, int64_t) override { return memory; }
+    bool pinned(int64_t, int64_t) const override { return locked; }
+    bool transient(int64_t, int64_t) const override { return assembling; }
+};
+
+// ExpertSource::blob_copy_safe: true only for memory whose residency the source confirms (host USM, a page-locked copy
+// it holds, its own staging ring), never for a null pointer, a file mapping or an assembled pageable buffer.
+void test_blob_copy_safe() {
+    using namespace strata::core;
+    using namespace strata::kernels::cpu;
+    std::vector<uint8_t> bytes((size_t) BLOB, 0);
+    FauxSource source;
+    source.memory = bytes.data();
+    require(!source.blob_copy_safe(0, 0, nullptr, 0), "a null blob was confirmed resident");
+    require(!source.blob_copy_safe(0, 0, bytes.data(), 0),
+            "pageable memory the source does not hold page-locked was confirmed resident");
+    source.assembling = true;
+    require(source.transient(0, 0) && !source.blob_copy_safe(0, 0, source.blob(0, 0), 0),
+            "a transient expert's assembled blob was confirmed resident");
+    source.assembling = false;
+    source.locked = true;
+    require(source.blob_copy_safe(0, 0, source.blob(0, 0), 0) && source.blob_copy_safe(0, 0, source.blob(0, 0), -1),
+            "page-locked memory the source holds was not confirmed resident");
+
+    // a mapped pack: the blob is the file mapping, which the prompt path's returns must stage rather than hand over
+    TempDirectory dir;
+    std::string err;
+    require(expert_layout_load(dir.path.string(), 1, 2, err), err);
+    create_pack(dir.path, 2 * (uint64_t) BLOB, {{0, 'a'}, {(uint64_t) BLOB, 'b'}});
+    FileExpertSource mapped;
+    require(mapped.open(dir.path.string(), 1, 2, err), err);
+    const uint8_t* first = mapped.blob(0, 0);
+    require(first != nullptr && first[0] == 'a', "the mapped pack did not read its first expert");
+    require(!mapped.blob_copy_safe(0, 0, first, 0) && !mapped.blob_copy_safe(0, 0, first, -1),
+            "a file mapping was confirmed resident");
+    std::vector<uint8_t> staged((size_t) BLOB, 0);
+    require(mapped.copy_blob(0, 0, staged.data()) && staged[0] == 'a',
+            "the staged read of a mapping did not produce the expert's bytes");
+    mapped.close();
+}
+
+/// `signature`'s body in `text`: from its opening brace to the first closing brace in column 0 (the file's style for a
+/// top-level function, where every nested brace is indented).  Empty when the function is not there.
+std::string body_of(const std::string& text, const std::string& signature) {
+    const size_t at = text.find(signature);
+    if (at == std::string::npos) return {};
+    const size_t open = text.find('{', at);
+    if (open == std::string::npos) return {};
+    const size_t end = text.find("\n}", open);
+    if (end == std::string::npos) return {};
+    return text.substr(open, end + 2 - open);
+}
+
+/// The same text with every run of whitespace as one space, so a check names a statement, not its indentation.
+std::string squeeze(const std::string& text) {
+    std::string out;
+    bool space = false;
+    for (const char c : text) {
+        if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
+            space = true;
+            continue;
+        }
+        if (space && !out.empty()) out.push_back(' ');
+        space = false;
+        out.push_back(c);
+    }
+    return out;
+}
+
+bool has(const std::string& text, const std::string& what) { return text.find(what) != std::string::npos; }
+
+// The prompt path's slot returns (src/prefill/plain_prompt.cpp's prompt_return and vision_return): the bytes a slot is
+// refilled with reach the copy engine only where the source confirms their residency (ExpertSource::blob_copy_safe),
+// every other fill through the tier's pinned staging buffer (`fill_tmp_`), blocking.  The engine's own source is read
+// as text, so no GPU is needed.  0 the checks held, 2 the source cannot be read; a failed check throws (1 in main).
+// It fails on the two patterns the staged audit found: prompt_return's `is_host_usm || registered_on` guard, and
+// vision_return's queued fill from an unconfirmed pointer.
+int prompt_source_lint(const char* path) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) return 2;
+    std::ostringstream text;
+    text << in.rdbuf();
+    const std::string source = text.str();
+
+    // prompt_return: the displaced experts go back straight from memory whose residency the source confirms, else
+    // through fill_slot's pinned staging (its `copy_blob` into `fill_tmp_`, then `fill_slot_blocking`).
+    const std::string prompt = squeeze(body_of(source, "bool PlainModel::prompt_return(std::string& err) {"));
+    require(!prompt.empty(), "prompt_return is not in the source");
+    require(has(prompt, "if (hb != nullptr && src_->blob_copy_safe(l, e, hb, dev_))"),
+            "prompt_return's direct copy is not guarded by blob_copy_safe");
+    require(!has(prompt, "registered_on"), "prompt_return decides the direct copy by registered_on");
+    require(!has(prompt, "is_host_usm"), "prompt_return decides the direct copy by is_host_usm");
+    require(has(prompt, "else if (!fill_slot(l, e, err))"), "prompt_return's staged fallback is gone");
+
+    // vision_return: the same predicate for its direct copy, and no queued fill from an unconfirmed pointer: every
+    // other expert is read into the pinned `fill_tmp_` and copied blocking.
+    const std::string vision = squeeze(body_of(source, "bool PlainModel::vision_return(std::string& err) {"));
+    require(!vision.empty(), "vision_return is not in the source");
+    require(has(vision, "if (hb != nullptr && src_->blob_copy_safe(b.layer, b.expert, hb, dev_))"),
+            "vision_return's direct copy is not guarded by blob_copy_safe");
+    require(has(vision, "src_->copy_blob(b.layer, b.expert, fill_tmp_)"),
+            "vision_return does not read the fallback through the pinned fill_tmp_");
+    require(has(vision, "cache_.fill_slot_blocking(b.slot, fill_tmp_"),
+            "vision_return does not copy the fallback blocking");
+    require(!has(vision, "fill_slot_queued"), "vision_return queues a fill from the source's pointer");
+    require(!has(vision, "tmp_blob"), "vision_return stages DMA through a pageable buffer");
+    require(!has(vision, "registered_on"), "vision_return decides the direct copy by registered_on");
+    const size_t guard = vision.find("src_->blob_copy_safe(b.layer");
+    const size_t copy = vision.find("strata::gpu::copy_async(");
+    require(guard != std::string::npos && copy != std::string::npos && guard < copy,
+            "vision_return's copy_async does not follow its blob_copy_safe guard");
+    return 0;
 }
 
 void test_canonical_layout() {
@@ -537,6 +660,17 @@ void test_replace_resident(bool pin) {
 
 int main(int argc, char** argv) {
     try {
+        if (argc >= 2 && std::string(argv[1]) == "--prompt-source-lint") {   // host only: the engine's own source
+            if (argc != 3) {
+                std::cerr << "file_expert_source_test: --prompt-source-lint takes the path of plain_prompt.cpp\n";
+                return 2;
+            }
+            const int rc = prompt_source_lint(argv[2]);
+            if (rc == 2) std::cerr << "file_expert_source_test: cannot read " << argv[2] << '\n';
+            else std::cout << "file_expert_source_test --prompt-source-lint: both slot returns stage every unconfirmed"
+                              " source\n";
+            return rc;
+        }
         if (argc == 2 && std::string(argv[1]) == "--rotation-gpu") {
             test_rotating_source(false, true);
             test_rotating_source(true, true);
@@ -552,6 +686,7 @@ int main(int argc, char** argv) {
         test_wait_for_ram();
         test_cgroup_memory_budget();
         test_page_cache_hint();
+        test_blob_copy_safe();
         test_canonical_layout();
 #if defined(STRATA_NATIVE_EXPERTS)
         test_native_variable_layout();

@@ -124,12 +124,13 @@ xeway
 
 Press **n** for a new setup. It walks you through each choice, one step at a time:
 
-1. **Family**: the architecture (Qwen4-35B-A3B, Qwen 3.8 Flash-Next, Qwen3.6, Hy4-Flash, NemoChonk, Muse Glimmer 1.5 (experimental), Inkling, SenseNova, GLM-5.3-Flash).
+1. **Family**: the architecture (Qwen4-35B-A3B, Qwen 3.8 Flash-Next, Qwen3.6, Hy4-Flash, Hy4.1-Flash, NemoChonk, Muse Glimmer 1.5 (experimental), Inkling, SenseNova, GLM-5.3-Flash).
 2. **Model**: whose build of it (Unsloth, Swift 1.5, AtomicChat, huihui-ai, ISTA-DASLab, ...). Names drop the family prefix, leaving the maker or fine-tune.
-3. **Quant**: every size on Hugging Face, each marked **✓ fits**, **~ RAM** (runs, partly from RAM) or
-   **✗ too big** for your machine.
-4. **Cards**: one card, or two in a *layout*: a layer split (one engine, its layers split at a point you choose),
-   a copy of the model on each card (replicas), a helper card that holds more of its experts, or tensor parallel.
+3. **Quant**: every size on Hugging Face, each marked **✓ fits**, **~ RAM** (runs, partly from RAM), **✗ too big**,
+   or **? artifact bytes only / runtime unmeasured** for your machine.
+4. **Cards**: one card, or any fit-supported multi-card count in a *layout*: a layer split (one engine, its layers
+   split at a point you choose), a copy of the model on each card (replicas), a helper card that holds more of its
+   experts, or tensor parallel.
 5. **Parameters**: context length, chats at once, KV cache type, custom engine flags, with a live memory gauge.
 6. **Engine options**: the engine's own switches, each labeled with what it costs (same answers, same quality, or less accurate).
 7. **Vision**: pictures and video, when the model reads them.
@@ -148,6 +149,22 @@ across text, 19.6K–125.5K needle recall (1,370–1,510 tok/s prefill), cold-re
 image and paired-frame video, interleaved media, ATEM tool calls, JSON/schema output, DFlash2 speculative decoding
 (36–48 tok/s), `parallel=2` batching, and 2-card `--layer-split 26`.
 [MODELS.md](MODELS.md#muse-glimmer-15-experimental) lists the exact pinned artifacts, measured numbers, and generated-pack size.
+
+**Hy4.1-Flash (`AngelSlim/Hy4.1-flash-GGUF`, pinned revision `68a67da720ac2fe79f950a713855cbf538ee4915`) is gated
+behind `BUILDINFO` `hy4flash`, emitted automatically by `tools/make_release.sh`.** On the reference 2× Arc Pro B70
+machine (32 GB each, 91.7 GB RAM), **Q4_K_M** is qualified end to end on frozen release `xeway-1.3.2-hy41` (`engine`
+SHA-256 `15a2626b…836e`) at 32K serving context (`--layer-split auto`, `--mmap-experts`, `--draft off --spec 0`,
+`max_par=1`, Engram table streamed from mmap): all 14/14 live serve-mode checks passed across greedy repeatability,
+sampled generation, SSE streaming + stop sequences, all four reasoning efforts (`none`/`low`/`high`/`max` + HTTP 400
+invalid effort), tool calls and multi-turn tool results, `json_object` and strict `json_schema` output, 2.5K-token
+needle recall past the 512-token sliding window with prefix-cache reuse (3.3 s vs 110.9 s cold) and disk save,
+over-limit 400 refusal, concurrent request queueing + mid-stream cancellation recovery, and Anthropic `/v1/messages`.
+Card scaling is dynamic across 1..N cards (`Q4_K_M` resident excluding the 59.01 GiB streamed Engram table is
+97.78 GiB, fitting 2+ cards with RAM/file spill and 4+ cards all-VRAM). **Q3_K** passes the static trunk gate only
+(unmeasured at runtime); **IQ2_AH** and **IQ2_CH** remain blocked (BF16 ordinary trunk projections); **SPARK** is
+blocked as Nvidia DGX Spark-only; embedded BF16 NextN stays off (`--draft off --spec 0`); and vision remains blocked
+because the pinned GGUF repository ships no projector (`mmproj`). See
+[MODELS.md](MODELS.md#hy41-flash-angelslim) and [docs/HY41FLASH_IMPLEMENTATION.md](docs/HY41FLASH_IMPLEMENTATION.md).
 
 ### The terminal UI
 

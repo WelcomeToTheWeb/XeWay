@@ -1344,10 +1344,46 @@ bool FileExpertSource::registered_on(int device) const {
     return false;
 }
 
+// The RAM copy is host USM (base class) and the io controller's staging ring is page-locked when it was allocated so
+// (staged_blob hands it out); the file mapping itself is the one source this driver's copies may not be given
+// (gpu.hpp's copies_read_mapped_files).
+bool FileExpertSource::blob_copy_safe(int64_t layer, int64_t expert, const uint8_t* b, int device) const {
+    if (ExpertSource::blob_copy_safe(layer, expert, b, device)) return true;
+    if (!xstage_pinned_ || xstage_ == nullptr || xstage_dev_ != device || b < xstage_) return false;
+    return b < xstage_ + (size_t) xstage_cap_ * (size_t) xstage_blob_;
+}
+
+uint8_t* FileExpertSource::fill_stage() {
+    if (fill_stage_ == nullptr) {
+        if (fill_stage_ev_ == nullptr && !strata::gpu::event_create((strata::gpu::Event**) &fill_stage_ev_)) return nullptr;
+        if (!strata::gpu::alloc_host(&fill_stage_, (size_t) strata::kernels::cpu::expert_layout().max_blob)) {
+            fill_stage_ = nullptr;
+            return nullptr;
+        }
+    }
+    // one buffer: the next staged fill waits for the last one's copy (its expert is left to a later round)
+    if (fill_stage_busy_ && !strata::gpu::event_query((strata::gpu::Event*) fill_stage_ev_)) return nullptr;
+    return fill_stage_;
+}
+
+void FileExpertSource::fill_stage_submitted(void* s) {
+    fill_stage_busy_ = fill_stage_ev_ != nullptr &&
+                       strata::gpu::event_record((strata::gpu::Event*) fill_stage_ev_, (strata::gpu::Stream) s);
+}
+
 void FileExpertSource::close() {
     io_stop();
     ram_stop();
-    if (complement_arena_ || xstage_) strata::gpu::device_sync();
+    if (complement_arena_ || xstage_ || fill_stage_) strata::gpu::device_sync();
+    if (fill_stage_ != nullptr) {   // after the copies out of it have been drained
+        strata::gpu::free(fill_stage_);
+        fill_stage_ = nullptr;
+    }
+    if (fill_stage_ev_ != nullptr) {
+        strata::gpu::event_destroy((strata::gpu::Event*) fill_stage_ev_);
+        fill_stage_ev_ = nullptr;
+        fill_stage_busy_ = false;
+    }
     for (auto& o : stage_reg_) {   // before the memory goes, and after that GPU's copies from it
         const OnDevice on(o.first);
         (void) strata::gpu::device_sync();
@@ -1482,6 +1518,13 @@ void FileExpertSource::close() {
     reads_ = 0;
 }
 
+
+bool ExpertSource::blob_copy_safe(int64_t layer, int64_t expert, const uint8_t* b, int device) const {
+    (void) device;
+    if (b == nullptr) return false;
+    if (strata::gpu::is_host_usm(b)) return true;   // this runtime's host USM: its copies read it in place
+    return pinned(layer, expert);                    // a page-locked copy the source holds itself (the RAM copy)
+}
 
 bool ExpertSource::copy_blob(int64_t layer, int64_t expert, uint8_t* dst) {
     const uint8_t* b = blob(layer, expert);
@@ -5400,6 +5443,10 @@ void expert_hit_run(void* user, void* stream, HitPhase phase, const int32_t* ids
     if (phase == HitPhase::Launch) {
         d.decided = false;
         d.hit_pending = false;
+        // the previous layer's fills landed with its hits: `hit_done` marks the stream after every fill of the layer,
+        // so a query that has come back settles them all (fill_gate.hpp).  Without the event there is nothing to ask:
+        // the window then only bounds this layer's own fills, rather than never letting them out again.
+        if (d.hit_done == nullptr || strata::gpu::event_query((strata::gpu::Event*) d.hit_done)) d.fill_gate.settle_all();
         if (!d.hits_ready() || ids == nullptr || k <= 0) return;
         if ((int64_t) d.is_hit.size() < k) d.is_hit.resize((size_t) k);
 
@@ -5415,23 +5462,64 @@ void expert_hit_run(void* user, void* stream, HitPhase phase, const int32_t* ids
             if (e < 0 || e >= d.n_expert) continue;   // out of range: the pool refuses it, with a message
             int32_t slot = d.cache->slot_of(d.layers, e);
             if (slot == kNotResident) {
-                const int32_t cand = d.cache->admit(d.layers, e);
-                if (cand == kNotResident) {
-                    ++d.cache_refused;
+                // THE FILL WINDOW (fill_gate.hpp).  One expert is never copied twice, the copies in flight stay inside
+                // the window's budget, and a blob the source reads from its file mapping is staged through the pinned
+                // buffer first - this driver's DMA of a mapping is what faulted the B70's copy engine under RAM
+                // pressure (gpu.hpp), where the same bytes from page-locked memory passed.  A fill the window has no
+                // room for stays a miss for the CPU; the tier's own round fills it later, through pinned staging.
+                const FillKey key{(int32_t) d.layers, (int32_t) e};
+                const int64_t fill_bytes = (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(d.layers);
+                const FillVerdict early = d.fill_gate.ask(key, fill_bytes, true);
+                if (early == FillVerdict::Duplicate) {
+                    ++d.fills_deduped;
+                    d.note_layer(false);
+                    continue;
+                }
+                if (early == FillVerdict::OverBudget || !d.cache->has_room(d.layers)) {
+                    ++d.fills_deferred;
+                    if (early != FillVerdict::OverBudget) ++d.cache_refused;
                     d.note_layer(false);
                     continue;
                 }
                 // `blob` is asked ONLY for an expert about to be filled, so the source's read counter stays a
                 // count of distinct experts moved rather than of looks.
                 const uint8_t* b = d.src->blob(d.layers, e);
+                const uint8_t* from = b;
+                if (b != nullptr) {
+                    if (d.fill_gate.ask(key, fill_bytes, d.src->blob_copy_safe(d.layers, e, b, current_device())) ==
+                        FillVerdict::Stage) {
+                        uint8_t* stage = d.src->fill_stage();
+                        if (stage == nullptr || !d.src->copy_blob(d.layers, e, stage)) {
+                            ++d.fills_deferred;   // no free pinned stage: a later round fills it, not the mapping
+                            d.note_layer(false);
+                            continue;
+                        }
+                        from = stage;
+                        d.fill_gate.note_staged();
+                    }
+                }
+                const int32_t cand = d.cache->admit(d.layers, e);
+                if (cand == kNotResident) {
+                    ++d.cache_refused;
+                    d.note_layer(false);
+                    continue;
+                }
                 std::string ferr;
-                if (b == nullptr || !d.cache->fill_slot(cand, b, cs, ferr, (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(d.layers))) {
+                if (from == nullptr || !d.cache->fill_slot(cand, from, cs, ferr, fill_bytes)) {
                     d.failed = true;
                     d.fail = "the expert cache could not fill a slot";
                     d.fail_layer = d.layers;
                     d.fail_expert = e;
                     return;
                 }
+                if (!d.fill_gate.submitted(key, fill_bytes)) {   // `ask` had room and nothing changed since
+                    d.failed = true;
+                    d.fail = "the fill window refused a copy it had room for";
+                    d.fail_layer = d.layers;
+                    d.fail_expert = e;
+                    return;
+                }
+                if (from != b) d.src->fill_stage_submitted(cs);
                 ++d.cache_admitted;
                 d.note_layer(false);
                 slot = cand;
@@ -5496,8 +5584,12 @@ void expert_hit_run(void* user, void* stream, HitPhase phase, const int32_t* ids
     // so it is the LAST chance to observe a late start: a NOT-READY here means the work had not finished by the
     // time the pool returned, and with no poke in front of it that can only be because it began after.
     if (d.hit_done != nullptr) {
-        if (strata::gpu::event_query((strata::gpu::Event*) d.hit_done)) ++d.hit_ready;
-        else ++d.hit_late;
+        if (strata::gpu::event_query((strata::gpu::Event*) d.hit_done)) {
+            ++d.hit_ready;
+            d.fill_gate.settle_all();   // this layer's fills have landed (they were submitted before `hit_done`)
+        } else {
+            ++d.hit_late;
+        }
     }
     strata::kernels::add_inplace(d.parts_out, d.hit_out, d.parts_elems, cs);
 }

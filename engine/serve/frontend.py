@@ -59,6 +59,61 @@ def keep_thinking_switch(source: str) -> str:
                                count=1)
 
 
+HY41FLASH_ARCH = "hy_v4_flash"
+HY41FLASH_FAMILY = "hy41flash"
+HY4_FOUR_EFFORTS = frozenset(("max", "high", "low", "no_think"))
+HY4_EFFORT = {"none": "no_think", "off": "no_think", "minimal": "no_think", "disabled": "no_think",
+              "false": "no_think", "no_think": "no_think", "low": "low", "medium": "high", "high": "high",
+              "xhigh": "max", "max": "max", "maximum": "max"}
+
+
+def is_hy41flash(cfg: dict | None) -> bool:
+    """Whether a config belongs to the pinned Hy4.1-Flash variant family, including later variant names."""
+    if not isinstance(cfg, dict):
+        return False
+    family = str((cfg.get("xeway") or {}).get("family") or "")
+    return cfg.get("arch") == HY41FLASH_ARCH or family == HY41FLASH_FAMILY or family.startswith(HY41FLASH_FAMILY + "-")
+
+
+def hy41flash_template_path(cfg: dict | None, directory: str | Path) -> Path | None:
+    """The Hy4.1-Flash template's own path, or None for other families; never substitute another model's template."""
+    if not is_hy41flash(cfg):
+        return None
+    path = Path(directory) / "chat_template.jinja"
+    if not path.is_file():
+        raise ValueError(f"no chat template: {path} is missing; Hy4.1-Flash requires its own pinned template and will "
+                         "not use the Qwen fallback (prepare the model again with setup)")
+    return path
+
+
+def is_hy4_four_effort_template(source: str) -> bool:
+    """Whether a Hy4 template declares exactly max/high/low/no_think (the pinned Hy4.1-Flash template does)."""
+    if "hy_start_token" not in source:
+        return False
+    match = re.search(r"reasoning_effort\s+not\s+in\s+\[([^\]]+)\]", source)
+    return match is not None and set(re.findall(r"['\"]([^'\"]+)['\"]", match.group(1))) == HY4_FOUR_EFFORTS
+
+
+def hy4_effort(value) -> str:
+    """A client or template effort name as the pinned four-effort Hy4 template spells it."""
+    key = str(value).strip().lower()
+    if key not in HY4_EFFORT:
+        raise ValueError(f"unknown reasoning effort {value!r}: use none, low, medium, high or max")
+    return HY4_EFFORT[key]
+
+
+def hy4_effort_kwargs(value) -> dict:
+    """Client effort kwargs for the four-effort template; None leaves its own high default in place."""
+    if value is None or value == "":
+        return {}
+    if value is False:
+        return {"enable_thinking": False, "reasoning_effort": "no_think"}
+    effort = hy4_effort(value)
+    if effort == "no_think":
+        return {"enable_thinking": False, "reasoning_effort": "no_think"}
+    return {"reasoning_effort": effort}
+
+
 # ------------------------------------------------------------------------------------------------ template
 class TemplateRequestError(jinja2.exceptions.TemplateError, ValueError):
     """The template refused the request's messages (e.g. "No user query found in messages."): a ValueError, so the
@@ -110,6 +165,7 @@ class ChatTemplate:
         # XeMaya: Hy4-flash's templates (hy_start / hy_middle turns): its `</think>` is one special token written
         # straight before the answer or a call, no line break, so #537's quoted-tag rule does not apply to it
         self.think_end_glued = "hy_start_token" in self.source
+        self.hy4_four_efforts = is_hy4_four_effort_template(self.source)
         # XeWay: GLM-5.3-Flash's thinking efforts (low/high/max, its always-open <think>); Hy4-flash writes GLM's
         # calls but keeps its own efforts (no_think/high/max, read from the template's reasoning_effort as before)
         self.glm_thinking = self.call_form == "glm" and not self.think_end_glued
@@ -145,6 +201,8 @@ class ChatTemplate:
             return {"levels": ["none", "low", "high", "xhigh"], "default": "high"}
         if self.call_form == "mistral5":   # [MODEL_SETTINGS]' reasoning_effort: low, high (the default) or max
             return {"levels": ["low", "high", "max"], "default": "high"}
+        if self.hy4_four_efforts:
+            return {"levels": ["none", "low", "high", "max"], "default": "high"}
         if "reasoning_effort" in self.source:
             return {"levels": ["none", "low", "medium", "high"], "default": "high"}
         if "enable_thinking" in self.source or self.reasoning_switch:
@@ -194,12 +252,12 @@ class ChatTemplate:
             effort = kwargs.get("reasoning_effort")
             kwargs = {**kwargs, "reasoning_effort": {"low": "low", "medium": "high", "high": "high"}.get(str(effort))}
         elif self.think_end_glued and ("reasoning_effort" in kwargs or kwargs.get("enable_thinking") is False):
-            # XeWay: Hy4-flash's template takes no_think, high and max only (it raises on any other name, None too:
-            # left out, it uses its own default, high), and has no enable_thinking: thinking off is its no_think
+            # XeWay: Hy4 templates have no enable_thinking: thinking off is no_think. Legacy mapping stays as it was;
+            # the pinned four-effort Hy4.1-Flash template keeps low and maps the other client names through hy4_effort.
             effort = "no_think" if kwargs.get("enable_thinking") is False else kwargs.pop("reasoning_effort")
             if effort is not None:
-                kwargs["reasoning_effort"] = {"none": "no_think", "low": "high", "medium": "high",
-                                              "xhigh": "max"}.get(str(effort), str(effort))
+                kwargs["reasoning_effort"] = hy4_effort(effort) if self.hy4_four_efforts else {
+                    "none": "no_think", "low": "high", "medium": "high", "xhigh": "max"}.get(str(effort), str(effort))
         elif self.harmony and kwargs.get("reasoning_effort") == "xhigh":   # Harmony's efforts: low, medium and high
             kwargs = {**kwargs, "reasoning_effort": "high"}
         elif self.qwen4_efforts:
@@ -363,6 +421,8 @@ def effort_kwargs(value) -> dict:
     """A reasoning effort as given by a client -> the template's kwargs.  Unknown values are a 400, not a crash."""
     if value is None or value == "":
         return {}
+    if _FAMILY == HY41FLASH_FAMILY:
+        return hy4_effort_kwargs(value)
     if value is False:
         return {"enable_thinking": False}
     if _FAMILY == "glimmer_upstream":

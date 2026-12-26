@@ -38,6 +38,7 @@
 #include "strata/core/expert_cache.hpp"
 #include "strata/core/expert_source.hpp"
 #include "strata/core/expert_tier.hpp"
+#include "strata/core/fill_gate.hpp"
 #include "strata/core/gpu.hpp"
 #include "strata/core/state_freeze.hpp"
 #include "strata/core/graph.hpp"
@@ -874,6 +875,10 @@ public:
     /// (ExpertDispatch::kLayerStats entries each)
     void layer_stats(int64_t* hit, int64_t* miss) const;
     int64_t swaps() const;
+    /// The round's own pace, reported beside its swaps (fill_gate.hpp): the swaps a round left to a fill already in
+    /// flight, and the times a round's copies were drained because the window was full.
+    int64_t fills_deduped() const;
+    int64_t fills_chunks() const;
     /// The tiers below VRAM, for the report: the routed entries the GPUs read over PCIe (not in hits or misses), the
     /// experts taken from the RAM copy and from the model's files, and the bytes read from the files.
     int64_t offloaded() const;
@@ -2490,6 +2495,11 @@ private:
     strata::gpu::Event* swap_ev_ = nullptr;
     struct PendingSwap { int32_t layer, expert, slot; };
     std::vector<PendingSwap> pending_;
+    /// The round's fill window (fill_gate.hpp): what `pending_` holds, in bytes, keyed by expert - one expert once, a
+    /// bounded number of bytes in flight, and only sources whose residency is confirmed.  Settled with `pending_`.
+    FillGate fills_;
+    int64_t fills_deduped_ = 0;   ///< swaps a round left to a fill already in flight
+    int64_t fills_chunks_ = 0;    ///< times a round's copies were drained because the window was full
     std::vector<strata::gpu::Graph*> exec_;                      ///< per T: the whole window
     std::vector<std::vector<strata::gpu::Graph*>> segs_;         ///< per T: the segments (MoeWindow::segmented)
     std::vector<strata::gpu::Graph*> sexec_;                     ///< per T: the whole window, qsa_short_'s form

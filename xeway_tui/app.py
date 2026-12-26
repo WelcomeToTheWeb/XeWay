@@ -386,7 +386,17 @@ class App:
         """u on Installed: download again what the Hub changed for this model and make its packs again (update_size)."""
         X = self.X
         label = X.model_label(m)[0]
-        u = next((X.update_of(i) for i in sorted(gr["ids"] | {m["id"]}) if X.update_of(i)), None)
+        try:
+            u = next((found for i in sorted(gr["ids"] | {m["id"]}) if (found := X.update_of(i))), None)
+            if u is not None:
+                error = V.update_row_error(X, u)
+                if error:
+                    raise ValueError(error)
+                words = X.update_words(u)
+                mb = sum(c.get("size") or 0 for c in u["changed"]) / 1e9
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as ex:
+            self.jobs.say(f"! {label}: cannot read update record {X.UPDATES_FILE} ({ex}); update state is unknown")
+            return
         if u is None:
             self.jobs.say(f"{label}: no update known - c checks the Hub")
             return
@@ -396,7 +406,10 @@ class App:
         mb = sum(c.get("size") or 0 for c in u["changed"]) / 1e9
 
         def job(say, progress):
-            et = X.size_of_config(m)
+            try:
+                et = X.size_of_config(m)
+            except (OSError, ValueError) as ex:
+                return ("err", f"{label}: could not inspect installed local state ({ex})")
             if et is None:
                 return ("err", f"{label}: the Hub did not answer")
             try:
@@ -414,7 +427,7 @@ class App:
                                f"{label}: the update did not finish (see the Log)", "ok" if res[1] else "warn")
 
         self.confirm(f"Update {label}?",
-                     [X.update_words(u), f"Downloads about {mb:.0f} GB, then makes its pack (and tensor halves) again.",
+                     [words, f"Downloads about {mb:.0f} GB, then makes its pack (and tensor halves) again.",
                       "The old files are moved aside, not deleted; its conversation saves too."],
                      [("go", "Update", "warn")],
                      lambda: self.run_job(f"updating {label}", job, then))
@@ -1091,15 +1104,18 @@ class App:
         if t.get("config"):
             self.jobs.note(f"{t['label']} is installed already (configs/{t['config']}.json): Enter sets it up", "text")
             return
+        free_error = ""
         try:
             free = X.disk_free(Path(t["dir"])) / 1e9
-        except Exception:
-            free = 0
+        except (OSError, ValueError) as ex:
+            free = None
+            free_error = str(ex)
         ft = self.fit_of(e, t)
         gtitle = next((g[1] for g in self.cat.groups() if g[0] == e.get("group")), "")
         author = model_label(e, gtitle)
         title = f"{gtitle} ({author}) {t['label']}" if gtitle else f"{author} {t['label']}"
-        lines = [f"{t['download'] / 1e9:.1f} GB from huggingface.co/{e['repo']} ({free:.0f} GB free).",
+        free_words = f"{free:.0f} GB free" if free is not None else f"free space unknown ({free_error})"
+        lines = [f"{t['download'] / 1e9:.1f} GB from huggingface.co/{e['repo']} ({free_words}).",
                  f"{V.sym(self.g, ft['sym'])} {ft['words']}.",
                  f"License: {e.get('license') or 'see repository'}."]
 

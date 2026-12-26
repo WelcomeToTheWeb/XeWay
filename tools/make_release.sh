@@ -51,6 +51,8 @@ FEATURES_ALL=""
 features_of() {   # what xeway may offer for an engine folder (xeway release_has): the engines' own strings tell
     local d=$1 f=""
     grep -q STRATA_SHARE_PIECE "$d/xestrata-engine" && f="$f shared-pass"
+    # Hy4.1-Flash's native ordinary-projection refusal; generic hy_v4_flash also occurs in older engines.
+    grep -qa "F32 ordinary projections are refused by the Hy4-flash native block" "$d/xestrata-engine" && f="$f hy4flash"
     # layers whose gate and up experts differ in type: the engine reads their packs (xs3) and the packer writes them
     grep -qa "XeStrata's xs1-xs3" "$d/xestrata-engine" && grep -q '"xs3[:"]' "$E/tools/iq_pack.py" && f="$f mixed-experts"
     # NemoChonk's runner with MXFP4 experts (the catalog's "needs"), plus Pixtral vision when built in

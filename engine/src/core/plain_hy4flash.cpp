@@ -26,6 +26,7 @@
 // The prompt runs in chunks of batched products (src/prefill/plain_prompt_hy4flash.cpp), or through the decode windows.
 #include "strata/core/plain_model.hpp"
 
+#include "strata/artifact/dequant.hpp"
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/core/runtime.hpp"
 #include "strata/core/on_device.hpp"
@@ -114,22 +115,7 @@ void engram_hash(const ModelSpec& s, int64_t e, const int32_t* tok, int64_t p, i
     }
 }
 
-/// ggml's F8_E4M3 (OCP FP8 rev. 1.1, ggml_f8_e4m3_to_fp32): 0x7F / 0xFF NaN, subnormal M 2^-9, normal
-/// (1 + M / 8) 2^(E - 7)
 constexpr int kF8E4M3 = 43;
-float f8_e4m3(uint8_t x) {
-    const uint8_t ax = x & 0x7F;
-    if (ax == 0x7F) return NAN;
-    const uint32_t e = (ax >> 3) & 0xF, mant = ax & 0x7;
-    float v;
-    if (e == 0) {
-        v = (float) mant * (1.0f / 512.0f);
-    } else {
-        const uint32_t bits = ((e + 120) << 23) | (mant << 20);
-        std::memcpy(&v, &bits, 4);
-    }
-    return (x & 0x80) ? -v : v;
-}
 
 }  // namespace
 
@@ -251,6 +237,7 @@ bool PlainModel::load_hy4flash(std::string& err) {
     const ModelSpec& s = spec_;
     hy_ = true;
     if (opt_.kv_int8) { err = "plain model: --kv int8 is not available for Hy4-flash"; return false; }
+    if (opt_.batch_slots > 0) { err = "plain model: --batch is not supported for Hy4-flash"; return false; }
     const int64_t N = s.n_embd, QL = s.q_lora_rank, R = s.kv_lora_rank, P = s.rope_dims, QK = s.key_length_mla,
                   VD = s.value_length_mla, ID = s.idx_key_length, IH = s.idx_n_head, E = s.n_expert,
                   K = s.n_expert_used, L = s.n_layer, WIN = s.sliding_window, HM = s.n_head, LAT = exp_embd(),
@@ -267,6 +254,30 @@ bool PlainModel::load_hy4flash(std::string& err) {
                   "every cell is not built)";
             return false;
         }
+    // Refuse unsupported ordinary projection types before any GPU allocation.  The trunk and the embedded NextN
+    // block are separate decisions: a Q3_K/Q4_K_M trunk can be loaded with drafts off even when its blk.42 NextN
+    // projections are BF16, but requesting that embedded block must fail explicitly rather than silently downgrade.
+    const GgufModel& m = *model_;
+    for (size_t shard = 0; shard < m.size(); ++shard) {
+        std::string type_err;
+        if (!check_hy4flash_projection_types(m.shard(shard), 0, L, type_err)) {
+            err = "plain model: " + type_err;
+            return false;
+        }
+    }
+    const std::string eh = "blk." + std::to_string(L) + ".nextn.eh_proj.weight";
+    const bool embedded_mtp = opt_.spec >= 2 && opt_.mtp_gguf.empty() && m.find(eh) != nullptr;
+    if (embedded_mtp) {
+        for (size_t shard = 0; shard < m.size(); ++shard) {
+            std::string type_err;
+            if (!check_hy4flash_projection_types(m.shard(shard), L, L + 1, type_err)) {
+                err = "plain model: " + type_err +
+                      " (embedded NextN); load only the text trunk with --draft off (--spec 0), or use a separately "
+                      "qualified --mtp-gguf";
+                return false;
+            }
+        }
+    }
     // the prompt in chunks (plain_prompt_hy4flash.cpp) of at most kHyChunk tokens (a sliding-window layer's ring grows
     // with the chunk); XEMAYA_HY4FLASH_PROMPT=windows: through the decode windows; XEMAYA_HY4FLASH_CHUNK=N: the most
     {
@@ -295,7 +306,6 @@ bool PlainModel::load_hy4flash(std::string& err) {
         k::expert_swiglu_set_limit(lim);
     }
 
-    const GgufModel& m = *model_;
     {   // the embedding stays in the mapping: a token's row is dequantized on the host
         size_t at = 0;
         const TensorInfo* t = m.find("token_embd.weight", &at);
@@ -382,7 +392,6 @@ bool PlainModel::load_hy4flash(std::string& err) {
     // n_layer; the last stage runs it, every stage counts its experts as the tiers' last MoE layer
     const GgufModel* mm = nullptr;
     if (opt_.spec >= 2) {
-        const std::string eh = "blk." + std::to_string(L) + ".nextn.eh_proj.weight";
         if (!opt_.mtp_gguf.empty()) {
             auto dir = [](const std::string& path) {
                 const size_t cut = path.find_last_of("/\\");
@@ -539,10 +548,7 @@ bool PlainModel::load_hy4flash(std::string& err) {
     }
     if (!strata::gpu::stream_sync(cs_)) { err = "plain model: the uploads failed"; return false; }
     if (!open_experts(err)) return false;
-    exec_.assign((size_t) opt_.max_t + 1, nullptr);
-    segs_.assign((size_t) opt_.max_t + 1, {});
-    mexec_.assign((size_t) opt_.max_t + 1, nullptr);
-    msegs_.assign((size_t) opt_.max_t + 1, {});
+    init_exec_slots();
     if (root_ == this) {
         int64_t n_swa = 0, n_idx = 0;
         for (int64_t l = 0; l < L; ++l) {
@@ -636,7 +642,7 @@ bool PlainModel::hy4flash_engram_rows(const HBlock& b, int64_t p, float* dst, bo
         if (rows[c] < 0 || (uint64_t) rows[c] >= d_eng_rows_n_) return false;
         const uint8_t* src = d_eng_tab_ + (size_t) rows[c] * d_eng_row_;
         if (d_eng_type_ == kF8E4M3) {
-            for (int64_t i = 0; i < HD; ++i) r[i] = f8_e4m3(src[i]);
+            for (int64_t i = 0; i < HD; ++i) r[i] = strata::f8_e4m3_to_fp32(src[i]);
         } else if (!k::cpu::native_row_to_float(d_eng_type_, src, r, HD)) {
             return false;
         }

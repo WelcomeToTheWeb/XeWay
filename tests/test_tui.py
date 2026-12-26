@@ -378,11 +378,41 @@ class Models(Fixture):
         self.wait_jobs()
         self.assertEqual(self.X.calls, ["fetch"])
 
-    def test_hy4_needs_two_cards(self):
+    def test_install_disk_error_is_visible_and_failed_fetch_is_not_success(self):
+        def disk_free(_path):
+            raise OSError("simulated disk stat failure")
+
+        self.X.disk_free = disk_free
+        self.keys("3", "RIGHT")
+        time.sleep(0.05)
+        self.keys("RIGHT", "DOWN", "i")
+        self.assertEqual(self.app.overlay["kind"], "confirm")
+        out = " ".join(self.app.overlay["lines"])
+        self.assertIn("free space unknown", out)
+        self.assertIn("simulated disk stat failure", out)
+        self.assertNotIn("0 GB free", out)
+
+        def fetch(_e, _t, say=print, progress=None):
+            self.X.calls.append("fetch")
+            return None
+
+        self.X.fetch = fetch
+        self.keys("RIGHT", "ENTER")
+        self.wait_jobs()
+        messages = str(self.app.jobs.toast) + str(self.app.jobs.log)
+        self.assertIn("was not installed", messages)
+        self.assertNotIn("installed as configs", messages)
+        self.assertEqual(self.X.calls, ["fetch"])
+
+    def test_hy4_fit_decides_card_count(self):
         e = self.X.variants("hy4")[0]
         t = self.X.hf_sizes(e)[0]
-        fit = M.quant_fit(self.X, e, t, self.X.host_memory())
-        self.assertEqual(fit["gpus"], 2)
+        host = self.X.host_memory()
+        self.assertEqual(M.card_counts(self.X, e, 1), [1])
+        self.assertEqual(M.card_counts(self.X, e, 2), [1, 2])
+        fit = M.quant_fit(self.X, e, t, host)
+        self.assertEqual(fit["gpus"], 1)       # this fixture's memory fit, not an arch-wide two-card prohibition
+        self.assertEqual(fit["sym"], "part")   # one card with host RAM in this fixture
 
 
 class Installed(Fixture):
@@ -392,6 +422,63 @@ class Installed(Fixture):
         self.assertIn("Qwen4-35B-A3B (Unsloth UD) UD-IQ3_XXS", out)
         self.assertIn("Presets  Qwen4-Fast", out)
         self.assertIn("running", out)
+
+    def test_update_record_error_is_visible_and_update_key_is_contained(self):
+        self.X.UPDATES_FILE = Path("/tmp/opencode/unsafe-updates.json")
+
+        def known_updates():
+            raise ValueError(f"unsafe local record {self.X.UPDATES_FILE}")
+
+        def update_of(_config_id):
+            raise ValueError(f"unsafe local record {self.X.UPDATES_FILE}")
+
+        self.X.known_updates = known_updates
+        self.X.update_of = update_of
+        self.X.update_size = lambda *args, **kwargs: True
+        self.keys("4")
+        out = self.screen(160, 36)
+        self.assertIn("update record error", out)
+        self.assertIn("state unknown", out)
+        self.keys("u")
+        self.assertTrue(any("cannot read update record" in line and str(self.X.UPDATES_FILE) in line
+                            for line in self.app.jobs.toast), self.app.jobs.toast)
+
+    def test_malformed_row_preserves_valid_display_but_not_the_action(self):
+        self.X.UPDATES_FILE = Path("/tmp/opencode/mixed-updates.json")
+        valid = {"family": "generic", "label": "Q4", "id": "xeway-q4-iq3", "config": "xeway-q4-iq3",
+                 "dir": "", "state": "update", "changed": [{"name": "a.gguf", "date": "2026-01-01",
+                                                             "title": "new", "size": 4}],
+                 "unknown": [], "errors": []}
+        bad = {"label": "Q4", "id": "bad", "config": "bad", "dir": "", "state": "update",
+               "changed": [], "unknown": [], "errors": []}          # family is deliberately missing
+        self.X.known_updates = lambda: {"checked": 123, "sizes": [bad, valid]}
+        self.X.fmt_dur = lambda _seconds: "1s"
+
+        def update_words(u):
+            if "family" not in u:
+                raise ValueError("size missing family")
+            if not isinstance(u.get("changed"), list) or any(not isinstance(c, dict) for c in u["changed"]):
+                raise ValueError("size changed must be an array of objects")
+            return f"{u['family']} {u['label']}: the Hub has a newer a.gguf"
+
+        self.X.update_words = update_words
+
+        def strict_update_of(_config_id):
+            raise ValueError(f"malformed update record {self.X.UPDATES_FILE}: size missing family")
+
+        self.X.update_of = strict_update_of
+        self.X.update_size = lambda *args, **kwargs: self.X.calls.append("update_size") or True
+        self.keys("4")
+        out = self.screen(160, 36)
+        self.assertIn("update available", out)                 # the unrelated valid row still renders
+        self.assertIn("update record error", out)
+        self.assertIn("state unknown", out)
+        self.assertIn(str(self.X.UPDATES_FILE), out)
+        self.assertIn("size missing family", out)
+        self.keys("u")
+        self.assertTrue(any("cannot read update record" in line and "size missing family" in line
+                            for line in self.app.jobs.toast), self.app.jobs.toast)
+        self.assertNotIn("update_size", self.X.calls)
 
     def test_remove_refused_while_running(self):
         self.keys("4", "x")
@@ -421,6 +508,30 @@ class Wizard(Fixture):
                     if (self.app.cat.peek(self.app.wizard.e) or {}).get("state") == "ok":
                         break
                     time.sleep(0.01)
+
+    def test_disk_planning_error_and_record_warning_block_finish(self):
+        self.keys("n")
+        wz = self.app.wizard
+        wz.e = self.X.variants("qwen4")[0]
+        wz.t = self.X.hf_sizes(wz.e)[1]
+        wz.m = None
+        self.X.disk_error = lambda need: need.get("error", "")
+        self.X.disk_need = lambda *args, **kwargs: {"error": "simulated planning stat failure", "warnings": []}
+        wz._disk = None
+        self.assertIn("simulated planning stat failure", wz.check())
+        self.X.disk_need = lambda *args, **kwargs: {"bytes": 0, "headroom": 0, "free": 1,
+                                                   "warnings": ["unsafe record was not authenticated"]}
+        wz._disk = None
+        self.assertIn("resolve the record warning before downloading", wz.check())
+
+        def model_need(_m):
+            raise OSError("simulated model memory stat failure")
+
+        self.X.model_need = model_need
+        wz.m = self.X.installed[0]
+        self.assertIsNone(wz.need())
+        self.assertIn("could not inspect model memory state", wz.check())
+        self.assertIn("simulated model memory stat failure", wz.check())
 
     def test_full_walk_new_model(self):
         self.keys("n")

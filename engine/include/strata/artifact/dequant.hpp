@@ -64,6 +64,22 @@ inline float bf16_to_fp32(uint16_t h) {
     return out;
 }
 
+// ggml's F8_E4M3 (OCP FP8 rev. 1.1, ggml_f8_e4m3_to_fp32): 0x7F / 0xFF NaN, subnormal M 2^-9, normal
+// (1 + M / 8) 2^(E - 7).  Hy4-flash's type-43 Engram rows use this scalar encoding with no block scale.
+inline float f8_e4m3_to_fp32(uint8_t x) {
+    const uint8_t ax = x & 0x7F;
+    if (ax == 0x7F) return NAN;
+    const uint32_t e = (ax >> 3) & 0xF, mant = ax & 0x7;
+    float v;
+    if (e == 0) {
+        v = (float) mant * (1.0f / 512.0f);
+    } else {
+        const uint32_t bits = ((e + 120) << 23) | (mant << 20);
+        std::memcpy(&v, &bits, 4);
+    }
+    return (x & 0x80) ? -v : v;
+}
+
 inline uint16_t read_u16(const uint8_t* p) {
     return (uint16_t)(p[0] | (p[1] << 8));
 }

@@ -14,6 +14,7 @@
 // `model_spec_test FILE...` reads real GGUFs (each one's first shard) and prints the shape instead.
 //
 // The fixtures carry only the metadata the reader looks at, and one F32[8] tensor so the file has a data section.
+#include "strata/artifact/dequant.hpp"
 #include "strata/artifact/model_spec.hpp"
 
 #include <cmath>
@@ -117,6 +118,43 @@ std::filesystem::path write_gguf(const std::vector<Kv>& kvs) {
     const auto path = std::filesystem::temp_directory_path() / "strata_model_spec_test.gguf";
     std::ofstream(path, std::ios::binary).write(reinterpret_cast<const char*>(b.data()), (std::streamsize) b.size());
     return path;
+}
+
+// One known-type tensor and no metadata for the static Hy4 projection-type checks.  The payload is synthetic zeros;
+// only the directory geometry and type policy are under test, never numerical model output.
+std::filesystem::path write_type_gguf(const std::string& name, const std::vector<uint64_t>& shape, uint32_t type) {
+    std::vector<uint8_t> b;
+    put<uint32_t>(b, 0x46554747u);
+    put<uint32_t>(b, 3);
+    put<uint64_t>(b, 1);
+    put<uint64_t>(b, 0);
+    put_str(b, name);
+    put<uint32_t>(b, (uint32_t) shape.size());
+    for (uint64_t d : shape) put<uint64_t>(b, d);
+    put<uint32_t>(b, type);
+    put<uint64_t>(b, 0);
+    strata::TensorInfo t;
+    t.name = name;
+    t.shape = shape;
+    t.type = type;
+    const uint64_t bytes = strata::tensor_payload_bytes(t);
+    const size_t data_at = (b.size() + 31) / 32 * 32;
+    b.resize(data_at + (size_t) bytes, 0);
+    const auto path = std::filesystem::temp_directory_path() / "strata_hy4flash_type_gate_test.gguf";
+    std::ofstream(path, std::ios::binary).write(reinterpret_cast<const char*>(b.data()), (std::streamsize) b.size());
+    return path;
+}
+
+bool projection_gate(const std::string& name, const std::vector<uint64_t>& shape, uint32_t type,
+                     int64_t first, int64_t last, std::string& err) {
+    const auto path = write_type_gguf(name, shape, type);
+    bool ok;
+    {
+        strata::GgufFile g(path.string());
+        ok = strata::check_hy4flash_projection_types(g, first, last, err);
+    }
+    std::filesystem::remove(path);
+    return ok;
 }
 
 bool read(const std::vector<Kv>& kvs, strata::ModelSpec& s, std::string& err) {
@@ -230,6 +268,54 @@ std::vector<Kv> muse_glimmer() {
             f32(a + "logit_scale", 0.1961161345243454f), u32(a + "attention.sliding_window", 2048),
             bools(a + "attention.sliding_window_pattern", pattern)};
 }
+
+// Hy4.1-Flash's GGUF shape, with the large token map retained to exercise the reader's full-array path.  The
+// sparse layers are 0, 1, 5, 9, ... (32 heads), the sliding layers have 64 heads, and blk.42 is the one NextN
+// block.  Engram uses the GGUF's blk.1/11/21/31 tensor IDs, not the base config's 2, 12, 22, 32 IDs.
+std::vector<Kv> hy4flash41(uint32_t blocks = 43, uint32_t nextn = 1) {
+    const std::string a = "hy_v4_flash.";
+    const uint32_t trunk = blocks - nextn;
+    std::vector<uint32_t> heads(blocks), pattern(blocks), indexer(blocks);
+    for (uint32_t l = 0; l < blocks; ++l) {
+        const bool sparse = l < trunk && (l == 0 || l == 1 || (l >= 5 && (l - 5) % 4 == 0));
+        heads[l] = l < trunk && !sparse ? 64 : 32;
+        pattern[l] = l < trunk && !sparse ? 1 : 0;
+        indexer[l] = sparse || l >= trunk ? 1 : 0;
+    }
+    std::vector<uint64_t> mult(12, 1000003), offs(64), vocab(64);
+    for (size_t c = 0; c < offs.size(); ++c) {
+        offs[c] = c * 100;
+        vocab[c] = 97;
+    }
+    std::vector<uint32_t> map(120003);
+    for (size_t i = 0; i < map.size(); ++i) map[i] = (uint32_t) i;
+    return {str("general.architecture", "hy_v4_flash"), u32(a + "block_count", blocks),
+            u32(a + "nextn_predict_layers", nextn), u32(a + "context_length", 1048576),
+            u32(a + "embedding_length", 3072), u32(a + "vocab_size", 120832),
+            u32s(a + "attention.head_count", heads), u32(a + "attention.head_count_kv", 1),
+            u32(a + "attention.key_length", 576), u32(a + "attention.value_length", 512),
+            u32(a + "attention.key_length_mla", 256), u32(a + "attention.value_length_mla", 256),
+            u32(a + "attention.q_lora_rank", 1024), u32(a + "attention.kv_lora_rank", 512),
+            f32(a + "attention.layer_norm_rms_epsilon", 1e-5f), u32(a + "rope.dimension_count", 64),
+            f32(a + "rope.freq_base", 1e7f), f32(a + "rope.freq_base_swa", 1e4f),
+            u32(a + "attention.sliding_window", 512), u32s(a + "attention.sliding_window_pattern", pattern),
+            u32(a + "attention.indexer.head_count", 16), u32(a + "attention.indexer.key_length", 128),
+            u32(a + "attention.indexer.top_k", 2048), u32(a + "attention.indexer.kpool", 4),
+            boolean(a + "attention.indexer.kpool_select_tail", true), u32s(a + "attention.indexer.types", indexer),
+            u32(a + "expert_count", 512), u32(a + "expert_used_count", 16),
+            u32(a + "expert_feed_forward_length", 1536), u32(a + "expert_shared_count", 1),
+            u32(a + "expert_gating_func", 2), boolean(a + "expert_weights_norm", true),
+            f32(a + "expert_weights_scale", 3.998f), u32(a + "expert_latent_length", 1536),
+            u32(a + "feed_forward_length", 13824), u32(a + "leading_dense_block_count", 1),
+            f32s(a + "swiglu_clamp_exp", std::vector<float>(blocks, 10.0f)),
+            u32(a + "hyper_connection.count", 4), f32(a + "hyper_connection.epsilon", 1e-6f),
+            f32(a + "hyper_connection.magnitude", 2.0f), u32s(a + "ple.layers", {1, 11, 21, 31}),
+            u32(a + "ple.ngram_size", 3), u32(a + "ple.heads_per_ngram", 8),
+            u32(a + "embedding_length_per_layer_input", 96), u64s(a + "ple.layer_multipliers", mult),
+            u64s(a + "ple.head_offsets", offs), u64s(a + "ple.head_vocab_sizes", vocab),
+            u32(a + "engram.pad_token_id", 120002), u32s(a + "engram.token_map", map),
+            str("tokenizer.chat_template", "Hy4.1-Flash :6124c78e")};
+}
 }  // namespace
 
 // NemoChonk-Nano-95B-A7B-Preview's keys (AtomicChat's GGUF header, 2026-12-17)
@@ -337,6 +423,96 @@ static int run() {
         check(read(kvs, s, err) && s.layer_swa(2) && !s.layer_swa(3), "the period-4 fallback pattern");
     }
 
+    std::printf("hy_v4_flash (Hy4.1-Flash)\n");
+    {
+        strata::ModelSpec s;
+        err.clear();
+        const bool ok = read(hy4flash41(), s, err);
+        check(ok, ("reads: " + err).c_str());
+        check(ok && s.arch == strata::ModelArch::Hy4Flash && s.n_layer == 42 && s.n_nextn == 1 &&
+                  s.context_length == 1048576 && s.n_embd == 3072,
+              "43 blocks become 42 trunk layers plus one NextN layer");
+        check(ok && s.heads.size() == 43 && s.heads[0] == 32 && s.heads[1] == 32 && s.heads[2] == 64 &&
+                  s.heads[42] == 32 && s.n_head == 64,
+              "the per-layer 32/64-head geometry includes blk.42 separately");
+        check(ok && !s.swa[0] && !s.swa[1] && s.swa[2] && s.idx_layer[0] && s.idx_layer[1] &&
+                  !s.idx_layer[2] && s.n_moe_layers() == 41 && !s.layer_routes(0) && s.layer_routes(1),
+              "the sparse/sliding pattern and leading dense layer are preserved");
+        check(ok && s.engram_layers.size() == 4 && s.engram_index(1) == 0 && s.engram_index(11) == 1 &&
+                  s.engram_index(21) == 2 && s.engram_index(31) == 3 && s.engram_index(2) == -1 &&
+                  s.engram_ngram == 3 && s.engram_n_heads == 16 && s.engram_head_dim == 96,
+              "Engram uses the GGUF blk.1/11/21/31 IDs and 16 heads of width 96");
+        check(ok && s.engram_token_map.size() == 120003 && s.engram_token_map[120002] == 120002 &&
+                  s.n_expert == 512 && s.n_expert_used == 16 && s.n_ff_shexp == 1536 && s.hc == 4 &&
+                  s.gating == strata::ExpertGating::Sigmoid,
+              "the full token map, experts, shared width, four streams and sigmoid routing");
+
+        err.clear();
+        const bool base_ok = read(hy4flash41(42, 0), s, err);
+        check(base_ok, ("base 42/0 reads: " + err).c_str());
+        check(base_ok && s.n_layer == 42 && s.n_nextn == 0 && s.heads.size() == 42,
+              "the base 42/0 shape is not confused with the GGUF 43/1 shape");
+
+        auto bad = hy4flash41();
+        for (Kv& kv : bad)
+            if (kv.key == "hy_v4_flash.ple.layers") kv = u32s(kv.key, {42, 11, 21, 31});
+        err.clear();
+        check(!read(bad, s, err) && err.find("Engram layer 42") != std::string::npos,
+              "blk.42 cannot be reused as a trunk Engram layer");
+    }
+
+    std::printf("Hy4.1-Flash quant tensor types\n");
+    {
+        std::string type_err;
+        check(projection_gate("blk.0.attn_q_a.weight", {256}, 11, 0, 42, type_err),
+              "Q3_K ordinary trunk projection passes the static type gate");
+        check(projection_gate("blk.0.attn_q_a.weight", {256}, 12, 0, 42, type_err),
+              "Q4_K ordinary trunk projection passes the static type gate");
+        check(projection_gate("blk.0.attn_q_a.weight", {256}, 14, 0, 42, type_err),
+              "Q6_K ordinary trunk projection passes the static type gate");
+        check(projection_gate("blk.0.attn_q_a.weight", {32}, 8, 0, 42, type_err),
+              "Q8_0 ordinary trunk projection passes the static type gate");
+        check(!projection_gate("blk.0.attn_q_a.weight", {32}, 30, 0, 42, type_err) &&
+                  type_err.find("BF16") != std::string::npos && type_err.find("blk.0.attn_q_a.weight") != std::string::npos,
+              "BF16 trunk projection is refused with its tensor name");
+        check(!projection_gate("blk.0.attn_q_a.weight", {32}, 0, 0, 42, type_err) &&
+                  type_err.find("F32") != std::string::npos,
+              "F32 trunk projection is refused explicitly");
+        check(projection_gate("blk.42.attn_q_a.weight", {32}, 30, 0, 42, type_err),
+              "blk.42 BF16 is outside the trunk-only range");
+        check(!projection_gate("blk.42.attn_q_a.weight", {32}, 30, 42, 43, type_err) &&
+                  type_err.find("blk.42") != std::string::npos && type_err.find("BF16") != std::string::npos,
+              "blk.42 BF16 is refused when embedded NextN is requested");
+        check(!projection_gate("blk.0.attn_q_a.weight", {64}, 40, 0, 42, type_err) &&
+                  type_err.find("NVFP4") != std::string::npos && type_err.find("ordinary MMVQ") != std::string::npos,
+              "NVFP4 ordinary projection is refused as outside the MMVQ list");
+        check(projection_gate("blk.0.ffn_gate_exps.weight", {64, 1, 1}, 40, 0, 42, type_err),
+              "NVFP4 expert tensor is left to the separate native-expert path (runtime unverified)");
+
+        auto geometry = [](uint32_t type, int want_elements, int want_bytes) {
+            int elements = 0, bytes = 0;
+            return strata::block_geometry(type, elements, bytes) && elements == want_elements && bytes == want_bytes;
+        };
+        check(geometry(11, 256, 110) && geometry(12, 256, 144) && geometry(14, 256, 210),
+              "Q3_K/Q4_K/Q6_K block geometry is available to the host reader");
+        check(geometry(40, 64, 36) && geometry(43, 1, 1) &&
+                  std::string(strata::ggml_type_name(40)) == "NVFP4" &&
+                  std::string(strata::ggml_type_name(43)) == "F8_E4M3",
+              "NVFP4 and F8_E4M3 names and block geometry are explicit");
+        check(projection_gate("per_layer_token_embd.weight", {96, 1}, 43, 0, 42, type_err),
+              "a type-43 Engram table opens as a synthetic GGUF tensor");
+
+        const uint8_t encoded[] = {0x00, 0x01, 0x38, 0xB8, 0x7E, 0x7F, 0xFF};
+        const float expected[] = {0.0f, 1.0f / 512.0f, 1.0f, -1.0f, 448.0f, NAN, NAN};
+        bool f8_ok = true;
+        for (size_t i = 0; i < sizeof(encoded); ++i) {
+            const float got = strata::f8_e4m3_to_fp32(encoded[i]);
+            f8_ok = f8_ok && (std::isnan(expected[i]) ? std::isnan(got) : got == expected[i]);
+        }
+        check(f8_ok && std::signbit(strata::f8_e4m3_to_fp32(0x80)),
+              "F8_E4M3 CPU decode covers subnormal, normal, sign, maximum and NaN values");
+    }
+
     std::printf("refusals\n");
     {
         strata::ModelSpec s;
@@ -418,6 +594,15 @@ static int dump(int argc, char** argv) {
                     (long long) s.n_head, (long long) s.n_expert, (long long) s.n_expert_used,
                     (long long) s.n_moe_layers(), (long long) rec, (unsigned) s.gating, (long long) s.hc,
                     (long long) s.idx_top_k, (long long) comp, s.engram_layers.size());
+        if (s.arch == strata::ModelArch::Hy4Flash) {
+            std::string trunk_err, nextn_err;
+            const bool trunk_ok = strata::check_hy4flash_projection_types(g, 0, s.n_layer, trunk_err);
+            const bool nextn_ok = s.n_nextn == 0 ||
+                                  strata::check_hy4flash_projection_types(g, s.n_layer, s.n_layer + s.n_nextn, nextn_err);
+            std::printf("  ordinary projection types: trunk %s; embedded NextN %s\n",
+                        trunk_ok ? "ok" : trunk_err.c_str(),
+                        s.n_nextn == 0 ? "n/a" : nextn_ok ? "ok" : nextn_err.c_str());
+        }
     }
     return bad ? 1 : 0;
 }

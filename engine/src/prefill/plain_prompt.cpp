@@ -328,7 +328,7 @@ bool PlainModel::prompt_return(std::string& err) {
         auto& f = free_[(size_t) l];
         if (f.empty()) break;
         const uint8_t* hb = src_->transient(l, e) ? nullptr : src_->blob(l, e);
-        if (hb != nullptr && (strata::gpu::is_host_usm(hb) || (dev_ >= 0 && src_->registered_on(dev_)))) {
+        if (hb != nullptr && src_->blob_copy_safe(l, e, hb, dev_)) {
             const int32_t slot = f.back();
             if (!strata::gpu::copy_async(cache_.device_slot(slot), hb, lay.blob_bytes(l), cs_)) {
                 err = std::string("plain prompt: ") + strata::gpu::last_error();
@@ -445,27 +445,20 @@ bool PlainModel::vision_return(std::string& err) {
     vision_borrow_first_ = -1;
     std::vector<uint8_t> restored((size_t) std::max<int64_t>(0, n - first), 0);
     const auto& lay = k::cpu::expert_layout();
-    std::vector<uint8_t> tmp_blob;
     bool ok = true;
     for (const VisionBorrowed& b : vision_borrowed_res_) {
         if (b.slot < first || b.slot >= n) continue;
         const size_t nb = (size_t) lay.blob_bytes(b.layer, b.expert);
         const uint8_t* hb = src_->transient(b.layer, b.expert) ? nullptr : src_->blob(b.layer, b.expert);
-        if (hb != nullptr && (strata::gpu::is_host_usm(hb) || (dev_ >= 0 && src_->registered_on(dev_)))) {
-            if (!strata::gpu::copy_async(cache_.device_slot(b.slot), hb, nb, cs_)) {
+        if (hb != nullptr && src_->blob_copy_safe(b.layer, b.expert, hb, dev_)) {
+            if (!strata::gpu::copy_async(cache_.device_slot(b.slot), hb, nb, cs_, "slot fill")) {
                 err = std::string("vision return copy failed: ") + strata::gpu::last_error();
                 ok = false;
                 break;
             }
-        } else if (hb != nullptr) {
-            if (!cache_.fill_slot_queued(b.slot, hb, err, (int64_t) nb)) {
-                ok = false;
-                break;
-            }
         } else {
-            tmp_blob.resize(nb);
-            if (!src_->copy_blob(b.layer, b.expert, tmp_blob.data()) ||
-                !cache_.fill_slot_blocking(b.slot, tmp_blob.data(), err, (int64_t) nb)) {
+            if (!src_->copy_blob(b.layer, b.expert, fill_tmp_) ||
+                !cache_.fill_slot_blocking(b.slot, fill_tmp_, err, (int64_t) nb)) {
                 if (err.empty()) err = "vision return: failed to read expert blob";
                 ok = false;
                 break;
@@ -1734,7 +1727,8 @@ bool PlainModel::prompt_routed(int64_t ml, int64_t T, bool cpu_share, bool large
                     if (prof) st.bounce_ms += since(tp);
                 }
                 const bool copied = hb != nullptr && (transient && !bounce ? strata::gpu::copy(dst, hb, f.bytes)
-                                                                           : strata::gpu::copy_async(dst, hb, f.bytes, ccs));
+                                                                           : strata::gpu::copy_async(dst, hb, f.bytes, ccs,
+                                                                                                     "prompt expert fill"));
                 if (!copied) { err = "plain prompt: an expert could not be read"; return false; }
                 if (keep_slot >= 0) {   // the copy is queued before the products that read it; the plan from the next chunk
                     free_[(size_t) ml].pop_back();
@@ -1869,7 +1863,8 @@ bool PlainModel::prompt_routed(int64_t ml, int64_t T, bool cpu_share, bool large
                 uint8_t* dst = P.stage + (size_t) q * lay.max_blob;
                 const uint8_t* hb = src_->blob(ml, e);
                 const bool copied = hb != nullptr &&
-                    (transient ? strata::gpu::copy(dst, hb, f.bytes) : strata::gpu::copy_async(dst, hb, f.bytes, cs));
+                    (transient ? strata::gpu::copy(dst, hb, f.bytes)
+                               : strata::gpu::copy_async(dst, hb, f.bytes, cs, "prompt expert fill f16"));
                 if (!copied) { err = "plain prompt: an expert could not be read"; return false; }
                 blob = dst;
             }
@@ -5334,14 +5329,17 @@ bool PlainModel::prompt_layer_major(const int32_t* tokens, int64_t n, int64_t po
                             if (hb != nullptr) {
                                 if (bounce) {
                                     std::memcpy(P.h_stage + at_s, hb, nb);
-                                    ok_cp = strata::gpu::copy_async(dst_b, P.h_stage + at_s, nb, ccs);
+                                    ok_cp = strata::gpu::copy_async(dst_b, P.h_stage + at_s, nb, ccs,
+                                                                    "layer-major expert fill");
                                 } else {
                                     ok_cp = transient ? strata::gpu::copy(dst_b, hb, nb)
-                                                      : strata::gpu::copy_async(dst_b, hb, nb, ccs);
+                                                      : strata::gpu::copy_async(dst_b, hb, nb, ccs,
+                                                                                "layer-major expert fill");
                                 }
                             } else if (bounce) {
                                 ok_cp = src_->copy_blob(ml, e, P.h_stage + at_s) &&
-                                        strata::gpu::copy_async(dst_b, P.h_stage + at_s, nb, ccs);
+                                        strata::gpu::copy_async(dst_b, P.h_stage + at_s, nb, ccs,
+                                                                "layer-major expert fill");
                             } else {
                                 const uint8_t* raw = src_->blob(ml, e);
                                 ok_cp = raw != nullptr && strata::gpu::copy(dst_b, raw, nb);
