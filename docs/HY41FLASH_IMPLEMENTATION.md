@@ -2402,6 +2402,25 @@ Q4_K_M shards were moved to local NVMe (`/home/webadmin/.local/share/xestrata/mo
 
 Production (`xeway-qwen4-35b-a3b-unbound-q4-k-m`) restored cleanly in 62 s (`ready on port 33123`, `in flight 0`).
 
+### 8.7 Local NVMe 3× Arc Pro B70 benchmark (2026-12-26)
+
+With a third Intel Arc Pro B70 installed (`xe0` PCIe 4.0 x16 + `xe1` PCIe 4.0 x4 + `xe2` PCIe 4.0 x4 = 95.67 GiB total VRAM; UHD 770 excluded at ordinal 3 via `ONEAPI_DEVICE_SELECTOR=level_zero:0,1,2`), the exact same local NVMe benchmark ran on `xeway-1.3.2-hy41` (`xestrata-engine` SHA-256 `15a2626b33637a16dceb3266b208b5fc618e3ff9d249f5cdbff34d7b6f80836e`, `--max-context 32768 --layer-split auto --split-device 1,2 --draft off --spec 0 --conversation-cache-mib 0`, 1 chat, unprofiled). Command: `systemd-run --user --wait --pipe /tmp/opencode/hy41-3gpu-bench/run_3gpu_bench.sh`. Evidence: `engine/data/records/hy41flash-nvme-3gpu-bench-2026-12-26.json`, `/tmp/opencode/hy41-3gpu-bench/`.
+
+- **3-card auto layer split:** `xe0` blocks 0..21 (21 MoE layers, 6,573 VRAM slots = 313/512 per layer = 25.97 GiB); `xe1` blocks 22..31 (10 MoE layers, 5,120/5,120 = 100% in VRAM, 20.14 GiB); `xe2` blocks 32..41 (10 MoE layers, 5,120/5,120 = 100% in VRAM, 20.72 GiB).
+- **Zero expert disk reads under `--resident-experts`:** all remaining 17.13 GiB (4,336 experts, including 157 lent prompt slots) were page-locked and mapped in host RAM with exchange-buffer rotation on (`0.00 GiB` left on disk, 66.93 GiB RAM free, 0 B swap).
+
+| Metric | 3× B70 `--mmap-experts` (local NVMe) | 3× B70 `--resident-experts` (17.13 GiB pinned RAM) |
+| --- | ---: | ---: |
+| Load time | 106.04 s | 148.05 s |
+| Warmup (8–10 tok) | 5.82 tok/s (8.9 s) | 23.89 tok/s (1.2 s) |
+| Decode 128 tok, greedy #1 | 10.02 tok/s (TTFT 2.81 s) | 20.81 tok/s (TTFT 0.57 s) |
+| Decode 128 tok, greedy #2 | 16.92 tok/s (TTFT 1.11 s) | 22.00 tok/s (TTFT 0.47 s) |
+| Decode 128 tok, sampled (`temp=0.7`) | 21.68 tok/s (TTFT 1.17 s) | 21.66 tok/s (TTFT 0.50 s) |
+| Decode 128 tok, thinking (`effort=high`) | 21.13 tok/s (TTFT 1.39 s) | 19.85 tok/s (TTFT 0.58 s) |
+| Prefill 741 tok (decode 16 tok) | 128.1 tok/s, 5.79 s (24.01 tok/s) | 333.0 tok/s, 2.23 s (18.82 tok/s) |
+| Prefill 5,756–5,758 tok (decode 16 tok) | 204.3 tok/s, 28.18 s (27.33 tok/s) | 397.4 tok/s, 14.49 s (30.32 tok/s) |
+| Prefill 23,082–23,084 tok (decode 16 tok) | 212.7 tok/s, 108.54 s (27.02 tok/s) | 382.4 tok/s, 60.36 s (25.99 tok/s) |
+
 ### 8.5 Updated release-gate summary (Q4_K_M text backbone)
 
 - [x] Capability contract, pinned revision, exact SHA-256 artifact pins, and Engram streamed accounting verified.
