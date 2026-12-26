@@ -240,6 +240,36 @@ class LedgerTest(unittest.TestCase):
         self.assertEqual(self.ledger.room(10000), 9900)         # the base read again once the settling time passed
         self.assertIsNotNone(self.ledger.reserve(9000, "image", 10000, pid=self.other()))
 
+    def test_rebase_raises_stale_low_base_after_purging_dead_daemon(self):
+        # An earlier packed model left base_mib=493 with a daemon that later died; when a new model runs with
+        # 11427 MiB free, purging the dead daemon bumps last_removed, yet rebase must still raise the stale low base
+        # instead of crushing room to 0 MiB.
+        old = sleeper()
+        self.ledger.hold("image", 0, old.pid, whole=True)
+        self.assertEqual(self.ledger.room(493), 393)
+        old.kill()
+        old.wait()
+        new = self.other()
+        self.ledger.hold("image", 1198, new, whole=True)       # purges old -> sets last_removed=now, base=0 on new
+        self.assertTrue(self.ledger.rebase(11427, new))        # higher than stale 493 - 1198 -> rebases at once
+        self.assertEqual(self.ledger.room(11427), 11327)
+
+    def test_rebase_works_when_own_held_is_zero_and_refuses_early_lower(self):
+        old = sleeper()
+        self.ledger.hold("image", 0, old.pid, whole=True)
+        self.assertEqual(self.ledger.room(493), 393)
+        old.kill()
+        old.wait()
+        new = self.other()
+        # First job with held=0: own has no entry yet, purging old sets last_removed=now, higher report rebases
+        self.assertTrue(self.ledger.rebase(11427, new))
+        self.assertEqual(self.ledger.room(11427), 11327)
+        # During settling window, a LOWER report must still be refused so a lagging release cannot shrink base
+        a = self.ledger.reserve(1000, "image", 11427, pid=self.other())
+        self.ledger.allocated(a)
+        self.ledger.remove(a)
+        self.assertFalse(self.ledger.rebase(3000, new))
+
 
 class LedgerFiles(unittest.TestCase):
     def setUp(self):

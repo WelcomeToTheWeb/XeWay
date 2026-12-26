@@ -8846,25 +8846,28 @@ def image_keep_vram(a, cfg: dict) -> None:
         return
     for one in [imgs, *others]:
         one["gpu_policy"] = "keep"
-    if want == "streamed":
-        ok("images: the text model stays loaded while an image is made; the image works in the VRAM that is free "
-           "beside it and streams the rest from RAM (slower images, no reload)")
-        return
-    # resident: the number is the image engine's own need at 1024 x 1024 with 256 prompt ids (the size most
-    # requests ask for; a bigger image keeps more free at job time and may fall back to loading the model)
+    # streamed and resident: ask the image engine's own need at 1024 x 1024 with 256 prompt ids (least_mib for
+    # streamed, full_mib for resident; a bigger image may fall back to shrinking or unloading at job time)
     flag = QI.reserve_flag(cfg)
     pci = QI.image_card(cfg)
     if not flag:
         ok(f"images: the image model is on {pci}, a card of its own: the text model keeps every card it has")
         return                                        # the image card is not a text card: nothing to reserve there
     args = list(cfg.get("args") or [])
-    need = QI.vram_need(imgs, env={"GPU_PCI": pci} if pci else None, cwd=cfg.get("cwd"))
-    reserve = QI.keep_reserve_mib("resident", need, int(imgs.get("reserve_mib") or QI.RESERVE_MIB))
+    probe_pci = pci or str(cfg.get("gpu_pci") or "").lower()
+    probe_env = {"XESTRATA_GPU_PCI": probe_pci, "GPU_PCI": probe_pci} if probe_pci else None
+    need = QI.vram_need(imgs, env=probe_env, cwd=cfg.get("cwd"))
+    reserve = QI.keep_reserve_mib(want, need, int(imgs.get("reserve_mib") or QI.RESERVE_MIB))
     if not reserve:
-        imgs["keep_vram"] = "streamed"
-        warn("--image-vram resident: the image engine could not be asked what it needs (it did not answer; run "
-             "the image engine once to see why); the image streams beside the text model instead, which stays "
-             "loaded - rerun setup when the engine can run, or write the reserve into the config's args by hand")
+        if want == "resident":
+            for one in [imgs, *others]:
+                one["keep_vram"] = "streamed"
+            warn("--image-vram resident: the image engine could not be asked what it needs (it did not answer; run "
+                 "the image engine once to see why); the image streams beside the text model instead, which stays "
+                 "loaded - rerun setup when the engine can run, or write the reserve into the config's args by hand")
+        else:
+            ok("images: the text model stays loaded while an image is made; the image works in the VRAM that is free "
+               "beside it and streams the rest from RAM (slower images, no reload)")
         return
     had = 0
     if flag in args and args.index(flag) + 1 < len(args) and str(args[args.index(flag) + 1]).isdigit():
@@ -8881,9 +8884,9 @@ def image_keep_vram(a, cfg: dict) -> None:
     total = sum(float(g.get("vram_gb") or 0) for g in gpus() if str(g.get("pci") or "").lower() in cards)
     model_gb = float(cfg.get("model_gb") or 0)
     if total and model_gb and keep / 1024 + model_gb > total:
-        warn(f"--image-vram resident: {keep} MiB kept free for the image plus the model's {model_gb:.0f} GB on "
-             f"{total:.0f} GB of VRAM: the engine reads part of the experts from RAM, so answers are slower - "
-             f"--image-vram streamed keeps the text model's speed instead")
+        warn(f"--image-vram {want}: {keep} MiB kept free for the image plus the model's {model_gb:.0f} GB on "
+             f"{total:.0f} GB of VRAM: the engine reads part of the experts from RAM, so answers are slower"
+             + (" - --image-vram streamed keeps more of the text model's cache instead" if want == "resident" else ""))
     there = pci or "the text model's card"
     said = (f"images: {keep} MiB of VRAM stay free on {there} for the image model"
             f" ({int(need.get('least_mib') or 0)} MiB streams it, {int(need.get('full_mib') or 0)} MiB holds it "

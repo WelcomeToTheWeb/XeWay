@@ -513,7 +513,7 @@ class ManyCards(unittest.TestCase):
         with mock.patch.object(X, "tp_release", lambda cfg: False):
             self.assertEqual(X.layout_choices({"id": "x", "cfg": self.split_cfg()})[0], ["one", "split"])
 
-    def test_tensor_keeps_pictures_and_video(self):
+    def test_tensor_keeps_pictures_video_and_images(self):
         miss, need = X.tp_missing, X.model_need
         X.tp_missing, X.model_need = (lambda cfg: []), (lambda m: {"resident": 20 * GiB})
         try:
@@ -524,8 +524,11 @@ class ManyCards(unittest.TestCase):
             X.tp_missing, X.model_need = miss, need
         self.assertIn("--vision", cfg["args"])
         self.assertEqual(X.vision_mode(cfg), "video")
-        self.assertNotIn("images", cfg)                      # the image generator stays off on tensor
-        self.assertEqual(X.arg_of(cfg, "--vram-reserve-mib"), "512")    # and so does the VRAM kept for it
+        self.assertEqual(cfg.get("images"), {"quant": "Q8_0"})   # image generation stays on tensor parallel
+        # Re-applying tensor layout on a config with a legacy layout_restore {"images": None} keeps live images
+        cfg["xeway"]["layout_restore"]["keys"]["images"] = None
+        reapplied = X.undo_layout(cfg)
+        self.assertEqual(reapplied.get("images"), {"quant": "Q8_0"})
         back = X.undo_layout(cfg)
         self.assertEqual((back["images"], X.vision_mode(back)), ({"quant": "Q8_0"}, "video"))
         self.assertEqual(X.arg_of(back, "--vram-reserve-mib"), str(X.IMAGE_RESERVE_MIB))

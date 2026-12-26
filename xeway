@@ -4894,6 +4894,8 @@ def undo_layout(cfg: dict) -> dict:
         if flag not in a:
             a.append(flag)
     for key, old in rs.get("keys", {}).items():
+        if key == "images" and old is None and isinstance(cfg.get("images"), dict):
+            continue
         if old is None:
             cfg.pop(key, None)
         else:
@@ -5036,11 +5038,10 @@ def layout_cfg(cfg: dict, layout: str, split_at=None, helper_mib: int | None = N
         arg("--tp-pack", h["pack"][1])
         arg("--tp-native", h["native"][1])
         arg("--tp-device", second)
-        # what the engine does not take with it: the image generator (it wants VRAM beside every resident expert),
-        # and where the release's engine lacks them on tensor parallel the conversation cache ("tensor-cache" on its
+        # where the release's engine lacks them on tensor parallel, drop the conversation cache ("tensor-cache" on its
         # BUILDINFO's features line) and its files (--conversation-save: "tensor-save"); tensor_cache_refresh lays
-        # such a config out again once its release has them.  Pictures and video stay (both cards read the picture
-        # rows) (the config's "parallel" stays: the slots run on both cards)
+        # such a config out again once its release has them.  Pictures, video, and image generation stay (both cards
+        # read picture rows; xestrata-image runs beside the text model or unloads it as needed)
         cache = release_has(cfg, "tensor-cache")
         save = cache and release_has(cfg, "tensor-save")
         for flag in ("--batch", "--batch-groups", "--layer-split", "--split-device", "--vram-reserve-later-mib") + \
@@ -5052,23 +5053,25 @@ def layout_cfg(cfg: dict, layout: str, split_at=None, helper_mib: int | None = N
         if "--no-prefill-borrow" not in cfg.get("args", []):
             rs.setdefault("flags_added", []).append("--no-prefill-borrow")
             cfg["args"].append("--no-prefill-borrow")
-        # the pictures' VRAM goes with them: the number their choice recorded, or what images_on writes (a vision
-        # encoder's own reserve stays)
+        # a stale image reserve left behind after images were turned off is of no use anywhere; when images are on,
+        # keep them and cap their reserve only if it would exceed what tensor parallel leaves beside resident experts
         img_res = image_reserve_of(cfg)
         held = arg_of(cfg, "--vram-reserve-mib") or "0"
-        if held.isdigit() and int(held) > 512 and int(held) in {img_res, IMAGE_RESERVE_MIB}:
-            if cfg.get("images"):
-                arg("--vram-reserve-mib", "512")       # (back with the pictures when the layout is undone)
-            else:
-                set_arg(cfg, "--vram-reserve-mib", "512")   # left from pictures turned off: of no use anywhere
+        if not cfg.get("images") and held.isdigit() and int(held) > 512 and int(held) in {img_res, IMAGE_RESERVE_MIB}:
+            set_arg(cfg, "--vram-reserve-mib", "512")       # left from pictures turned off: of no use anywhere
         if base == "split":                  # what a split alone has: its point, and the shared pass
             key("layer_split", None)
             if (cfg.get("xeway") or {}).get("shared_restore"):
                 rs["shared"] = cfg["xeway"].pop("shared_restore")
                 for k in ("STRATA_SHARE", "STRATA_SHARE_PIECE"):
                     env(k, None)
-        key("images", None)
         key("gpu_pci", first)
+        if cfg.get("images") and held.isdigit() and int(held) > 512:
+            ft = tp_fit(cfg)
+            if ft is not None and not ft["fits"]:
+                headroom = max(512, int(max(0, ft["free"] - (ft["need"] - ft["reserve"])) // (1 << 20)))
+                if int(held) > headroom:
+                    arg("--vram-reserve-mib", str(headroom))
         if len(pairs) == 1:
             env("ONEAPI_DEVICE_SELECTOR", "level_zero:" + ",".join(str(i) for i in sorted(map(have.index, cards))))
         else:                                # the server scopes each pair to its own two cards
@@ -5691,7 +5694,9 @@ def images_on(m: dict, quant: str = "Q8_0", uncensored: bool = True, vram: str |
            "--quant", quant, "--gpu", "same", "--gpu-policy", policy,
            "--ssd-offload", "on", "--tools", "no", "--sam3-license", "no", "--yes"]
     if vram:
-        cmd += ["--image-vram", vram]
+        # install.py writes the images section; set_image_vram below applies the choice once with TP2/architecture
+        # checks and shares the cached NEED probe across configs.
+        cmd += ["--image-vram", "none"]
     if progress:
         progress("downloading the image model (Qwen-Image-2.1-Turbo)")
     pr = subprocess.Popen(cmd, cwd=str(HERE / "engine"), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
@@ -5724,6 +5729,10 @@ def images_on(m: dict, quant: str = "Q8_0", uncensored: bool = True, vram: str |
         im.update({"exe": str(rel / "engine/xestrata-image"), "ssd_offload": True})
         if vram is None:
             im["gpu_policy"] = "auto"
+    if vram is not None:
+        res_vram = set_image_vram(cfg, vram, say=say)
+        if res_vram.get("why"):
+            say(f"  {res_vram['why']}")
     path.write_text(json.dumps(cfg, indent=2))
     m["cfg"] = cfg
     say(f"image generation added to {m['id']} ({im.get('model_name', 'qwen-image')}, {quant})")
@@ -5830,12 +5839,14 @@ def image_need_mib(cfg: dict, say=None) -> dict | None:
     if not imgs or QI is None:
         return None
     pci = QI.image_card(cfg)
-    key = "|".join(str(x or "") for x in (imgs.get("exe"), imgs.get("model_name"), pci))
+    probe_pci = pci or str(cfg.get("gpu_pci") or "").lower()
+    key = "|".join(str(x or "") for x in (imgs.get("exe"), imgs.get("model_name"), probe_pci))
     if key not in _IMG_NEED:
         if say:
             say("asking the image engine what it needs (it starts for the question and ends)")
         with image_path():
-            _IMG_NEED[key] = QI.vram_need(imgs, env={"GPU_PCI": pci} if pci else None, cwd=cfg.get("cwd"))
+            env = {"XESTRATA_GPU_PCI": probe_pci, "GPU_PCI": probe_pci} if probe_pci else None
+            _IMG_NEED[key] = QI.vram_need(imgs, env=env, cwd=cfg.get("cwd"))
     return _IMG_NEED[key]
 
 
@@ -5876,10 +5887,12 @@ def take_back_image_reserve(cfg: dict) -> int:
 def set_image_vram(cfg: dict, choice: str, need: dict | None = None, say=None) -> dict:
     """Write the image model's VRAM choice (`choice`, one of IMG_VRAM) into every images section of `cfg`, as setup's
     --image-vram does: "keep_vram" on each section, "gpu_policy": keep for streamed and resident (none hands the cards
-    back to the policy ladder), and for resident the image model's own need kept free by the text engine.  A reserve
-    an earlier choice wrote is taken back first (take_back_image_reserve).  resident asks the image engine what it
-    needs when `need` is not given.  Returns {"mib", "flag", "given", "why"}: what stays free, by which flag, what was
-    given back, and what could not be done ("" when all was)."""
+    back to the auto policy ladder), and for streamed/resident the image model's own need (least_mib for streamed,
+    full_mib for resident) plus its reserve and GPU ledger margin kept free by the text engine.  A reserve an earlier
+    choice wrote is taken back first (take_back_image_reserve).  streamed and resident ask the image engine what it
+    needs when `need` is not given, and on tensor-parallel configs never write a reserve that exceeds the VRAM left
+    beside mandatory resident experts.  Returns {"mib", "flag", "given", "why"}: what stays free, by which flag, what
+    was given back, and what could not be done ("" when all was)."""
     QI = image_tools()
     if QI is None:
         raise ValueError("no image setup in this checkout (engine/tools/image/qimage.py): run ./install.sh")
@@ -5895,7 +5908,6 @@ def set_image_vram(cfg: dict, choice: str, need: dict | None = None, say=None) -
             out["given"] = 0
         return out
 
-    was = {str(s.get("keep_vram") or "") for s in secs}
     for sec in secs:
         sec["keep_vram"] = choice
     for sec in secs:                # keep: the text model stays loaded; auto: the ladder unloads it when it must
@@ -5903,7 +5915,7 @@ def set_image_vram(cfg: dict, choice: str, need: dict | None = None, say=None) -
         if choice in ("streamed", "resident"):
             if pol in ("auto", "keep"):
                 sec["gpu_policy"] = "keep"
-        elif pol == "keep" and was & {"streamed", "resident"}:
+        elif pol == "keep":
             sec["gpu_policy"] = "auto"
     given = take_back_image_reserve(cfg)
     out = {"mib": 0, "flag": "", "given": given, "why": ""}
@@ -5915,33 +5927,70 @@ def set_image_vram(cfg: dict, choice: str, need: dict | None = None, say=None) -
         out["why"] = (f'the images\' "gpu_policy" is {pol}: the text model gives its VRAM back (or is unloaded) for '
                       f"an image whatever is reserved here")
         return done(out)
-    if choice == "streamed":
-        return done(out)
     flag = QI.reserve_flag(cfg)
     pci = QI.image_card(cfg)
     if not flag:                    # the image card is no text card: nothing of the text engine's to keep free
         out["why"] = f"the image model is on {pci}, a card of its own: the text model keeps every card it has"
         return done(out)
     need = need or image_need_mib(cfg, say=say)
-    reserve = QI.keep_reserve_mib("resident", need, int(imgs.get("reserve_mib") or QI.RESERVE_MIB))
+    img_res_mib = int(imgs.get("reserve_mib") or QI.RESERVE_MIB)
+    reserve = QI.keep_reserve_mib(choice, need, img_res_mib)
     if not reserve:
-        for sec in secs:
-            sec["keep_vram"] = "streamed"
-        out["why"] = ("the image engine could not be asked what it needs, so the image streams beside the text model "
-                      "instead (run the image engine once to see why)")
+        if choice == "resident":
+            for sec in secs:
+                sec["keep_vram"] = "streamed"
+            out["why"] = ("the image engine could not be asked what it needs, so the image streams beside the text "
+                          "model instead (run the image engine once to see why)")
+        else:
+            out["why"] = ("the image engine could not be asked what it needs, so no extra VRAM was reserved (jobs "
+                          "will shrink or unload the text model if free VRAM is below the image minimum)")
         return done(out)
-    have = arg_of(cfg, flag)
-    had = int(have) if have and have.isdigit() else 0
-    keep = max(reserve, had)
-    set_arg(cfg, flag, str(keep))
-    if keep == reserve:             # a figure this wrote, so a later choice can take exactly it back
-        QI.note_reserve(imgs, flag, keep, had)
-    out.update({"mib": keep, "flag": flag})
-    if keep > reserve:
-        out["why"] = f"{had} MiB was already kept free there, more than the image needs ({reserve})"
-    elif need:
-        out["why"] = (f"{int(need.get('least_mib') or 0)} MiB streams it, {int(need.get('full_mib') or 0)} MiB holds "
-                      f"it resident")
+    notes: list[str] = []
+    # Tensor parallel requires every expert half resident on both cards: check dynamically against the actual card
+    # headroom so a reserve never prevents the engine from starting on smaller cards while still allowing full
+    # resident images on cards with enough VRAM.
+    if arg_of(cfg, "--tp-device") and flag == "--vram-reserve-mib":
+        ft = tp_fit(cfg)
+        if ft is not None:
+            headroom = int(max(0, ft["free"] - (ft["need"] - ft["reserve"])) // (1 << 20))
+            if reserve > headroom:
+                want_res = reserve
+                if choice == "resident":
+                    s_res = QI.keep_reserve_mib("streamed", need, img_res_mib)
+                    if s_res and s_res <= headroom:
+                        for sec in secs:
+                            sec["keep_vram"] = "streamed"
+                        reserve = s_res
+                        notes.append(f"tensor parallel needs every expert resident (~{headroom} MiB free beside them "
+                                     f"on this card, less than {want_res} MiB for resident); keeping {s_res} MiB for "
+                                     f"streamed instead")
+                    else:
+                        reserve = 0
+                        notes.append(f"tensor parallel needs every expert resident (~{headroom} MiB free beside them "
+                                     f"on this card); jobs will unload and reload the model when free VRAM is short")
+                else:
+                    reserve = 0
+                    notes.append(f"tensor parallel needs every expert resident (~{headroom} MiB free beside them on "
+                                 f"this card, less than {want_res} MiB for streamed); jobs will unload and reload the "
+                                 f"model when free VRAM is short")
+    if reserve > 0:
+        have = arg_of(cfg, flag)
+        had = int(have) if have and have.isdigit() else 0
+        keep = max(reserve, had)
+        set_arg(cfg, flag, str(keep))
+        if keep == reserve:         # a figure this wrote, so a later choice can take exactly it back
+            QI.note_reserve(imgs, flag, keep, had)
+        out["given"] = max(0, out["given"] - max(0, keep - had))
+        out.update({"mib": keep, "flag": flag})
+        if keep > reserve:
+            notes.append(f"{had} MiB was already kept free there, more than the image needs ({reserve})")
+        elif need and not notes:
+            notes.append(f"{int(need.get('least_mib') or 0)} MiB streams it, {int(need.get('full_mib') or 0)} MiB "
+                         f"holds it resident")
+    if (family_of({"cfg": cfg}) or {}).get("arch") == "nemochonk" and str((cfg.get("env") or {}).get("NC_SPILL") or "") != "1":
+        notes.append("NemoChonk loads whole layers without an expert cache (unless NC_SPILL=1); if free VRAM on the "
+                     "card is below the image minimum, jobs unload and reload the model")
+    out["why"] = "; ".join(notes)
     return done(out)
 
 

@@ -304,17 +304,26 @@ if __name__ == "__main__":
 class KeepVram(unittest.TestCase):
     """qimage's VRAM keep choices (setup --image-vram): the reserve, and the engine's own NEED line."""
 
-    def test_none_and_streamed_reserve_nothing(self):
+    def test_none_reserves_nothing_and_streamed_reserves_least(self):
         need = {"least_mib": 2714, "full_mib": 12619}
         self.assertEqual(QI.keep_reserve_mib("none", need), 0)
-        self.assertEqual(QI.keep_reserve_mib("streamed", need), 0)
+        self.assertEqual(QI.keep_reserve_mib("streamed", need, 512), 2714 + 512)
+        # With cap_mib (real GPU), the ledger margin is included so streamed/resident fit after ledger_fit
+        need_32g = {"least_mib": 2714, "full_mib": 12619, "cap_mib": 32665}
+        self.assertEqual(QI.keep_reserve_mib("streamed", need_32g, 512), 2714 + 512 + 768)
+        self.assertEqual(QI.keep_reserve_mib("resident", need_32g, 512), 12619 + 512 + 768)
 
     def test_resident_reserves_the_whole_need_and_the_engines_own_reserve(self):
         self.assertEqual(QI.keep_reserve_mib("resident", {"least_mib": 2714, "full_mib": 12619}, 512), 13131)
 
+    def test_text_cards_includes_tp_device(self):
+        cfg = {"gpu_pci": "0000:07:00.0", "args": ["--tp-device", "0000:03:00.0"]}
+        self.assertEqual(QI.text_cards(cfg), ["0000:07:00.0", "0000:03:00.0"])
+
     def test_no_number_reserves_nothing(self):
         self.assertEqual(QI.keep_reserve_mib("resident", None), 0)
         self.assertEqual(QI.keep_reserve_mib("resident", {"least_mib": 2714}), 0)
+        self.assertEqual(QI.keep_reserve_mib("streamed", None), 0)
 
     def _engine(self, text: str) -> Path:
         tmp = tempfile.TemporaryDirectory()
@@ -373,13 +382,16 @@ class ImageKeepVram(unittest.TestCase):
         self.assertEqual(self.cfg["images"]["gpu_policy"], "auto")
         self.assertEqual(self.cfg["args"], ["--native", "model.gguf"])
 
-    def test_streamed_keeps_the_text_model_loaded_without_reserving(self):
+    def test_streamed_keeps_the_text_model_loaded_and_reserves_minimum(self):
         a = argparse.Namespace(image_vram="streamed")
-        with mock.patch.object(self.setup, "gpus", self.gpus):
+        need = {"least_mib": 2714, "full_mib": 12619}
+        with mock.patch.object(self.setup, "gpus", self.gpus), \
+                mock.patch.object(self.setup._qimage(), "vram_need", return_value=need):
             self.setup.image_keep_vram(a, self.cfg)
         self.assertEqual(self.cfg["images"]["keep_vram"], "streamed")
         self.assertEqual(self.cfg["images"]["gpu_policy"], "keep")
-        self.assertEqual(self.cfg["args"], ["--native", "model.gguf"])
+        args = self.cfg["args"]
+        self.assertEqual(args[args.index("--vram-reserve-mib") + 1], str(2714 + 512))
 
     def test_a_policy_that_gives_the_vram_back_is_kept_and_said(self):
         self.cfg["images"]["gpu_policy"] = "unload"

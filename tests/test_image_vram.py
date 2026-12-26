@@ -50,23 +50,67 @@ class TheChoice(unittest.TestCase):
 
 
 class Streamed(unittest.TestCase):
-    def test_the_text_model_stays_loaded_and_nothing_is_reserved(self):
+    def test_the_text_model_stays_loaded_and_minimum_is_reserved(self):
         cfg = cfg_with()
         res = X.set_image_vram(cfg, "streamed", need=NEED)
-        self.assertEqual((res["mib"], res["given"]), (0, 0))
+        self.assertEqual((res["mib"], res["flag"], res["given"]), (2714 + 512, "--vram-reserve-mib", 0))
         self.assertEqual([s["gpu_policy"] for s in X.image_sections(cfg)], ["keep", "keep"])
-        self.assertEqual(X.arg_of(cfg, "--vram-reserve-mib"), "2048")     # a figure of the owner's: untouched
+        self.assertEqual(X.arg_of(cfg, "--vram-reserve-mib"), str(2714 + 512))
+        # Switching back to none restores the owner's 2048 MiB figure and auto policy
+        back = X.set_image_vram(cfg, "none", need=NEED)
+        self.assertEqual(back["given"], 2714 + 512 - 2048)
+        self.assertEqual(X.arg_of(cfg, "--vram-reserve-mib"), "2048")
+        self.assertEqual([s["gpu_policy"] for s in X.image_sections(cfg)], ["auto", "auto"])
 
-    def test_an_images_on_reserve_goes_back(self):
-        cfg = cfg_with(reserve=str(X.IMAGE_RESERVE_MIB))
-        res = X.set_image_vram(cfg, "streamed", need=NEED)
+    def test_an_images_on_reserve_goes_back_on_none_and_updates_on_streamed(self):
+        cfg = cfg_with(reserve=str(X.IMAGE_RESERVE_MIB), policy="keep")
+        res = X.set_image_vram(cfg, "none", need=NEED)
         self.assertEqual(res["given"], X.IMAGE_RESERVE_MIB - 512)
         self.assertEqual(X.arg_of(cfg, "--vram-reserve-mib"), "512")
+        self.assertEqual([s["gpu_policy"] for s in X.image_sections(cfg)], ["auto", "auto"])
+        cfg2 = cfg_with(reserve=str(X.IMAGE_RESERVE_MIB))
+        res2 = X.set_image_vram(cfg2, "streamed", need=NEED)
+        self.assertEqual(res2["mib"], 2714 + 512)
+        self.assertEqual(X.arg_of(cfg2, "--vram-reserve-mib"), str(2714 + 512))
 
-    def test_a_vision_reserve_stays(self):
+    def test_a_vision_reserve_stays_when_switching_to_none(self):
         cfg = cfg_with(reserve="700")
-        self.assertEqual(X.set_image_vram(cfg, "streamed", need=NEED)["given"], 0)
+        X.set_image_vram(cfg, "streamed", need=NEED)
+        self.assertEqual(X.arg_of(cfg, "--vram-reserve-mib"), str(2714 + 512))
+        X.set_image_vram(cfg, "none", need=NEED)
         self.assertEqual(X.arg_of(cfg, "--vram-reserve-mib"), "700")
+
+    def test_an_owners_larger_reserve_is_kept(self):
+        cfg = cfg_with(reserve="6000")
+        res = X.set_image_vram(cfg, "streamed", need=NEED)
+        self.assertEqual(res["mib"], 6000)
+        self.assertEqual(X.arg_of(cfg, "--vram-reserve-mib"), "6000")
+
+
+class TensorHeadroom(unittest.TestCase):
+    def test_resident_falls_back_to_streamed_when_tp_headroom_is_too_small(self):
+        cfg = cfg_with(reserve="512")
+        cfg["args"] = ["--tp-device", B, "--vram-reserve-mib", "512"]
+        # Simulate 32 GB TP2 card with ~11 GiB free headroom: resident (13131 MiB) > 11000 MiB, streamed (3226 MiB) fits
+        ft = {"fits": True, "free": 21 * (1 << 30), "need": 10 * (1 << 30) + 512 * (1 << 20),
+              "reserve": 512 * (1 << 20), "experts": 10240, "best": 131072}
+        with mock.patch.object(X, "tp_fit", return_value=ft):
+            res = X.set_image_vram(cfg, "resident", need=NEED)
+        self.assertEqual(X.image_vram_of(cfg), "streamed")
+        self.assertEqual(X.arg_of(cfg, "--vram-reserve-mib"), str(2714 + 512))
+        self.assertIn("tensor parallel", res["why"])
+
+    def test_resident_fits_on_large_vram_tp_cards(self):
+        cfg = cfg_with(reserve="512")
+        cfg["args"] = ["--tp-device", B, "--vram-reserve-mib", "512"]
+        # Simulate 48 GB TP2 card with ~27 GiB free headroom: resident (13131 MiB) fits easily
+        ft = {"fits": True, "free": 37 * (1 << 30), "need": 10 * (1 << 30) + 512 * (1 << 20),
+              "reserve": 512 * (1 << 20), "experts": 10240, "best": 131072}
+        with mock.patch.object(X, "tp_fit", return_value=ft):
+            res = X.set_image_vram(cfg, "resident", need=NEED)
+        self.assertEqual(X.image_vram_of(cfg), "resident")
+        self.assertEqual(res["mib"], 12619 + 512)
+        self.assertEqual(X.arg_of(cfg, "--vram-reserve-mib"), str(12619 + 512))
 
 
 class Resident(unittest.TestCase):
@@ -134,7 +178,8 @@ class EveryConfig(unittest.TestCase):
         self.write("with-images", cfg_with())
         self.write("text-only", {"args": []})
         said = []
-        self.assertTrue(X.images_vram("streamed", say=said.append))
+        with mock.patch.object(X, "image_need_mib", return_value=NEED):
+            self.assertTrue(X.images_vram("streamed", say=said.append))
         self.assertEqual(X.image_vram_of(self.read("with-images")), "streamed")
         self.assertEqual(self.read("text-only"), {"args": []})
         self.assertTrue(any("with-images" in line for line in said))
@@ -149,7 +194,8 @@ class EveryConfig(unittest.TestCase):
     def test_a_config_named_skip_is_left_as_it_is(self):
         self.write("kept", cfg_with())
         self.write("other", cfg_with())
-        self.assertTrue(X.images_vram("streamed", skip="kept", say=lambda _l: None))
+        with mock.patch.object(X, "image_need_mib", return_value=NEED):
+            self.assertTrue(X.images_vram("streamed", skip="kept", say=lambda _l: None))
         self.assertNotIn("keep_vram", self.read("kept")["images"])
         self.assertEqual(X.image_vram_of(self.read("other")), "streamed")
 

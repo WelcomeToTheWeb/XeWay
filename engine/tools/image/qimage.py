@@ -2042,24 +2042,44 @@ def vram_need(cfg: Mapping, *, width: int = 1024, height: int = 1024, tokens: in
 
 
 def keep_reserve_mib(choice: str, need: Mapping | None, reserve_mib: int = RESERVE_MIB) -> int:
-    """The VRAM (MiB) setup keeps free on the image card for `choice` (VRAM_KEEP): 0 for none and streamed (they
-    reserve nothing: the text engine keeps its cache, and only the policy differs), the image model's whole need
-    plus its own reserve for resident; 0 when the need is not known (nothing is reserved on a guess)."""
-    if choice != "resident" or not need:
+    """The VRAM (MiB) setup keeps free on the image card for `choice` (VRAM_KEEP): 0 for none (the text engine keeps
+    its cache and the policy ladder unloads it when needed); the image model's minimum need (`least_mib`) plus its
+    reserve and the GPU ledger margin for streamed (so the expert cache leaves enough VRAM for the fixed weights and
+    activations instead of failing with a budget below them); the full need (`full_mib`) plus the same pad for
+    resident.  0 when the need is not known (nothing is reserved on a guess)."""
+    if choice not in ("streamed", "resident") or not need:
         return 0
+    cap = int(need.get("cap_mib") or 0)
+    margin = min(768, max(256, cap // 32)) if cap > 0 else 0
+    pad = max(0, int(reserve_mib)) + margin
+    if choice == "streamed":
+        least = int(need.get("least_mib") or 0)
+        return least + pad if least > 0 else 0
     full = int(need.get("full_mib") or 0)
-    return full + max(0, int(reserve_mib)) if full > 0 else 0
+    return full + pad if full > 0 else 0
 
 
 def text_cards(cfg: Mapping) -> list[str]:
-    """The PCI addresses the text engine's cards have: the config's "gpu_pci" and "split_pci", and a layer split
-    named in its args instead ("--split-device 0000:03:00.0,0000:07:00.0", which older configs carry)."""
-    cards = [str(p).lower() for p in (cfg.get("gpu_pci"), *(cfg.get("split_pci") or [])) if p]
+    """The PCI addresses the text engine's cards have: the config's "gpu_pci" and "split_pci", and cards named in its
+    args ("--split-device" or "--tp-device")."""
+    cards: list[str] = []
+    seen: set[str] = set()
+
+    def add(raw: object) -> None:
+        p = str(raw or "").strip().lower()
+        if p and p != "0" and p not in seen:
+            cards.append(p)
+            seen.add(p)
+
+    add(cfg.get("gpu_pci"))
+    for p in cfg.get("split_pci") or []:
+        add(p)
     args = [str(a) for a in cfg.get("args") or []]
-    if "--split-device" in args:
-        at = args.index("--split-device")
-        if at + 1 < len(args):
-            cards += [p.strip().lower() for p in args[at + 1].split(",") if p.strip() not in ("", "0")]
+    for flag in ("--split-device", "--tp-device"):
+        for idx, tok in enumerate(args):
+            if tok == flag and idx + 1 < len(args):
+                for p in args[idx + 1].split(","):
+                    add(p)
     return cards
 
 

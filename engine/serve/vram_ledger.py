@@ -351,8 +351,6 @@ class Ledger:
         now = time.time()
         with self._locked() as state:
             self._purge(state, now)
-            if now < float(state.get("base_ready", 0.0)) or now - float(state.get("last_removed", 0.0)) < self.settle_s:
-                return False
             own = [e for e in state["entries"] if int(e["pid"]) == pid]
             others = [e for e in state["entries"] if int(e["pid"]) != pid]
             if not all(e.get("exact") and e["state"] == ALLOCATED for e in own):
@@ -360,6 +358,17 @@ class Ledger:
             if not all(e.get("exact") and e["state"] == ALLOCATED and now - float(e.get("time", 0.0)) >= self.settle_s
                        for e in others):
                 return False
+            settling = (now < float(state.get("base_ready", 0.0))
+                        or now - float(state.get("last_removed", 0.0)) < self.settle_s)
+            if settling:
+                # A lagging report after a release can only read TOO LOW, never too high.  If an older model left a
+                # stale low base (e.g. a packed model switched to a smaller one, and purging its dead image daemon
+                # just bumped last_removed), raising the base to the device's higher live report is always safe and
+                # prevents the stale base from crushing the new job's budget to 0 MiB.
+                base = state.get("base_mib")
+                held = sum(int(e["mib"]) - int(e.get("base", 0)) for e in state["entries"])
+                if base is None or int(device_free_mib) <= int(base) - held:
+                    return False
             state["base_mib"] = int(device_free_mib)
             for e in state["entries"]:
                 e["base"] = int(e["mib"])

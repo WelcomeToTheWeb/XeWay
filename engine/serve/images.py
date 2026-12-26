@@ -1800,6 +1800,18 @@ def auto_cards(svc, gen: ImageGen) -> list[dict]:
         for p in pci if isinstance(pci, list) else [pci]:
             if p:
                 used.add(str(p).lower())
+    # Also exclude cards passed only via engine args (--split-device, --tp-device) so a multi-GPU text engine's
+    # second card is never treated as an unused GPU even when the config omits "split_pci".
+    spawn = getattr(getattr(svc, "engine", None), "spawn", None)
+    raw_args = (list(spawn[1]) if isinstance(spawn, (list, tuple)) and len(spawn) > 1
+                and isinstance(spawn[1], (list, tuple)) else [])
+    for flag in ("--split-device", "--tp-device"):
+        for idx, tok in enumerate(raw_args):
+            if tok == flag and idx + 1 < len(raw_args):
+                for p in str(raw_args[idx + 1]).split(","):
+                    p = p.strip().lower()
+                    if p and p != "0":
+                        used.add(p)
     models = getattr(svc, "images", None)
     if isinstance(models, ImageModels):
         used.add(str(models.gpu_pci or "").lower())
@@ -6128,9 +6140,10 @@ def ledger_fit(gen: ImageGen, need: dict, job: dict | None = None) -> int:
     owner = gen._owner()
     if held > 0:          # what it holds now, before the room is read: its own MiB are not room for it
         led.hold("image", held, owner, whole=True)
-    if free > 0 and held > 0:
+    if free > 0:
         # the text engine answers nothing now (the turn waited for its requests): the free VRAM is what it leaves
-        # for good, so the base is read again here rather than kept from a moment it held more (Ledger.rebase)
+        # for good, so the base is read again here rather than kept from a moment it held more or from a previous
+        # model's tighter footprint (Ledger.rebase)
         led.rebase(free, owner)
     room = led.room(free)
     extra = max(0, free - gen.reserve - room) if room is not None else 0
@@ -6147,16 +6160,28 @@ def ledger_fit(gen: ImageGen, need: dict, job: dict | None = None) -> int:
 
 def resolve_policy(svc, gen: ImageGen, need: dict) -> str:
     """auto -> keep / shrink / unload for this job (see the module's docstring); a fixed policy is kept, except that
-    an engine that is not running has nothing to give back (keep).  `need`: ImageGen.need's answer."""
+    an engine that is not running has nothing to give back (keep), and keep falls back to shrink or unload when the
+    card's free VRAM is below the job's minimum (`least_mib`) rather than failing immediately.  `need`: ImageGen.need's
+    answer."""
     eng = svc.engine
     running = not hasattr(eng, "alive") or eng.alive()
     if not running or not hasattr(eng, "unload"):
         return "keep"
+    cap = int(need.get("cap_mib") or 0)
+    margin = vram_ledger.device_margin_mib(cap) if cap > 0 else 0
+    room = need["free_mib"] + need["held_mib"] - max(gen.reserve, margin)
     if gen.policy != "auto":
+        if gen.policy == "keep" and not gen.cfg.get("uma") and room < need["least_mib"]:
+            if engine_elastic(eng):
+                gen._say(f"image job: gpu_policy keep has {max(0, room)} MiB free, below this job's "
+                         f"{need['least_mib']} MiB minimum; shrinking the expert cache")
+                return "shrink"
+            gen._say(f"image job: gpu_policy keep has {max(0, room)} MiB free, below this job's "
+                     f"{need['least_mib']} MiB minimum; unloading the text model for it")
+            return "unload"
         return gen.policy
     if gen.cfg.get("uma"):
         return "keep"                         # an APU: the image job and the engine share the RAM either way
-    room = need["free_mib"] + need["held_mib"] - gen.reserve
     if room >= need["full_mib"]:
         return "keep"
     if engine_elastic(eng):

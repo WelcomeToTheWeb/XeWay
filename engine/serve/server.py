@@ -6006,18 +6006,32 @@ def translation_env(cfg: dict, gpu: str) -> tuple[dict, str, str]:
     return tenv, helper_card_for(cfg, gpu) if sep else "", said
 
 
+def _arg_pcis(cfg: dict, flag: str) -> list[str]:
+    """PCI addresses named after `flag` (comma-separated, e.g. --split-device or --tp-device) in cfg['args']."""
+    args = [str(a) for a in cfg.get("args") or []]
+    out: list[str] = []
+    for idx, tok in enumerate(args):
+        if tok == flag and idx + 1 < len(args):
+            for p in args[idx + 1].split(","):
+                p = p.strip()
+                if p and p != "0":
+                    out.append(p)
+    return out
+
+
 def card_env(cfg: dict, env: dict, pci: str, what: str, who: str) -> tuple[dict, bool, str]:
     """An engine's environment on the card `pci` (the image engine's, the translation engine's), from the text
     engine's (`env`) -> (it, whether the card is its own, the log's line; `what` and `who` name the engine in it).  The
-    card is the engine's unless a text engine of the server takes it: the server's card, a layer split's, the
-    replicas' and a split serve's (the text engine's helper card is handed over: helper_card_for).  A helper GPU
-    (--expert-cache-device1..3, by device number), an environment that narrows the GPUs the runtime lists, or a card
-    whose device files are not here (gpu_files_missing) leaves the engine on the text engine's card."""
+    card is the engine's unless a text engine of the server takes it: the server's card, a layer split's, a tensor
+    pair's, the replicas' and a split serve's (the text engine's helper card is handed over: helper_card_for).  A
+    helper GPU (--expert-cache-device1..3, by device number), an environment that narrows the GPUs the runtime lists,
+    or a card whose device files are not here (gpu_files_missing) leaves the engine on the text engine's card."""
     want = str(pci or "").lower()
     if not want:
         return env, False, ""
     text = {str(envvars.get("GPU_PCI", env=env) or cfg.get("gpu_pci") or "").lower()}
     text |= {str(p).lower() for p in cfg.get("split_pci") or []}
+    text |= {p.lower() for p in _arg_pcis(cfg, "--split-device") + _arg_pcis(cfg, "--tp-device")}
     reps = cfg.get("replicas")
     for r in reps if isinstance(reps, list) else []:
         text |= {str(p).lower() for p in ((r.get("gpus") if isinstance(r, dict) else r) or [])}
@@ -6089,6 +6103,13 @@ def gpu_roles(cfg: dict, gpu_pci: str | None, groups: list | None = None, split_
         add(split_serve.get("decode_gpu"), "decode")
     else:
         later = [] if envvars.get("LAYER_SPLIT") == "off" else list(cfg.get("split_pci") or [])
+        if envvars.get("LAYER_SPLIT") != "off":
+            seen_later = {str(p).lower() for p in later}
+            for p in _arg_pcis(cfg, "--split-device"):
+                if p.lower() not in seen_later:
+                    later.append(p)
+                    seen_later.add(p.lower())
+        tp_devs = _arg_pcis(cfg, "--tp-device")
         numbered = gpu_list(cfg)
         if len(numbered) > 1 or (numbered and not gpu_pci):
             # "gpu": the cards by nvidia-smi's numbers (the CUDA engine's layer split), their addresses from NVML
@@ -6103,6 +6124,8 @@ def gpu_roles(cfg: dict, gpu_pci: str | None, groups: list | None = None, split_
                 add(p, "text", stage=stages.index(p) + 1)
             else:
                 add(p, "helper")
+        for p in tp_devs:
+            add(p, "text")
     if cfg.get("images"):
         add(helper_card or image_pci or cards[0]["pci"], "image")
     return cards

@@ -275,5 +275,72 @@ class SeparateTurn(unittest.TestCase):
         self.assertEqual(self.run_turn({"free_mib": 9000, "least_mib": 4000, "full_mib": 6000}), ["separate"])
 
 
+class MultiGpuAndKeepFallback(unittest.TestCase):
+    def test_tp_and_split_device_args_are_excluded_from_auto_cards(self):
+        rows = [{"pci": p, "backend": "Level Zero", "selector_index": i}
+                for i, p in enumerate(["0000:03:00.0", "0000:07:00.0", "0000:0a:00.0"])]
+        free = {"0000:03:00.0": 11000, "0000:07:00.0": 11000, "0000:0a:00.0": 16000}
+        eng = SimpleNamespace(spawn=("/bin/tp2", ["--tp-device", "0000:03:00.0", "--split-device", "0000:07:00.0"]))
+        svc = SimpleNamespace(gpu_roles=[{"pci": "0000:07:00.0", "roles": ["text", "image"]}],
+                              gpu_pci="0000:07:00.0", split_pci=None, engine=eng, images=models_with())
+        with mock.patch.object(gpu_select, "selectors", return_value=rows), \
+             mock.patch.object(telemetry, "free_vram_mib", side_effect=lambda pci: free[pci]):
+            got = images.auto_cards(svc, Gen())
+        self.assertEqual([c["pci"] for c in got], ["0000:0a:00.0"])
+
+    def test_server_gpu_roles_and_card_env_include_tp_and_split_args(self):
+        from serve import server
+        cfg_tp = {"gpu_pci": "0000:07:00.0", "args": ["--tp-device", "0000:03:00.0"]}
+        roles = server.gpu_roles(cfg_tp, "0000:07:00.0")
+        self.assertEqual({r["pci"] for r in roles}, {"0000:07:00.0", "0000:03:00.0"})
+        _env, sep, why = server.card_env(cfg_tp, {}, "0000:03:00.0", "image GPU", "the image jobs")
+        self.assertFalse(sep)
+        self.assertIn("text model takes it", why)
+        cfg_sp = {"gpu_pci": "0000:03:00.0", "args": ["--layer-split", "21", "--split-device", "0000:07:00.0"]}
+        roles_sp = server.gpu_roles(cfg_sp, "0000:03:00.0")
+        self.assertEqual({r["pci"] for r in roles_sp}, {"0000:03:00.0", "0000:07:00.0"})
+
+    def test_keep_falls_back_to_shrink_or_unload_when_room_is_below_least(self):
+        need = {"free_mib": 1200, "held_mib": 0, "least_mib": 2714, "full_mib": 12619, "cap_mib": 32665}
+        gen = Gen(policy="keep", reserve=512)
+        eng_plain = SimpleNamespace(alive=lambda: True, unload=lambda: None)
+        self.assertEqual(images.resolve_policy(SimpleNamespace(engine=eng_plain), gen, need), "unload")
+        self.assertTrue(any("unloading" in s for s in gen.said))
+        gen2 = Gen(policy="keep", reserve=512)
+        eng_elastic = SimpleNamespace(alive=lambda: True, unload=lambda: None, vram=lambda x: {},
+                                      info={"vram_elastic": 1})
+        self.assertEqual(images.resolve_policy(SimpleNamespace(engine=eng_elastic), gen2, need), "shrink")
+        self.assertTrue(any("shrinking" in s for s in gen2.said))
+        # When room >= least_mib (accounting for the 768 MiB ledger margin on a 32 GB card), keep stays keep
+        need_ok = {"free_mib": 4000, "held_mib": 0, "least_mib": 2714, "full_mib": 12619, "cap_mib": 32665}
+        self.assertEqual(images.resolve_policy(SimpleNamespace(engine=eng_plain), Gen(policy="keep"), need_ok), "keep")
+
+    def test_ledger_fit_rebases_even_when_held_is_zero(self):
+        rebased = []
+
+        class FakeLed:
+            def hold(self, *a, **kw):
+                pass
+
+            def rebase(self, free, owner):
+                rebased.append((free, owner))
+                return True
+
+            def room(self, free):
+                return free - 768
+
+        gen = SimpleNamespace(
+            memory=lambda: {"free_mib": 11427, "held_mib": 0, "total_mib": 32656},
+            ledger=lambda total=0: FakeLed(),
+            _owner=lambda: 9999,
+            reserve=512,
+            fit=lambda extra: 11427 - (512 + extra),
+            estimate_s=lambda job: 10.0,
+        )
+        budget = images.ledger_fit(gen, {"free_mib": 11427, "held_mib": 0})
+        self.assertEqual(rebased, [(11427, 9999)])
+        self.assertEqual(budget, 11427 - 768)
+
+
 if __name__ == "__main__":
     unittest.main()
