@@ -2382,7 +2382,25 @@ independent verification is claimed by this author adaptation.
   - `xe1` (blocks 32..41): `29,250 MiB` free before expert tier (`3.33 GiB` dense + KV@32K + scratch) + `20.72 GiB` expert tier (5,120 slots = 512/layer, 100% resident) ≈ **`24.05 GiB` peak VRAM**.
   - Host RAM: minimum `MemAvailable` **`29.16 GiB`** of `91.7 GiB` (peak service memory 51.8 GiB, swap 476 KiB).
   - Measured KV + indexer scaling (4K vs 32K VRAM delta): `~41.1 KB/tok` (exact 12-sparse-layer formula: `41,476 B/tok` + `70.8 MiB` fixed 30-layer SWA rings; 2,577-token parked snapshot = `177.68 MB`).
-  - SMB staging warm decode: `2.1–17.2 tok/s` (74–92% expert cache hit; staging qualification only, not a local-NVMe benchmark).
+  - SMB staging warm decode (historical qualification run; superseded for performance by §8.6 local NVMe benchmark): `2.1–17.2 tok/s` (74–92% expert cache hit).
+
+### 8.6 Local NVMe benchmark (2026-12-26)
+
+Q4_K_M shards were moved to local NVMe (`/home/webadmin/.local/share/xestrata/models/angelslim-hy41flash-Q4_K_M`, SAMSUNG MZVL41T0HBLB-00BTW `/dev/nvme0n1p2`, ext4), SHA-256 verified against both pins, and benchmarked unprofiled on `xeway-1.3.2-hy41` (`xestrata-engine` SHA-256 `15a2626b33637a16dceb3266b208b5fc618e3ff9d249f5cdbff34d7b6f80836e`, 2× Arc Pro B70, 91.7 GiB RAM, `--max-context 32768 --layer-split auto --split-device 1 --draft off --spec 0 --conversation-cache-mib 0`, 1 chat). Command: `systemd-run --user --wait --pipe /tmp/opencode/hy41-nvme-bench/run_bench_window.sh`. Evidence: `engine/data/records/hy41flash-nvme-bench-2026-12-26.json`, `/tmp/opencode/hy41-nvme-bench/`.
+
+| Metric | `--mmap-experts` (local NVMe) | `--resident-experts --resident-budget-gib 42` (clamped 14.0 GiB RAM) |
+| --- | ---: | ---: |
+| Load time | 84.03 s | 208.06 s |
+| Warmup (8–10 tok) | 3.69 tok/s (12.3 s) | 5.17 tok/s (7.2 s) |
+| Decode 128 tok, greedy #1 | 4.21 tok/s (TTFT 5.67 s) | 8.41 tok/s (TTFT 4.44 s) |
+| Decode 128 tok, greedy #2 | 6.93 tok/s (TTFT 3.36 s) | 12.90 tok/s (TTFT 2.36 s) |
+| Decode 128 tok, sampled (`temp=0.7`) | 7.98 tok/s (TTFT 3.92 s) | 13.36 tok/s (TTFT 2.62 s) |
+| Decode 128 tok, thinking (`effort=high`) | 5.88 tok/s (TTFT 5.90 s) | 12.42 tok/s (TTFT 3.31 s) |
+| Prefill 741 tok (decode 16 tok) | 40.1 tok/s, 18.50 s (11.21 tok/s) | 43.7 tok/s, 16.96 s (10.27 tok/s) |
+| Prefill 5,756–5,758 tok (decode 16 tok) | 89.8 tok/s, 64.08 s (14.11 tok/s) | 59.3 tok/s, 97.12 s (13.44 tok/s) |
+| Prefill 23,082–23,084 tok (decode 16 tok) | 97.5 tok/s, 236.71 s (18.02 tok/s) | 75.7 tok/s, 305.11 s (17.48 tok/s) |
+
+Production (`xeway-qwen4-35b-a3b-unbound-q4-k-m`) restored cleanly in 62 s (`ready on port 33123`, `in flight 0`).
 
 ### 8.5 Updated release-gate summary (Q4_K_M text backbone)
 

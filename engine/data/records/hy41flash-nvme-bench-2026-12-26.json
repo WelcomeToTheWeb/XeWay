@@ -1,0 +1,222 @@
+{
+  "date": "2026-12-26T14:04:15-0500",
+  "release": "/home/webadmin/XeWay/release/xeway-1.3.2-hy41",
+  "model": "/home/webadmin/.local/share/xestrata/models/angelslim-hy41flash-Q4_K_M/Hy4.1-flash-Q4_K_M-00001-of-00002.gguf",
+  "storage": "local NVMe (/dev/nvme0n1p2 SAMSUNG MZVL41T0HBLB-00BTW ext4)",
+  "arms": [
+    {
+      "arm": "mmap-experts",
+      "placement_args": [
+        "--mmap-experts"
+      ],
+      "runs": {
+        "warmup": {
+          "prompt_tokens": 30,
+          "completion_tokens": 8,
+          "ttft_s": 10.372,
+          "decode_s": 1.895,
+          "total_s": 12.267,
+          "prefill_tok_s": 2.9,
+          "decode_tok_s": 3.69,
+          "finish": "stop",
+          "text_head": "Hello! Nice to meet you.",
+          "rc_len": 0
+        },
+        "decode_greedy_1": {
+          "prompt_tokens": 41,
+          "completion_tokens": 128,
+          "ttft_s": 5.674,
+          "decode_s": 30.132,
+          "total_s": 35.806,
+          "prefill_tok_s": 7.2,
+          "decode_tok_s": 4.21,
+          "finish": "length",
+          "text_head": "Of course! Let's break down how a suspension bridge supports heavy loads across a wide river, step b",
+          "rc_len": 0
+        },
+        "decode_greedy_2": {
+          "prompt_tokens": 40,
+          "completion_tokens": 128,
+          "ttft_s": 3.363,
+          "decode_s": 18.337,
+          "total_s": 21.701,
+          "prefill_tok_s": 11.9,
+          "decode_tok_s": 6.93,
+          "finish": "length",
+          "text_head": "Of course! Here is a detailed description of the water cycle, following the journey of water from th",
+          "rc_len": 0
+        },
+        "decode_sampled": {
+          "prompt_tokens": 43,
+          "completion_tokens": 128,
+          "ttft_s": 3.924,
+          "decode_s": 15.912,
+          "total_s": 19.836,
+          "prefill_tok_s": 11.0,
+          "decode_tok_s": 7.98,
+          "finish": "length",
+          "text_head": "Of course. Here is a clear technical overview of how modern SSDs use Flash Translation Layers (FTL) ",
+          "rc_len": 0
+        },
+        "decode_thinking": {
+          "prompt_tokens": 59,
+          "completion_tokens": 128,
+          "ttft_s": 5.895,
+          "decode_s": 21.593,
+          "total_s": 27.489,
+          "prefill_tok_s": 10.0,
+          "decode_tok_s": 5.88,
+          "finish": "length",
+          "text_head": "",
+          "rc_len": 436
+        },
+        "prefill_512": {
+          "prompt_tokens": 741,
+          "completion_tokens": 16,
+          "ttft_s": 18.501,
+          "decode_s": 1.338,
+          "total_s": 19.839,
+          "prefill_tok_s": 40.1,
+          "decode_tok_s": 11.21,
+          "finish": "length",
+          "text_head": "A repeating 24-word sequence of nature/geology terms cycles through the document,",
+          "rc_len": 0
+        },
+        "prefill_4096": {
+          "prompt_tokens": 5756,
+          "completion_tokens": 16,
+          "ttft_s": 64.075,
+          "decode_s": 1.063,
+          "total_s": 65.138,
+          "prefill_tok_s": 89.8,
+          "decode_tok_s": 14.11,
+          "finish": "length",
+          "text_head": "A repetitive sequence of nature-themed words cycles through three 16-word patterns, indexed",
+          "rc_len": 0
+        },
+        "prefill_16384": {
+          "prompt_tokens": 23082,
+          "completion_tokens": 16,
+          "ttft_s": 236.714,
+          "decode_s": 0.833,
+          "total_s": 237.547,
+          "prefill_tok_s": 97.5,
+          "decode_tok_s": 18.02,
+          "finish": "length",
+          "text_head": "A repetitive sequence of nature-themed words cycles in three 16-word blocks, each",
+          "rc_len": 0
+        }
+      },
+      "load_s": 84.03,
+      "ready": true
+    },
+    {
+      "arm": "resident-experts-42g",
+      "placement_args": [
+        "--resident-experts",
+        "--resident-budget-gib",
+        "42"
+      ],
+      "runs": {
+        "warmup": {
+          "prompt_tokens": 30,
+          "completion_tokens": 10,
+          "ttft_s": 5.493,
+          "decode_s": 1.741,
+          "total_s": 7.234,
+          "prefill_tok_s": 5.5,
+          "decode_tok_s": 5.17,
+          "finish": "stop",
+          "text_head": "Hello! It's nice to meet you.",
+          "rc_len": 0
+        },
+        "decode_greedy_1": {
+          "prompt_tokens": 41,
+          "completion_tokens": 128,
+          "ttft_s": 4.438,
+          "decode_s": 15.102,
+          "total_s": 19.54,
+          "prefill_tok_s": 9.2,
+          "decode_tok_s": 8.41,
+          "finish": "length",
+          "text_head": "Of course! Let's break down how a suspension bridge supports heavy loads across a wide river, step b",
+          "rc_len": 0
+        },
+        "decode_greedy_2": {
+          "prompt_tokens": 40,
+          "completion_tokens": 128,
+          "ttft_s": 2.361,
+          "decode_s": 9.843,
+          "total_s": 12.204,
+          "prefill_tok_s": 16.9,
+          "decode_tok_s": 12.9,
+          "finish": "length",
+          "text_head": "Of course! Here is a detailed description of the water cycle, following the journey of water from th",
+          "rc_len": 0
+        },
+        "decode_sampled": {
+          "prompt_tokens": 43,
+          "completion_tokens": 128,
+          "ttft_s": 2.616,
+          "decode_s": 9.506,
+          "total_s": 12.122,
+          "prefill_tok_s": 16.4,
+          "decode_tok_s": 13.36,
+          "finish": "length",
+          "text_head": "Of course. Here is a clear technical overview of how modern SSDs use the Flash Translation Layer (FT",
+          "rc_len": 0
+        },
+        "decode_thinking": {
+          "prompt_tokens": 59,
+          "completion_tokens": 128,
+          "ttft_s": 3.308,
+          "decode_s": 10.222,
+          "total_s": 13.53,
+          "prefill_tok_s": 17.8,
+          "decode_tok_s": 12.42,
+          "finish": "length",
+          "text_head": "",
+          "rc_len": 448
+        },
+        "prefill_512": {
+          "prompt_tokens": 741,
+          "completion_tokens": 16,
+          "ttft_s": 16.959,
+          "decode_s": 1.46,
+          "total_s": 18.419,
+          "prefill_tok_s": 43.7,
+          "decode_tok_s": 10.27,
+          "finish": "length",
+          "text_head": "A repeating 24-word sequence of nature-themed terms cycles through the document, marked",
+          "rc_len": 0
+        },
+        "prefill_4096": {
+          "prompt_tokens": 5758,
+          "completion_tokens": 16,
+          "ttft_s": 97.12,
+          "decode_s": 1.116,
+          "total_s": 98.236,
+          "prefill_tok_s": 59.3,
+          "decode_tok_s": 13.44,
+          "finish": "length",
+          "text_head": "A repetitive sequence of nature-themed words cycles in three 16-word patterns, each",
+          "rc_len": 0
+        },
+        "prefill_16384": {
+          "prompt_tokens": 23084,
+          "completion_tokens": 16,
+          "ttft_s": 305.112,
+          "decode_s": 0.858,
+          "total_s": 305.97,
+          "prefill_tok_s": 75.7,
+          "decode_tok_s": 17.48,
+          "finish": "length",
+          "text_head": "A long repetitive sequence of nature-themed words cycles every 16 tokens with bracketed",
+          "rc_len": 0
+        }
+      },
+      "load_s": 208.06,
+      "ready": true
+    }
+  ]
+}

@@ -157,9 +157,10 @@ SHA-256 `15a2626b…836e`) at 32K serving context (`--layer-split auto`, `--mmap
 `max_par=1`, Engram table streamed from mmap): all 14/14 live serve-mode checks passed across greedy repeatability,
 sampled generation, SSE streaming + stop sequences, all four reasoning efforts (`none`/`low`/`high`/`max` + HTTP 400
 invalid effort), tool calls and multi-turn tool results, `json_object` and strict `json_schema` output, 2.5K-token
-needle recall past the 512-token sliding window with prefix-cache reuse (3.3 s vs 110.9 s cold) and disk save,
-over-limit 400 refusal, concurrent request queueing + mid-stream cancellation recovery, and Anthropic `/v1/messages`.
-Card scaling is dynamic across 1..N cards (`Q4_K_M` resident excluding the 59.01 GiB streamed Engram table is
+needle recall past the 512-token sliding window with prefix-cache reuse (3.3 s vs 110.9 s cold) and disk save, over-limit 400 refusal, concurrent request queueing + mid-stream cancellation
+recovery, and Anthropic `/v1/messages`. Benchmarked on local NVMe (2× B70, 32K context, 1 chat, unprofiled):
+**12.4–13.4 tok/s** 128-token decode with `--resident-experts` (14 GiB RAM complement) or **6–8 tok/s** (up to **18.0
+tok/s** warm) and **40–97.5 tok/s** prefill (741–23K tokens, 84 s load) with `--mmap-experts`. Card scaling is dynamic across 1..N cards (`Q4_K_M` resident excluding the 59.01 GiB streamed Engram table is
 97.78 GiB, fitting 2+ cards with RAM/file spill and 4+ cards all-VRAM). **Q3_K** passes the static trunk gate only
 (unmeasured at runtime); **IQ2_AH** and **IQ2_CH** remain blocked (BF16 ordinary trunk projections); **SPARK** is
 blocked as Nvidia DGX Spark-only; embedded BF16 NextN stays off (`--draft off --spec 0`); and vision remains blocked
