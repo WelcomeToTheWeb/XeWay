@@ -66,28 +66,30 @@ python3 tools/autoround_qwen4_native.py \
   `~/.local/share/xestrata/models/intel-Qwen4-35B-A3B-W4A16-AutoRound-native`; `xeway sizes` reports
   `INT4 44.2 GB needs 19.2 GiB all in VRAM 256K x1 local files ready`, and `xeway get qwen4-35b-autoround-native
   INT4` writes a `--pack`-only config with `--spec 4`, native MTP and dynamic vision.
-- Frozen release `release/xeway-1.3.0-native-rc1` (engine `xestrata-engine` SHA-256
-  `05b9ddf61111781f7e126d20467ef47228d2bb728cbb547a1cfc2ade51781b1d`, build binary before RPATH patch
-  `8e71f77e2b2d5c8377b6eaf33dcd2c945f27d771bb9b9c3413530983ab856279`; `MANIFEST.sha256` 544/544 OK, SHA-256
-  `cf8a715d3fb07251b665e24eaad35f29efe72580ea8ecb27e28bda3ba33c433f`) loads the frozen pack and answers `4`.
+- Frozen release `release/xeway-1.3.0-native-rc1` rebuilt with the native HC_Q8 hook (engine `xestrata-engine`
+  SHA-256 `ce7fd1a4f5dea0e58673a8e1e57a9478128451de459b8c5b5a760f06968a51bd`, build binary before RPATH patch
+  `691f63ba2d81f30ca7582b2c170ca5241f35ffcaa00ad0c280a7ef66169a887a`; `MANIFEST.sha256` 544/544 OK, SHA-256
+  `0b28c7a395f67cb4f695a03abc3009e29ee777a82b1f560c311975173f93b241`); frozen-release server smoke on the frozen
+  pack (`release_smoke_hcq8/`) loaded in 32.02 s and answered `4`.
 - Private Hub artifact: `XeWay/Model-INTx-Autoround` (private verified; `README.md`, `LICENSE`, and the frozen pack
-  files with `xeway_model.json`; pack commit `4db5f31750edbbab04ce0743e1aecc9b8d881ae1`, model card
-  `83978d37c510435fdd70e8963f1468071410522f`, license `bedb798fd93b00afeebf5b09aa0b94a2fb8d71db`; remote
-  `xeway_model.json` SHA-256 matches the frozen manifest).
+  files with `xeway_model.json`; pack commit `4db5f31750edbbab04ce0743e1aecc9b8d881ae1`, model card refreshed with
+  the final HC_Q8 results at commit `c7592c962c166d8a001f848bcc4f57bf788c3f07`, license
+  `bedb798fd93b00afeebf5b09aa0b94a2fb8d71db`; remote `xeway_model.json` SHA-256 matches the frozen manifest).
 
 ### Performance
 
-**Matched against UD-Q4_K_XL, final AR4 engine** (one B70 `xe0`, local NVMe, context 131072, `--spec 4` MTP,
-`--batch 2`, 3 repeats per cell; evidence `ar4-qual-20261227/fullqual/native_bench.json` vs
+**Matched against UD-Q4_K_XL, final HC_Q8 engine** (one B70 `xe0`, local NVMe, context 131072, `--spec 4` MTP,
+`--batch 2`, 3 repeats per cell; evidence `ar4-qual-20261227/fullqual_hcq8/native_bench.json` vs
 `full-qual-20261227/retune_mmqauto_baseline_bench.json`):
 
 | Arm | c=1 median tok/s | c=2 aggregate median tok/s | 5.4K prompt cells | Load |
 |---|---:|---:|---:|---:|
-| AR4 native AutoRound4 | **150.5** (145.7–151.7) | **189.3** (187.1–190.1) | 1.66–1.89 s | 30.02 s |
+| AR4 native AutoRound4 + HC_Q8 | **161.2** (157.8–162.7) | **203.2** (200.1–205.1) | 1.68–1.88 s | 30.01 s |
 | UD-Q4_K_XL baseline | **148.2** (143.8–151.2) | **189.6** (186.1–190.0) | 1.85–1.97 s | 28.02 s |
 
-Native AR4 is at throughput parity (+1.6% c=1, −0.2% c=2) and slightly faster on prompt cells; this is parity, not
-a speed win.
+Native AR4 is **+8.8% c=1 / +7.2% c=2** faster than the matched baseline and faster on prompt cells. Before the
+native HC_Q8 dense hook (below), the same pack measured **150.5** (145.7–151.7) / **189.3** (187.1–190.1) tok/s
+(parity, +1.6% / −0.2%). Evidence: `fullqual_hcq8/native_bench.json` and `fullqual/native_bench.json`.
 
 **AR4 vs the Q4_0 repack** (same engine/flags, one B70, context 32768, MTP spec3, `--batch 4`, local NVMe,
 identical weights):
@@ -107,7 +109,8 @@ rerun (`ar4-qual-20261227/fullqual_hcq8/`, build engine `691f63ba…`) passed: 1
 MTP parity **3/3**, vision **4/6** (known white-field ambiguity), fixed quality probe **22/24** (greedy 11/12 +
 sampled 11/12; failures `q9`, `s9`), load 30.01 s.  Decode rose to **161.2 tok/s c=1 / 203.2 tok/s c=2** (vs
 baseline 148.2 / 189.6 = **+8.8% / +7.2%**), with prompt cells 1.68–1.88 s vs baseline 1.85–1.97 s.  The frozen
-release predates the HC_Q8 hook and must be rebuilt before publishing this result.
+release was then rebuilt with the hook (engine `ce7fd1a4…`, MANIFEST 544/544 OK `0b28c7a3…`) and smoke-tested
+(`release_smoke_hcq8/`: load 32.02 s, answer `4`).  Evidence: `ar4-qual-20261227/fullqual_hcq8/`.
 
 ## Multi-card layouts (2026-12-27)
 
@@ -127,20 +130,20 @@ Evidence: `ar4-qual-20261227/multicard/result.json`.
 ## Full qualification on `xe0` (2026-12-27)
 
 Single Arc Pro B70 (`0000:03:00.0`), local NVMe, production server untouched on `xe2/32124`, build engine SHA-256
-`8e71f77e2b2d5c8377b6eaf33dcd2c945f27d771bb9b9c3413530983ab856279` (release `05b9ddf6…`), frozen AR4 pack, `--max-context 131072
---kv int8 --kv-resident 0 --mmap-experts --resident-budget-gib 10 --ple-io direct --spec 4 --draft mtp
---vision` with dynamic vision, `--batch 2`. Evidence: `ar4-qual-20261227/fullqual/native_summary.json` and suite
-JSON files.
+`691f63ba2d81f30ca7582b2c170ca5241f35ffcaa00ad0c280a7ef66169a887a` (rebuilt frozen release `ce7fd1a4…`), frozen AR4
+pack, `--max-context 131072 --kv int8 --kv-resident 0 --mmap-experts --resident-budget-gib 10 --ple-io direct
+--spec 4 --draft mtp --vision` with dynamic vision, `--batch 2`. Evidence:
+`ar4-qual-20261227/fullqual_hcq8/native_summary.json` and suite JSON files.
 
 | Gate | Result |
 |---|---|
-| Load | **30.02 s** |
+| Load | **30.01 s** |
 | 131K core (`qual.py core`, ladder 8K/32K/120K, cache reuse, 2×96K, 4×24K, over-limit, cancel/recovery) | **20/20 PASS** |
 | Tools (`qual.py tools`) | **40/40 PASS** |
 | Vision (`qual.py vision`) | **4/6** (multi-image + video pass; ambiguous red-rectangle-on-white PNG answers `white`; solid red returns `red`; same known ambiguity as the GGUF reference, engine/SVE bytes identical) |
 | MTP on/off parity (`4`, `Tokyo`, `XEWAY-NATIVE-PARITY`) | **3/3 PASS** |
-| Throughput parity vs matched UD-Q4_K_XL (131K, spec4) | **150.5 vs 148.2 tok/s c=1; 189.3 vs 189.6 c=2; prompt 1.66–1.89 vs 1.85–1.97 s** |
-| Quality (fixed 24-question probe) | **parity** — see below |
+| Throughput vs matched UD-Q4_K_XL (131K, spec4, with HC_Q8) | **161.2 vs 148.2 tok/s c=1 (+8.8%); 203.2 vs 189.6 c=2 (+7.2%); prompt 1.68–1.88 vs 1.85–1.97 s** |
+| Quality (fixed 24-question probe) | **22/24 vs 21/24** — see below |
 
 ### Quality gate (deterministic seeded requests; fixed 24-question probe)
 
@@ -161,6 +164,9 @@ half is reproducible, and a run needing every request bit-reproducible can pass 
 `greedy_quality_20261227/`.
 
 ## Matched A/B against vLLM-XPU
+
+> Note: this A/B ran before the native `XESTRATA_HC_Q8` dense hook; the current native engine is faster on the
+> same pack (see the 131K matched result above).
 
 `ar4-qual-20261227/bench_ab.py` runs both arms on one B70 (`xe0`, `0000:03:00.0`), local NVMe storage, context
 32768, MTP enabled (native `--spec 3` = one target + two drafts; vLLM-XPU sidecar MTP-2), four 512-token writing

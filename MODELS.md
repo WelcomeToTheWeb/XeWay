@@ -220,17 +220,18 @@ than Q4_0 repack; per-file SHA-256 in `xeway_model.json`), linked at
 `xeway get qwen4-35b-autoround-native INT4` writes a config that reads only `--pack`, with the pack's native MTP
 drafts and dynamic vision; private Hub artifact `XeWay/Model-INTx-Autoround`.
 
-**Qualified 2026-12-27** (one Arc Pro B70 `xe0`, local NVMe, 131K context, frozen release `xeway-1.3.0-native-rc1`,
-engine SHA-256 `05b9ddf6...`): 131K core **20/20**, tools **40/40**, MTP on/off parity **3/3**, vision **4/6** (the
-known red-rectangle-on-white ambiguity, same encoding as the GGUF reference). Fixed 24-question probe after seeded
-deterministic mode: **22/24** (greedy 11/12 + sampled 11/12; only q9/s9 fail) vs matched UD-Q4_K_XL **21/24**;
-deterministic greedy-24 comparison **20/24 vs 20/24**. Seeded requests (`seed=N`) now fix the verify windows and
-disable lookup/copy-edit drafts so the same seed replays the same sampled text; greedy seedless requests still use
-the cost-aware window policy. Layer split (20/20) and two single-card replicas are smoke-tested on two cards
-(`xe0`+`xe1`); tensor parallel/helper are not offered. Matched decode **150.5 tok/s c=1 / 189.3 c=2** vs baseline
-**148.2 / 189.6** (+1.6% / −0.2%, parity, not a speed win), prompt cells 1.66–1.89 s vs 1.85–1.97 s, load 30.02 s.
-Evidence and format details:
-[`docs/AUTOROUND4_NATIVE_FORMAT.md`](docs/AUTOROUND4_NATIVE_FORMAT.md).
+**Qualified 2026-12-27** (one Arc Pro B70 `xe0`, local NVMe, 131K context, rebuilt frozen release
+`xeway-1.3.0-native-rc1`, engine SHA-256 `ce7fd1a4...` with the native `XESTRATA_HC_Q8` dense path): 131K core
+**20/20**, tools **40/40**, MTP on/off parity **3/3**, vision **4/6** (the known red-rectangle-on-white ambiguity,
+same encoding as the GGUF reference). Fixed 24-question probe after seeded deterministic mode: **22/24** (greedy
+11/12 + sampled 11/12; only q9/s9 fail) vs matched UD-Q4_K_XL **21/24**; deterministic greedy-24 comparison
+**20/24 vs 20/24**. Seeded requests (`seed=N`) now fix the verify windows and disable lookup/copy-edit drafts so the
+same seed replays the same sampled text; greedy seedless requests still use the cost-aware window policy. Layer
+split (20/20) and two single-card replicas are smoke-tested on two cards (`xe0`+`xe1`); tensor parallel/helper are
+not offered. Matched decode with the HC_Q8 dense path: **161.2 tok/s c=1 / 203.2 c=2** vs baseline
+**148.2 / 189.6** (**+8.8% / +7.2%**), prompt cells 1.68–1.88 s vs 1.85–1.97 s, load 30.01 s. The earlier pre-HC_Q8
+measurement was 150.5 / 189.3 (+1.6% / −0.2%, parity); see the ablation in the format doc. Evidence and format
+details: [`docs/AUTOROUND4_NATIVE_FORMAT.md`](docs/AUTOROUND4_NATIVE_FORMAT.md).
 
 | AutoRound tier | Status |
 | --- | --- |

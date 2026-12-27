@@ -9,14 +9,15 @@ Stage B native AutoRound pack v1 writer, the C++ loader (Stage B2), optional Q8_
 adapters (Stage B4) and the local catalog/config variant `qwen4-35b-autoround-native` (`XeWay Native`, Stage B5) are
 implemented and GPU-qualified. The first Q4_0-repack qualification (Stage B6) failed quality (19/24 vs 21/24) and
 throughput; the native **AutoRound4** W4A16 layout (`docs/AUTOROUND4_NATIVE_FORMAT.md`, Stage B7) keeps the checkpoint's
-own packed words/scales and closes the gates on `xe0` (local NVMe, production untouched on `xe2/32124`):
-131K core **20/20**, tools **40/40**, MTP on/off parity **3/3**, vision **4/6** (known test-image ambiguity shared
-with the GGUF reference), fixed 24-question probe **22/24 vs matched UD-Q4_K_XL 21/24** (deterministic greedy-24
-check 20/24 vs 20/24), and throughput
-**150.5 vs 148.2 tok/s c=1 / 189.3 vs 189.6 tok/s c=2** with prompt cells **1.66–1.89 s vs 1.85–1.97 s** (parity,
-not a speed win). The frozen release was rebuilt (`release/xeway-1.3.0-native-rc1`, engine `xestrata-engine` SHA-256
-`61bce11314d4151a8ace2f327c8678bd66c1a47e5482bf9d9882bb187d965402`), the catalog now points at the frozen AR4 pack,
-and the private Hub artifact `XeWay/Model-INTx-Autoround` was uploaded. Seeded serve requests now run a deterministic
+own packed words/scales and closes the gates on `xe0` (local NVMe, production untouched on `xe2/32124`). Final gates
+after adding the native `XESTRATA_HC_Q8` dense path (`fullqual_hcq8/`): 131K core **20/20**, tools **40/40**, MTP
+on/off parity **3/3**, vision **4/6** (known test-image ambiguity shared with the GGUF reference), fixed 24-question
+probe **22/24 vs matched UD-Q4_K_XL 21/24** (deterministic greedy-24 check 20/24 vs 20/24), load 30.01 s, and
+throughput **161.2 vs 148.2 tok/s c=1 (+8.8%) / 203.2 vs 189.6 tok/s c=2 (+7.2%)** with prompt cells **1.68–1.88 s
+vs 1.85–1.97 s**. The earlier pre-HC_Q8 result was 150.5/189.3 tok/s (parity). The frozen release was rebuilt with the
+HC_Q8 hook (`release/xeway-1.3.0-native-rc1`, engine `xestrata-engine` SHA-256
+`ce7fd1a4f5dea0e58673a8e1e57a9478128451de459b8c5b5a760f06968a51bd`), the catalog points at the frozen AR4 pack, and
+the private Hub artifact `XeWay/Model-INTx-Autoround` was uploaded. Seeded serve requests run a deterministic
 window/draft mode (Stage B8), so the seeded sampled probe replays; greedy seedless requests still use the cost-aware
 window policy (see the AR4 doc).**
 
@@ -361,10 +362,9 @@ implemented in the writer/engine and qualified as the promoted INT4 pack; full l
   misses s9/s11). After the Stage B8 deterministic seeded-request mode, the fixed probe (`qual_det_final/`) scored
   **22/24** (greedy 11/12 + sampled 11/12; only q9/s9 fail) vs baseline 21/24; deterministic greedy-24 remains
   20/24 vs 20/24. Evidence: `ar4-qual-20261227/` (fullqual + `qual_det_final/` + `greedy_quality_20261227/`).
-- **Release:** `release/xeway-1.3.0-native-rc1` rebuilt with engine SHA-256
-  `61bce11314d4151a8ace2f327c8678bd66c1a47e5482bf9d9882bb187d965402` (`MANIFEST.sha256` 544/544 OK, SHA-256
-  `d011da77106f3b6ffc8be712d9dc3d67890c179a3e66f853de0b73613bd56209`); frozen-release server smoke on the AR4 pack
-  returned `4`.
+- **Release:** interim `release/xeway-1.3.0-native-rc1` build (engine SHA-256 `61bce113…`) was superseded by the
+  final HC_Q8 rebuild below (engine `ce7fd1a4…`, MANIFEST 544/544 OK `0b28c7a3…`, smoke `release_smoke_hcq8/`
+  returned `4`).
 - **Catalog:** `qwen4-35b-autoround-native` points at the frozen AR4 pack; `xeway sizes` shows `INT4 44.2 GB needs
   19.2 GiB ... 256K x1 local files ready`, and `xeway get ... INT4` generated the config without stale
   `STRATA_PREFILL_MMQ=0`.
@@ -421,8 +421,9 @@ all **0 failures**, CPU/GPU relative error ~1e-2.  Real packs built from the loc
 AutoRound-calibrated checkpoint) at `xeway-native-auto-round-ar{8,3,2}-v1`: experts 32,715,571,200 B (INT8),
 13,086,228,480 B (INT3), 9,059,696,640 B (INT2); manifests `d66f513f…`, `cafdc9ec…`, `a14e3971…`; GPU smoke on
 `xe0`: INT8 `4`/`Tokyo`, INT3 `4`/`Tokyo`, INT2 `2` (wrong)/verbose `Tokyo` (quality degraded, no quality gate).
-Frozen release rebuilt (engine `61bce113…`, MANIFEST 544/544 OK `d011da77…`).  Catalog tiers remain planned until
-calibrated AutoRound checkpoints and full quality/speed gates are available.
+Frozen release rebuilt then (engine `61bce113…`, MANIFEST 544/544 OK `d011da77…`; later rebuilt with the HC_Q8 hook
+to final engine `ce7fd1a4…`, MANIFEST `0b28c7a3…`).  Catalog tiers remain planned until calibrated AutoRound
+checkpoints and full quality/speed gates are available.
 
 ## Why native was only at parity with UD-Q4_K_XL (2026-12-27 ablation)
 
@@ -437,7 +438,8 @@ The engine now calls `native_dense.load_hc_q8_only(wt, err)` for native packs wh
 (`build/engine-qwen4-verify/xestrata-engine`, SHA-256 `691f63ba2d81f30ca7582b2c170ca5241f35ffcaa00ad0c280a7ef66169a887a`);
 full gate rerun (`ar4-qual-20261227/fullqual_hcq8/`) passed: core 20/20, tools 40/40, MTP parity 3/3, vision 4/6,
 quality 22/24 (q9/s9 fail), load 30.01 s, **161.2 / 203.2 tok/s c=1/c=2** (+8.8% / +7.2% vs baseline 148.2/189.6)
-and prompt cells 1.68–1.88 s vs 1.85–1.97 s.  The frozen release still predates HC_Q8 and needs a rebuild.
+and prompt cells 1.68–1.88 s vs 1.85–1.97 s.  The frozen release was rebuilt with the hook (engine `ce7fd1a4…`,
+MANIFEST 544/544 OK `0b28c7a3…`) and smoke-tested (`release_smoke_hcq8/`: load 32.02 s, math `4`).
 
 Other contributors to the earlier parity:
 - Both models fit all 10,240 experts in 32 GB VRAM (native 15.47 GiB, baseline 19.92 GiB); active expert bytes are
@@ -455,22 +457,21 @@ Evidence: `ar4-qual-20261227/ablation_summary.json` and `ablate/{baseline_hc0,na
 
 ## Remaining work
 
-1. **Rebuild frozen release with the HC_Q8 hook** (current release `61bce113…` predates it) and publish/refresh
-   the updated throughput/quality evidence (`161.2/203.2` tok/s, 22/24); no pack change is needed.
-2. **AutoRound quant tiers INT8/INT3/INT2:** native formats/kernels (`AutoRound8/3/2`) and local expert packs are
+1. **AutoRound quant tiers INT8/INT3/INT2:** native formats/kernels (`AutoRound8/3/2`) and local expert packs are
    built and parity-tested; upstream `intel-ai` still publishes no AutoRound-calibrated INT8/INT3/INT2 checkpoint
    (`W4A16`, `MXFP4`, `MXFP8`, `MXFP4-Tuning` only).  Local packs were derived from the blockwise-FP8 base source
    (INT8/INT3 smoke pass; INT2 smoke quality visibly degraded); they stay local-only and catalog tiles stay planned
    until an AutoRound-calibrated checkpoint + full quality/benchmark gates exist.  MXFP4/MXFP8/FP8 compressed-tensors
    checkpoints remain on the sidecar path (no native expert/dense kernels).
-3. **Native-pack tensor parallel / helper layout:** layer split and two single-card replicas are smoke-tested; TP
+2. **Native-pack tensor parallel / helper layout:** layer split and two single-card replicas are smoke-tested; TP
    halves for the native pack and helper-card layout are not implemented/qualified yet (`no_tensor`, `no_helper`).
-4. **vLLM-XPU sidecar GPU lifecycle/vision:** the matched A/B is done; running the catalog sidecar config through
+3. **vLLM-XPU sidecar GPU lifecycle/vision:** the matched A/B is done; running the catalog sidecar config through
    real `xeway start/status/stop` on GPU (RAM guard refused beside production), and vision/>32K qualification, remain
    open (see its doc).
-5. **Stage A physical pruning (remainder):** the CUTLASS/HIP-kitchen vendor modules are removed; remaining inherited
+4. **Stage A physical pruning (remainder):** the CUTLASS/HIP-kitchen vendor modules are removed; remaining inherited
    vendor sources/docs/CMake branches and Windows packaging are left as follow-up cleanup so the qualified Intel build
    stays available throughout.
-6. **Commits:** all changes remain uncommitted on the worktree branch pending review.
+5. **Hub distribution:** `XeWay/Model-INTx-Autoround` holds the private AR4 pack and model card; refresh the card
+   with the final HC_Q8 results and decide additional artifact uploads (AutoRound safetensors checkpoint, tier packs).
 
 Local-storage rule still applies to any GPU run.
