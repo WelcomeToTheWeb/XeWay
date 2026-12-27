@@ -457,8 +457,8 @@ Evidence: `ar4-qual-20261227/ablation_summary.json` and `ablate/{baseline_hc0,na
 
 ## Stage B10 — native-pack tensor-parallel layout (2026-12-27)
 
-Native packs now support the tensor-parallel layout for Qwen4 on a pair of Intel Arc cards (the catalog's native
-family offers `one`, `split`, `tensor`, `replicas`; `no_helper` stays).
+Native packs support all five xeway layouts for Qwen4: `one`, `split`, `tensor`, `replicas`, and `helper` (the catalog's
+native family no longer sets `no_helper`).
 
 - **Half splitter:** `engine/tools/native_pack_half.py --pack SRC --out HALF0 HALF1` writes the two halved native
   packs used by the `qwen4_35b_a3b_tp2` engine: dense/index tensors cut by the same head/GDN/FFN rules as
@@ -497,8 +497,15 @@ family offers `one`, `split`, `tensor`, `replicas`; `no_helper` stays).
   single-card 161.2 / 203.2 (**+16.8% / +14.5%**) and baseline 148.2 / 189.6 (**+27.1% / +22.7%**); prompt cells
   **1.96–2.23 s** vs single 1.68–1.88 s and baseline 1.85–1.97 s.  No draft-ring wait warnings.  Tests:
   `tests/test_native_tp_halves.py` (tool split exactness + xeway layout round-trip/fit) plus the focused suite.
-- **Still open:** helper-card layout for native packs (`no_helper`), 4/6/8-card pair measurement (built by xeway's
-  pair layout), smaller-VRAM/Alchemist measurement, and a full quality gate for the tokenizer-free local tier packs.
+- **Helper card (`xe0`+`xe1`, local NVMe, `ar4-qual-20261227/native_tp/helper_smoke/result.json`):** the native pack
+  runs with the AR4 helper expert tier (`--expert-cache 6000 --expert-cache-device1 3000`; load **40.02 s**, math 4
+  and capital Tokyo **2/2**).  Engine log confirms `CUDA1: 3000 additional experts, 4.53 GiB` and 2,400+ helper
+  expert entries per request, so `RemoteExperts` accepts AR4 via `native_expert_grouped`; the earlier refusal was a
+  full-primary-cache artifact ("no unclaimed experts remain"), not missing kernel support.  xeway unit tests cover
+  helper config/undo, 4/6/8-card tensor pairs and 16/24 GiB fit.
+- **Still open:** measured 4/6/8-card pair runs (built by xeway's pair layout; only the 2-card pair is
+  hardware-measured here), smaller-VRAM/Alchemist hardware measurement (fit is covered by unit tests), and a full
+  quality gate for the tokenizer-free local tier packs.
 
 ## Remaining work
 
@@ -508,9 +515,10 @@ family offers `one`, `split`, `tensor`, `replicas`; `no_helper` stays).
    (INT8/INT3 smoke pass; INT2 smoke quality visibly degraded); they stay local-only and catalog tiles stay planned
    until an AutoRound-calibrated checkpoint + full quality/benchmark gates exist.  MXFP4/MXFP8/FP8 compressed-tensors
    checkpoints remain on the sidecar path (no native expert/dense kernels).
-2. **Native-pack multi-card scaling:** tensor parallel on one two-B70 pair is qualified (Stage B10); layer split and
-   two replicas are smoke-tested.  Helper-card layout (`no_helper`), 4/6/8-card pair measurement, and Alchemist /
-   smaller-VRAM native-pack shapes remain unmeasured.
+2. **Native-pack multi-card scaling:** tensor parallel on one two-B70 pair is qualified (Stage B10), layer split,
+   two replicas and the helper-card tier are smoke-tested, and xeway exposes all five layouts.  Measured 4/6/8-card
+   pair runs and Alchemist / smaller-VRAM hardware runs remain open (covered by xeway unit tests, not claimed as
+   measured).
 3. **vLLM-XPU sidecar GPU lifecycle/vision:** the matched A/B is done; running the catalog sidecar config through
    real `xeway start/status/stop` on GPU (RAM guard refused beside production), and vision/>32K qualification, remain
    open (see its doc).

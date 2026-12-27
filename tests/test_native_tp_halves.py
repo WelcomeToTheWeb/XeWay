@@ -477,15 +477,71 @@ class NativeTensorLayout(unittest.TestCase):
                              "--max-context", "4096", "--vram-reserve-mib", "512"],
                     "env": {}, "xeway": {"family": FAMILY}}
 
-    def test_catalog_and_choices_offer_tensor_not_helper(self):
+    def test_catalog_and_choices_offer_all_five_layouts(self):
         e = X.variant(FAMILY)
         self.assertFalse(e.get("no_tensor"))
-        self.assertTrue(e.get("no_helper"))
+        self.assertFalse(e.get("no_helper"))
         self.assertTrue(X.tp_family(e))
-        choices, _why = X.layout_choices({"id": "x", "cfg": self.cfg})
-        self.assertIn("tensor", choices)
-        self.assertNotIn("helper", choices)
-        self.assertIn("split", choices)
+        choices, why = X.layout_choices({"id": "x", "cfg": self.cfg})
+        self.assertEqual(choices, list(X.LAYOUTS))
+        self.assertEqual(why, "")
+
+    def test_helper_layout_shapes_native_config(self):
+        cfg = X.layout_cfg(self.cfg, "helper", helper_mib=6000, cards=[A, B])
+        self.assertEqual(X.layout_of(cfg)["layout"], "helper")
+        self.assertEqual(X.arg_of(cfg, "--expert-cache-device1"), "6000")
+        self.assertEqual(cfg["gpu_pci"], A)
+        self.assertEqual(cfg["env"]["ONEAPI_DEVICE_SELECTOR"], "level_zero:0,1")
+        self.assertEqual(X.arg_of(cfg, "--pack"), str(self.pack))
+        back = X.undo_layout(cfg)
+        self.assertEqual(sorted(back["args"]), sorted(self.cfg["args"]))
+        self.assertEqual(back["env"], self.cfg["env"])
+        self.assertEqual(back["gpu_pci"], self.cfg["gpu_pci"])
+
+    def test_tensor_pairs_on_four_six_eight_cards(self):
+        # xeway pairs cards for the tensor layout (the 2-card pair is hardware-qualified; larger counts are
+        # code/unit-covered here, not claimed as measured)
+        fake = [f"0000:{i:02x}:00.0" for i in range(1, 9)]
+        old_cards = X._intel_cards
+        X._intel_cards = lambda: [(c, f"/sys/{i}") for i, c in enumerate(fake)]
+        try:
+            X.make_tp_halves({"id": "x", "cfg": self.cfg}, say=lambda s: None)
+            with mock.patch.object(X, "tp_missing", lambda c: []), \
+                    mock.patch.object(X, "model_need", lambda m: {"resident": 20 * GiB}):
+                for n, pairs in ((4, 2), (6, 3), (8, 4)):
+                    cards = fake[:n]
+                    cfg = X.layout_cfg(dict(self.cfg, gpu_pci=cards[0]), "tensor", cards=cards)
+                    reps = cfg["replicas"]
+                    self.assertEqual(len(reps), pairs, n)
+                    self.assertEqual([r["gpus"] for r in reps],
+                                     [cards[i:i + 2] for i in range(0, n, 2)], n)
+                    self.assertNotIn("ONEAPI_DEVICE_SELECTOR", cfg["env"])
+                    self.assertEqual(X.arg_of(cfg, "--tp-device"), cards[1])
+                    self.assertEqual(X.arg_of(cfg, "--tp-pack"), str(self.pack) + "-tp2-r1")
+                    self.assertTrue(cfg["exe"].endswith(X.TP_ENGINE))
+                    back = X.undo_layout(cfg)
+                    self.assertEqual(sorted(back["args"]), sorted(self.cfg["args"]))
+        finally:
+            X._intel_cards = old_cards
+
+    def test_tp_fit_smaller_vram_shapes(self):
+        X.make_tp_halves({"id": "x", "cfg": self.cfg}, say=lambda s: None)
+        # The synthetic pack is tiny; use an AR4-sized sparse half pack for the fit formula: GPU 0 holds the
+        # 8.30 GB expert half beside the 3.18 GB dense half, so 16 GiB fails at 131K x 2 while 24 GiB fits.
+        half = self.root / "small-vram-half"
+        half.mkdir()
+        rows = [f"{i} 1481834502 1481834502 {i * 256 * 811008} 811008" for i in range(40)]
+        (half / "native_experts.txt").write_text(
+            f"# xestrata native experts xs1: ... (n_expert 256, total {40 * 256 * 811008})\n" + "\n".join(rows) + "\n")
+        with open(half / "dense.bin", "wb") as fh:
+            fh.truncate(3183968000)
+        cfg = X.layout_cfg(self.cfg, "tensor", cards=[A, B])
+        with mock.patch.object(X, "tp_halves", lambda c: {"pack": [str(half), str(half)], "native": [],
+                                                          "mtp": [None, None]}):
+            ft16 = X.tp_fit(cfg, ctx=131072, par=2, card=16 * GiB)
+            self.assertFalse(ft16["fits"])
+            ft24 = X.tp_fit(cfg, ctx=131072, par=2, card=24 * GiB)
+            self.assertTrue(ft24["fits"])
 
     def test_tp_halves_uses_native_pack_half_dirs(self):
         h = X.tp_halves(self.cfg)

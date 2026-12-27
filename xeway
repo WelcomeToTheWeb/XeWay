@@ -1939,7 +1939,7 @@ CATALOG = [
     # self-contained pack directory goes in MODELS_DIR/<dir>; no GGUF weight or metadata shard, no Hub download.
     {"family": "qwen4-35b-autoround-native", "group": "qwen4", "author": "XeWay Native",
      "title": "Qwen4-35B-A3B XeWay Native", "arch": "qwen",
-     "kind": "native", "local": True, "local_kind": "native-pack", "no_helper": True,
+     "kind": "native", "local": True, "local_kind": "native-pack",
      "by": "XeWay Native pack with AutoRound quantization",
      "engine": "unsloth", "geometry": "qwen4_35b_a3b",
      "about": "XeWay Native pack: AutoRound INT4 in the native AutoRound4 group-128 layout (4.125 bpw; Q8_0 dense/PLE, Q8_0 draft); native MTP drafts, vision and video; INT8, INT3 and INT2 planned",
