@@ -401,9 +401,13 @@ added in Stage B10 below.
 `third_party/main/rocm-device-libs/`, `cmake/StrataEmbed.cmake`, `HIP_KITCHEN`/`CUTLASS` CMake blocks and
 packaging/notice entries).  Also reduced `src/core/hip_arena.cpp` (838 -> 34 lines) and
 `src/kernels/xe/cublaslt_gemm.cpp` (580 -> 28 lines) to the no-op coherent-host/USM and false stubs the shared callers
-need on Intel.  A fresh CMake configure with the `XEWAY_INTEL_ONLY` profile succeeds.  Remaining inherited vendor
-branches/docs (cuDNN/AOTriton CMake blocks, Windows packaging, vendor branches in common kernels) stay follow-up
-cleanup.
+need on Intel.  A fresh CMake configure with the `XEWAY_INTEL_ONLY` profile succeeds.  Stage A remainder (2026-12-27):
+removed the cuDNN-Frontend and AOTriton CMake build blocks, `third_party/main/{cudnn-frontend,aotriton}` license
+trees, the Windows cross-toolchain and packaging scripts (`cmake/toolchain-windows-msvc.cmake`,
+`tools/package/{windows.sh,windows_bundle.py,win_rocm.sh,obs/rocm7_stubs_build.py}`, `tools/xemaya/win_build.sh`),
+the Windows branch of `tools/package/build.sh` and the vendor notice rows; CMake reconfigure with
+`XEWAY_INTEL_ONLY=ON` succeeds and `tests/test_engine_intel_profile.py` asserts the removals.  Inherited vendor prose
+in upstream engine docs and `setup.py` paths remain incidental upstream code, not XeWay support.
 
 ## Stage B9 — AutoRound INT8/INT3/INT2 expert tiers (2026-12-27)
 
@@ -519,12 +523,13 @@ native family no longer sets `no_helper`).
    two replicas and the helper-card tier are smoke-tested, and xeway exposes all five layouts.  Measured 4/6/8-card
    pair runs and Alchemist / smaller-VRAM hardware runs remain open (covered by xeway unit tests, not claimed as
    measured).
-3. **vLLM-XPU sidecar GPU lifecycle/vision:** the matched A/B is done; running the catalog sidecar config through
-   real `xeway start/status/stop` on GPU (RAM guard refused beside production), and vision/>32K qualification, remain
-   open (see its doc).
-4. **Stage A physical pruning (remainder):** the CUTLASS/HIP-kitchen vendor modules are removed; remaining inherited
-   vendor sources/docs/CMake branches and Windows packaging are left as follow-up cleanup so the qualified Intel build
-   stays available throughout.
+3. **vLLM-XPU sidecar GPU lifecycle/vision:** the matched A/B and real `xeway start/status/stop` lifecycle
+   qualification (13/13: tools 40/40, SSE streaming, reasoning/JSON, 30K needle, over-limit refusal, concurrency,
+   4×512 at 237 tok/s, MTP-2 acceptance) are done; vision/>32K remain outside the sidecar scope and `/v1/status` has
+   no adapter (see its doc).
+4. **Stage A physical pruning:** CUTLASS/HIP-kitchen modules, AOTriton/cuDNN CMake blocks, vendor license trees and
+   Windows packaging scripts are removed and the `XEWAY_INTEL_ONLY` configure is re-verified; remaining inherited
+   vendor prose/setup.py paths are incidental upstream code outside the Intel support contract.
 5. **Hub distribution:** `XeWay/Model-INTx-Autoround` holds the private AR4 pack and the refreshed final HC_Q8 model
    card; the AutoRound safetensors checkpoint is mirrored privately at `XeWay/Qwen4-35B-A3B-W4A16-AutoRound` (same
    upstream revision, 39 files, 65.9 GB, model card + preserved upstream README).  INT8/INT3/INT2 tier packs stay

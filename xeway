@@ -1957,8 +1957,9 @@ CATALOG = [
     # as qwen4-35b-autoround without GGUF conversion (compressed-tensors WNA16 experts, MTP-2, PLE disk_offload).
     # Local-only: place (or symlink) the checkpoint directory in MODELS_DIR/<dir>; no Hub download.  Language-only and
     # 32K-tested; matched XeWay-native vs vLLM-XPU A/B done 2026-12-27 (one card, 32K, local NVMe, MTP-2 vs native
-    # spec3: native 145.0 vs 96.7 tok/s c=1, 237.1 vs 242.6 c=4); vision, >32K context and lifecycle GPU qualification
-    # remain follow-up.
+    # spec3: native 145.0 vs 96.7 tok/s c=1, 237.1 vs 242.6 c=4); real GPU xeway start/status/stop lifecycle qualified
+    # 2026-12-27 (13/13 checks, tools 40/40, 30K needle, concurrency, MTP-2 acceptance); vision and >32K remain
+    # outside this sidecar route.  memory_gb is an admission estimate; --memory is a cgroup ceiling, not pinned RAM.
     {"family": "qwen4-35b-autoround-vllm", "group": "qwen4", "author": "Intel (AutoRound, vLLM-XPU)",
      "title": "Qwen4-35B-A3B W4A16 AutoRound (vLLM-XPU sidecar)", "arch": "qwen",
      "kind": "safetensors", "backend": "vllm-xpu", "local": True, "local_kind": "checkpoint",

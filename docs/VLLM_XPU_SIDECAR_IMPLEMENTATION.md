@@ -4,10 +4,12 @@ Updated: 2026-12-27. An Intel-first Tier A runtime path under [INTEL_SUPPORT_CON
 safetensors checkpoints (AutoRound W4A16/compressed-tensors, FP8, later Intel formats) served by a stock pinned
 vLLM-XPU container, wrapped in ordinary XeWay config/lifecycle/routing/logging.
 
-Status: **Host-side lifecycle, catalog/config generation, routing, logging, storage checks, command validation and
-delete/stop cleanup are implemented and covered by tests (`tests/test_sidecar.py`). Real GPU qualification through
-the XeWay lifecycle for the AutoRound checkpoint is still open; the earlier standalone vLLM-XPU measurements are
-recorded in [AUTOROUND_QWEN4_W4A16_IMPLEMENTATION.md](AUTOROUND_QWEN4_W4A16_IMPLEMENTATION.md).**
+Status: **Host-side lifecycle, catalog/config generation, routing, logging, storage checks, command validation,
+delete/stop cleanup and real GPU lifecycle qualification for the AutoRound checkpoint are implemented and tested.**
+The real GPU lifecycle run is in `ar4-qual-20261227/sidecar_lifecycle/`; the earlier standalone vLLM-XPU measurements
+are recorded in [AUTOROUND_QWEN4_W4A16_IMPLEMENTATION.md](AUTOROUND_QWEN4_W4A16_IMPLEMENTATION.md).  The native
+AutoRound4 pack remains the primary single-stream path; this sidecar is the optional fallback/high-concurrency route
+and the path for compressed-tensors formats without a native kernel.
 
 ## Architecture
 
@@ -92,8 +94,11 @@ engine binary):
 - **Settings:** `xeway set`/TUI can update a sidecar config's port, access, aliases, API key, context
   (`max_model_len`), concurrency (`parallel`/`--max-num-seqs`) and GPU list. Native XeWay layer/helper layouts, `--kv`,
   PLE mode and vision settings are refused with a clear message because they are not sidecar capabilities.
-- **Memory planning:** `start_plan` uses the sidecar's `memory_gb` for the beside-another-server RAM check and its GPU
-  list for card conflicts. It does not run the native GGUF fit estimator.
+- **Memory planning:** `start_plan` uses the sidecar's `memory_gb` (default 44 GiB) as a conservative admission
+  estimate for the beside-another-server RAM check and its GPU list for card conflicts; Docker's `--memory`
+  (`vllm.memory`, default `44g`) is a cgroup ceiling, not pinned or preallocated RAM.  The BF16 PLE table is not
+  copied into host RAM with `disk_offload: true`; it stays in the checkpoint shards on local NVMe/SSD.  It does not
+  run the native GGUF fit estimator.
 - **Storage:** `storage_paths`/`storage_warnings` include `vllm.checkpoint`; starting a sidecar whose checkpoint is on
   CIFS/SMB/NFS warns and records the local-storage requirement.
 
@@ -144,17 +149,48 @@ repeats.  Evidence: `ar4-qual-20261227/{native,vllm}_bench.json`.  Native wins c
 run spread at c=4 (better per-chat c=4).  This sidecar remains a fallback/high-concurrency option, not the primary
 single-stream path.
 
+## Real GPU lifecycle qualification (2026-12-27)
+
+One Arc Pro B70 (`xe0`, `0000:03:00.0`), local NVMe checkpoint
+`~/.local/share/xestrata/models/intel-Qwen4-35B-A3B-W4A16-BF16PLE-AutoRound/`, pinned image digest above, config id
+`xeway-qwen4-35b-a3b-autoround-vllm`, port 33202, production stopped on `xe2` for the window and restarted by the
+shell EXIT trap in its own `systemd-run --user --scope`.  The config was started/stopped through real
+`xeway start` / `xeway status` / `xeway stop`; config args match the catalog entry (including
+`--reasoning-parser qwen4 --enable-auto-tool-choice --tool-call-parser qwen4`,
+`--speculative-config ... mtp num_speculative_tokens=2`, `--engram-config '{"disk_offload": true}'`).
+
+- **Lifecycle/status:** `xeway start` ready in **90 s** (clean run with no concurrent download; the earlier cold run
+  during the MXFP4 download took 258 s).  `xeway status` reports `ready ... vllm-xpu sidecar` on `xe0`;
+  `/v1/models` and `/health` return 200; `/v1/status` returns 404 (vLLM has no XeWay status block).
+- **API/capabilities:** basic greedy text `391` 3/3 identical; SSE streaming 16 chunks, first 0.082 s, full answer;
+  JSON schema valid (`Reykjavik`, population 139811); reasoning-low produced separated `reasoning_content` and the
+  correct `0.05` answer; thinking-off produced no reasoning; **tools 40/40** (40 calls, 32.0 s).
+- **Context:** 30K-token needle (`prompt_tokens` 29487) answered `QX-7741-DELTA` in 24.28 s; 39K prompt refused
+  HTTP 400 with the `max_model_len=32768` message.
+- **Concurrency/speed:** 4 concurrent 512-token requests all HTTP 200, wall 8.47 s, **237.0 tok/s aggregate**;
+  single 512-token decode 4.96 s (**103.3 tok/s**).
+- **MTP-2:** vLLM log confirms `SpeculativeConfig(method='mtp', num_spec_tokens=2)` and reports mean acceptance
+  length **2.69–3.00** with average draft acceptance **84.5–100%** across the lifecycle requests.
+- **Result:** **13/13 checks passed** (`sidecar_lifecycle/result.json`, `qual.log`, `docker_logs.txt`,
+  `status_ready.log`, `prod_restart.log`).  The first config attempt without the catalog tool/reasoning parser args
+  failed tools with HTTP 400; the catalog-generated args fix that (`result_missing_catalog_args.json` kept as the
+  diagnostic record).
+
+Decisions from this window: **no `/v1/status` adapter** is added in this phase — `xeway status` uses `/v1/models`
+plus `/health` and reports running/ready without native engine metrics; the native web console remains native-only.
+**Vision and >32K context remain outside the sidecar scope** (`--language-model-only`, max model length 32768);
+they are available on the native path.  The 44 GB sidecar memory figure is an admission estimate/cgroup limit, not
+pinned RAM.
+
 ## Open qualification items
 
-1. The checkpoint is now copied to local NVMe at
-   `~/.local/share/xestrata/models/intel-Qwen4-35B-A3B-W4A16-BF16PLE-AutoRound/` (65,917,522,354 bytes, 39 files; the
-   local GGUF model zoo was removed on 2026-12-27 to make room). Run the catalog sidecar config through
-   `xeway start/status/stop`, tools 40/40, quality probes, streaming/reasoning/JSON, MTP-2, concurrency and 32K
-   context on the real GPU window. A 2026-12-27 `xeway start` attempt with the production server still up was refused
-   by the RAM guard (`needs about 44.0 GiB and 18.1 GiB is left`); the matched A/B above ran the supervisor directly
-   on `xe0`.
+1. ~~Run the catalog sidecar config through `xeway start/status/stop`, tools 40/40, streaming/reasoning/JSON, MTP-2,
+   concurrency and 32K context on the real GPU window.~~ **Done 2026-12-27: 13/13 checks, 90 s clean start, see
+   "Real GPU lifecycle qualification" above.  The full 24-question quality suite was not repeated in this lifecycle
+   sweep; the matched A/B and tools/reasoning/needle checks are recorded.**
 2. ~~Complete a matched XeWay-native-GGUF vs vLLM-XPU-sidecar A/B and record storage/card/context/release identity.~~ **Done 2026-12-27 (native AutoRound4 vs sidecar, one card, 32K, local NVMe, MTP): see table above.**
-3. Decide whether the sidecar needs an XeWay-style `/v1/status` adapter or console page; currently language-only
-   OpenAI endpoints and router forwarding work, but the native web console/status metrics do not exist on vLLM.
-4. Vision and >32K context remain outside this phase; native W4A16/compressed-tensors engine support remains deferred
-   until a concrete capability gap justifies it (contract Phase 3).
+3. ~~Decide whether the sidecar needs an XeWay-style `/v1/status` adapter or console page.~~ **Decision 2026-12-27:
+   no adapter in this phase; `xeway status` falls back to `/v1/models` + `/health`, and native console metrics stay
+   native-only.**
+4. Vision and >32K context remain outside this phase; native AutoRound4 now provides the primary W4A16 path with
+   native vision and 131K context, while MXFP4 native is implemented/being qualified and MXFP8 remains sidecar-only.
