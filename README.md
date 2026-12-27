@@ -14,7 +14,7 @@ $ xeway start xeway-qwen4-35b-a3b-ud-iq3-xxs
 $ curl http://127.0.0.1:32124/v1/chat/completions -d '{"messages":[{"role":"user","content":"Hello!"}]}'
 ```
 
-Version **1.3.0** · Linux · Intel Arc (Battlemage and Alchemist) · [model list and benchmarks](MODELS.md) · [changelog](CHANGELOG.md)
+Version **1.3.0** · Linux · Intel Arc only (Battlemage and Alchemist) · [model list and benchmarks](MODELS.md) · [changelog](CHANGELOG.md)
 
 ---
 
@@ -23,6 +23,9 @@ Version **1.3.0** · Linux · Intel Arc (Battlemage and Alchemist) · [model lis
 - **Big models on desktop GPUs.** Mixture-of-experts models from 6 GB up to 94 GB: the experts that don't fit in VRAM
   sit in RAM, and the most used ones are cached on the card. Example: Qwen3.8 Flash-Next (an 84 GB model) decodes at
   about 75 tok/s on a single 32 GB Arc Pro B70.
+- **Intel-native quantization.** The catalog includes Intel's **AutoRound W4A16** Qwen4 variant, prepared locally for
+  XeWay's Intel GGUF path: higher fixed quality than UD-Q4_K_XL (21/24 vs 19/24) at throughput parity, with a local
+  NVMe/SSD requirement for its BF16 PLE table. See [MODELS.md](MODELS.md#qwen4-35b-a3b-w4a16-autoround-intel-local).
 - **Fast decoding.** Speculative decoding with each model's MTP draft layer: about 125 tok/s on Qwen4-35B-A3B on one
   card.
 - **Drop-in APIs.** OpenAI (`/v1/chat/completions`, `/v1/responses`, `/v1/completions`), Anthropic (`/v1/messages`),
@@ -76,14 +79,17 @@ terminal UI.
 
 | | |
 | --- | --- |
-| **GPU** | An Intel Arc GPU: Arc Pro B70 / B60, Arc B580 / B570, Arc A770 / A750 and others. 32 GB cards run everything in [MODELS.md](MODELS.md); smaller cards run the smaller models. |
+| **GPU** | An Intel Arc GPU only: Alchemist (Arc A-series, such as A770 / A750 / A380) or Battlemage (Arc B-series, such as Arc Pro B70 / B60, Arc B580 / B570). 32 GB cards run everything in [MODELS.md](MODELS.md); smaller cards run the smaller models, using RAM for experts that do not fit. |
 | **CPU** | x86-64 with AVX2 |
 | **RAM** | 32 GB for the one-card models (Qwen4-35B-A3B, Qwen3.6-35B-A3B); 48–64 GB for Qwen3.8 Flash-Next; 96 GB to run two models at once |
-| **Disk** | About 10 GB for XeWay and its compiler, plus the models (6–94 GB each; NVMe recommended) |
+| **Disk** | About 10 GB for XeWay and its compiler, plus the models (6–94 GB each; local SSD/NVMe required for qualification and strongly recommended for serving) |
 | **System** | Linux with glibc 2.38+ (Ubuntu 24.04+, Fedora 40+), the `xe` or `i915` driver, Intel's compute runtime (Level Zero), Python 3.10+ |
-| **Optional** | `ffmpeg` (video input); Docker for the [monitoring stack](#monitoring) |
+| **Optional** | `ffmpeg` (video input); Docker for the vLLM-XPU sidecar and the [monitoring stack](#monitoring) |
 
-See [MODELS.md](MODELS.md) for exactly what each model needs.
+**Intel-only support.** XeWay supports Intel Arc Alchemist and Battlemage, from one card to multiple cards and from
+small to large VRAM. NVIDIA and AMD GPUs are out of scope. See the
+[Intel-only support contract](docs/INTEL_SUPPORT_CONTRACT.md) for the hardware matrix, artifact tiers, and local-storage
+benchmark rules. See [MODELS.md](MODELS.md) for exactly what each model needs.
 
 ## Install
 

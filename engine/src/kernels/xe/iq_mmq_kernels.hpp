@@ -10,6 +10,8 @@
 #include "strata/kernels/iq_mmq.hpp"
 #include "strata/kernels/mxfp4.hpp"
 #include "strata/kernels/nvfp4.hpp"
+#include "strata/kernels/autoround4.hpp"
+#include "strata/kernels/autoround_tiers.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/q8_act.hpp"
 #include "strata/kernels/swiglu_clamp.hpp"
@@ -92,7 +94,7 @@ struct Product {
 // image alone.
 #define STRATA_IQ_MMQ_TYPES_0(X) X(16) X(17) X(18)
 #define STRATA_IQ_MMQ_TYPES_1(X) X(kIqMmqFx + 16) X(kIqMmqFx + 17) X(kIqMmqFx + 18)
-#define STRATA_IQ_MMQ_TYPES_2(X) X(2) X(8) X(6)
+#define STRATA_IQ_MMQ_TYPES_2(X) X(2) X(8) X(6) X(autoround4::kType) X(autoround8::kType) X(autoround3::kType) X(autoround2::kType)
 #define STRATA_IQ_MMQ_TYPES_3(X) X(7) X(10) X(11)
 #define STRATA_IQ_MMQ_TYPES_4(X) X(12) X(13) X(14)
 #define STRATA_IQ_MMQ_TYPES_5(X) X(kNativeQ6KRows) X(kNativeQ8Rows) X(kBih3Planes)
@@ -525,6 +527,87 @@ template<> struct Dec<2> {   // Q4_0: d (code - 8), element j in qs[j]'s low nib
         return r;
     }
 };
+template<> struct Dec<autoround4::kType> {   // AutoRound W4A16 group-128: raw packed words, one scale per 128
+    static constexpr int QK = autoround4::kGroup, BSZ = autoround4::kBlockBytes;
+    static uint32_t spread16(uint32_t x) {
+        x &= 0xFFFFu;
+        x = (x | (x << 8)) & 0x00FF00FFu;
+        const uint32_t odd = x & 0x00F000F0u;
+        return ((x & 0xFF0FFF0Fu) | (odd << 4)) & 0xFFFFFFFFu;
+    }
+    static Sub get(const uint8_t* row, int sb, [[maybe_unused]] size_t row_bytes) {
+        const int block = sb / 4, sub = sb % 4;
+        const uint8_t* b = row + (size_t) block * autoround4::kBlockBytes;
+        const uint8_t* codes = b + 16 * sub;
+        Sub r;
+        for (int j = 0; j < 4; ++j) {
+            const uint32_t w = (uint32_t) get_int_b2(codes, j);
+            const uint32_t p0 = spread16(w), p1 = spread16(w >> 16);
+            r.v[2 * j] = (p0 + 0x78787878u) ^ 0x80808080u;
+            r.v[2 * j + 1] = (p1 + 0x78787878u) ^ 0x80808080u;
+        }
+        const uint16_t sh = (uint16_t) (b[64] | ((uint16_t) b[65] << 8));
+        r.s0 = r.s1 = (float) sycl::bit_cast<sycl::half>(sh);
+        return r;
+    }
+};
+template<> struct Dec<autoround8::kType> {   // AutoRound INT8 group-128: signed int8 codes + one fp16 scale
+    static constexpr int QK = autoround8::kGroup, BSZ = autoround8::kBlockBytes;
+    static Sub get(const uint8_t* row, int sb, [[maybe_unused]] size_t row_bytes) {
+        const int block = sb / 4, sub = sb % 4;
+        const uint8_t* b = row + (size_t) block * autoround8::kBlockBytes;
+        const uint8_t* codes = b + 32 * sub;
+        Sub r;
+        for (int j = 0; j < 8; ++j) r.v[j] = (uint32_t) get_int_b2(codes, j);   // 130-byte blocks: 2-byte aligned
+        const uint16_t sh = (uint16_t) (b[autoround8::kScaleOff] | ((uint16_t) b[autoround8::kScaleOff + 1] << 8));
+        r.s0 = r.s1 = (float) sycl::bit_cast<sycl::half>(sh);
+        return r;
+    }
+};
+template<> struct Dec<autoround3::kType> {   // AutoRound INT3 group-128: 3-bit affine codes + fp16 scale/bias
+    static constexpr int QK = autoround3::kGroup, BSZ = autoround3::kBlockBytes;
+    static Sub get(const uint8_t* row, int sb, [[maybe_unused]] size_t row_bytes) {
+        const int block = sb / 4, sub = sb % 4;
+        const uint8_t* b = row + (size_t) block * autoround3::kBlockBytes;
+        const uint8_t* codes = b + 12 * sub;
+        Sub r;
+        for (int j = 0; j < 8; ++j) {
+            uint32_t word = 0;
+            for (int k = 0; k < 4; ++k) {
+                const int bit = 3 * (4 * j + k);
+                const int by = bit >> 3, sh = bit & 7;
+                uint32_t v = (uint32_t) codes[by] >> sh;
+                if (sh > 5) v |= (uint32_t) codes[by + 1] << (8 - sh);
+                word |= (v & 7u) << (8 * k);
+            }
+            r.v[j] = word;
+        }
+        const uint16_t sh = (uint16_t) (b[autoround3::kScaleOff] | ((uint16_t) b[autoround3::kScaleOff + 1] << 8));
+        const uint16_t bh = (uint16_t) (b[autoround3::kBiasOff] | ((uint16_t) b[autoround3::kBiasOff + 1] << 8));
+        r.s0 = r.s1 = (float) sycl::bit_cast<sycl::half>(sh);
+        r.m = -(float) sycl::bit_cast<sycl::half>(bh);
+        return r;
+    }
+};
+template<> struct Dec<autoround2::kType> {   // AutoRound INT2 group-128: 2-bit affine codes + fp16 scale/bias
+    static constexpr int QK = autoround2::kGroup, BSZ = autoround2::kBlockBytes;
+    static Sub get(const uint8_t* row, int sb, [[maybe_unused]] size_t row_bytes) {
+        const int block = sb / 4, sub = sb % 4;
+        const uint8_t* b = row + (size_t) block * autoround2::kBlockBytes;
+        const uint8_t* codes = b + 8 * sub;
+        Sub r;
+        for (int j = 0; j < 8; ++j) {
+            const uint8_t by = codes[j];
+            r.v[j] = (uint32_t) (by & 3u) | ((uint32_t) ((by >> 2) & 3u) << 8) |
+                     ((uint32_t) ((by >> 4) & 3u) << 16) | ((uint32_t) ((by >> 6) & 3u) << 24);
+        }
+        const uint16_t sh = (uint16_t) (b[autoround2::kScaleOff] | ((uint16_t) b[autoround2::kScaleOff + 1] << 8));
+        const uint16_t bh = (uint16_t) (b[autoround2::kBiasOff] | ((uint16_t) b[autoround2::kBiasOff + 1] << 8));
+        r.s0 = r.s1 = (float) sycl::bit_cast<sycl::half>(sh);
+        r.m = -(float) sycl::bit_cast<sycl::half>(bh);
+        return r;
+    }
+};
 template<> struct Dec<14> {   // Q6_K: d scale (6-bit value - 32), a scale per 16
     static constexpr int QK = 256, BSZ = (int) sizeof(block_q6_K);
     static Sub get(const uint8_t* row, int sb, [[maybe_unused]] size_t row_bytes) {
@@ -928,7 +1011,7 @@ constexpr bool half_scales() {
            TY == kIqMmqFx + 17 || TY == kIqMmqFx + 22;
 }
 template<int TY>
-constexpr bool has_min() { return TY == 7 || TY == 12 || TY == 13; }
+constexpr bool has_min() { return TY == 7 || TY == 12 || TY == 13 || TY == autoround3::kType || TY == autoround2::kType; }
 template<int TY>
 constexpr bool fx_form() {
     return TY == kIqMmqFx + 16 || TY == kIqMmqFx + 17 || TY == kIqMmqFx + 18 || TY == kIqMmqFx + 20 ||

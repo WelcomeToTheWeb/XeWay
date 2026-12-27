@@ -16,6 +16,8 @@
 #include "strata/kernels/cpu/nvfp4_avx512.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/nvfp4.hpp"
+#include "strata/kernels/autoround4.hpp"
+#include "strata/kernels/autoround_tiers.hpp"
 #include "strata/kernels/expert_act.hpp"
 #include "strata/kernels/swiglu_clamp.hpp"
 #include "strata/kernels/cpu/hadamard.hpp"
@@ -48,6 +50,143 @@ bool tq_rows_own(int type) {
 void init_once() {
     static std::once_flag once;
     std::call_once(once, [] { ggml_cpu_init(); });
+}
+
+// Native AutoRound W4A16 group-128 rows: 66 bytes per 128 values (64 packed code bytes + one fp16 scale), against
+// Q8_0 activations.  The scalar reference (the AVX/XMX path is the GPU's; this keeps CPU sharing and fallbacks
+// correct without a ggml type table entry).
+void ar4_row_to_float(const uint8_t* row, float* dst, int64_t n) {
+    const size_t blocks = (size_t) n / autoround4::kGroup;
+    for (size_t b = 0; b < blocks; ++b) {
+        const uint8_t* blk = row + b * autoround4::kBlockBytes;
+        const uint16_t sh = (uint16_t) (blk[64] | ((uint16_t) blk[65] << 8));
+        const float d = strata::fp16_to_fp32(sh);
+        for (int j = 0; j < 64; ++j) {
+            const uint8_t by = blk[j];
+            dst[b * 128 + (size_t) 2 * j] = ((float) (by & 0x0F) - 8.0f) * d;
+            dst[b * 128 + (size_t) 2 * j + 1] = ((float) (by >> 4) - 8.0f) * d;
+        }
+    }
+}
+
+void ar4_rows_cpu(const uint8_t* rows, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,
+                  int r0, int r1) {
+    const int blocks = n / autoround4::kGroup;
+    for (int r = r0; r < r1; ++r) {
+        const uint8_t* row = rows + (size_t) r * row_bytes;
+        for (int t = 0; t < nt; ++t) {
+            const uint8_t* a = static_cast<const uint8_t*>(act[t]);
+            float total = 0.0f;
+            for (int b = 0; b < blocks; ++b) {
+                const uint8_t* blk = row + (size_t) b * autoround4::kBlockBytes;
+                const uint16_t sh = (uint16_t) (blk[64] | ((uint16_t) blk[65] << 8));
+                const float dw = strata::fp16_to_fp32(sh);
+                for (int s = 0; s < 4; ++s) {
+                    const uint8_t* codes = blk + 16 * s;
+                    const uint8_t* ab = a + (size_t) (b * 4 + s) * 34;
+                    const uint16_t ah = (uint16_t) (ab[0] | ((uint16_t) ab[1] << 8));
+                    const float da = strata::fp16_to_fp32(ah);
+                    const int8_t* q = reinterpret_cast<const int8_t*>(ab + 2);
+                    int sumi = 0;
+                    for (int j = 0; j < 16; ++j) {
+                        const uint8_t by = codes[j];
+                        sumi += ((int) (by & 0x0F) - 8) * (int) q[2 * j] +
+                                ((int) (by >> 4) - 8) * (int) q[2 * j + 1];
+                    }
+                    total += dw * da * (float) sumi;
+                }
+            }
+            out[t][r] = total;
+        }
+    }
+}
+
+// AutoRound INT8/INT3/INT2 group-128 tiers: shared scalar block decode (108 values? no, 128 values a block).
+size_t ar_tier_row_bytes(int type, int64_t n) {
+    switch (type) {
+        case autoround8::kType: return autoround8::row_bytes(n);
+        case autoround3::kType: return autoround3::row_bytes(n);
+        case autoround2::kType: return autoround2::row_bytes(n);
+        default: return 0;
+    }
+}
+
+void ar_tier_unpack(int type, const uint8_t* blk, int codes[128], float& scale, float& bias) {
+    if (type == autoround8::kType) {
+        const uint16_t sh = (uint16_t) (blk[autoround8::kScaleOff] |
+                                        ((uint16_t) blk[autoround8::kScaleOff + 1] << 8));
+        scale = strata::fp16_to_fp32(sh);
+        bias = 0.0f;
+        for (int i = 0; i < 128; ++i) codes[i] = (int8_t) blk[i];
+    } else if (type == autoround3::kType) {
+        const uint16_t sh = (uint16_t) (blk[autoround3::kScaleOff] |
+                                        ((uint16_t) blk[autoround3::kScaleOff + 1] << 8));
+        const uint16_t bh = (uint16_t) (blk[autoround3::kBiasOff] |
+                                        ((uint16_t) blk[autoround3::kBiasOff + 1] << 8));
+        scale = strata::fp16_to_fp32(sh);
+        bias = strata::fp16_to_fp32(bh);
+        for (int i = 0; i < 128; ++i) {
+            const int bit = 3 * i, by = bit >> 3, shf = bit & 7;
+            uint32_t v = (uint32_t) blk[by] >> shf;
+            if (shf > 5 && by + 1 < autoround3::kCodeBytes) v |= (uint32_t) blk[by + 1] << (8 - shf);
+            codes[i] = (int) (v & 7u);
+        }
+    } else {
+        const uint16_t sh = (uint16_t) (blk[autoround2::kScaleOff] |
+                                        ((uint16_t) blk[autoround2::kScaleOff + 1] << 8));
+        const uint16_t bh = (uint16_t) (blk[autoround2::kBiasOff] |
+                                        ((uint16_t) blk[autoround2::kBiasOff + 1] << 8));
+        scale = strata::fp16_to_fp32(sh);
+        bias = strata::fp16_to_fp32(bh);
+        for (int i = 0; i < 128; ++i)
+            codes[i] = (int) ((blk[i >> 2] >> (2 * (i & 3))) & 3u);
+    }
+}
+
+void ar_tier_row_to_float(int type, const uint8_t* row, float* dst, int64_t n) {
+    const int blocks = (int) (n / 128);
+    const int bs = type == autoround8::kType ? autoround8::kBlockBytes
+                 : type == autoround3::kType ? autoround3::kBlockBytes : autoround2::kBlockBytes;
+    for (int b = 0; b < blocks; ++b) {
+        const uint8_t* blk = row + (size_t) b * bs;
+        int codes[128];
+        float sc, bi;
+        ar_tier_unpack(type, blk, codes, sc, bi);
+        for (int i = 0; i < 128; ++i) dst[b * 128 + i] = (float) codes[i] * sc + bi;
+    }
+}
+
+void ar_tier_rows_cpu(int type, const uint8_t* rows, size_t row_bytes, int n, const void* const* act, int nt,
+                      float* const* out, int r0, int r1) {
+    const int blocks = n / 128;
+    const int bs = type == autoround8::kType ? autoround8::kBlockBytes
+                 : type == autoround3::kType ? autoround3::kBlockBytes : autoround2::kBlockBytes;
+    for (int r = r0; r < r1; ++r) {
+        const uint8_t* row = rows + (size_t) r * row_bytes;
+        for (int t = 0; t < nt; ++t) {
+            const uint8_t* a = static_cast<const uint8_t*>(act[t]);
+            float total = 0.0f;
+            for (int b = 0; b < blocks; ++b) {
+                const uint8_t* blk = row + (size_t) b * bs;
+                int codes[128];
+                float sc, bi;
+                ar_tier_unpack(type, blk, codes, sc, bi);
+                for (int s = 0; s < 4; ++s) {
+                    const uint8_t* ab = a + (size_t) (b * 4 + s) * 34;
+                    const float da = strata::fp16_to_fp32((uint16_t) (ab[0] | ((uint16_t) ab[1] << 8)));
+                    const int8_t* q = reinterpret_cast<const int8_t*>(ab + 2);
+                    int sumi = 0, sumq = 0;
+                    for (int j = 0; j < 32; ++j) {
+                        sumi += codes[s * 32 + j] * (int) q[j];
+                        sumq += (int) q[j];
+                    }
+                    total += sc * da * (float) sumi;
+                    if (bi != 0.0f) total += bi * da * (float) sumq;
+                }
+            }
+            out[t][r] = total;
+        }
+    }
 }
 
 }  // namespace
@@ -85,6 +224,8 @@ bool iq256_supported(int type) noexcept {
 bool kq256_supported(int type) noexcept { return type == 10 || type == 11 || type == 12 || type == 13 || type == 14; }
 
 size_t native_row_bytes(int type, int64_t n) {
+    if (type == autoround4::kType) return autoround4::row_bytes(n);
+    if (is_autoround_tier(type)) return ar_tier_row_bytes(type, n);
     if (type == 142) return (n > 0 && n % 128 == 0) ? (size_t) (n / 128) * 34 : 0;
     if (type < 0 || type >= GGML_TYPE_COUNT || n <= 0 || n % ggml_blck_size((ggml_type) type)) return 0;
     return ggml_row_size((ggml_type) type, n);
@@ -92,6 +233,10 @@ size_t native_row_bytes(int type, int64_t n) {
 
 size_t native_vec_act_bytes(int type, int64_t n) {
     init_once();
+    if (is_autoround_tier(type)) {
+        if (native_row_bytes(type, n) == 0 || n <= 0 || n % 32) return 0;
+        return native_row_bytes((int) GGML_TYPE_Q8_0, n);
+    }
     const ggml_type_traits_cpu* t = type >= 0 && type < GGML_TYPE_COUNT ? traits(type) : nullptr;
     if (t == nullptr || t->vec_dot == nullptr || native_row_bytes(type, n) == 0) return 0;
     const int vt = (int) t->vec_dot_type;
@@ -100,6 +245,10 @@ size_t native_vec_act_bytes(int type, int64_t n) {
 }
 
 void native_vec_quant(int type, const float* x, void* dst, int64_t n) {
+    if (is_autoround_tier(type)) {
+        traits((int) GGML_TYPE_Q8_0)->from_float(x, dst, n);
+        return;
+    }
     const int vt = (int) traits(type)->vec_dot_type;
     if (vt == GGML_TYPE_F32) std::memcpy(dst, x, (size_t) n * 4);
     else if (vt == (int) GGML_TYPE_Q8_K && cpu_avx2_ok() && strata::env_get("NO_Q8K_AVX2") == nullptr)
@@ -109,12 +258,26 @@ void native_vec_quant(int type, const float* x, void* dst, int64_t n) {
 
 void native_vec_rows(int type, const uint8_t* rows, size_t row_bytes, int64_t n, int64_t r0, int64_t r1,
                      const void* act, float* y) {
+    if (type == autoround4::kType || is_autoround_tier(type)) {
+        float* out[1] = {y};
+        const void* acts[1] = {act};
+        if (type == autoround4::kType)
+            ar4_rows_cpu(rows, row_bytes, (int) n, acts, 1, out, (int) r0, (int) r1);
+        else
+            ar_tier_rows_cpu(type, rows, row_bytes, (int) n, acts, 1, out, (int) r0, (int) r1);
+        return;
+    }
     const ggml_vec_dot_t dot = traits(type)->vec_dot;
     for (int64_t r = r0; r < r1; ++r) dot((int) n, y + r, 0, rows + (size_t) r * row_bytes, 0, act, 0, 1);
 }
 
 bool native_row_to_float(int type, const void* src, float* dst, int64_t n) {
     if (native_row_bytes(type, n) == 0) return false;
+    if (type == autoround4::kType || is_autoround_tier(type)) {
+        if (type == autoround4::kType) ar4_row_to_float(static_cast<const uint8_t*>(src), dst, n);
+        else ar_tier_row_to_float(type, static_cast<const uint8_t*>(src), dst, n);
+        return true;
+    }
     if (type == 142) {
         const auto* p = static_cast<const uint8_t*>(src);
         for (int64_t b = 0; b < n / 128; ++b) strata::dequantize_pq2_0(p + (size_t) b * 34, dst + b * 128);
@@ -137,22 +300,26 @@ bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt
     // The trellis types (Gyro, ggml types 144-149) are not in a ggml built from upstream (and an upstream ggml indexes its
     // type table by the id, so asking it about 144 reads past the table): their geometry and activation format (Q8_0)
     // are known here, and their rows run on tq_cpu.hpp.
+    const bool ar4_g = is_autoround_tier(gu_type), ar4_u = is_autoround_tier(up_type);
+    const bool ar4_d = is_autoround_tier(d_type);
     const bool tq_g = tq_supported(gu_type), tq_d = tq_supported(d_type);
     for (const int t : {gu_type, up_type, d_type})
-        if (!tq_supported(t) && (t < 0 || t >= GGML_TYPE_COUNT)) {   // a damaged pack's number: past ggml's table
+        if (!is_autoround_tier(t) && !tq_supported(t) &&
+            (t < 0 || t >= GGML_TYPE_COUNT)) {   // a damaged pack's number: past ggml's table
             err = "native experts: no ggml type " + std::to_string(t);
             return false;
         }
-    const ggml_type_traits_cpu* tu = tq_g ? nullptr : traits(up_type);
-    const ggml_type_traits_cpu* tg = tq_g ? nullptr : traits(gu_type);
-    const ggml_type_traits_cpu* td = tq_d ? nullptr : traits(d_type);
-    if ((!tq_g && (tg == nullptr || tg->vec_dot == nullptr)) || (!tq_d && (td == nullptr || td->vec_dot == nullptr))) {
+    const ggml_type_traits_cpu* tu = (tq_g || ar4_u) ? nullptr : traits(up_type);
+    const ggml_type_traits_cpu* tg = (tq_g || ar4_g) ? nullptr : traits(gu_type);
+    const ggml_type_traits_cpu* td = (tq_d || ar4_d) ? nullptr : traits(d_type);
+    if ((!tq_g && !ar4_g && (tg == nullptr || tg->vec_dot == nullptr)) ||
+        (!tq_d && !ar4_d && (td == nullptr || td->vec_dot == nullptr))) {
         err = "native experts: ggml-cpu has no dot product for type " +
-              std::to_string(!tq_g && !(tg && tg->vec_dot) ? gu_type : d_type);
+              std::to_string(!tq_g && !ar4_g && !(tg && tg->vec_dot) ? gu_type : d_type);
         return false;
     }
-    const ggml_type vdt_g = tq_g ? GGML_TYPE_Q8_0 : tg->vec_dot_type;
-    const ggml_type vdt_d = tq_d ? GGML_TYPE_Q8_0 : td->vec_dot_type;
+    const ggml_type vdt_g = tq_g ? GGML_TYPE_Q8_0 : ar4_g ? GGML_TYPE_Q8_0 : tg->vec_dot_type;
+    const ggml_type vdt_d = tq_d ? GGML_TYPE_Q8_0 : ar4_d ? GGML_TYPE_Q8_0 : td->vec_dot_type;
     const ggml_type_traits_cpu* ag = traits(vdt_g);
     const ggml_type_traits_cpu* ad = traits(vdt_d);
     if (ag == nullptr || ag->from_float == nullptr || ad == nullptr || ad->from_float == nullptr) {
@@ -164,19 +331,23 @@ bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt
         err = "native experts: a trellis or Q2_0 gate or up beside one of another type";
         return false;
     }
-    if (!tq_g && (tu == nullptr || tu->vec_dot == nullptr)) {
+    if (!tq_g && !ar4_u && (tu == nullptr || tu->vec_dot == nullptr)) {
         err = "native experts: ggml-cpu has no dot product for type " + std::to_string(up_type);
         return false;
     }
-    const ggml_type vdt_u = tq_g ? vdt_g : tu->vec_dot_type;
+    const ggml_type vdt_u = tq_g ? vdt_g : ar4_u ? GGML_TYPE_Q8_0 : tu->vec_dot_type;
     const ggml_type_traits_cpu* au = traits(vdt_u);
     if (au == nullptr || au->from_float == nullptr) {
         err = "native experts: ggml-cpu cannot quantize an activation for this layer's up rows";
         return false;
     }
-    if ((tq_g ? n_embd % kTqBlock : (n_embd % ggml_blck_size((ggml_type) gu_type) ||
-                                     n_embd % ggml_blck_size((ggml_type) up_type))) ||
-        (tq_d ? n_ff % kTqBlock : n_ff % ggml_blck_size((ggml_type) d_type)) ||
+    const auto tblock = [](int t) {
+        if (is_autoround_tier(t)) return 128;
+        if (tq_supported(t)) return kTqBlock;
+        return (int) ggml_blck_size((ggml_type) t);
+    };
+    if ((n_embd % tblock(gu_type) || n_embd % tblock(up_type)) ||
+        (n_ff % tblock(d_type)) ||
         n_embd % ggml_blck_size(vdt_g) || n_embd % ggml_blck_size(vdt_u) || n_ff % ggml_blck_size(vdt_d)) {
         err = "native experts: expert geometry is not whole blocks";
         return false;
@@ -189,9 +360,15 @@ bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt
     f.n_ff = n_ff;
     f.up_type = up_type;
     f.has_gate = has_gate;
-    f.gu_row = tq_g ? (size_t) (n_embd / kTqBlock) * tq_block_bytes(gu_type) : ggml_row_size((ggml_type) gu_type, n_embd);
-    f.up_row = tq_g ? f.gu_row : ggml_row_size((ggml_type) up_type, n_embd);
-    f.d_row = tq_d ? (size_t) (n_ff / kTqBlock) * tq_block_bytes(d_type) : ggml_row_size((ggml_type) d_type, n_ff);
+    const auto row_bytes_of = [](int t, int64_t n) -> size_t {
+        if (t == autoround4::kType) return autoround4::row_bytes(n);
+        if (is_autoround_tier(t)) return ar_tier_row_bytes(t, n);
+        if (tq_supported(t)) return (size_t) (n / kTqBlock) * tq_block_bytes(t);
+        return ggml_row_size((ggml_type) t, n);
+    };
+    f.gu_row = row_bytes_of(gu_type, n_embd);
+    f.up_row = row_bytes_of(up_type, n_embd);
+    f.d_row = row_bytes_of(d_type, n_ff);
     f.up_off = has_gate ? f.gu_row * (size_t) n_ff : 0;
     f.down_off = f.up_off + f.up_row * (size_t) n_ff;
     f.bytes = f.down_off + f.d_row * (size_t) n_embd;
@@ -421,6 +598,11 @@ void part_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void* 
         else kq256_rows(type, w, row_bytes, n, act, nt, out, r0, r1);
         return;
     }
+    if (type == autoround4::kType || is_autoround_tier(type)) {
+        if (type == autoround4::kType) ar4_rows_cpu(w, row_bytes, n, act, nt, out, r0, r1);
+        else ar_tier_rows_cpu(type, w, row_bytes, n, act, nt, out, r0, r1);
+        return;
+    }
     const ggml_vec_dot_t dot = traits(type)->vec_dot;
     for (int r = r0; r < r1; ++r)
         for (int t = 0; t < nt; ++t) dot(n, &out[t][r], 0, w + (size_t) r * row_bytes, 0, act[t], 0, 1);
@@ -493,7 +675,8 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
         }
         return;
     }
-    if (native_mixed_gu(f)) {   // gate and up of different types: each part on its own, then the SwiGLU
+    if (native_mixed_gu(f) || is_autoround_tier(f.gu_type) || is_autoround_tier(f.up_type)) {
+        // gate and up of different types, or AutoRound's native group-128 rows: each part on its own, then SwiGLU
         thread_local float ub[MAXT][kNativeMaxFF];
         const int mt = native_gu_mt_min(f.gu_type);
         const float lim = expert_swiglu_limit();
@@ -586,6 +769,13 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
     }
 
     if (canon_layer(f)) { canon_down_rows(f, blob, hq, nt, out, r0, r1); return; }
+    if (f.d_type == autoround4::kType || is_autoround_tier(f.d_type)) {
+        if (f.d_type == autoround4::kType)
+            ar4_rows_cpu(blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
+        else
+            ar_tier_rows_cpu(f.d_type, blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
+        return;
+    }
     // IQ4_NL down rows: the AVX-2 multi-token kernel decodes the nibbles and absolutises the weights once per
     // block instead of once per token; ggml-cpu's dot is single-token.  STRATA_NO_IQ4NL falls back to it.  From one
     // token on as the gate/up rows (#152): 0.062 / 0.065 ms a row set against ggml-cpu (i7-14700, one thread).

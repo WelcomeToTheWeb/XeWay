@@ -141,8 +141,11 @@ LOG = STATE / "server.log"
 DEFAULT_PORT = 32123
 PORT_OVERRIDE = int(os.environ["XEWAY_PORT"]) if os.environ.get("XEWAY_PORT") else None   # tests: every model here
 SERVER_PAT = "[s]erve/server.py --engine"          # bracketed: pgrep must not match its own command line
+SIDECAR_PAT = "[x]eway_sidecar.py --config"        # vLLM-XPU sidecar supervisor (xeway_sidecar.py)
 ENGINE_PAT = "[e]ngine/strata --serve"
 VISION_PAT = "[s]trata-vision-sycl --mmproj"
+SIDECAR_BACKEND = "vllm-xpu"
+SIDECAR_SCRIPT = HERE / "xeway_sidecar.py"
 READY_TIMEOUT_S = 600
 GiB = 2 ** 30
 
@@ -219,6 +222,21 @@ def migrate_old_name(say=lambda line: print(line, file=sys.stderr)) -> bool:
 
 
 # ------------------------------------------------------------------ the models and the server
+def backend_of(cfg: dict | None) -> str | None:
+    """A config's serving backend: None (the native XeStrata engine) or SIDECAR_BACKEND (vllm-xpu)."""
+    cfg = cfg or {}
+    return cfg.get("backend") or (cfg.get("xeway") or {}).get("backend") or None
+
+
+def is_sidecar(cfg: dict | None) -> bool:
+    return backend_of(cfg) == SIDECAR_BACKEND
+
+
+def sidecar_vllm(cfg: dict | None) -> dict:
+    v = (cfg or {}).get("vllm")
+    return v if isinstance(v, dict) else {}
+
+
 def models() -> list[dict]:
     out = []
     for f in sorted(CONFIGS.glob("*.json")):
@@ -486,6 +504,35 @@ def servers() -> list[dict]:
         sv["engines"] = [q["pid"] for q in sv["procs"] if _is_engine(_argv(q["pid"]))]
         sv["cards"] = _server_cards(sv)
         out.append(sv)
+    for pid in pgrep(SIDECAR_PAT):
+        argv, p = _argv(pid), _proc(pid)
+        if p is None or not any(a.endswith("xeway_sidecar.py") for a in argv) or "--config" not in argv:
+            continue
+        try:
+            cwd = os.readlink(f"/proc/{pid}/cwd")
+            started = Path(f"/proc/{pid}").stat().st_mtime
+        except OSError:
+            continue
+
+        def opt(flag, default="", argv=argv):
+            return argv[argv.index(flag) + 1] if flag in argv[:-1] else default
+        cfg = opt("--config")
+        if cfg and not cfg.startswith("/"):
+            cfg = os.path.join(cwd, cfg)
+        port = opt("--port", "8080")
+        sv = {**p, "config": cfg, "id": Path(cfg).stem if cfg else "?", "cwd": cwd, "since": started,
+              "ours": Path(cfg).parent.resolve() == CONFIGS.resolve() if cfg else False,
+              "port": int(port) if port.isdigit() else 8080, "host": opt("--host", "127.0.0.1"),
+              "backend": SIDECAR_BACKEND, "sidecar": True}
+        try:
+            log = os.readlink(f"/proc/{pid}/fd/1")
+            sv["log"] = log if log.startswith("/") and Path(log).is_file() else None
+        except OSError:
+            sv["log"] = None
+        sv["procs"] = _tree(sv)
+        sv["engines"] = []
+        sv["cards"] = _server_cards(sv)
+        out.append(sv)
     return sorted(out, key=lambda x: (int(x["start"]), x["pid"]))
 
 
@@ -510,6 +557,12 @@ def _server_cards(sv: dict) -> list[str]:
 def server_ram(sv: dict) -> int:
     """The RAM a server's processes hold and free when it stops: their own, what they lock (an n-gram table held in RAM:
     file pages, not in RssAnon) and what the driver page-locks."""
+    if sv.get("sidecar"):
+        try:
+            cfg = json.loads(Path(sv["config"]).read_text())
+            return int(float(sidecar_vllm(cfg).get("memory_gb") or 44) * GiB)
+        except (OSError, ValueError, TypeError):
+            return 44 * GiB
     total = 0
     for pid in [sv["pid"]] + [p["pid"] for p in sv["procs"]]:
         try:
@@ -552,6 +605,9 @@ def cards_of(cfg: dict) -> list[str]:
     so a start never takes a card that may be in use."""
     import re
     have = [p for p, _ in _intel_cards()]
+    if is_sidecar(cfg):
+        got = [str(g).lower() for g in (sidecar_vllm(cfg).get("gpus") or [])]
+        return sorted(set(got), key=have.index) if got and all(g in have for g in got) else have
     if arg_of(cfg, "--tp-device"):                  # the tensor layout: its first card and --tp-device (each pair's)
         got = [c for pr in tp_pairs(cfg) for c in pr]
         return got if got and all(c in have for c in got) else have
@@ -651,11 +707,18 @@ def answering(port: int, key: str | None = None) -> bool:
 
 def loaded(port: int, key: str | None = None) -> bool:
     """Whether the server on `port` says its model is loaded; `key`: its config's API key (without it a server that has
-    one answers 401, loaded or not)."""
+    one answers 401, loaded or not).  A vLLM-XPU sidecar's /v1/models has no XeWay status block: it is loaded when
+    /v1/models returns at least one model and /health answers 200."""
     code, body = http_json("/v1/models", port, key=key)
-    return code == 200 and isinstance(body, dict) and any(
-        "loaded" in (s, s.get("value") if isinstance(s, dict) else None)
-        for s in (m.get("status") for m in body.get("data") or [] if isinstance(m, dict)))
+    if code != 200 or not isinstance(body, dict):
+        return False
+    data = [m for m in (body.get("data") or []) if isinstance(m, dict)]
+    if any("loaded" in (s, s.get("value") if isinstance(s, dict) else None)
+           for s in (m.get("status") for m in data)):
+        return True
+    if data and all(m.get("status") is None for m in data):
+        return http_json("/health", port, key=key)[0] == 200
+    return False
 
 
 def _lock():
@@ -750,6 +813,12 @@ def mem_available() -> int:
 
 def start_ram(cfg: dict, need: dict | None) -> float | None:
     """About how much RAM a one-card model takes once loaded, with its conversation cache full; None when unmeasured."""
+    if is_sidecar(cfg):
+        v = sidecar_vllm(cfg)
+        try:
+            return float(v.get("memory_gb") or 44) * GiB
+        except (TypeError, ValueError):
+            return 44 * GiB
     extra = (READER_RAM if cfg.get("vision") else 0) + ple_ram(cfg, need)
     if need is None:
         return 8 * GiB + extra
@@ -802,7 +871,10 @@ def start_plan(m: dict) -> dict:
     """What starting `m` means, before anything changes: {"stop": the servers it replaces (they use its cards, or are
     the same model), "keep": the ones that go on running, "cards", "error": why it cannot start, or ""}."""
     cfg, svs = m["cfg"], servers()
-    if not isinstance(cfg.get("exe"), str) or not isinstance(cfg.get("args"), list):
+    if is_sidecar(cfg):
+        if not isinstance(cfg.get("vllm"), dict):
+            return {"cards": [], "stop": [], "keep": [], "error": "its sidecar config has no \"vllm\" section"}
+    elif not isinstance(cfg.get("exe"), str) or not isinstance(cfg.get("args"), list):
         return {"cards": [], "stop": [], "keep": [], "error": "its config names no engine (\"exe\") or no \"args\""}
     cards = cards_of(cfg)
     out = {"cards": cards, "stop": [], "keep": [], "error": ""}
@@ -822,7 +894,7 @@ def start_plan(m: dict) -> dict:
             held = [c for c, b in _fdinfo_mem(p["pid"])[0].items() if b > 256 * 2 ** 20 and c in cards]
             if held:
                 out["error"] = f"an engine without a server (pid {p['pid']}) holds {cards_words(held)}: end it first"
-    if not out["error"]:
+    if not out["error"] and not is_sidecar(cfg):
         try:
             ft = tp_fit(cfg)
         except (OSError, ValueError, KeyError):
@@ -897,6 +969,32 @@ def launch_gap(m: dict) -> str | None:
     """What launch() would find missing before it starts anything: the release's python, its server.py and the config's
     engine.  start() asks it before stopping the old server, so a start that cannot run leaves it alone."""
     cfg = m["cfg"]
+    if is_sidecar(cfg):
+        import re
+        import shutil
+        v = sidecar_vllm(cfg)
+        if not SIDECAR_SCRIPT.is_file():
+            return f"the sidecar supervisor {SIDECAR_SCRIPT} is missing"
+        rt = str(v.get("runtime") or os.environ.get("XEWAY_CONTAINER_RUNTIME") or "docker")
+        if shutil.which(rt) is None:
+            return f"the container runtime {rt!r} is not installed (needed for the vLLM-XPU sidecar)"
+        image, digest = str(v.get("image") or "").strip(), str(v.get("digest") or "").strip()
+        if not image:
+            return "vllm.image is missing"
+        if "@" in image:
+            _, _, digest = image.partition("@")
+        if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+            return "vllm.digest must pin the image as sha256:<64 hex>"
+        ckpt = Path(str(v.get("checkpoint") or "")).expanduser()
+        if not str(v.get("checkpoint") or "").strip() or not ckpt.is_dir():
+            return f"the sidecar checkpoint directory is missing: {ckpt}"
+        args = [str(a) for a in (v.get("args") or [])]
+        if "--enforce-eager" in args:
+            return "vllm args may not include --enforce-eager (it disables graphs and tanks XPU throughput)"
+        for i, a in enumerate(args[:-1]):
+            if a == "--moe-backend" and str(args[i + 1]).strip().lower() == "marlin":
+                return "vllm args may not include --moe-backend marlin (CUDA only)"
+        return None
     rel = release_of(cfg)
     for p in (rel / ".venv/bin/python", rel / "serve/server.py", Path(cfg["exe"])):
         if not p.exists():
@@ -911,10 +1009,29 @@ def launch_gap(m: dict) -> str | None:
 def launch(m: dict) -> subprocess.Popen:
     """Start model `m`'s server detached, its output in log_path() (the caller stopped the old one)."""
     cfg = m["cfg"]
-    rel = release_of(cfg)
     gap = launch_gap(m)
     if gap:
         raise FileNotFoundError(gap)
+    if is_sidecar(cfg):
+        v = sidecar_vllm(cfg)
+        env = dict(os.environ)
+        cards = cards_of(cfg)
+        have = [p for p, _ in _intel_cards()]
+        env["XEWAY_CARDS"] = ",".join(cards)
+        env["XEWAY_GPU_INDICES"] = ",".join(str(i) for i in sorted(have.index(c) for c in cards if c in have))
+        key = config_key(cfg)
+        if key:
+            env["VLLM_API_KEY"] = key
+        env.update({str(k): str(vv) for k, vv in (v.get("host_env") or {}).items()})
+        STATE.mkdir(parents=True, exist_ok=True)
+        log = open(log_path(m["id"]), "w")
+        log.write(f"[xeway] {time.strftime('%Y-%m-%d %H:%M:%S')} starting {m['id']} (vLLM-XPU sidecar)\n")
+        log.flush()
+        return subprocess.Popen([sys.executable, str(SIDECAR_SCRIPT), "--config", str(m["path"]),
+                                 "--port", str(serve_port(cfg)), "--host", serve_host(cfg)],
+                                cwd=str(HERE), env=env, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                                start_new_session=True)
+    rel = release_of(cfg)
     py, server = rel / ".venv/bin/python", rel / "serve/server.py"
     env = dict(os.environ)
     libs = [str(rel / "engine/lib")] + ([str(rel / ".venv/lib")] if (rel / ".venv/lib/libsycl.so.9").exists() else [])
@@ -1227,14 +1344,15 @@ def start(m: dict, allow: list | None = None, say=print, wait=True) -> bool:
         # alone.  The engine's own fit check only comes at its start, which is after the stop (the 262K tensor start
         # of 2026-12-08: it stopped production, then failed in the engine).
         same = m["cfg"]
-        try:
-            m = follow_release(m, say)
-        except (OSError, ValueError) as e:
-            say(f"{m['id']}: could not move it to the newest release ({e}); it starts on its own")
-        try:
-            m = tensor_cache_refresh(m, say)
-        except (OSError, ValueError) as e:
-            say(f"{m['id']}: the conversation cache stays as it is ({e})")
+        if not is_sidecar(m["cfg"]):
+            try:
+                m = follow_release(m, say)
+            except (OSError, ValueError) as e:
+                say(f"{m['id']}: could not move it to the newest release ({e}); it starts on its own")
+            try:
+                m = tensor_cache_refresh(m, say)
+            except (OSError, ValueError) as e:
+                say(f"{m['id']}: the conversation cache stays as it is ({e})")
         def refuse(why: str) -> bool:
             # a start refused after the move puts the config back as it was, so the running server's config and the
             # next start's plan are the ones it had (the move is tried again then, with its way back)
@@ -1260,6 +1378,8 @@ def start(m: dict, allow: list | None = None, say=print, wait=True) -> bool:
             return refuse(f"cannot start {m['id']}: {e}")
         if gap:
             return refuse(f"cannot start {m['id']}: {gap}")
+        for w in storage_warnings(m["cfg"]):
+            say(w)
         for sv in plan["stop"]:
             if not _stop_one(sv, say):
                 return False
@@ -1347,9 +1467,15 @@ def router_proc() -> dict | None:
 def router_backends() -> list[dict]:
     """The servers the router sends to: every running one but a server on the router's own port."""
     r, by_id = router_settings(), {m["id"]: m for m in models()}
-    return [{"port": sv["port"], "id": sv["id"], "key": server_key(sv),
-             "label": model_label(by_id.get(sv["id"]), sv["id"])[0] if sv["id"] in by_id else sv["id"]}
-            for sv in servers() if sv["port"] != r["port"]]
+    out = []
+    for sv in servers():
+        if sv["port"] == r["port"]:
+            continue
+        m = by_id.get(sv["id"])
+        out.append({"port": sv["port"], "id": sv["id"], "key": server_key(sv),
+                    "label": model_label(m, sv["id"])[0] if m else sv["id"],
+                    "aliases": list((m or {}).get("cfg", {}).get("aliases") or [])})
+    return out
 
 
 def router_names(port: int, key: str | None) -> list[str] | None:
@@ -1516,7 +1642,8 @@ def status_lines(snaps: list[dict] | None = None, with_xpus: bool = True) -> lis
         out += [f"server pid {r['pid']}, config {r['id']}" +
                 ("" if r["ours"] else f"  (NOT an XeWay config: {r['config']})"),
                 f"up {fmt_dur(time.time() - r['since'])}, {'ready' if snap['ready'] else 'loading'} on port "
-                f"{r['port']}, {where}, {cards_words(r['cards'])}"]
+                f"{r['port']}, {where}, {cards_words(r['cards'])}" +
+                (f", {r['backend']} sidecar" if r.get("backend") else "")]
         code, st = snap["code"], snap["st"]
         if code == 401:
             out.append("/v1/status needs the API key: set XEWAY_API_KEY")
@@ -1780,6 +1907,83 @@ CATALOG = [
                 "RCO-IQ3_S": "3-bit RCO", "Q3_K_S": "3-bit", "Q3_K_M": "3-bit",
                 "IQ3_M": "3-bit i-quant", "IQ4_XS": "~4-bit i-quant", "Q4_K_S": "4-bit",
                 "Q4_K_M": "4-bit", "Q5_K_M": "5-bit", "Q6_K": "6-bit", "Q8_0": "8-bit"}},
+    # Intel AutoRound W4A16 (2026-12-26): Intel's accuracy-tuned W4A16 routed experts converted to a local Qwen4 GGUF
+    # (Q4_0 experts, Q8_0 head, BF16 dense, external BF16 PLE, mmproj).  Local-only: the artifact is prepared into
+    # MODELS_DIR/<dir> and PACKS_DIR/<pack> by tools/autoround_qwen4_pack.py; no Hugging Face download.
+    # Qualified: fixed quality 21/24 vs UD-Q4_K_XL 19/24, tools 40/40, local throughput parity (-1.4%/-1.7%, within
+    # noise; not a speed win), one-card/layer-split/replica layouts, vision and media concurrency corners.
+    # Tensor parallel is not offered yet (external PLE; halves not built/qualified): no_tensor.
+    {"family": "qwen4-35b-autoround", "group": "qwen4", "author": "Intel (AutoRound)",
+     "title": "Qwen4-35B-A3B W4A16 AutoRound (Intel)", "arch": "qwen",
+     "kind": "gguf", "by": "Intel AutoRound W4A16 experts; local BF16 PLE and converted GGUF/pack",
+     "engine": "unsloth", "geometry": "qwen4_35b_a3b", "local": True, "no_tensor": True, "no_helper": True,
+     "about": "Intel AutoRound W4A16 experts; higher fixed quality than UD-Q4_K_XL at throughput parity; vision and video",
+     "source": "intel-ai/Qwen4-35B-A3B-W4A16-BF16PLE-AutoRound",
+     "dir": "intel-Qwen4-35B-A3B-W4A16-AutoRound", "pack": "intel-qwen4-35b-a3b-autoround-w4a16",
+     "id": "xeway-qwen4-35b-a3b-autoround-w4a16", "tier": "W4A16",
+     "ple": 38.15, "ple_file": "ple-bf16.gguf", "kv_token": 11.4e3, "seq_gib": 0.09, "max_ctx": 1048576,
+     "one_card": True, "one_extra_gib": -0.85, "vision": True, "match": "AutoRound", "license": "Apache-2.0",
+     "mmproj": {"path": "mmproj-BF16.gguf"},
+     "quants": {"W4A16": "AutoRound W4A16 experts with BF16 PLE/dense and Q8_0 head"},
+     "local_files": [
+         {"name": "Qwen4-35B-A3B-W4A16-AutoRound-00001-of-00001.gguf", "size": 23856446528,
+          "sha256": "addff6e3a8f0e07cd1431355ec6b9d4e5a7f9937edb8badf9286d85a3282c82e", "role": "main"},
+         {"name": "ple-bf16.gguf", "size": 40960917824,
+          "sha256": "762cea362e502be03031fa62619a092c94a51cf4192295d4558ffa78d30cb42e", "role": "ple"},
+         {"name": "mmproj-BF16.gguf", "size": 902821856,
+          "sha256": "356c7b6f57bf119fe993cfbe94461861af1f50a196c05f1cb2a2e81a41ebfad5", "role": "mmproj"},
+     ]},
+    # Intel AutoRound W4A16 in XeWay's own GGUF-free native pack (2026-12-27): the same checkpoint as
+    # qwen4-35b-autoround, packed directly from safetensors by tools/autoround_qwen4_native.py (native AutoRound4
+    # group-128 experts, Q8_0 dense/head/PLE, native mtp-rt draft layer, native vision; Q4_0 repack optional).  Local-only: the
+    # self-contained pack directory goes in MODELS_DIR/<dir>; no GGUF weight or metadata shard, no Hub download.
+    {"family": "qwen4-35b-autoround-native", "group": "qwen4", "author": "XeWay Native",
+     "title": "Qwen4-35B-A3B XeWay Native", "arch": "qwen",
+     "kind": "native", "local": True, "local_kind": "native-pack", "no_tensor": True, "no_helper": True,
+     "by": "XeWay Native pack with AutoRound quantization",
+     "engine": "unsloth", "geometry": "qwen4_35b_a3b",
+     "about": "XeWay Native pack: AutoRound INT4 in the native AutoRound4 group-128 layout (4.125 bpw; Q8_0 dense/PLE, Q8_0 draft); native MTP drafts, vision and video; INT8, INT3 and INT2 planned",
+     "source": "intel-ai/Qwen4-35B-A3B-W4A16-BF16PLE-AutoRound",
+     "dir": "intel-Qwen4-35B-A3B-W4A16-AutoRound-native",
+     "id": "xeway-qwen4-35b-a3b-autoround-native", "tier": "INT4",
+     "ple": 20.27, "kv_token": 11.4e3, "seq_gib": 0.09, "max_ctx": 1048576,
+     "one_card": True, "one_extra_gib": -0.85, "vision": True, "match": "AutoRound-native",
+     "license": "Apache-2.0", "mmproj": {"path": "vision.safetensors"},
+     "quants": {"INT8": "AutoRound INT8 — planned (needs an AutoRound-calibrated INT8 checkpoint)",
+                "INT4": "AutoRound INT4 (W4A16) — current native pack: AutoRound4 group-128 experts (4.125 bpw), Q8_0 dense/PLE/head, native MTP/vision",
+                "INT3": "AutoRound INT3 — planned (needs an AutoRound-calibrated INT3 checkpoint)",
+                "INT2": "AutoRound INT2 — planned (needs an AutoRound-calibrated INT2 checkpoint)"}},
+    # Intel AutoRound W4A16 directly from safetensors via the stock vLLM-XPU sidecar (2026-12-27): the same checkpoint
+    # as qwen4-35b-autoround without GGUF conversion (compressed-tensors WNA16 experts, MTP-2, PLE disk_offload).
+    # Local-only: place (or symlink) the checkpoint directory in MODELS_DIR/<dir>; no Hub download.  Language-only and
+    # 32K-tested; matched XeWay-native vs vLLM-XPU A/B done 2026-12-27 (one card, 32K, local NVMe, MTP-2 vs native
+    # spec3: native 145.0 vs 96.7 tok/s c=1, 237.1 vs 242.6 c=4); vision, >32K context and lifecycle GPU qualification
+    # remain follow-up.
+    {"family": "qwen4-35b-autoround-vllm", "group": "qwen4", "author": "Intel (AutoRound, vLLM-XPU)",
+     "title": "Qwen4-35B-A3B W4A16 AutoRound (vLLM-XPU sidecar)", "arch": "qwen",
+     "kind": "safetensors", "backend": "vllm-xpu", "local": True, "local_kind": "checkpoint",
+     "by": "Intel AutoRound W4A16 served directly by stock vLLM-XPU", "engine": "vllm-xpu",
+     "about": "Intel AutoRound W4A16 safetensors through the vLLM-XPU sidecar; language only",
+     "source": "intel-ai/Qwen4-35B-A3B-W4A16-BF16PLE-AutoRound",
+     "dir": "intel-Qwen4-35B-A3B-W4A16-BF16PLE-AutoRound",
+     "id": "xeway-qwen4-35b-a3b-autoround-vllm", "tier": "W4A16",
+     "max_ctx": 32768, "max_par": 4, "vision": False, "one_card": True, "sidecar_gpus": 2,
+     "memory_unknown": True, "resident_bytes": 13636521165, "size_bytes": 65917522354,
+     "match": "BF16PLE-AutoRound", "license": "Apache-2.0",
+     "quants": {"W4A16": "AutoRound W4A16 safetensors served by vLLM-XPU"},
+     "required_files": ["config.json", "model.safetensors.index.json"],
+     "vllm": {
+         "runtime": "docker",
+         "image": "vllm/vllm-openai-xpu",
+         "digest": "sha256:2bc19772cd5db314baa35f49767cba2feb484bda3ce8920614e99ea0f4f93e03",
+         "memory_gb": 44, "shm_size": "8g",
+         "args": ["--trust-remote-code", "--language-model-only", "--dtype", "bfloat16",
+                  "--gpu-memory-utilization", "0.92",
+                  "--engram-config", "{\"disk_offload\": true}",
+                  "--speculative-config",
+                  "{\"method\":\"mtp\",\"num_speculative_tokens\":2,\"index_share_for_mtp_iteration\":true}",
+                  "--reasoning-parser", "qwen4", "--enable-auto-tool-choice", "--tool-call-parser", "qwen4"],
+     }},
     # ---- Hy4-Flash (Project Maya): XeWay's own path (the engine's hy_v4 kernels; the Maya quants are peasantsmith's)
     {"family": "hy4-maya", "group": "hy4", "author": "peasantsmith",
      "title": "Hy4-Flash Maya (peasantsmith)", "arch": "hy4", "kind": "gguf",
@@ -2033,19 +2237,24 @@ def family_of(m: dict) -> dict | None:
     for e in CATALOG:
         if e["family"] == fam:
             return e
-    gguf = (arg_of(m["cfg"], "--native") or "").replace("\\", "/")
+    gguf = arg_of(m["cfg"], "--native")
+    if not gguf:
+        pack = native_pack_dir(m["cfg"])
+        gguf = str(pack) if pack is not None else ""
+    gguf = gguf.replace("\\", "/")
     if not gguf:
         return None
     low, name = gguf.lower(), Path(gguf).name
     folder = Path(low.rsplit("/", 1)[0]).name if "/" in low else ""   # the folder first: it names the maker
-    for e in CATALOG:
-        mt = (e.get("match") or "").lower()
-        if mt and folder and mt in folder:
-            return e
-    for e in CATALOG:
-        mt = (e.get("match") or "").lower()
-        if mt and (mt in name.lower() or mt in low):
-            return e
+    # more specific matches first (AutoRound-native before AutoRound: both are substrings of its folder)
+    hits = [(len(e.get("match") or ""), e) for e in CATALOG
+            if e.get("match") and folder and e["match"].lower() in folder]
+    if hits:
+        return max(hits, key=lambda x: x[0])[1]
+    hits = [(len(e.get("match") or ""), e) for e in CATALOG
+            if e.get("match") and (e["match"].lower() in name.lower() or e["match"].lower() in low)]
+    if hits:
+        return max(hits, key=lambda x: x[0])[1]
     if "unsloth" in low or name.startswith("Qwen3.8-Flash-Next-"):
         return next(e for e in CATALOG if e["family"] == "unsloth")
     return None
@@ -2056,6 +2265,23 @@ def arg_of(cfg: dict, flag: str) -> str | None:
     return a[a.index(flag) + 1] if flag in a[:-1] else None
 
 
+def native_pack_dir(cfg: dict | None) -> Path | None:
+    """The self-contained native pack a config runs (its --pack holds xeway_model.json), else None."""
+    pack = arg_of(cfg or {}, "--pack")
+    if not pack:
+        return None
+    p = Path(pack)
+    return p if (p / "xeway_model.json").is_file() else None
+
+
+def model_dir_of(cfg: dict | None) -> Path | None:
+    """The installed model folder a config's arguments name (GGUF --native's folder, else a native pack's --pack)."""
+    native = arg_of(cfg or {}, "--native")
+    if native:
+        return Path(native).parent
+    return native_pack_dir(cfg)
+
+
 _QUANT_RE = None
 
 
@@ -2064,8 +2290,11 @@ def quant_of(m: dict) -> str:
     RCO- is part of it in Unbound's names, where IQ3_XXS alone is another file; in GSQ-RCO it names the method."""
     global _QUANT_RE
     import re
+    fam = family_of(m)
+    if fam and fam.get("local") and fam.get("tier"):
+        return str(fam["tier"])
     if _QUANT_RE is None:
-        _QUANT_RE = re.compile(r"(?<![A-Za-z0-9])((?:UD-|AD-|(?<!GSQ-)RCO-)?(?:I?Q\d+(?:_[A-Z0-9]+)*|BF16|F16)|SQ-\d+)"
+        _QUANT_RE = re.compile(r"(?<![A-Za-z0-9])((?:UD-|AD-|(?<!GSQ-)RCO-)?(?:I?Q\d+(?:_[A-Z0-9]+)*|W\d+A\d+|BF16|F16)|SQ-\d+)"
                                r"(?=-\d{5}-of-|\.gguf$|\.strata$)")
     name = Path((arg_of(m.get("cfg") or {}, "--native") or "").replace("\\", "/")).name
     mt = _QUANT_RE.search(name)
@@ -2121,10 +2350,132 @@ def hf_url(repo: str, path: str, revision: str | None = None) -> str:
     return f"https://huggingface.co/{repo}/resolve/{revision or 'main'}/{urllib.parse.quote(path, safe='/')}"
 
 
+def local_config_for(out_dir: Path) -> str | None:
+    """The installed config whose model path is `out_dir` (GGUF native path or sidecar checkpoint)."""
+    for m in models():
+        if m.get("error"):
+            continue
+        cfg = m["cfg"]
+        if is_sidecar(cfg):
+            ck = str(sidecar_vllm(cfg).get("checkpoint") or "")
+            if ck and Path(ck).expanduser().resolve() == out_dir.resolve():
+                return m["id"]
+            continue
+        base = undo_layout(cfg)
+        native = arg_of(base, "--native")
+        if native and Path(native).parent == out_dir:
+            return m["id"]
+        pack = arg_of(base, "--pack")
+        if pack and (Path(pack) / "xeway_model.json").is_file():
+            try:
+                if Path(pack).resolve() == out_dir.resolve():
+                    return m["id"]
+            except OSError:
+                pass
+    return None
+
+
+def local_sizes(e: dict) -> list[dict]:
+    """The one locally prepared artifact of a `local` catalog variant: a GGUF+pack (AutoRound W4A16) or a safetensors
+    checkpoint directory for the vLLM-XPU sidecar.  No Hub listing or download."""
+    out_dir = MODELS_DIR / e["dir"]
+    tier = e.get("tier", "W4A16")
+    if e.get("local_kind") == "native-pack":
+        manifest_path = out_dir / "xeway_model.json"
+        missing: list[str] = []
+        files: list[dict] = []
+        total = dense_bytes = experts_bytes = 0
+        resident = int(e.get("resident_bytes") or 0)
+        try:
+            manifest = json.loads(manifest_path.read_text())
+        except (OSError, ValueError):
+            manifest = None
+            missing.append("xeway_model.json")
+        if manifest is not None:
+            if manifest.get("format") != "xeway-native-auto-round-v1":
+                missing.append("xeway_model.json (not a xeway-native-auto-round-v1 manifest)")
+            else:
+                for f in manifest.get("files") or []:
+                    rel, size = str(f.get("path") or ""), int(f.get("bytes") or 0)
+                    if not rel or not (out_dir / rel).is_file() or (out_dir / rel).stat().st_size != size:
+                        missing.append(rel or "?")
+                    files.append({"path": rel, "name": rel, "i": 1, "size": size, "sha256": f.get("sha256")})
+                    total += size
+                dense = manifest.get("dense") or {}
+                experts = manifest.get("experts") or {}
+                dense_bytes = int(dense.get("pool_bytes") or 0)
+                experts_bytes = int(experts.get("bytes") or 0)
+                resident = dense_bytes + experts_bytes or resident
+                if manifest_path.is_file():
+                    total += manifest_path.stat().st_size
+                    files.append({"path": manifest_path.name, "name": manifest_path.name, "i": 1,
+                                  "size": manifest_path.stat().st_size, "sha256": None})
+        t = {"tier": tier, "sub": "", "label": tier, "dir": out_dir, "pack": out_dir,
+             "files": files, "download": total, "resident": resident,
+             "about": (e.get("quants") or {}).get(tier, ""), "known": True,
+             "id": e["id"], "parts": [], "drafter": None, "drafter_pack": None, "drafter_path": None,
+             "mmproj": out_dir / Path(e["mmproj"]["path"]).name if e.get("mmproj") else None,
+             "installed": not missing, "local_missing": missing,
+             "config": local_config_for(out_dir)}
+        quants = e.get("quants") or {}
+        if not quants:
+            return [t]
+        out = []
+        for q in quants:
+            if q == tier:
+                out.append(t)
+                continue
+            out.append({"tier": q, "sub": "", "label": q, "dir": out_dir, "pack": out_dir,
+                        "files": [], "download": 0, "resident": 0,
+                        "about": quants.get(q, ""), "known": False, "planned": True,
+                        "id": e["id"], "parts": [], "drafter": None, "drafter_pack": None, "drafter_path": None,
+                        "mmproj": t["mmproj"], "installed": False, "local_missing": [],
+                        "config": None})
+        if tier not in quants:
+            out.append(t)
+        return out
+    if e.get("local_kind") == "checkpoint":
+        required = e.get("required_files") or ["config.json", "model.safetensors.index.json"]
+        missing = [n for n in required if not (out_dir / n).is_file()]
+        try:
+            total = sum(p.stat().st_size for p in out_dir.iterdir() if p.is_file())
+        except OSError:
+            total = int(e.get("size_bytes") or 0)
+        t = {"tier": tier, "sub": "", "label": tier, "dir": out_dir, "pack": None, "files": [],
+             "download": total, "resident": int(e.get("resident_bytes") or 0),
+             "about": (e.get("quants") or {}).get(tier, ""), "known": True,
+             "id": e["id"], "parts": [], "drafter": None, "drafter_pack": None, "drafter_path": None,
+             "mmproj": None, "installed": not missing, "local_missing": missing,
+             "config": local_config_for(out_dir)}
+        return [t]
+    pack = PACKS_DIR / e["pack"]
+    listed = e.get("local_files") or []
+    missing = []
+    for f in listed:
+        p = out_dir / f["name"]
+        if not p.is_file() or p.stat().st_size != f["size"]:
+            missing.append(f["name"])
+    if not (pack / "native_experts.txt").is_file():
+        missing.append(str(pack / "native_experts.txt"))
+    main = next(f for f in listed if f.get("role", "main") == "main")
+    t = {"tier": tier, "sub": "", "label": tier, "dir": out_dir, "pack": pack,
+         "files": [{"path": main["name"], "name": main["name"], "i": 1, "size": main["size"],
+                    "sha256": main.get("sha256")}],
+         "download": sum(f["size"] for f in listed), "resident": main["size"],
+         "about": (e.get("quants") or {}).get(tier, ""), "known": True,
+         "id": e["id"], "parts": [], "drafter": None, "drafter_pack": None, "drafter_path": None,
+         "mmproj": out_dir / Path(e["mmproj"]["path"]).name if e.get("mmproj") else None,
+         "installed": not missing, "local_missing": missing,
+         "config": local_config_for(out_dir)}
+    return [t]
+
+
 def hf_sizes(e: dict, refresh: bool = False) -> list[dict]:
     """The sizes in family `e`'s Hugging Face repository: tier, its shards (path, bytes, sha256), the download, the
     bytes held in memory (all but the per-layer table), and whether it is here already."""
     import re
+    if e.get("local"):
+        return local_sizes(e)
     files = hf_files(e["repo"], refresh)
     pat = re.compile(e["pattern"])
     tiers: dict = {}
@@ -2219,10 +2570,42 @@ def ple_bytes(e: dict, name: str, last_size: int) -> int:
 
 
 def model_need(m: dict) -> dict | None:
-    """An installed model's resident bytes (its GGUF shards less the per-layer table) and its family's KV figures."""
+    """An installed model's resident bytes (its GGUF shards less the per-layer table, or a native pack's dense +
+    expert files) and its family's KV figures."""
     e = family_of(m)
+    if e is None:
+        return None
+    pack = native_pack_dir(m["cfg"])
+    if pack is not None:
+        try:
+            man = json.loads((pack / "xeway_model.json").read_text())
+        except (OSError, ValueError):
+            return None
+        dense = man.get("dense") or {}
+        experts = man.get("experts") or {}
+        ple = man.get("ple") or {}
+        resident = int(dense.get("pool_bytes") or 0) + int(experts.get("bytes") or 0)
+        if not resident:
+            resident = int(e.get("resident_bytes") or 0)
+        ple_b = int(ple.get("bytes") or 0)
+        try:
+            total = (pack / "xeway_model.json").stat().st_size + sum(
+                int(f.get("bytes") or 0) for f in man.get("files") or [])
+        except OSError:
+            total = resident + ple_b
+        cfg = all_cards_cfg(m["cfg"])
+        conv = arg_of(cfg, "--conversation-cache-mib")
+        conv = int(conv) * 2 ** 20 if conv and conv.isdigit() else 0
+        kv = None if e.get("memory_unknown") else e["kv_token"] * (
+            KV_INT8_SHARE if e["arch"] == "qwen35moe" and arg_of(cfg, "--kv") == "int8" else 1)
+        res = arg_of(m["cfg"], "--vram-reserve-mib")
+        reserve = max(0, int(res) - 512) * 2 ** 20 if res and res.isdigit() else 0
+        return {"family": e, "resident": resident, "download": total, "conv_cache": conv, "kv_token": kv,
+                "reserve": reserve, "ple": ple_b,
+                "conv_one": min(conv, ONE_CONV_MIB * 2 ** 20) if gpus_of(m["cfg"]) > 1 else conv,
+                "memory_unknown": bool(e.get("memory_unknown"))}
     gguf = arg_of(m["cfg"], "--native")
-    if e is None or not gguf:
+    if not gguf:
         return None
     import re
     first = Path(gguf)
@@ -2232,6 +2615,18 @@ def model_need(m: dict) -> dict | None:
     sizes = [s.stat().st_size for s in shards if s.exists()]
     total = sum(sizes)
     ple = ple_bytes(e, first.name, sizes[-1] if sizes else 0)
+    ple_arg = arg_of(m["cfg"], "--ple-gguf")
+    if ple_arg:
+        # a PLE table stored outside the main shards (AutoRound's separate ple-bf16.gguf): count its bytes with the
+        # model, then exclude them from resident just like a table embedded in the last shard.
+        ple_path = Path(ple_arg)
+        if not any(ple_path.exists() and s.exists() and os.path.samefile(ple_path, s) for s in shards):
+            try:
+                ple = ple_path.stat().st_size
+            except OSError:
+                pass
+            else:
+                total += ple
     cfg = all_cards_cfg(m["cfg"])           # the conversation cache of its full layout; one card gets a smaller one
     conv = arg_of(cfg, "--conversation-cache-mib")
     conv = int(conv) * 2 ** 20 if conv and conv.isdigit() else 0
@@ -2265,6 +2660,8 @@ ONE_CAPS = {"--conversation-cache-mib": ONE_CONV_MIB, "--conversation-cache-slot
 
 def gpus_of(cfg: dict) -> int:
     """How many cards a config runs on: its first, plus its layer split's (the tensor layout: two a pair)."""
+    if is_sidecar(cfg):
+        return max(1, len(cards_of(cfg)))
     if arg_of(cfg, "--tp-device"):
         return 2 * len(tp_pairs(cfg))
     if arg_of(cfg, "--layer-split") in (None, "off"):
@@ -2913,6 +3310,8 @@ def fetch_plan(e: dict, t: dict) -> dict:
     vision encoder and drafter), the shards hard-linked from another size or model already here (the per-layer table is
     one file in every size: the same sha256), and the bytes it needs on the disk."""
     link, get = {}, []
+    if e.get("local"):
+        return {"link": link, "get": get, "bytes": 0}
     for x in t["files"]:
         dst = t["dir"] / x["name"]
         if dst.is_file() and dst.stat().st_size == x["size"]:
@@ -3282,6 +3681,32 @@ def fetch(e: dict, t: dict, say=print, progress=None) -> str | None:
     if e.get("needs") and required_rel is None:
         say(f"no release under release/ lists BUILDINFO feature {e['needs']} for {e['title']}: nothing downloaded")
         return None
+    if e.get("local"):
+        if t.get("planned"):
+            say(f"{e['title']} {t['label']}: planned, not built yet ({t.get('about', 'planned')})")
+            return None
+        if not t.get("installed"):
+            if e.get("local_kind") == "checkpoint":
+                say(f"{e['title']} {t['label']}: local checkpoint files are missing under {t['dir']} "
+                    f"({', '.join(t.get('local_missing') or [])}); place the checkpoint's config.json and "
+                    "safetensors shards there (or symlink the checkpoint directory) before configuring the sidecar")
+            elif e.get("local_kind") == "native-pack":
+                say(f"{e['title']} {t['label']}: local native pack files are missing under {t['dir']} "
+                    f"({', '.join(t.get('local_missing') or [])}); build the pack with "
+                    f"tools/autoround_qwen4_native.py --model <checkpoint> --out {t['dir']} --q8-dense")
+            else:
+                say(f"{e['title']} {t['label']}: local artifact files are missing under {t['dir']} or {t['pack']} "
+                    f"({', '.join(t.get('local_missing') or [])}); prepare them with tools/autoround_qwen4_pack.py "
+                    "as described in docs/AUTOROUND_QWEN4_W4A16_IMPLEMENTATION.md")
+            return None
+        if e.get("local_kind") == "checkpoint":
+            return write_vllm_config(e, t, say)
+        if e.get("local_kind") == "native-pack":
+            return write_native_config(e, t, say)
+        if not (t["pack"] / "tokenizer").is_dir():
+            say(f"{e['title']} {t['label']}: the local pack has no tokenizer: {t['pack'] / 'tokenizer'}")
+            return None
+        return write_config(e, t, say)
     plan = fetch_plan(e, t)
     drafter_extra = e.get("drafter_pack_size", 0) if t.get("drafter_pack") and drafter_enabled(e, required_rel) \
         and not drafter_pack_current(e, t, required_rel) else 0
@@ -3597,13 +4022,30 @@ def vision_reader(e: dict, mm, cfg: dict, native) -> dict | None:
 
 def attachable_vision(cfg: dict, fam: dict | None = None) -> dict | None:
     """The reader a config that has no vision section could take on its first turn-on: its family names a vision
-    encoder, the file sits beside the model's own, and this host knows a reader.  None when any is missing."""
+    encoder, the file sits beside the model's own, and this host knows a reader.  None when any is missing.  A
+    native pack's vision.safetensors runs as the engine's dynamic vision loan, with the pack's manifest as its model."""
     fam = fam if fam is not None else (family_of({"cfg": cfg}) or {})
-    native = arg_of(cfg, "--native")
-    mm = (fam.get("mmproj") or {}).get("path")
-    if not native or not mm:
+    mm_name = (fam.get("mmproj") or {}).get("path")
+    if not mm_name:
         return None
-    return vision_reader(fam, Path(native).parent / Path(mm).name, cfg, Path(native))
+    if fam.get("local_kind") == "native-pack":
+        pack = native_pack_dir(cfg)
+        if pack is None:
+            return None
+        mm = pack / Path(mm_name).name
+        if not mm.is_file():
+            return None
+        own = Path(cfg.get("exe", "")).parent / "xestrata-vision"
+        exe = own if own.is_file() else vision_exe()
+        if exe is None:
+            return None
+        return {"mode": "dynamic", "exe": str(exe), "mmproj": str(mm),
+                "model": str(pack / "xeway_model.json"), "gpu": False, "max_tokens": 1024, "min_tokens": 0,
+                "video": {"enabled": True, "fps": 1.0, "max_frames": 16, "frame_tokens": 256}}
+    native = arg_of(cfg, "--native")
+    if not native:
+        return None
+    return vision_reader(fam, Path(native).parent / Path(mm_name).name, cfg, Path(native))
 
 
 def template_for(e: dict) -> dict | None:
@@ -3728,11 +4170,175 @@ def ple_shard(tmpl: dict, shards: list[Path]) -> Path | None:
     return None
 
 
+def write_vllm_config(e: dict, t: dict, say=print) -> str | None:
+    """configs/<id>.json for a local safetensors checkpoint served by the vLLM-XPU sidecar.  No native pack or
+    tokenizer is prepared here: vLLM reads the checkpoint and its own tokenizer (--trust-remote-code)."""
+    new = e["id"]
+    if running(new) is not None:
+        say(f"warning: {new} is a running server's config id here (shared state folder) - "
+            f"rename the new config before starting it")
+    path = CONFIGS / f"{new}.json"
+    if path.exists():
+        say(f"{path.name} exists: not overwritten")
+        return new
+    v = e.get("vllm") if isinstance(e.get("vllm"), dict) else {}
+    have = [p for p, _ in _intel_cards()]
+    want = int(e.get("sidecar_gpus") or v.get("gpus_count") or 2)
+    if not have:
+        say("no Intel card found: no sidecar config written")
+        return None
+    try:
+        cards = pick_cards(min(want, len(have)), busy=busy_cards(new))
+    except ValueError as ex:
+        say(f"cannot pick cards for {e['title']}: {ex}")
+        return None
+    if len(cards) < want:
+        say(f"warning: this host has {len(have)} card(s); {e['title']} wants {want} for tensor parallel")
+    ctx = int(e.get("max_ctx") or 32768)
+    par = int(e.get("max_par") or 4)
+    image = str(v.get("image") or "vllm/vllm-openai-xpu")
+    digest = str(v.get("digest") or "")
+    if not digest:
+        say("no pinned vLLM-XPU image digest in the catalog: no sidecar config written")
+        return None
+    checkpoint = str(Path(t["dir"]).resolve())
+    cfg = {
+        "backend": SIDECAR_BACKEND,
+        "args": [],
+        "parallel": par,
+        "vllm": {
+            "runtime": str(v.get("runtime") or "docker"),
+            "image": image, "digest": digest, "checkpoint": checkpoint,
+            "gpus": cards,
+            "max_model_len": ctx,
+            "memory_gb": v.get("memory_gb", 44),
+            "shm_size": v.get("shm_size", "8g"),
+            "hf_cache": str(Path.home() / ".cache/huggingface"),
+            "served_model_name": new,
+            "args": [str(x) for x in (v.get("args") or [])],
+        },
+        "cwd": str(CONFIGS / new),
+        "model_name": new,
+        "log": str(STATE / f"{new}.engine.log"),
+        "sampling": {"temperature": 1},
+        "gpu_pci": cards[0],
+        "xeway": {
+            "backend": SIDECAR_BACKEND,
+            "description": f"{e['title']} {t['label']} (local checkpoint via vLLM-XPU sidecar)",
+            "port": 32124, "network": False, "family": e["family"],
+            "hf": {"local": True, "tier": t["tier"], "sub": t["sub"], "path": checkpoint},
+        },
+    }
+    for w in storage_warnings(cfg):
+        say(w)
+    path.write_text(json.dumps(cfg, indent=2))
+    say(f"config: {path.name} - active backend vLLM-XPU sidecar ({' + '.join(cards)}); xeway start {new}")
+    return new
+
+
+def write_native_config(e: dict, t: dict, say=print) -> str | None:
+    """configs/<id>.json for a self-contained native pack: the engine reads only --pack, with the pack's own native
+    mtp-rt and vision.safetensors, its tokenizer copied beside the config.  Same defaults as the Qwen4 GGUF
+    families (one card, 128K x 2, MTP drafts, pictures), with --ple-io direct for the pack's raw PLE table."""
+    import shutil
+    rel = release_for(e)
+    g = e.get("geometry") or "flash_next"
+    if rel is None:
+        say(f"no release built for {g} under release/ (./install.sh builds it): no config written")
+        return None
+    pack = Path(t["dir"])
+    tok_src = pack / "tokenizer"
+    if not (tok_src / "vocab.json").is_file():
+        say(f"the native pack has no tokenizer: {tok_src}")
+        return None
+    try:
+        manifest = json.loads((pack / "xeway_model.json").read_text())
+    except (OSError, ValueError) as ex:
+        say(f"the native pack manifest cannot be read ({ex}): no config written")
+        return None
+    new = t["id"]
+    if running(new) is not None:
+        say(f"warning: {new} is a running server's config id here (shared state folder) - "
+            f"rename the new config before starting it")
+    args = ["--pack", str(pack), "--expert-cache", "auto", "--prefill", "4096", "--max-context", "131072",
+            "--kv", "int8", "--kv-resident", "0", "--mmap-experts", "--resident-budget-gib", "10",
+            "--vram-reserve-mib", "512", "--ple-io", "direct",
+            "--conversation-cache-mib", "2048", "--conversation-cache-slots", "4",
+            "--conversation-cache-min-tokens", "4096",
+            "--conversation-save", str(STATE / f"conv-save-{new}"), "--conversation-save-mib", "8192"]
+    mtp = manifest.get("mtp") or {}
+    mtp_dir = pack / "mtp-rt"
+    i = args.index("--prefill")
+    if mtp.get("status") == "ready" and (mtp_dir / "dense.txt").is_file() and (mtp_dir / "experts.bin").is_file():
+        args[i:i] = ["--spec", "4", "--mtp", str(mtp_dir)]
+    else:
+        args[i:i] = ["--spec", "2", "--draft", "off"]
+    save = STATE / f"expert-profile-{new}.bin"
+    args += ["--expert-profile-save", str(save)]
+    prof = geometry_profile(rel, pack, save, new, say)
+    if prof is not None:
+        args += ["--expert-profile", str(prof)]
+    vis = manifest.get("vision") or {}
+    mm = pack / str(vis.get("file") or "vision.safetensors")
+    vision_cfg = None
+    if vis.get("status") == "ready" and mm.is_file():
+        own = engine_dir(rel, g) / "xestrata-vision"
+        vreader = own if own.is_file() else vision_exe()
+        vision_cfg = {"mode": "dynamic", "exe": str(vreader or own), "mmproj": str(mm),
+                      "model": str(pack / "xeway_model.json"), "gpu": False,
+                      "max_tokens": 1024, "min_tokens": 0,
+                      "video": {"enabled": True, "fps": 1.0, "max_frames": 16, "frame_tokens": 256}}
+        args.append("--vision")
+    cfg = {"exe": str(engine_dir(rel, g) / "strata"), "args": args, "cwd": str(CONFIGS / new),
+           "tokenizer": str(CONFIGS / new / "tokenizer"), "model_name": new,
+           "log": str(STATE / f"{new}.engine.log"),
+           "env": {"STRATA_PIPED_MTP": "0", "STRATA_YIELDS_MAX": "2", "STRATA_YIELD_AFTER_S": "0"},
+           "sampling": {"temperature": 1}, "reasoning_close_retry": True, "parallel": 2,
+           "xeway": {"description": f"{e['title']} {t['label']} (local native pack)",
+                     "family": e["family"], "port": 32124, "network": False,
+                     "server_env": {"STRATA_ADMIT_SHORT_FIRST": "0", "STRATA_YIELD_SHORT_FIRST": "1",
+                                    "STRATA_YIELDS_MAX": "2", "STRATA_YIELD_AFTER_S": "0",
+                                    "STRATA_ADMIT_FRESH": "1", "XESTRATA_YIELD_DRAIN": "1"},
+                     "hf": {"local": True, "tier": t["tier"], "sub": t["sub"], "path": str(pack)}}}
+    if vision_cfg is not None:
+        cfg["vision"] = vision_cfg
+    have = [p for p, _ in _intel_cards()]
+    if have:
+        cfg["gpu_pci"] = have[-1]
+    try:
+        need = model_need({"id": new, "path": "", "cfg": cfg})
+        if need is not None:
+            host = host_memory()
+            h = host_for(host, 1) if gpus_of(cfg) == 1 else {**host, "split": True}
+            ft = fit(need, h, ctx_of(cfg), par_of(cfg))
+            if not ft.get("unknown"):
+                b = int(-(-(ft["over"] + 2 * GiB) // GiB))
+                if b > 10:
+                    set_arg(cfg, "--resident-budget-gib", str(b))
+                    say(f"expert RAM budget {b} GiB (the experts its cards cannot hold; 10 GiB was the default)")
+    except Exception as ex:   # noqa: BLE001 - the default budget stays
+        say(f"expert RAM budget: the default 10 GiB ({ex})")
+    for w in storage_warnings(cfg):
+        say(w)
+    (CONFIGS / new).mkdir(parents=True, exist_ok=True)
+    if tok_src.is_dir() and not (CONFIGS / new / "tokenizer").exists():
+        shutil.copytree(tok_src, CONFIGS / new / "tokenizer")
+    path = CONFIGS / f"{new}.json"
+    if path.exists():
+        say(f"{path.name} exists: not overwritten")
+        return new
+    path.write_text(json.dumps(cfg, indent=2))
+    say(f"config: {path.name} - xeway start {new}")
+    return new
+
+
 def write_config(e: dict, t: dict, say=print) -> str | None:
     """configs/<id>.json for size `t`: the family's installed config with this size's files, its own state files,
     tokenizer and log - the same engine flags, context and concurrency (change them in the settings).  A family with no
     installed config of its arch (Inkling, SenseNova) gets one written from the engine's own flags: write_plain_config."""
     import shutil
+    if e.get("backend") == SIDECAR_BACKEND or e.get("local_kind") == "checkpoint":
+        return write_vllm_config(e, t, say)
     tmpl = None if e.get("data") else template_for(e)     # "data": its side files are its own, never another model's
     if tmpl is None:
         if e.get("plain"):
@@ -3761,7 +4367,8 @@ def write_config(e: dict, t: dict, say=print) -> str | None:
             a[a.index(flag) + 1] = val
     setarg("--native", str(shards[0]))
     if e["arch"] == "qwen":
-        ple = ple_shard(tmpl, shards) or (shards[-1] if e["ple"] == "last" else shards[0])
+        ple = (t["dir"] / e["ple_file"]) if e.get("local") else \
+            (ple_shard(tmpl, shards) or (shards[-1] if e["ple"] == "last" else shards[0]))
         setarg("--ple-gguf", str(ple))
         setarg("--pack", str(t["pack"]))
         for flag in ("--expert-profile", "--expert-profile-save"):   # the expert ranking is per model: start from the
@@ -3879,8 +4486,14 @@ def write_config(e: dict, t: dict, say=print) -> str | None:
     cfg.pop("aliases", None)
     xp = cfg.setdefault("xeway", {})
     xp["family"] = e["family"]
-    xp["description"] = f"{e['title']} {t['label']} (from {e['repo']}; settings from {old})"
-    xp["hf"] = {"repo": e["repo"], "tier": t["tier"], "sub": t["sub"]}
+    if e.get("local"):
+        xp["description"] = f"{e['title']} {t['label']} (local artifact; settings from {old})"
+        xp["hf"] = {"local": True, "tier": t["tier"], "sub": t["sub"], "path": str(t["dir"])}
+    else:
+        xp["description"] = f"{e['title']} {t['label']} (from {e['repo']}; settings from {old})"
+        xp["hf"] = {"repo": e["repo"], "tier": t["tier"], "sub": t["sub"]}
+    for w in storage_warnings(cfg):
+        say(w)
     tok_src = (t["pack"] / "tokenizer") if t["pack"] is not None and (t["pack"] / "tokenizer").is_dir() else \
         Path(tmpl["cfg"].get("tokenizer", ""))
     (CONFIGS / new).mkdir(parents=True, exist_ok=True)
@@ -4053,13 +4666,31 @@ def plain_ram_cfg(m: dict, host: dict | None = None) -> dict:
 
 
 def ctx_of(cfg: dict) -> int:
+    if is_sidecar(cfg):
+        v = sidecar_vllm(cfg)
+        n = v.get("max_model_len")
+        if isinstance(n, int) and n >= 4096:
+            return n
+        a = [str(x) for x in (v.get("args") or [])]
+        if "--max-model-len" in a[:-1]:
+            try:
+                return int(a[a.index("--max-model-len") + 1])
+            except ValueError:
+                pass
     v = arg_of(cfg, "--max-context")
-    return int(v) if v and v.isdigit() else 4096
+    return int(v) if v and v.isdigit() else (32768 if is_sidecar(cfg) else 4096)
 
 
 def par_of(cfg: dict) -> int:
     p = cfg.get("parallel")
-    return p if isinstance(p, int) and not isinstance(p, bool) and p >= 1 else 1
+    if is_sidecar(cfg) and not (isinstance(p, int) and not isinstance(p, bool) and p >= 1):
+        a = [str(x) for x in (sidecar_vllm(cfg).get("args") or [])]
+        if "--max-num-seqs" in a[:-1]:
+            try:
+                p = int(a[a.index("--max-num-seqs") + 1])
+            except ValueError:
+                p = None
+    return p if isinstance(p, int) and not isinstance(p, bool) and p >= 1 else (1 if not is_sidecar(cfg) else p or 1)
 
 
 def par_words(cfg: dict) -> str:
@@ -4275,9 +4906,12 @@ def preset_of(m: dict) -> dict:
             **({"card": one_card_of(cfg)} if one_card_of(cfg) else {}), "vision": vision_mode(cfg), "video": video_opts(cfg), "port": (cfg.get("xeway") or {}).get("port", DEFAULT_PORT),
             "network": network_of(cfg), "aliases": list(cfg.get("aliases") or []), "api_key": bool(cfg.get("api_key")),
             "extra_args": (cfg.get("xeway") or {}).get("extra_args", ""),
-            **({"kv": arg_of(cfg, "--kv")} if arg_of(cfg, "--kv") in KV_TYPES else {}),
-            **({"shared": True} if shared_on(cfg) else {}), **({"ple": ple_mode(cfg)} if ple_mode(cfg) else {}),
-            **({"options": {o["key"]: o["current"] for o in engine_options(cfg)}} if engine_options(cfg) else {})}
+            **({} if is_sidecar(cfg) else
+               {"kv": arg_of(cfg, "--kv")} if arg_of(cfg, "--kv") in KV_TYPES else {}),
+            **({} if is_sidecar(cfg) else {"shared": True} if shared_on(cfg) else {}),
+            **({} if is_sidecar(cfg) else {"ple": ple_mode(cfg)} if ple_mode(cfg) else {}),
+            **({} if is_sidecar(cfg) else
+               {"options": {o["key"]: o["current"] for o in engine_options(cfg)}} if engine_options(cfg) else {})}
 
 
 def save_preset(name: str, p: dict) -> Path:
@@ -4464,11 +5098,68 @@ def remove_model(m: dict, with_files: bool, say=print, besides: set | frozenset 
     return True
 
 
+def apply_sidecar_settings(m: dict, p: dict) -> None:
+    """Settings a vLLM-XPU sidecar config accepts through xeway set/TUI: port, access, aliases, API key, context
+    (max_model_len), concurrency (max_num_seqs) and the cards given to the container (tensor parallel when >1)."""
+    if p.get("layout") not in (None, "one", "tensor") or p.get("split_at") or p.get("helper_mib"):
+        raise ValueError("a vLLM-XPU sidecar config does not use XeWay layer/helper/replica layouts; set its cards or "
+                         "vllm.gpus for tensor parallel")
+    if p.get("vision") not in (None, "off"):
+        raise ValueError("the vLLM-XPU sidecar config is language-only; vision is not offered for it")
+    if p.get("kv") is not None:
+        raise ValueError("a vLLM-XPU sidecar config has no XeWay --kv setting")
+    if p.get("ple") is not None:
+        raise ValueError("a vLLM-XPU sidecar config has no XeWay PLE mode setting")
+    path = Path(m["path"])
+    cfg = json.loads(path.read_text())
+    if any(k in p for k in ("port", "network", "aliases")):
+        port = p.get("port")
+        save_settings(m, port=int(port) if port is not None else None, network=p.get("network"),
+                      aliases=list(p["aliases"]) if "aliases" in p else None)
+        cfg = json.loads(path.read_text())
+    if p.get("context") is not None:
+        ctx = int(p["context"])
+        if not 4096 <= ctx <= 1048576:
+            raise ValueError("the context must be 4096..1048576")
+        cfg.setdefault("vllm", {})["max_model_len"] = ctx
+    if p.get("concurrency") is not None:
+        par = int(p["concurrency"])
+        if not 1 <= par <= 16:
+            raise ValueError("the concurrency must be 1..16")
+        cfg["parallel"] = par
+    if p.get("cards") or p.get("gpus") is not None:
+        have = [pci for pci, _ in _intel_cards()]
+        want = len(card_list(p["cards"])) if p.get("cards") else int(p["gpus"])
+        if not 1 <= want <= len(have):
+            raise ValueError(f"this machine has {len(have)} card(s), cannot use {want}")
+        cards = card_list(p["cards"]) if p.get("cards") else pick_cards(want, busy=busy_cards(m["id"]))
+        if not p.get("cards") and want > 1 and len(cards) < want:
+            raise ValueError(f"this machine has {len(have)} card(s), cannot use {want}")
+        cfg.setdefault("vllm", {})["gpus"] = cards
+        cfg["gpu_pci"] = cards[0]
+    if p.get("api_key") is not None:
+        key = p.get("api_key")
+        if isinstance(key, str) and key.strip():
+            cfg["api_key"] = key.strip()
+        elif key is True and not (isinstance(cfg.get("api_key"), (str, list)) and cfg.get("api_key")):
+            cfg["api_key"] = new_api_key()
+        elif key is False:
+            cfg.pop("api_key", None)
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(cfg, indent=2))
+    tmp.replace(path)
+    m["cfg"] = cfg
+
+
 def apply_settings(m: dict, p: dict, say=None, progress=None) -> None:
     """Write a preset's (or the setup's) settings into model `m`'s config: port, access, aliases, context,
     concurrency, cards, layout, pictures and video.  A preset from before the cards setting means the config's full
     layout.  The cards are checked first, so a refusal leaves the config as it was.  The tensor layout's halves are
     made first where they are missing (minutes; `say` hears how it goes)."""
+    cfg0 = json.loads(Path(m["path"]).read_text())
+    if is_sidecar(cfg0):
+        apply_sidecar_settings(m, p)
+        return
     cards = card_list(p["cards"]) if p.get("cards") else None
     if any(k in p for k in ("context", "concurrency", "gpus", "card", "cards", "layout", "split_at")):
         cfg = json.loads(Path(m["path"]).read_text())
@@ -4566,7 +5257,14 @@ _LAYERS: dict = {}
 
 
 def model_layers(cfg: dict) -> int | None:
-    """The model's layer count from its GGUF header (block_count less the MTP layers), None when unreadable."""
+    """The model's layer count from its GGUF header (block_count less the MTP layers) or a native pack's manifest,
+    None when unreadable."""
+    pack = native_pack_dir(cfg)
+    if pack is not None:
+        try:
+            return int(json.loads((pack / "xeway_model.json").read_text())["config"]["num_hidden_layers"])
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
     gguf = arg_of(cfg, "--native")
     if not gguf:
         return None
@@ -4601,6 +5299,9 @@ def layout_style(cfg: dict) -> str:
 def layout_of(cfg: dict) -> dict:
     """The layout a config runs in: {"layout", "split_at", "helper_mib", "cards"}.  split_at: a number for two cards,
     "16,32" for more (the first layer of each later card); cards: the PCI addresses, the first card first."""
+    if is_sidecar(cfg):
+        cards = cards_of(cfg)
+        return {"layout": "tensor" if len(cards) > 1 else "one", "split_at": None, "helper_mib": None, "cards": cards}
     if arg_of(cfg, "--tp-device"):
         return {"layout": "tensor", "split_at": None, "helper_mib": None,
                 "cards": [c for pr in tp_pairs(cfg) for c in pr]}
@@ -4629,6 +5330,7 @@ def tp_family(e: dict | None) -> bool:
     """Whether a family's shape has a halved one (engine/include/strata/core/geometries/*_tp2.hpp): Qwen4-35B-A3B, and
     Qwen3.8-Flash-Next's GGUF families (2026-12-12: one chat +40% decode on two B70s, prompts read slower)."""
     return bool(e) and e.get("kind") == "gguf" and not e.get("plain") and e.get("arch") == "qwen" and \
+        not e.get("no_tensor") and \
         (e.get("geometry") or "flash_next") in ("qwen4_35b_a3b", "flash_next")
 
 
@@ -4641,6 +5343,8 @@ def layout_choices(m: dict) -> tuple[list[str], str]:
     """The layouts model `m` can be set to on this machine, and why the others are missing."""
     have = [p for p, _ in _intel_cards()]
     cfg = m["cfg"]
+    if is_sidecar(cfg):
+        return ["one"], "vLLM-XPU sidecar: tensor parallel is set by vllm.gpus; native XeWay layouts are not applied"
     e = family_of(m)
     if e and e.get("arch") == "nemochonk":
         if len(have) < 1:
@@ -4657,6 +5361,11 @@ def layout_choices(m: dict) -> tuple[list[str], str]:
         return ["one", "split"], "the plain engine: one card or a layer split"
     if not (e and e.get("one_card") and e.get("arch") == "qwen"):
         return ["one"], "more cards are offered for the Qwen4-35B-A3B and Qwen3.6-35B-A3B families"
+    if e.get("no_tensor") and e.get("no_helper"):
+        return [x for x in LAYOUTS if x not in ("tensor", "helper")], \
+            "tensor parallel and helper card are not offered for this variant"
+    if e.get("no_tensor"):
+        return [x for x in LAYOUTS if x != "tensor"], "tensor parallel is not offered for this variant"
     if not tp_family(e):
         return [x for x in LAYOUTS if x != "tensor"], "tensor parallel: Qwen4-35B-A3B and Qwen3.8-Flash-Next only"
     return list(LAYOUTS), ""
@@ -4986,7 +5695,8 @@ def layout_cfg(cfg: dict, layout: str, split_at=None, helper_mib: int | None = N
                 a += ["--expert-profile-save", str(pp.with_name(f"{pp.stem}-r{i}{pp.suffix}"))]
             if conv:
                 a += ["--conversation-save", f"{conv}-r{i}"]
-            reps.append({"gpus": [pci], "args": a})
+            # each replica's own card selector: works even when a release's geometry folder lacks xestrata-device
+            reps.append({"gpus": [pci], "env": {"ONEAPI_DEVICE_SELECTOR": f"level_zero:{have.index(pci)}"}, "args": a})
         for flag in ("--expert-profile-save", "--conversation-save", "--vram-reserve-mib"):
             arg(flag, None)
         key("replicas", reps)
@@ -5280,6 +5990,90 @@ def save_shared(m: dict, on: bool) -> None:
     m["cfg"] = new
 
 
+# ---- local storage check for model artifacts (docs/INTEL_SUPPORT_CONTRACT.md, section 3): large weights, expert
+# tables and PLE tables belong on local NVMe/SSD.  Network shares are for downloads/staging; a benchmark or start from
+# CIFS/SMB/NFS can lose ~14-18% decode and take about twice as long to load (AutoRound Qwen4, 2026-12-26: 118 -> 58 s).
+MOUNTINFO = Path("/proc/self/mountinfo")
+NETWORK_FS_TYPES = frozenset({"cifs", "smb3", "smbfs", "nfs", "nfs4", "afs", "ceph", "glusterfs", "lustre", "gpfs",
+                              "9p", "fuse.sshfs"})
+STORAGE_ARG_FLAGS = ("--native", "--ple-gguf", "--pack", "--mtp", "--mtp-gguf", "--draft-model", "--tp-native",
+                     "--tp-pack")
+
+
+def _unescape_mount(text: str) -> str:
+    import re
+    return re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), text)
+
+
+def mount_table() -> list[tuple[str, str]]:
+    """(mount point, filesystem type) pairs from /proc/self/mountinfo, longest mount point first; [] if unreadable."""
+    out = []
+    try:
+        lines = Path(MOUNTINFO).read_text(errors="replace").splitlines()
+    except OSError:
+        return []
+    for line in lines:
+        left, sep, right = line.partition(" - ")
+        if not sep:
+            continue
+        lparts, rparts = left.split(), right.split()
+        if len(lparts) < 5 or not rparts:
+            continue
+        mount = _unescape_mount(lparts[4])
+        out.append((mount, rparts[0]))
+    return sorted(out, key=lambda x: len(x[0]), reverse=True)
+
+
+def filesystem_of(path: Path | str) -> str | None:
+    """The filesystem type holding `path` (resolved through symlinks), by longest matching mount point; None if it
+    cannot be read."""
+    try:
+        p = os.path.realpath(os.fspath(path))
+    except (OSError, TypeError):
+        return None
+    for mount, fstype in mount_table():
+        if mount == "/" or p == mount or p.startswith(mount.rstrip("/") + "/"):
+            return fstype
+    return None
+
+
+def storage_paths(cfg: dict) -> list[tuple[str, Path]]:
+    """The model/expert/PLE paths a config reads, as (flag, path), without duplicates or a child of an earlier path
+    (a pack directory covers its mtp-rt files)."""
+    out: list[tuple[str, Path]] = []
+    seen: list[str] = []
+
+    def add(label: str, val: object) -> None:
+        if not val:
+            return
+        p = Path(str(val)).expanduser()
+        key = os.path.realpath(os.fspath(p))
+        if any(key == old or key.startswith(old.rstrip("/") + "/") for old in seen):
+            return
+        seen.append(key)
+        out.append((label, p))
+
+    for flag in STORAGE_ARG_FLAGS:
+        add(flag, arg_of(cfg, flag))
+    if is_sidecar(cfg):
+        add("vllm.checkpoint", sidecar_vllm(cfg).get("checkpoint"))
+    vision = cfg.get("vision") if isinstance(cfg.get("vision"), dict) else {}
+    add("vision.mmproj", vision.get("mmproj"))
+    add("vision.model", vision.get("model"))
+    return out
+
+
+def storage_warnings(cfg: dict) -> list[str]:
+    """Warnings for model paths on network filesystems; [] when every path is local or its mount cannot be read."""
+    out = []
+    for label, path in storage_paths(cfg):
+        fs = filesystem_of(path)
+        if fs in NETWORK_FS_TYPES:
+            out.append(f"warning: {label} {path} is on network storage ({fs}); use local NVMe/SSD for serving and "
+                       f"qualification (network storage measured ~14-18% slower decode and ~2x load time)")
+    return out
+
+
 # ---- the n-gram table (Flash-Next's and Qwen4's per-layer token table): where the engine reads its rows from
 # "disk": the engine's own choice (--ple-io auto: unbuffered SSD reads, or the file cache where those measure slow);
 # the table never sits in RAM.  "ram": --ple-io ram, the whole table read into RAM at the start and locked there when
@@ -5510,7 +6304,8 @@ def option_words(o: dict, v) -> str:
 def engine_options(cfg: dict) -> list[dict]:
     """The ENGINE_OPTIONS that apply to config `cfg`, each with its "current" value (one the list lacks is added)."""
     a = cfg.get("args") or []
-    need = {"mtp": "--mtp" in a or "--spec" in a or "--draft" in a, "native": "--native" in a,
+    need = {"mtp": "--mtp" in a or "--spec" in a or "--draft" in a,
+            "native": "--native" in a or native_pack_dir(cfg) is not None,
             "mmap": "--mmap-experts" in a, "batch": par_of(cfg) > 1, None: True}
     try:
         listed = release_flags(release_of(undo_layout(cfg)), config_geometry(undo_layout(cfg)))
@@ -6581,18 +7376,25 @@ def main(argv: list[str]) -> int:
             return 2
         print(f"this host: {host['cards']} XPUs, {host['vram'] / GiB:.1f} GiB VRAM + {host['ram'] / GiB:.1f} GiB RAM")
         for e in fams:
-            print(f"\n{e['family']} ({e.get('group')}): {e['title']}  ({e['repo']})")
+            print(f"\n{e['family']} ({e.get('group')}): {e['title']}  ({e.get('repo') or e.get('source') or 'local'})")
             try:
                 sizes = hf_sizes(e, refresh=True)
             except (OSError, ValueError) as ex:
                 print(f"  cannot list the repository: {ex}")
                 continue
             for t in sizes:
+                if t.get("planned"):
+                    print(f"  {t['label']:<17} {'':>6}       {t.get('about') or 'planned'}  planned")
+                    continue
                 need = {"family": e, "resident": t["resident"], "download": t["download"], "conv_cache": 0}
                 state = f"config {t['config']}" if t["config"] else ("downloaded" if t["installed"] else
                                                                      f"{t['download'] / 1e9:.0f} GB to get")
+                if e.get("local"):
+                    state = f"config {t['config']}" if t["config"] else (
+                        "local files ready" if t["installed"] else "local files missing")
                 if e.get("memory_unknown"):
-                    print(f"  {t['label']:<17} {t['download'] / 1e9:6.1f} GB  GGUF bytes; runtime memory and "
+                    what = "checkpoint bytes" if e.get("backend") == SIDECAR_BACKEND else "GGUF bytes"
+                    print(f"  {t['label']:<17} {t['download'] / 1e9:6.1f} GB  {what}; runtime memory and "
                           f"production limits unmeasured  {state}")
                     continue
                 c, par = recommend(need, host)
@@ -6609,7 +7411,7 @@ def main(argv: list[str]) -> int:
             for e in variants(g):
                 ms = [m["id"] for m in models() if not m.get("error") and family_of(m) is e]
                 print(f"  {e['family']:16} {e['title']:44} {len(e.get('quants', {}))} size(s) named "
-                      f"{e['repo']}" + (f"  [{', '.join(ms)}]" if ms else ""))
+                      f"{e.get('repo') or e.get('source') or 'local'}" + (f"  [{', '.join(ms)}]" if ms else ""))
                 limits = (f"context metadata {fmt_ctx(e.get('max_ctx', 1048576))}, "
                           "production context/concurrency unmeasured"
                           if e.get("memory_unknown") else
@@ -6673,6 +7475,10 @@ def main(argv: list[str]) -> int:
         if t is None:
             print("no such family or size: xeway sizes lists them")
             return 1
+        if e.get("local"):
+            new = fetch(e, t)
+            notify(f"{t['label']}: " + (f"ready as {new}" if new else "the local artifact is not ready"), bool(new))
+            return 0 if new else 1
         if e.get("needs") and release_for(e) is None:
             print(f"no release lists BUILDINFO feature {e['needs']} for {e['title']}: nothing downloaded")
             return 1

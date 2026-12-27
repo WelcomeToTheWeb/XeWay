@@ -73,15 +73,31 @@ bool shared_expert_multi(int n_tok, const float* x, const NativeSharedWeights& n
                          int64_t n_ff, void* stream, bool gate_later, bool g_ready, const void* x_q8_1, int loop_pass,
                          int64_t loop_layer) {
     const bool iqr_all = nw.iqr_gate && nw.iqr_up && nw.iqr_down;
+    const bool bf16_all = nw.gate_bf16 && nw.up_bf16 && nw.down_bf16;
     if (n_tok < 1 || n_tok > kWindowMaxT || !stream ||
-        (!iqr_all && (!nw.q8_1 || !nw.gate_data || !nw.up_data || !nw.down_data)) ||
-        (iqr_all && (!nw.iqr_xq || !nw.iqr_xs)))
-        throw std::invalid_argument("shared_expert_multi: needs 1..16 tokens, native/iqr weights, scratch and a stream");
+        (!iqr_all && !bf16_all && (!nw.q8_1 || !nw.gate_data || !nw.up_data || !nw.down_data)) ||
+        (iqr_all && (!nw.iqr_xq || !nw.iqr_xs)) ||
+        (bf16_all && (!nw.gate_data || !nw.up_data || !nw.down_data)))
+        throw std::invalid_argument("shared_expert_multi: needs 1..16 tokens, native/iqr/BF16 weights, scratch and a stream");
     namespace fl = strata::kernels::flash_loop;
     const bool has_sh_lora = loop_pass >= 0 && loop_layer >= 0 && fl::adapter().has_sh_lora(loop_pass, loop_layer);
     const bool has_down_lora = has_sh_lora && fl::adapter().has_lora(loop_pass, loop_layer, fl::Target::ShDown);
     auto& q = queue_for(stream);
-    if (iqr_all) {
+    if (bf16_all) {
+        const auto* wg = static_cast<const uint16_t*>(nw.gate_data);
+        const auto* wu = static_cast<const uint16_t*>(nw.up_data);
+        const auto* wd = static_cast<const uint16_t*>(nw.down_data);
+        bf16_gemv_fp32_mmvf_multi(x, n_embd, wg, gate, n_ff, n_embd, n_ff, n_tok, stream);
+        bf16_gemv_fp32_mmvf_multi(x, n_embd, wu, up, n_ff, n_embd, n_ff, n_tok, stream);
+        if (has_sh_lora) {
+            fl::lora_add(x, (int) n_embd, gate, (int) n_ff, loop_pass, loop_layer, fl::Target::ShGate, n_tok, stream);
+            fl::lora_add(x, (int) n_embd, up, (int) n_ff, loop_pass, loop_layer, fl::Target::ShUp, n_tok, stream);
+        }
+        native_swiglu(q, gate, up, gate, (int) (n_ff * n_tok));
+        bf16_gemv_fp32_mmvf_multi(gate, n_ff, wd, out, n_embd, n_ff, n_embd, n_tok, stream);
+        if (has_down_lora)
+            fl::lora_add(gate, (int) n_ff, out, (int) n_embd, loop_pass, loop_layer, fl::Target::ShDown, n_tok, stream);
+    } else if (iqr_all) {
         auto act_mode = [](const iqr::WeightDev& w) {
             return w.form.has_256_group() ? iqr::ActScaleMode::Group256 : iqr::ActScaleMode::Group128;
         };

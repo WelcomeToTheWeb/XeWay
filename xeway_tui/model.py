@@ -253,6 +253,9 @@ def card_counts(X, e: dict, n_cards: int) -> list[int]:
     """The card counts a family can run on, before a config exists."""
     if n_cards <= 0:
         return []
+    if e.get("backend") == getattr(X, "SIDECAR_BACKEND", "vllm-xpu") or e.get("sidecar_gpus"):
+        need = max(1, int(e.get("sidecar_gpus") or 1))
+        return list(range(need, n_cards + 1)) if n_cards >= need else []
     if e.get("memory_unknown"):
         return [1]
     if n_cards <= 1:
@@ -273,7 +276,18 @@ def quant_fit(X, e: dict, t: dict, host: dict) -> dict:
     """Whether quant `t` fits this host, and how best: {"sym", "style", "short", "words", "gpus", "ctx", "par"}.
     GPU before RAM, whatever the machine: tried on 1 card, 2, ... up to every card; the fewest cards that hold it all
     in VRAM win (the others stay free), else the count that leaves the least of it in RAM (every card, as a rule)."""
+    if t.get("planned"):
+        return {"sym": "part", "style": "mute", "short": "planned",
+                "words": t.get("about") or "planned", "gpus": 0, "ctx": 0, "par": 0}
     n_cards = host.get("cards", 0)
+    if e.get("backend") == getattr(X, "SIDECAR_BACKEND", "vllm-xpu") or e.get("sidecar_gpus"):
+        need = max(1, int(e.get("sidecar_gpus") or 1))
+        if n_cards < need:
+            return {"sym": "no", "style": "bad", "short": f"needs {need} cards",
+                    "words": f"requires {need} cards for the vLLM-XPU sidecar", "gpus": 0, "ctx": 0, "par": 0}
+        return {"sym": "ok", "style": "ok", "short": f"{need} cards",
+                "words": f"fits on {need} cards (vLLM-XPU sidecar; memory unmeasured)",
+                "gpus": need, "ctx": int(e.get("max_ctx") or 32768), "par": int(e.get("max_par") or 4)}
     if e.get("memory_unknown"):
         if n_cards < 1:
             return {"sym": "no", "style": "bad", "short": "no cards", "words": "no GPU available",
@@ -358,6 +372,8 @@ def quant_fit(X, e: dict, t: dict, host: dict) -> dict:
 
 
 def installed_state(t: dict) -> tuple[str, str]:
+    if t.get("planned"):
+        return "planned", "mute"
     if t.get("config"):
         return "installed", "ok"
     if t.get("installed"):

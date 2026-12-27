@@ -192,6 +192,16 @@ public:
     /// Open with an explicit I/O mode. The two-argument `open` below is the default (Direct).
     bool open(const std::string& gguf_path, std::string& err, const PleIoOptions& io);
 
+    /// Open a headerless raw BF16 table (XeWay native pack's ple.bin: rows x head_dim little-endian
+    /// BF16 values).  The row count is derived from the file size and the head_dim; no GGUF wrapper or
+    /// metadata is needed.  Same I/O modes and locking rules as the GGUF opener.
+    bool open_raw_bf16(const std::string& path, int head_dim, std::string& err, const PleIoOptions& io);
+    bool open_raw_bf16(const std::string& path, int head_dim, std::string& err);
+    /// Open a headerless raw quantized PLE table (`format` is a PleFormatInfo name: BF16, Q8_0, Q4_0, ...).
+    bool open_raw(const std::string& path, const char* format, int head_dim, std::string& err,
+                  const PleIoOptions& io);
+    bool open_raw(const std::string& path, const char* format, int head_dim, std::string& err);
+
     /// The split the plan asks for: `issue` as soon as the token id is known, `collect` just before layer 1
     /// needs the rows. `gather` is `issue` followed by `collect`. In Mmap mode `issue` records the row indices.
     bool issue(const uint32_t* rows16);

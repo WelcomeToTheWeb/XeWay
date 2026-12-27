@@ -5,6 +5,7 @@
 #include "strata/core/weights.hpp"
 
 #include "strata/kernels/f16_bits.hpp"
+#include "strata/kernels/native_mmvq.hpp"
 #include "strata/platform/memory.hpp"
 
 #include "strata/core/gpu.hpp"
@@ -52,6 +53,7 @@ struct IndexRow {
     int scales_fp16 = 0;
     int act_kind = 0;
     bool raw16 = false;   ///< plan v0.3 P6: already 16-bit in the file (kinds 4/5)
+    bool native_q8_rows = false;   ///< kind 6: kNativeQ8Rows layout, attached as native_data (no canonical planes)
 };
 
 /// How a segment's bytes must be transformed on the way from the pack to the arena.
@@ -196,9 +198,23 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
             return false;
         }
         r.name = name;
+        // XeWay native pack kind 6: raw kNativeQ8Rows (GGUF Q8_0 blocks split per row into qs then d).  It is copied
+        // straight into the arena and exposed as a native serving form (native_data/native_type), not as canonical
+        // separated S8 planes.
+        if (kind == 6) {
+            r.native_q8_rows = true;
+            const uint64_t want = (uint64_t) r.ne1 * (uint64_t) (r.ne0 > 0 ? r.ne0 / 32 : 0) * 34;
+            if (r.ne0 <= 0 || r.ne0 % 64 != 0 || r.ne1 <= 0 || r.codes_bytes != 0 || r.scales_bytes != 0 ||
+                r.offset_bytes != 0 || r.src_bytes != want || r.dst_bytes != want) {
+                err = r.name + ": malformed native Q8_0 row in index.txt";
+                std::fclose(idx);
+                return false;
+            }
+            kind = (int) WeightKind::Verbatim;
+        }
         // plan v0.3 P6: a standalone native pack (tools/iq_pack.py) stores 16-bit floats as they are in the GGUF:
         // index kinds 4 (BF16) and 5 (F16) are copied and take the engine forms of kinds 1 and 3
-        if (kind == 4 || kind == 5) {
+        else if (kind == 4 || kind == 5) {
             r.raw16 = true;
             kind = kind == 4 ? (int) WeightKind::Bf16InF32 : (int) WeightKind::F16InF32;
         }
@@ -476,6 +492,10 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
         wr.file_id = r.file;
         wr.scales_fp16 = r.scales_fp16 != 0;
         wr.act_kind = r.act_kind;
+        if (r.native_q8_rows) {
+            wr.native_data = wr.data;
+            wr.native_type = strata::kernels::kNativeQ8Rows;
+        }
         table_[r.name] = wr;
 
         ++report_.tensors;
@@ -488,11 +508,45 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
     strata::gpu::free(stage_in);
     strata::gpu::free(stage_out);
 
+    // Native Q8_0 dense rows share one Q8_1 activation scratch for the plain per-token projection path.
+    int64_t native_q8_max_in = 0;
+    for (size_t i = 0; i < rows.size(); ++i) {
+        const IndexRow& r = rows[i];
+        if (r.native_q8_rows && !skipped[i]) native_q8_max_in = std::max(native_q8_max_in, r.ne0);
+    }
+    if (native_q8_scratch_ != nullptr) {
+        strata::gpu::free(native_q8_scratch_);
+        native_q8_scratch_ = nullptr;
+    }
+    if (native_q8_max_in > 0) {
+        uint64_t scratch_bytes = 0;
+        try {
+            scratch_bytes = strata::kernels::native_q8_1_bytes((int) native_q8_max_in);
+        } catch (const std::exception& e) {
+            err = std::string("native Q8_0 scratch: ") + e.what();
+            return false;
+        }
+        if (!strata::gpu::alloc_device(&native_q8_scratch_, scratch_bytes)) {
+            err = std::string("native Q8_0 scratch allocation failed: ") + strata::gpu::last_error();
+            return false;
+        }
+        for (auto& [name, wr] : table_) {
+            if (wr.native_data != nullptr && wr.native_type == strata::kernels::kNativeQ8Rows)
+                wr.native_q8_1 = native_q8_scratch_;
+        }
+    }
     report_.arena_bytes = pool;
     report_.read_ms = now_ms() - t_read0 - upload_ms;
     report_.upload_ms = upload_ms;
     if (!strata::gpu::device_sync()) { err = std::string("device sync after the load failed: ") + strata::gpu::last_error(); return false; }
     return true;
+}
+
+WeightTable::~WeightTable() {
+    if (native_q8_scratch_ != nullptr) {
+        strata::gpu::free(native_q8_scratch_);
+        native_q8_scratch_ = nullptr;
+    }
 }
 
 const WeightRef* WeightTable::find(const std::string& name) const {

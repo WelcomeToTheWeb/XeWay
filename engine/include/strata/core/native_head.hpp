@@ -27,6 +27,9 @@ public:
     bool load(const std::string& gguf, int64_t n_in, int64_t n_out, std::string& err);
     /// Borrow an unrotated SignedI8 IQR head owned by a container loader (e.g. MixLoader).
     bool load_iqr(const strata::kernels::iqr::WeightDev& w, uint64_t bytes, std::string& err);
+    /// Borrow already-resident native rows (a XeWay native pack's kind-6 Q8_0 head in its WeightTable arena).
+    /// `weights` stays owned by the caller; only the Q8_1 scratch is allocated here.
+    bool attach(const void* weights, int type, int64_t n_in, int64_t n_out, uint64_t bytes, std::string& err);
     bool run(const float* mixed, float* logits, void* stream, std::string& err) const;
     uint64_t weight_bytes() const { return bytes_; }
     bool loaded() const { return weights_ != nullptr || iqr_loaded_; }
@@ -39,6 +42,7 @@ public:
 
 private:
     void* weights_ = nullptr;
+    bool owns_weights_ = true;
     void* scratch_ = nullptr;
     strata::kernels::iqr::WeightDev iqr_{};
     bool iqr_loaded_ = false;

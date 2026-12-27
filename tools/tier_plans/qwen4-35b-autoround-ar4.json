@@ -1,0 +1,7 @@
+{
+  "version": 1,
+  "name": "qwen4-35b-autoround-ar4-v1",
+  "description": "All 40 routed-expert layers in XeWay's native AutoRound W4A16 group-128 layout: unchanged checkpoint packed words plus one fp16 scale per 128 values (4.125 bpw).",
+  "default": {"gate": "AutoRound4", "up": "AutoRound4", "down": "AutoRound4"},
+  "layers": []
+}

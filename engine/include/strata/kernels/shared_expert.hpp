@@ -40,6 +40,10 @@ struct NativeSharedWeights {
     const iqr::WeightDev* iqr_gate = nullptr;
     const iqr::WeightDev* iqr_up = nullptr;
     const iqr::WeightDev* iqr_down = nullptr;
+    /// Canonical BF16 shared-expert projections (XeWay native pack: dense.bin stores BF16, not GGUF
+    /// native blocks).  When all three are set, `gate_data`/`up_data`/`down_data` point to raw BF16
+    /// matrices and shared_expert_multi uses the BF16 multi-row GEMV kernels.
+    bool gate_bf16 = false, up_bf16 = false, down_bf16 = false;
     int8_t* iqr_xq = nullptr;
     float* iqr_xs = nullptr;
     /// Optional caller-quantized rotated activation of `x` (preserved across `iqr_down`, which writes `iqr_xq`/`iqr_xs`).

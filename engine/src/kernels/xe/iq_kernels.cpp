@@ -37,6 +37,8 @@
 #include "hadamard_device.hpp"
 #include "bih3.hpp"
 #include "strata/kernels/exact.hpp"
+#include "strata/kernels/autoround4.hpp"
+#include "strata/kernels/autoround_tiers.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/expert_act.hpp"
 #include "iq_gemv.hpp"
@@ -711,6 +713,137 @@ template<> struct Split<2> {   // Q4_0
         return w.d * low_half(x->ds) * (float) sumi;
     }
 };
+// AutoRound W4A16 group-128 (autoround4.hpp): one 66-byte block holds 128 codes followed by one fp16 scale.
+// Fmt::ipb = 8 calls per block: two 16-value halves of each 32-value q8_1 activation block.  Each call loads two
+// unchanged AutoRound code words (8 bytes = 16 adjacent-pair codes) and the block's shared scale, and keeps four
+// centred int32 weight words like Q4_0's Split (same register footprint, same 32 dp4a per 128 values).
+template<> struct Split<autoround4::kType> {
+    struct W { int v[4]; float d; };
+    // Spread the four nibbles of a 16-bit half word into byte slots 0, 2, 4, 6 (8-bit steps), i.e.
+    // [n0,n1,n2,n3] -> [n0,0,n1,0,n2,0,n3,0] as bytes in the low 4 bits of each byte: two shifts/masks fewer
+    // than splitting low/high nibbles then re-joining them, and the result is the exact Q4_0-style byte order the
+    // activation words already have.
+    static uint32_t spread16(uint32_t x) {
+        x &= 0xFFFFu;
+        x = (x | (x << 8)) & 0x00FF00FFu;
+        const uint32_t odd = x & 0x00F000F0u;
+        return ((x & 0xFF0FFF0Fu) | (odd << 4)) & 0xFFFFFFFFu;
+    }
+    static W load(const void* vbq, int /*kbx*/, int iqs) {
+        const uint8_t* blk = static_cast<const uint8_t*>(vbq);
+        const uint8_t* codes = blk + 16 * (iqs >> 1) + 8 * (iqs & 1);
+        W w{};
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const uint32_t word = (uint32_t) get_int_b2(codes, j);
+            w.v[2 * j] = q4_0_centred(spread16(word));
+            w.v[2 * j + 1] = q4_0_centred(spread16(word >> 16));
+        }
+        const uint16_t sh = (uint16_t) (blk[64] | ((uint16_t) blk[65] << 8));
+        w.d = (float) sycl::bit_cast<sycl::half>(sh);
+        return w;
+    }
+    static float apply(const W& w, const block_q8_1* x, int iqs) {
+        const block_q8_1* b = x + (iqs >> 1);
+        const int base = (iqs & 1) * 4;
+        int sumi = 0;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) sumi = dp4a(w.v[j], get_int_b4(b->qs, base + j), sumi);
+        return w.d * low_half(b->ds) * (float) sumi;
+    }
+};
+// AutoRound INT8/INT3/INT2 group-128 tiers (autoround_tiers.hpp): one shared scale per 128, affine bias for INT3/INT2.
+template<> struct Split<autoround8::kType> {
+    struct W { int v[4]; float d; };
+    static W load(const void* vbq, int /*kbx*/, int iqs) {
+        const uint8_t* blk = static_cast<const uint8_t*>(vbq);
+        const uint8_t* codes = blk + 16 * iqs;
+        W w{};
+#pragma unroll
+        for (int j = 0; j < 4; ++j) w.v[j] = get_int_b2(codes, j);   // 130-byte blocks: 2-byte aligned only
+        const uint16_t sh = (uint16_t) (blk[autoround8::kScaleOff] | ((uint16_t) blk[autoround8::kScaleOff + 1] << 8));
+        w.d = (float) sycl::bit_cast<sycl::half>(sh);
+        return w;
+    }
+    static float apply(const W& w, const block_q8_1* x, int iqs) {
+        const block_q8_1* b = x + (iqs >> 1);
+        const int base = (iqs & 1) * 4;
+        int sumi = 0;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) sumi = dp4a(w.v[j], get_int_b4(b->qs, base + j), sumi);
+        return w.d * low_half(b->ds) * (float) sumi;
+    }
+};
+template<> struct Split<autoround3::kType> {
+    struct W { int v[4]; float d, m; };
+    static W load(const void* vbq, int /*kbx*/, int iqs) {
+        const uint8_t* blk = static_cast<const uint8_t*>(vbq);
+        const uint8_t* src = blk + 6 * iqs;   // 16 codes = 48 bits, byte aligned for iqs 0..7
+        const uint64_t bits = (uint64_t) (uint32_t) get_int_b2(src, 0) |
+                              ((uint64_t) (uint32_t) get_int_b2(src, 1) << 32);
+        W w{};
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            uint32_t word = 0;
+#pragma unroll
+            for (int k = 0; k < 4; ++k)
+                word |= (uint32_t) ((bits >> (3 * (4 * j + k))) & 0x7u) << (8 * k);
+            w.v[j] = (int) word;
+        }
+        const uint16_t sh = (uint16_t) (blk[autoround3::kScaleOff] | ((uint16_t) blk[autoround3::kScaleOff + 1] << 8));
+        const uint16_t bh = (uint16_t) (blk[autoround3::kBiasOff] | ((uint16_t) blk[autoround3::kBiasOff + 1] << 8));
+        w.d = (float) sycl::bit_cast<sycl::half>(sh);
+        w.m = (float) sycl::bit_cast<sycl::half>(bh);
+        return w;
+    }
+    static float apply(const W& w, const block_q8_1* x, int iqs) {
+        const block_q8_1* b = x + (iqs >> 1);
+        const int base = (iqs & 1) * 4;
+        int sumi = 0, sumu = 0;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int a = get_int_b4(b->qs, base + j);
+            sumi = dp4a(w.v[j], a, sumi);
+            sumu = dp4a(0x01010101, a, sumu);
+        }
+        const float d8 = low_half(b->ds);
+        return (float) sumi * (w.d * d8) + (float) sumu * (w.m * d8);
+    }
+};
+template<> struct Split<autoround2::kType> {
+    struct W { int v[4]; float d, m; };
+    static W load(const void* vbq, int /*kbx*/, int iqs) {
+        const uint8_t* blk = static_cast<const uint8_t*>(vbq);
+        const uint32_t bits = (uint32_t) get_int_b2(blk + 4 * iqs, 0);   // 16 codes = 32 bits
+        W w{};
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            uint32_t word = 0;
+#pragma unroll
+            for (int k = 0; k < 4; ++k)
+                word |= (uint32_t) ((bits >> (2 * (4 * j + k))) & 0x3u) << (8 * k);
+            w.v[j] = (int) word;
+        }
+        const uint16_t sh = (uint16_t) (blk[autoround2::kScaleOff] | ((uint16_t) blk[autoround2::kScaleOff + 1] << 8));
+        const uint16_t bh = (uint16_t) (blk[autoround2::kBiasOff] | ((uint16_t) blk[autoround2::kBiasOff + 1] << 8));
+        w.d = (float) sycl::bit_cast<sycl::half>(sh);
+        w.m = (float) sycl::bit_cast<sycl::half>(bh);
+        return w;
+    }
+    static float apply(const W& w, const block_q8_1* x, int iqs) {
+        const block_q8_1* b = x + (iqs >> 1);
+        const int base = (iqs & 1) * 4;
+        int sumi = 0, sumu = 0;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int a = get_int_b4(b->qs, base + j);
+            sumi = dp4a(w.v[j], a, sumi);
+            sumu = dp4a(0x01010101, a, sumu);
+        }
+        const float d8 = low_half(b->ds);
+        return (float) sumi * (w.d * d8) + (float) sumu * (w.m * d8);
+    }
+};
 // Q4_1 takes the min term from the activations' own int8 codes, as Q5_1 below.
 template<> struct Split<3> {   // Q4_1
     struct W { int lo[VDR_Q4_1], hi[VDR_Q4_1]; float d, m; };
@@ -1142,6 +1275,14 @@ template<> struct Fmt<10> : FmtOf<10, (int) sizeof(block_q2_K), 256, QI2_K / 2, 
 template<> struct Fmt<11> : FmtOf<11, (int) sizeof(block_q3_K), 256, QI3_K / VDR_Q3_K, VDR_Q3_K> {};
 template<> struct Fmt<40> : FmtOf<40, (int) sizeof(block_nvfp4), 64, 2, 4> {};   // NVFP4: two calls of 32 values
 template<> struct Fmt<kNativeMxfp4> : FmtOf<kNativeMxfp4, (int) sizeof(mxfp4::BlockX8), 256, 8, 4> {};
+template<> struct Fmt<autoround4::kType>
+    : FmtOf<autoround4::kType, autoround4::kBlockBytes, autoround4::kGroup, 8, 1> {};
+template<> struct Fmt<autoround8::kType>
+    : FmtOf<autoround8::kType, autoround8::kBlockBytes, autoround8::kGroup, 8, 1> {};
+template<> struct Fmt<autoround3::kType>
+    : FmtOf<autoround3::kType, autoround3::kBlockBytes, autoround3::kGroup, 8, 1> {};
+template<> struct Fmt<autoround2::kType>
+    : FmtOf<autoround2::kType, autoround2::kBlockBytes, autoround2::kGroup, 8, 1> {};
 
 // A grid format's codebook, for a work-group's copy in local memory (the Volta experts below): its word, its length
 // and the global table.  N = 0: no codebook.  IQ4_XS: its byte table kIq4Pairs (Split<23>).
@@ -1793,6 +1934,8 @@ void launch_gu_rows(sycl::queue& q, int ty, size_t cg, const unsigned long long*
         EDGE_GU_TYPE(16); EDGE_GU_TYPE(17); EDGE_GU_TYPE(18); EDGE_GU_TYPE(21); EDGE_GU_TYPE(22); EDGE_GU_TYPE(23);
         EDGE_GU_TYPE(29); EDGE_GU_TYPE(19); EDGE_GU_TYPE(42); EDGE_GU_TYPE(12); EDGE_GU_TYPE(13); EDGE_GU_TYPE(8);
         EDGE_GU_TYPE(6); EDGE_GU_TYPE(2); EDGE_GU_TYPE(3); EDGE_GU_TYPE(14); EDGE_GU_TYPE(10); EDGE_GU_TYPE(11);
+        EDGE_GU_TYPE(autoround4::kType);
+        EDGE_GU_TYPE(autoround8::kType); EDGE_GU_TYPE(autoround3::kType); EDGE_GU_TYPE(autoround2::kType);
         EDGE_GU_TYPE(144); EDGE_GU_TYPE(145); EDGE_GU_TYPE(146); EDGE_GU_TYPE(147); EDGE_GU_TYPE(148); EDGE_GU_TYPE(149);
         EDGE_GU_TYPE(40); EDGE_GU_TYPE(kNativeMxfp4);
         default: throw core::DeviceError("native_expert_grouped: gate/up type " + std::to_string(ty));
@@ -2534,6 +2677,64 @@ void dq_q4_0(const void* vx, int64_t ibs, const Out& o, int tid) {
     o.template put<4>(32 * ib + 4 * il + 16, hi);
 }
 template<typename Out>
+void dq_autoround4(const void* vx, int64_t ibs, const Out& o, int tid) {
+    // 256-value piece = two 128-value blocks; 16 work-items a block, each 4 code bytes = 8 values
+    const int block = tid / 16;
+    const int word = tid % 16;
+    const uint8_t* blk = static_cast<const uint8_t*>(vx) + (2 * ibs + block) * autoround4::kBlockBytes;
+    const uint32_t w = (uint32_t) get_int_b2(blk, word);
+    const uint16_t sh = (uint16_t) (blk[64] | ((uint16_t) blk[65] << 8));
+    const float d = (float) sycl::bit_cast<sycl::half>(sh);
+    float v[8];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const uint8_t by = (uint8_t) (w >> (8 * j));
+        v[2 * j] = ((float) (by & 0x0F) - 8.0f) * d;
+        v[2 * j + 1] = ((float) (by >> 4) - 8.0f) * d;
+    }
+    o.template put<8>(autoround4::kGroup * block + 8 * word, v);
+}
+template<typename Out>
+void dq_autoround8(const void* vx, int64_t ibs, const Out& o, int tid) {
+    const int block = tid / 16, word = tid % 16;
+    const uint8_t* blk = static_cast<const uint8_t*>(vx) + (2 * ibs + block) * autoround8::kBlockBytes;
+    const uint16_t sh = (uint16_t) (blk[autoround8::kScaleOff] | ((uint16_t) blk[autoround8::kScaleOff + 1] << 8));
+    const float d = (float) sycl::bit_cast<sycl::half>(sh);
+    const int8_t* c = reinterpret_cast<const int8_t*>(blk) + 8 * word;
+    float v[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) v[j] = (float) c[j] * d;
+    o.template put<8>(autoround8::kGroup * block + 8 * word, v);
+}
+template<typename Out>
+void dq_autoround3(const void* vx, int64_t ibs, const Out& o, int tid) {
+    const int block = tid / 16, word = tid % 16;
+    const uint8_t* blk = static_cast<const uint8_t*>(vx) + (2 * ibs + block) * autoround3::kBlockBytes;
+    const uint16_t sh = (uint16_t) (blk[autoround3::kScaleOff] | ((uint16_t) blk[autoround3::kScaleOff + 1] << 8));
+    const uint16_t bh = (uint16_t) (blk[autoround3::kBiasOff] | ((uint16_t) blk[autoround3::kBiasOff + 1] << 8));
+    const float d = (float) sycl::bit_cast<sycl::half>(sh), m = (float) sycl::bit_cast<sycl::half>(bh);
+    // 8 codes = 24 bits = 3 bytes, byte aligned
+    const uint8_t* src = blk + 3 * word;
+    const uint32_t bits = (uint32_t) src[0] | ((uint32_t) src[1] << 8) | ((uint32_t) src[2] << 16);
+    float v[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) v[j] = (float) ((bits >> (3 * j)) & 7u) * d + m;
+    o.template put<8>(autoround3::kGroup * block + 8 * word, v);
+}
+template<typename Out>
+void dq_autoround2(const void* vx, int64_t ibs, const Out& o, int tid) {
+    const int block = tid / 16, word = tid % 16;
+    const uint8_t* blk = static_cast<const uint8_t*>(vx) + (2 * ibs + block) * autoround2::kBlockBytes;
+    const uint16_t sh = (uint16_t) (blk[autoround2::kScaleOff] | ((uint16_t) blk[autoround2::kScaleOff + 1] << 8));
+    const uint16_t bh = (uint16_t) (blk[autoround2::kBiasOff] | ((uint16_t) blk[autoround2::kBiasOff + 1] << 8));
+    const float d = (float) sycl::bit_cast<sycl::half>(sh), m = (float) sycl::bit_cast<sycl::half>(bh);
+    const uint32_t bits = (uint32_t) get_int_b2(blk + 2 * word, 0);   // 8 codes = 16 bits = 2 bytes
+    float v[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) v[j] = (float) ((bits >> (2 * j)) & 3u) * d + m;
+    o.template put<8>(autoround2::kGroup * block + 8 * word, v);
+}
+template<typename Out>
 void dq_q4_1(const void* vx, int64_t ibs, const Out& o, int tid) {
     const block_q4_1* x = (const block_q4_1*) vx + ibs * (QK_K / QK4_1);
     const int ib = tid % 8, il = tid / 8;
@@ -2657,6 +2858,10 @@ inline void dq_dispatch(int ty, const void* vx, int64_t ibs, const Out& o, int t
         case 6: dq_q5_0(vx, ibs, o, tid); break;
         case 2: dq_q4_0(vx, ibs, o, tid); break;
         case 3: dq_q4_1(vx, ibs, o, tid); break;
+        case autoround4::kType: dq_autoround4(vx, ibs, o, tid); break;
+        case autoround8::kType: dq_autoround8(vx, ibs, o, tid); break;
+        case autoround3::kType: dq_autoround3(vx, ibs, o, tid); break;
+        case autoround2::kType: dq_autoround2(vx, ibs, o, tid); break;
         case 14: dq_q6_k(vx, ibs, o, tid); break;
         case 144: dq_tq<144>(vx, ibs, o, tid); break;
         case 145: dq_tq<145>(vx, ibs, o, tid); break;
@@ -3159,7 +3364,7 @@ bool in_iq_wmma(int t) {
 }
 bool is_iq(int t) {
     return in_iq_gemm(t) || t == 10 || t == 11 || t == 12 || t == 13 || t == 14 || t == 6 || t == 7 || t == 8 || t == 2 ||
-           t == 3 || t == nvfp4::kType;
+           t == 3 || t == nvfp4::kType || is_autoround_tier(t);
 }
 
 void require(bool ok, const char* what) {
@@ -3195,6 +3400,10 @@ size_t iq_row_bytes(int t, int64_t n) noexcept {
         case 2: return (size_t) (n / 32) * sizeof(block_q4_0);
         case 3: return (size_t) (n / 32) * sizeof(block_q4_1);
         case 14: return (size_t) (n / 256) * sizeof(block_q6_K);
+        case autoround4::kType: return autoround4::row_bytes(n);
+        case autoround8::kType: return autoround8::row_bytes(n);
+        case autoround3::kType: return autoround3::row_bytes(n);
+        case autoround2::kType: return autoround2::row_bytes(n);
         case 30: return (size_t) n * 2;   // BF16: the token embedding (embed_rows, iq_dequant_f32), BF16 experts
         case 144: return (size_t) (n / 128) * sizeof(block_tq2_t);
         case 145: return (size_t) (n / 128) * sizeof(block_tqk6);
@@ -4535,15 +4744,16 @@ bool native_expert_supported(int gu_type, int d_type, int64_t n_embd, int64_t n_
     const bool gu = in_iq_gemm(gu_type) ? gu_type != 20
                                         : gu_type == 12 || gu_type == 13 || gu_type == 14 || gu_type == 8 ||
                                           gu_type == 6 || gu_type == 2 || gu_type == 3 || gu_type == 10 || gu_type == 11 ||
-                                          gu_type == nvfp4::kType || gu_type == kNativeMxfp4;
+                                          gu_type == nvfp4::kType || gu_type == kNativeMxfp4 ||
+                                          is_autoround_tier(gu_type);
     const bool d = d_type == 20 || d_type == 23 || d_type == 42 || d_type == 6 || d_type == 7 || d_type == 8 ||
-                   d_type == nvfp4::kType || d_type == kNativeMxfp4 ||
+                   d_type == nvfp4::kType || d_type == kNativeMxfp4 || is_autoround_tier(d_type) ||
                    d_type == 2 || d_type == 3 || d_type == 14 || d_type == 10 || d_type == 11 || d_type == 12 ||
                    d_type == 13 || d_type == 16 || d_type == 17 || d_type == 18 || d_type == 19 || d_type == 21 ||
                    d_type == 22 || d_type == 29 || is_tq(d_type);
     const auto qk = [](int t) {
         return t == 20 || t == 6 || t == 7 || t == 8 || t == 2 || t == 3 ? 32
-               : t == 42 || t == nvfp4::kType ? 64 : is_tq(t) ? 128 : 256;
+               : t == 42 || t == nvfp4::kType ? 64 : is_autoround_tier(t) || is_tq(t) ? 128 : 256;
     };
     // QK=32 formats (Q4_0/Q4_1/Q5_0/Q5_1/Q8_0/IQ4_NL) dequantize in 32-value blocks via dequant_f16; other formats
     // require n_embd % 256 == 0 for the 256-value superblock dequantizers.
@@ -4802,6 +5012,10 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         case 8: e = launch_native_down<8, down_lpr<8>()>(q, cg, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
         case 6: e = launch_native_down<6, down_lpr<6>()>(q, cg, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
         case 2: e = launch_native_down<2, down_lpr<2>()>(q, cg, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
+        case autoround4::kType: e = launch_native_down<autoround4::kType, down_lpr<autoround4::kType>()>(q, cg, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
+        case autoround8::kType: e = launch_native_down<autoround8::kType, down_lpr<autoround8::kType>()>(q, cg, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
+        case autoround3::kType: e = launch_native_down<autoround3::kType, down_lpr<autoround3::kType>()>(q, cg, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
+        case autoround2::kType: e = launch_native_down<autoround2::kType, down_lpr<autoround2::kType>()>(q, cg, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
         case 3: e = launch_native_down<3, down_lpr<3>()>(q, cg, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
         case 14: e = launch_native_down<14, down_lpr<14>()>(q, cg, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
         case 10: e = launch_native_down<10, down_lpr<10>()>(q, cg, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;

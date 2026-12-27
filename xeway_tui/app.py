@@ -1099,9 +1099,18 @@ class App:
         gtitle = next((g[1] for g in self.cat.groups() if g[0] == e.get("group")), "")
         author = model_label(e, gtitle)
         title = f"{gtitle} ({author}) {t['label']}" if gtitle else f"{author} {t['label']}"
-        lines = [f"{t['download'] / 1e9:.1f} GB from huggingface.co/{e['repo']} ({free:.0f} GB free).",
-                 f"{V.sym(self.g, ft['sym'])} {ft['words']}.",
-                 f"License: {e.get('license') or 'see repository'}."]
+        if e.get("local"):
+            lines = [f"Local artifact at {t['dir']} ({free:.0f} GB free).",
+                     f"{V.sym(self.g, ft['sym'])} {ft['words']}.",
+                     f"License: {e.get('license') or 'see source repository'}."]
+            if not t.get("installed"):
+                lines.insert(0, "Local files are missing: " + ", ".join(t.get("local_missing") or []))
+            button = "Set up" if t.get("installed") else "Check again"
+        else:
+            lines = [f"{t['download'] / 1e9:.1f} GB from huggingface.co/{e['repo']} ({free:.0f} GB free).",
+                     f"{V.sym(self.g, ft['sym'])} {ft['words']}.",
+                     f"License: {e.get('license') or 'see repository'}."]
+            button = "Download and install"
 
         def job(say, progress):
             return X.fetch(e, t, say=say, progress=progress)
@@ -1112,7 +1121,7 @@ class App:
                 self.jobs.note(f"{t['label']} installed as configs/{mid}.json", "ok")
             else:
                 self.jobs.say(f"! {t['label']} was not installed: see the Log (installing again resumes)")
-        self.confirm(f"Install {title}?", lines, [("go", "Download and install", "ok")],
+        self.confirm(f"Install {title}?", lines, [("go", button, "ok")],
                      lambda: self.run_job(f"installing {t['label']}", job, then))
 
     def ask_remove(self, m, layouts=()) -> None:

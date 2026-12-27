@@ -1,0 +1,233 @@
+# Native AutoRound W4A16 group-128 format (`AutoRound4`)
+
+Updated: 2026-12-27. Status: **qualified XeWay Native INT4 artifact** (Tier A Intel-native safetensors pack): frozen,
+catalog-promoted and uploaded privately to `XeWay/Model-INTx-Autoround` after the gates below.
+
+This is XeWay's Intel-native expert format for the `intel-ai/Qwen4-35B-A3B-W4A16-BF16PLE-AutoRound` checkpoint.
+It keeps the checkpoint's packed AutoRound words and one FP16 scale per 128 values instead of re-encoding experts as
+generic Q4_0 (which repeats each group scale over four 32-value blocks and raises expert bytes from 4.125 to 4.5
+bpw).
+
+## Layout (engine type `kNativeAutoRound4 = 0x58530006`)
+
+Each 128-value group is one 66-byte block:
+
+| Offset | Bytes | Contents |
+|---:|---:|---|
+| 0 | 64 | 16 unchanged little-endian AutoRound int32 words (8 4-bit codes per word); byte `j` holds code `2j` in its low nibble and code `2j+1` in its high nibble |
+| 64 | 2 | the group's one little-endian FP16 scale |
+
+A row of `n` values is `(n / 128)` blocks (`n % 128 == 0`), so a row of 2048 values is 1056 B instead of Q4_0's
+1152 B.  Weight = `(code - 8) * scale`.  An expert blob stays `[gate rows | up rows | down rows]`, one blob per
+`(layer, expert)`; MTP draft experts remain in `mtp-rt/` (Q8_0 at present).  The engine reads
+`native_experts.txt` with type id `0x58530006` (1481834502).
+
+## Writer and engine paths
+
+- `tools/autoround_qwen4_native.py --expert-tiers tools/tier_plans/qwen4-35b-autoround-ar4.json` writes the format
+  directly from the checkpoint's `weight_packed` (I32) and `weight_scale` (F16) tensors; no Q4_0 re-encode, no
+  tier source required.
+- GPU decode: `Split<autoround4::kType>` in `engine/src/kernels/xe/iq_kernels.cpp` decodes two unchanged code words
+  per 16-value call (the same 4-int weight register footprint as Q4_0), reads the shared FP16 scale once per block,
+  and dots through the existing grouped expert kernels.  The nibble expansion uses a four-instruction bit spread
+  that is bit-identical to the straightforward nibble split (exhaustively checked over all 16-bit inputs).
+- GPU prompt path: `Dec<autoround4::kType>` in `engine/src/kernels/xe/iq_mmq_kernels.hpp` feeds the XMX/DP4a int8
+  expert products; `dq_autoround4` feeds the FP16 fallback and `iq_dequant_expert_f16`.
+- CPU reference/fallback: `engine/src/kernels/cpu/native_expert.cpp` implements row dequant and multi-token rows
+  (used by CPU sharing and parity checks).
+- Writer tests cover byte-exact packed words, group scales, per-expert interleaving, layout offsets and manifest
+  metadata in `tests/test_autoround_qwen4_pack.py`.  Engine parity:
+  `build/engine-qwen4-verify/native_expert_parity --ar4` (CMake test `native_expert_parity_ar4`) passes: CPU vs GPU
+  relative error `1.46e-2` (int8 activation rounding, no failures) on the synthetic 2048×512 expert.
+
+## Real pack (frozen)
+
+Built at `/home/webadmin/xeway-native-auto-round-ar4-v1` (Q8_0 dense, Q8_0 PLE, Q8_0 draft, vision, frozen
+2026-12-27; `xeway_model.json` carries per-file SHA-256 for all 16 files, 44,172,790,344 B total, manifest SHA-256
+`a7e18ef5125b7130bb59305fb4e591d199ba32cc8373565220ccc17ef7fb1789`):
+
+```bash
+python3 tools/autoround_qwen4_native.py \
+  --model /home/webadmin/.local/share/xestrata/models/intel-Qwen4-35B-A3B-W4A16-BF16PLE-AutoRound \
+  --out /home/webadmin/xeway-native-auto-round-ar4-v1 \
+  --q8-dense --mtp-experts q8_0 --ple-format q8_0 \
+  --expert-tiers tools/tier_plans/qwen4-35b-autoround-ar4.json
+```
+
+- Experts: **16,609,443,840 B** (40 layers × 256 experts; 1,622,016 B per expert, SHA-256
+  `3b77b1b040f20153385cccb8efc371fab324f80d73caeb3dc9266726a320d40c`) vs **18,119,393,280 B** for the same
+  AutoRound weights in Q4_0 — **1,509,949,440 B (8.33%) smaller**.
+- `ple.bin` 21,760,487,424 B Q8_0 (`d992d40ae1d527be13fc1a7aa4b2230aaabee8714fcf844a8da977d0babde9a8`);
+  `dense.bin` 3,966,733,824 B (`45e07ca346048447f2f3c5f9fc667728b44c7a0b23f886f63f8c78a809b8c142`);
+  `vision.safetensors` 902,834,224 B (`d0664fa9827f5b0781f6086a47e8a7ab7c57736b365ae5a7e8c1b2cdf6488772`).
+- Plan `qwen4-35b-autoround-ar4-v1` SHA-256
+  `4ee3a31ca269ab049b0a1615a9fe5f6fb4ffde9605cdcb0073ba69fbfa0e29c0`.
+- Catalog promotion: `qwen4-35b-autoround-native` (`XeWay Native`) points at this pack via
+  `~/.local/share/xestrata/models/intel-Qwen4-35B-A3B-W4A16-AutoRound-native`; `xeway sizes` reports
+  `INT4 44.2 GB needs 19.2 GiB all in VRAM 256K x1 local files ready`, and `xeway get qwen4-35b-autoround-native
+  INT4` writes a `--pack`-only config with `--spec 4`, native MTP and dynamic vision.
+- Frozen release `release/xeway-1.3.0-native-rc1` (engine `xestrata-engine` SHA-256
+  `05b9ddf61111781f7e126d20467ef47228d2bb728cbb547a1cfc2ade51781b1d`, build binary before RPATH patch
+  `8e71f77e2b2d5c8377b6eaf33dcd2c945f27d771bb9b9c3413530983ab856279`; `MANIFEST.sha256` 544/544 OK, SHA-256
+  `cf8a715d3fb07251b665e24eaad35f29efe72580ea8ecb27e28bda3ba33c433f`) loads the frozen pack and answers `4`.
+- Private Hub artifact: `XeWay/Model-INTx-Autoround` (private verified; `README.md`, `LICENSE`, and the frozen pack
+  files with `xeway_model.json`; pack commit `4db5f31750edbbab04ce0743e1aecc9b8d881ae1`, model card
+  `83978d37c510435fdd70e8963f1468071410522f`, license `bedb798fd93b00afeebf5b09aa0b94a2fb8d71db`; remote
+  `xeway_model.json` SHA-256 matches the frozen manifest).
+
+### Performance
+
+**Matched against UD-Q4_K_XL, final AR4 engine** (one B70 `xe0`, local NVMe, context 131072, `--spec 4` MTP,
+`--batch 2`, 3 repeats per cell; evidence `ar4-qual-20261227/fullqual/native_bench.json` vs
+`full-qual-20261227/retune_mmqauto_baseline_bench.json`):
+
+| Arm | c=1 median tok/s | c=2 aggregate median tok/s | 5.4K prompt cells | Load |
+|---|---:|---:|---:|---:|
+| AR4 native AutoRound4 | **150.5** (145.7–151.7) | **189.3** (187.1–190.1) | 1.66–1.89 s | 30.02 s |
+| UD-Q4_K_XL baseline | **148.2** (143.8–151.2) | **189.6** (186.1–190.0) | 1.85–1.97 s | 28.02 s |
+
+Native AR4 is at throughput parity (+1.6% c=1, −0.2% c=2) and slightly faster on prompt cells; this is parity, not
+a speed win.
+
+**AR4 vs the Q4_0 repack** (same engine/flags, one B70, context 32768, MTP spec3, `--batch 4`, local NVMe,
+identical weights):
+
+| Arm | c=1 median tok/s | c=4 aggregate median tok/s | 5.4K prompt cells |
+|---|---:|---:|---:|
+| AR4 (16.61 GB experts) | 145.0 | 237.1 | 1.54–1.87 s |
+| Q4_0 repack (18.12 GB experts) | 149.3 | 238.2 | 1.59–1.92 s |
+
+AR4 saves 1.51 GB (8.33%) of expert bytes and is within ~0.5% at c=4; the spread nibble decode keeps the format at
+parity with Q4_0. Evidence: `ar4-qual-20261227/native_bench.json` and `native_q4_bench.json`.
+
+### HC_Q8 rerun after native dense parity (2026-12-27)
+
+After wiring native packs to build the same `XESTRATA_HC_Q8` copies as the GGUF `NativeDense` path, the full gate
+rerun (`ar4-qual-20261227/fullqual_hcq8/`, build engine `691f63ba…`) passed: 131K core **20/20**, tools **40/40**,
+MTP parity **3/3**, vision **4/6** (known white-field ambiguity), fixed quality probe **22/24** (greedy 11/12 +
+sampled 11/12; failures `q9`, `s9`), load 30.01 s.  Decode rose to **161.2 tok/s c=1 / 203.2 tok/s c=2** (vs
+baseline 148.2 / 189.6 = **+8.8% / +7.2%**), with prompt cells 1.68–1.88 s vs baseline 1.85–1.97 s.  The frozen
+release predates the HC_Q8 hook and must be rebuilt before publishing this result.
+
+## Multi-card layouts (2026-12-27)
+
+The native pack runs on multiple Intel cards as a layer split or as replicas:
+
+- **Two-card layer split** (`--layer-split 20 --split-device 1`, `ONEAPI_DEVICE_SELECTOR=level_zero:0,1`):
+  the last layer-split stage now attaches the pack's native `output.weight` as its `NativeHead` (the single-GPU
+  native-pack attach path), so the native MTP draft layer binds on the last stage.  On `xe0`+`xe1`: load **32.02 s**,
+  `2+2` -> `4`.
+- **Two single-card replicas** (the same pack on `xe0` and `xe1`, separate server processes): both loaded
+  concurrently (54.02 s wall for both) and each answered `4`.
+- **Not offered:** tensor parallel (native TP halves not built/qualified) and helper card (all 10,240 experts fit one
+  card).  Catalog flags `no_tensor`, `no_helper` remain.
+
+Evidence: `ar4-qual-20261227/multicard/result.json`.
+
+## Full qualification on `xe0` (2026-12-27)
+
+Single Arc Pro B70 (`0000:03:00.0`), local NVMe, production server untouched on `xe2/32124`, build engine SHA-256
+`8e71f77e2b2d5c8377b6eaf33dcd2c945f27d771bb9b9c3413530983ab856279` (release `05b9ddf6…`), frozen AR4 pack, `--max-context 131072
+--kv int8 --kv-resident 0 --mmap-experts --resident-budget-gib 10 --ple-io direct --spec 4 --draft mtp
+--vision` with dynamic vision, `--batch 2`. Evidence: `ar4-qual-20261227/fullqual/native_summary.json` and suite
+JSON files.
+
+| Gate | Result |
+|---|---|
+| Load | **30.02 s** |
+| 131K core (`qual.py core`, ladder 8K/32K/120K, cache reuse, 2×96K, 4×24K, over-limit, cancel/recovery) | **20/20 PASS** |
+| Tools (`qual.py tools`) | **40/40 PASS** |
+| Vision (`qual.py vision`) | **4/6** (multi-image + video pass; ambiguous red-rectangle-on-white PNG answers `white`; solid red returns `red`; same known ambiguity as the GGUF reference, engine/SVE bytes identical) |
+| MTP on/off parity (`4`, `Tokyo`, `XEWAY-NATIVE-PARITY`) | **3/3 PASS** |
+| Throughput parity vs matched UD-Q4_K_XL (131K, spec4) | **150.5 vs 148.2 tok/s c=1; 189.3 vs 189.6 c=2; prompt 1.66–1.89 vs 1.85–1.97 s** |
+| Quality (fixed 24-question probe) | **parity** — see below |
+
+### Quality gate (deterministic seeded requests; fixed 24-question probe)
+
+Seeded serve requests now run a deterministic mode (fixed full MTP verify windows, no suffix/lookup/copy-edit/ngram
+drafts, Gumbel auto off): three sequential identical `s10` requests (`temperature=1`, `top_p=0.95`, `top_k=20`,
+`seed=11`) returned the same 19,525-token response (SHA-256 `f6860ee7f3426fdc…`, answer 13358); before the change
+they returned 1430, 3358 and 20627.  The fresh quality probe on the rebuilt engine (`qual_det_final/`,
+937.8 s) scored **22/24** (greedy **11/12**, sampled **11/12**; only `q9` and `s9` fail) vs the matched
+UD-Q4_K_XL baseline run **21/24** (10/12 + 11/12; failures `q9,q10,s9`).
+
+For a strict deterministic comparison, the 12 sampled questions were also run greedily (temperature 0) on both arms
+(`ar4-qual-20261227/greedy_quality_20261227/summary.json`): **AR4 20/24** (greedy 10/12 + sampled-greedy 10/12,
+failures `q9,q10,s9,s10`) vs **UD-Q4_K_XL 20/24** (greedy 10/12 + sampled-greedy 10/12, failures `q9,q10,s9,s11`).
+Note the greedy half of the official probe (requests without a seed) still uses the cost-aware window policy, so
+individual hard answers such as `q10` can vary between runs (`q10` passed in `qual_det_final`); the seeded sampled
+half is reproducible, and a run needing every request bit-reproducible can pass `--spec-window min-p --spec-min-p 0
+--suffix-draft 0`.  The quality gate is **pass on parity/improvement**; evidence: `qual_det_final/` and
+`greedy_quality_20261227/`.
+
+## Matched A/B against vLLM-XPU
+
+`ar4-qual-20261227/bench_ab.py` runs both arms on one B70 (`xe0`, `0000:03:00.0`), local NVMe storage, context
+32768, MTP enabled (native `--spec 3` = one target + two drafts; vLLM-XPU sidecar MTP-2), four 512-token writing
+prompts at c=1 and c=4 (3 repeats each) plus 5.4K prompt cells.  Both arms ran through their normal XeWay entry
+points (native `serve/server.py` with `--batch 4`; vLLM through `xeway_sidecar.py` with the pinned
+`vllm/vllm-openai-xpu` image, one-card `ZE_AFFINITY_MASK=0`, `--language-model-only`, MTP-2, PLE disk offload from the
+local checkpoint).  vLLM needed `--gpu-memory-utilization 0.92` on one 32 GB card (0.85 failed with no KV memory);
+it started with a 35,918-token KV pool at 32K context.  Local PLE representation differs by implementation: native
+Q8_0 pack table vs vLLM checkpoint BF16 disk offload; both are local NVMe, not CIFS.
+
+| Metric | Native AR4 | vLLM-XPU sidecar | Native vs vLLM |
+|---|---:|---:|---:|
+| Load | 34.03 s | 72.05 s | native 2.1× faster |
+| c=1 median tok/s (3 reps) | **145.0** (145.0, 153.6, 134.7) | **96.7** (81.0, 98.8, 96.7) | **+50.0%** native |
+| c=4 aggregate median tok/s (3 reps) | **237.1** (233.6, 237.1, 243.7) | **242.6** (79.4 cold, 243.0, 242.6) | **−2.3%** native |
+| c=1 per-chat median | 152.9 | 100.5 | native +52% |
+| c=4 per-chat median | 64.7 | 72.6 | vLLM +12% |
+| 5.4K prompt cells | 1.54–1.87 s | 4.26–8.88 s (warm 4.26–4.53) | native ~2.5× faster |
+
+vLLM's first level repeats (rep 0) include graph/JIT cold time (c=1 81 tok/s TTFT 1.15 s; c=4 79.4 tok/s with
+17.6 s TTFT); the median is taken over all three repeats per the pre-registered rule.  Evidence:
+`ar4-qual-20261227/{native,vllm}_bench.json` and logs.  Conclusion: **native AR4 is the low-concurrency/load/prompt
+winner; the vLLM-XPU sidecar is roughly equal at c=4 (within ~2.3%, inside run spread) and better per-chat at
+c=4**, so there is no case for replacing the native path with vLLM for single-stream use on Intel.
+
+
+## Native INT8 / INT3 / INT2 AutoRound expert tiers (2026-12-27)
+
+The native engine and writer now implement the remaining AutoRound plan tiers as group-128 layouts in
+`engine/include/strata/kernels/autoround_tiers.hpp`:
+
+| Plan name | Engine type | Block bytes / 128 values | Bits/weight | Layout | Quantizer source |
+|---|---:|---:|---:|---|---|
+| `AutoRound8` | `0x58530007` | 130 | 8.125 | 128 signed int8 codes + fp16 scale (symmetric, [-127,127]) | tier source (`--tier-model`) |
+| `AutoRound3` | `0x58530008` | 52 | 3.25 | 128 3-bit affine codes (packed bitstream) + fp16 scale + fp16 bias | tier source (`--tier-model`) |
+| `AutoRound2` | `0x58530009` | 36 | 2.25 | 128 2-bit affine codes (4 per byte, low-first) + fp16 scale + fp16 bias | tier source (`--tier-model`) |
+
+Engine paths: `Split<type>` decode (`iq_kernels.cpp`), `dq_autoround{8,3,2}` FP16 dequant fallback, `Dec<type>`
+MMQ prompt products (with the min/bias term for INT3/INT2 in `has_min`), CPU row/dot reference
+(`native_expert.cpp`), `native_expert_supported`/layout geometry, and `native_expert_parity --ar8/--ar3/--ar2`
+(2048×512 synthetic expert, CPU vs GPU vs float reference: **0 failures**, CPU/GPU relative error ~1e-2).
+
+Tier plans: `tools/tier_plans/qwen4-35b-autoround-{int8,int3,int2}.json`.  Real local packs were built from the
+local blockwise-FP8 base source (`/home/webadmin/model-staging/Qwen4-35B-A3B-FP8-96ea0a85`, not an
+AutoRound-calibrated checkpoint) with `--reuse-pack /home/webadmin/xeway-native-auto-round-ar4-v1`, so dense/PLE/
+vision/MTP/tokenizer are shared symlinks and only `experts.bin`/`native_experts.txt`/manifest are new:
+
+| Tier | Pack path | Expert bytes | Total runtime bytes | Manifest SHA-256 | Experts SHA-256 |
+|---|---|---:|---:|---|---|
+| INT8 | `/home/webadmin/xeway-native-auto-round-ar8-v1` | 32,715,571,200 B | 60,278,917,786 B | `d66f513f08a352dcbb096889f1e750648552e19e24254e7016854a4f6c78eb3c` | `b9924ceeac9f6fa4ca6b0bb3651350be6bff25e87dcd7518785b392c25459650` |
+| INT3 | `/home/webadmin/xeway-native-auto-round-ar3-v1` | 13,086,228,480 B | 40,649,575,046 B | `cafdc9ecca6bc0ac1a52c069fd7816c3dac73308bad48cf5f7db8a164774d3d0` | `3b75382fb3fd61be5932175a906107c04f9cfdd72a840acb3d86eeef95275d7d` |
+| INT2 | `/home/webadmin/xeway-native-auto-round-ar2-v1` | 9,059,696,640 B | 36,623,043,155 B | `a14e3971856bacc9f7dc6c0417d84c00bb52ae133a95fa2ccbe6fd86f7293bb7` | `8db76cd5c5cd5b5ffdb8b4209d70a7a347056848336ba06a82e2999ed2fa1c58` |
+
+GPU smoke on `xe0` (build engine `0dd59a8b…`, production untouched on `xe2/32124`):
+INT8 load 98.03 s (cold page cache after builds), `2+2` -> `4`, capital -> `Tokyo`;
+INT3 load 24.01 s, `2+2` -> `4`, capital -> `Tokyo`;
+INT2 load 26.01 s, `2+2` -> `2` (wrong), capital -> sentence containing `Tokyo` (verbose) — 2-bit quality is visibly
+degraded and has not passed a quality gate.  Evidence: `ar-tiers-qual-20261227/smoke.json` and the tier-build logs.
+Catalog tiles stay planned/non-selectable until a calibrated AutoRound checkpoint and full quality/benchmark gates
+exist; MXFP4/MXFP8/FP8 native kernels remain deferred.
+
+## Tier roadmap (AutoRound quant plan and MXFP native support)
+
+| Tier | Upstream checkpoint status (2026-12-27) | Native engine status |
+|---|---|---|
+| INT4 W4A16 | `intel-ai/Qwen4-35B-A3B-W4A16-BF16PLE-AutoRound` present | **implemented and qualified** (`AutoRound4`, this pack) |
+| INT8 / INT3 / INT2 | no AutoRound-calibrated checkpoint published | **native formats/kernels implemented** (`AutoRound8/3/2`, parity pass) and local FP8-derived expert packs built; catalog remains planned until calibrated checkpoint + full quality/speed gates (INT2 smoke quality poor) |
+| MXFP4 | `MXFP4-AutoRound`, `MXFP4-Tuning-AutoRound` present (`compressed-tensors`, E2M1 + E8M0/32) | not wired for the Qwen4 native pack (writer refuses; use the vLLM-XPU sidecar) |
+| MXFP8 | `MXFP8-AutoRound` present (`compressed-tensors`, E4M3 + UE8M0/32) | not wired for the Qwen4 native pack (writer refuses; use the vLLM-XPU sidecar) |
+| FP8 generic | — | native FP8/compressed-tensors kernels remain deferred (sidecar/GGUF path) |

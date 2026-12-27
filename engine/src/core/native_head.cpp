@@ -27,7 +27,7 @@ namespace strata::core {
 
 NativeHead::~NativeHead() {
     if (scratch_) strata::gpu::free(scratch_);
-    if (weights_) strata::gpu::free(weights_);
+    if (weights_ && owns_weights_) strata::gpu::free(weights_);
 }
 
 bool NativeHead::load(const std::string& path, int64_t n_in, int64_t n_out, std::string& err) {
@@ -107,6 +107,29 @@ bool NativeHead::load(const std::string& path, int64_t n_in, int64_t n_out, std:
         err = std::string("native head: ") + error.what();
         return false;
     }
+}
+
+bool NativeHead::attach(const void* weights, int type, int64_t n_in, int64_t n_out, uint64_t bytes,
+                        std::string& err) {
+    if (loaded()) { err = "native head is already loaded"; return false; }
+    if (weights == nullptr || n_in <= 0 || n_out <= 0 || n_in > INT_MAX || n_out > INT_MAX || bytes == 0 ||
+        bytes % (uint64_t) n_out != 0 || !strata::kernels::native_mmvq_supported(type)) {
+        err = "native head attach: invalid borrowed native Q8 head";
+        return false;
+    }
+    void* scratch = nullptr;
+    if (!strata::gpu::alloc_device(&scratch, strata::kernels::native_q8_1_bytes((int) n_in, 1))) {
+        err = std::string("native head attach: Q8_1 scratch allocation failed: ") + strata::gpu::last_error();
+        return false;
+    }
+    weights_ = const_cast<void*>(weights);
+    owns_weights_ = false;
+    scratch_ = scratch;
+    bytes_ = bytes;
+    n_in_ = (int) n_in;
+    n_out_ = (int) n_out;
+    type_ = type;
+    return true;
 }
 
 bool NativeHead::load_iqr(const strata::kernels::iqr::WeightDev& w, uint64_t bytes, std::string& err) {

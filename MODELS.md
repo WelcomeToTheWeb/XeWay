@@ -6,6 +6,10 @@ it needs and whether it fits, plus how fast the models ran on the reference mach
 In the terminal UI the same catalog is **3 Models** (Families › Models › Quants, each quant marked for *your*
 machine). From the command line: `xeway families`, `xeway sizes FAMILY` and `xeway recommend ID`.
 
+**Supported hardware:** Intel Arc only — Alchemist (A-series) and Battlemage (B-series), across supported card counts
+and VRAM sizes. NVIDIA and AMD are out of scope. See the
+[Intel-only support contract](docs/INTEL_SUPPORT_CONTRACT.md).
+
 ## How to read the numbers
 
 **The quant tables** list what each repository offered when this file was written (`xeway sizes` asks again).
@@ -25,6 +29,9 @@ machine). From the command line: `xeway families`, `xeway sizes FAMILY` and `xew
   otherwise. **Prefill** is how fast the prompt is read.
 - **Reference machine:** 2× Intel Arc Pro B70 (32 GB each), Intel Core i7-14700K, Ubuntu 26.04 (kernel 7.0).
   Most runs had 48 GB of DDR5 RAM; the Qwen4-35B-A3B runs and the quant tables' fit had 96 GB.
+- **Storage:** qualified benchmark and qualification runs use local storage, never CIFS/SMB/NFS network shares. A
+  number measured from a network share is a storage experiment, not a comparable model result. Each benchmark record
+  names its release, engine hash, layout, context, concurrency, and storage where applicable.
 - The runs used made-up prompts (random words, needle-in-a-haystack tests), mostly one run per row. Treat the
   numbers as a guide, not as guarantees. Decode moves by about ±5% between runs.
 - **Quality** is the score on a private set of 24 hard reasoning questions (12 × 2 variants), with the same probe
@@ -173,6 +180,85 @@ IQ2_M, IQ3_XXS, Q3_K_M, IQ3_M, Q4_K_M, Q5_K_M and Q6_K store the two halves of s
 need an engine release built from this version or a later one; with an older release they are not listed. The n-gram
 tables are linked, not downloaded, when a model with the same one is installed. Q4_K_M was run on
 one B70 and on two (2026-12-12); the other sizes are checked from the files' headers, not run on a GPU yet.
+
+### Qwen4-35B-A3B W4A16 AutoRound (Intel, local)
+
+`qwen4-35b-autoround` · Intel AutoRound W4A16 experts, local BF16 PLE and converted GGUF/pack · source: `intel-ai/Qwen4-35B-A3B-W4A16-BF16PLE-AutoRound` · Apache-2.0
+
+Intel's accuracy-tuned W4A16 experts converted locally to XeWay's Qwen4 GGUF path (Q4_0 experts, Q8_0 head, BF16 dense);
+pictures and video. This is a **local artifact**: prepare it with `tools/autoround_qwen4_pack.py` into
+`models/intel-Qwen4-35B-A3B-W4A16-AutoRound/` and `packs/intel-qwen4-35b-a3b-autoround-w4a16/`; keep the main GGUF, pack
+and 38.2 GiB BF16 PLE table on local NVMe/SSD, not CIFS/SMB/NFS. Then `xeway get qwen4-35b-autoround W4A16` writes
+its config.
+
+✓ Vision · ✓ Video · – Image gen · ✓ MTP drafts · ✓ Batching
+
+| Quant | Download | In memory | 1 card | 2 cards | Notes |
+| --- | ---: | ---: | --- | --- | --- |
+| W4A16 | 65.7 GB | 22.2 GiB | ✓ 128K × 1 | ✓ 128K × 2 | AutoRound W4A16 experts + BF16 PLE (38.2 GiB on SSD) |
+
+**Measured** (2× Arc Pro B70, frozen release `xeway-1.3.0`, local storage): fixed quality **21/24** vs UD-Q4_K_XL
+**19/24**; tools **40/40** both. Matched decode median (3 repeats): **144.4 vs 146.4 tok/s** at 1 chat (−1.4%) and
+**170.8 vs 173.8 tok/s** at 2 chats (−1.7%) — throughput parity within noise, **not a speed win**. One-card layout:
+28K needle exact and image `red`; layer-split media-concurrency corners pass (two images, video+text, 32K
+needle+image); two replicas on two cards served four concurrent requests plus vision. Tensor parallel is not offered
+for this variant yet. Full evidence and limitations:
+[`docs/AUTOROUND_QWEN4_W4A16_IMPLEMENTATION.md`](docs/AUTOROUND_QWEN4_W4A16_IMPLEMENTATION.md).
+
+### Qwen4-35B-A3B XeWay Native (AutoRound, local)
+
+`qwen4-35b-autoround-native` · XeWay Native pack with AutoRound quantization · source: `intel-ai/Qwen4-35B-A3B-W4A16-BF16PLE-AutoRound` · Apache-2.0
+
+The same AutoRound checkpoint packed directly from safetensors by `tools/autoround_qwen4_native.py` into a
+self-contained native directory (`xeway_model.json`, `dense.bin`, **AutoRound4 group-128** `experts.bin` — the
+checkpoint's unchanged packed words plus one FP16 scale per 128 values, 4.125 bpw — Q8_0 `ple.bin`, native
+`mtp-rt/` and `vision.safetensors`; no GGUF weight or metadata shard). Keep the pack on local NVMe/SSD. The frozen
+INT4 pack is at `/home/webadmin/xeway-native-auto-round-ar4-v1` (44.2 GB total; experts **16.61 GB**, 8.33% smaller
+than Q4_0 repack; per-file SHA-256 in `xeway_model.json`), linked at
+`~/.local/share/xestrata/models/intel-Qwen4-35B-A3B-W4A16-AutoRound-native`; rebuild with
+`python3 tools/autoround_qwen4_native.py --model <checkpoint> --out <dir> --q8-dense --mtp-experts q8_0 --ple-format q8_0 --expert-tiers tools/tier_plans/qwen4-35b-autoround-ar4.json`.
+`xeway get qwen4-35b-autoround-native INT4` writes a config that reads only `--pack`, with the pack's native MTP
+drafts and dynamic vision; private Hub artifact `XeWay/Model-INTx-Autoround`.
+
+**Qualified 2026-12-27** (one Arc Pro B70 `xe0`, local NVMe, 131K context, frozen release `xeway-1.3.0-native-rc1`,
+engine SHA-256 `05b9ddf6...`): 131K core **20/20**, tools **40/40**, MTP on/off parity **3/3**, vision **4/6** (the
+known red-rectangle-on-white ambiguity, same encoding as the GGUF reference). Fixed 24-question probe after seeded
+deterministic mode: **22/24** (greedy 11/12 + sampled 11/12; only q9/s9 fail) vs matched UD-Q4_K_XL **21/24**;
+deterministic greedy-24 comparison **20/24 vs 20/24**. Seeded requests (`seed=N`) now fix the verify windows and
+disable lookup/copy-edit drafts so the same seed replays the same sampled text; greedy seedless requests still use
+the cost-aware window policy. Layer split (20/20) and two single-card replicas are smoke-tested on two cards
+(`xe0`+`xe1`); tensor parallel/helper are not offered. Matched decode **150.5 tok/s c=1 / 189.3 c=2** vs baseline
+**148.2 / 189.6** (+1.6% / −0.2%, parity, not a speed win), prompt cells 1.66–1.89 s vs 1.85–1.97 s, load 30.02 s.
+Evidence and format details:
+[`docs/AUTOROUND4_NATIVE_FORMAT.md`](docs/AUTOROUND4_NATIVE_FORMAT.md).
+
+| AutoRound tier | Status |
+| --- | --- |
+| INT8 | `AutoRound8` native expert kernel implemented and parity-tested; local FP8-derived pack built (`ar8`), catalog tile planned pending AutoRound-calibrated checkpoint + quality gate |
+| INT4 | **current native pack** — AutoRound4 group-128 experts, Q8_0 dense/PLE/head, Q8_0 draft, native vision |
+| INT3 | `AutoRound3` native expert kernel implemented and parity-tested; local FP8-derived pack built (`ar3`), catalog tile planned pending AutoRound-calibrated checkpoint + quality gate |
+| INT2 | `AutoRound2` native expert kernel implemented and parity-tested; local FP8-derived pack built (`ar2`), smoke quality degraded; catalog tile planned |
+
+### Qwen4-35B-A3B W4A16 AutoRound (vLLM-XPU sidecar, local)
+
+`qwen4-35b-autoround-vllm` · Intel AutoRound W4A16 safetensors served directly by stock vLLM-XPU · source: `intel-ai/Qwen4-35B-A3B-W4A16-BF16PLE-AutoRound` · Apache-2.0
+
+The same checkpoint as the local AutoRound variant, without GGUF conversion. Place (or symlink) the checkpoint
+directory under `models/intel-Qwen4-35B-A3B-W4A16-BF16PLE-AutoRound/`, then
+`xeway get qwen4-35b-autoround-vllm W4A16` writes a `backend: vllm-xpu` config. XeWay runs the pinned stock image
+`vllm/vllm-openai-xpu@sha256:2bc19772cd5db314baa35f49767cba2feb484bda3ce8920614e99ea0f4f93e03` through
+`xeway_sidecar.py`, with MTP-2, graphs, PLE disk offload, Qwen4 reasoning/tool parsers, and no `--enforce-eager` or
+CUDA-only Marlin flag. Docker is required; the checkpoint and BF16 PLE table must be on local NVMe/SSD for
+qualification.
+
+The XeWay lifecycle (config, start/stop/restart, status, logs, router/aliases, API key, memory check, local-storage
+warning) is implemented and host-tested. The standalone vLLM-XPU measurements were tools 40/40 and 19/24 fixed
+quality at 32K context, language only. Matched one-card/local-NVMe/32K/MTP A/B against native XeWay AutoRound4
+(2026-12-27, 3 repeats): native **145.0 / 237.1 tok/s** at c=1/c=4 vs vLLM-XPU **96.7 / 242.6 tok/s** (native
++50.0% at c=1, −2.3% at c=4); load 34.0 vs 72.1 s, prefill 1.54–1.87 vs 4.26–8.88 s. The sidecar needs
+`--gpu-memory-utilization 0.92` on one 32 GB card (0.85 left no KV cache). Real GPU lifecycle qualification through
+`xeway start/status/stop` and vision remain open. See
+[`docs/VLLM_XPU_SIDECAR_IMPLEMENTATION.md`](docs/VLLM_XPU_SIDECAR_IMPLEMENTATION.md).
 
 ### Qwen4-35B-A3B Uncensored (AtomicChat)
 
