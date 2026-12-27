@@ -471,7 +471,9 @@ Evidence: `ar4-qual-20261227/ablation_summary.json` and `ablate/{baseline_hc0,na
 4. **Stage A physical pruning (remainder):** the CUTLASS/HIP-kitchen vendor modules are removed; remaining inherited
    vendor sources/docs/CMake branches and Windows packaging are left as follow-up cleanup so the qualified Intel build
    stays available throughout.
-5. **Hub distribution:** `XeWay/Model-INTx-Autoround` holds the private AR4 pack and model card; refresh the card
-   with the final HC_Q8 results and decide additional artifact uploads (AutoRound safetensors checkpoint, tier packs).
+5. **Hub distribution:** `XeWay/Model-INTx-Autoround` holds the private AR4 pack and the refreshed final HC_Q8 model
+   card; the AutoRound safetensors checkpoint is mirrored privately at `XeWay/Qwen4-35B-A3B-W4A16-AutoRound` (same
+   upstream revision, 39 files, 65.9 GB, model card + preserved upstream README).  INT8/INT3/INT2 tier packs stay
+   local/planned until calibrated checkpoints and gates; when pushed they go in subfolders of the INTx repo.
 
 Local-storage rule still applies to any GPU run.

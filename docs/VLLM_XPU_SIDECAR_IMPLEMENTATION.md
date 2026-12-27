@@ -74,7 +74,11 @@ engine binary):
 - **Catalog/config:** `qwen4-35b-autoround-vllm` is a local catalog entry (`local_kind: "checkpoint"`): place or
   symlink the checkpoint under `MODELS_DIR/intel-Qwen4-35B-A3B-W4A16-BF16PLE-AutoRound/` (requires `config.json` and
   `model.safetensors.index.json`) and run `xeway get qwen4-35b-autoround-vllm W4A16`. It writes the sidecar config,
-  choosing two non-busy Intel cards for tensor parallel when available. No Hub download is performed.
+  choosing two non-busy Intel cards for tensor parallel when available. XeWay performs **no automatic** Hub download;
+  restore the checkpoint manually from the pinned private mirror `XeWay/Qwen4-35B-A3B-W4A16-AutoRound` (upstream
+  revision `98de0d6…`, 39 files, 65.9 GB, verified byte-identical to upstream; card commit `0df359ab…`, final
+  `8eae6e70…`) with `hf download XeWay/Qwen4-35B-A3B-W4A16-AutoRound --local-dir
+  ~/.local/share/xestrata/models/intel-Qwen4-35B-A3B-W4A16-BF16PLE-AutoRound`, or use the public upstream repo.
 - **Health/status:** `loaded()` treats a vLLM `/v1/models` response with entries lacking XeWay's status block as
   loaded only when `/health` also answers 200. `servers()` recognizes the `xeway_sidecar.py` supervisor, reports
   `backend: vllm-xpu`, the card list and the log; `xeway status` shows the backend. `/v1/status` is not provided by
@@ -98,6 +102,8 @@ engine binary):
 `qwen4-35b-autoround-vllm` (`xeway-qwen4-35b-a3b-autoround-vllm`):
 - source checkpoint `intel-ai/Qwen4-35B-A3B-W4A16-BF16PLE-AutoRound` (revision
   `98de0d6ff9b8407189f1f2c6d505c1c3243fdb3d`, Apache-2.0);
+- pinned private XeWay mirror `XeWay/Qwen4-35B-A3B-W4A16-AutoRound` (same revision, 39 checkpoint files, 65.9 GB,
+  XeWay model card at commit `0df359ab…`, preserved `UPSTREAM_README.md`; final repo commit `8eae6e70…`);
 - local checkpoint directory `intel-Qwen4-35B-A3B-W4A16-BF16PLE-AutoRound` under the model directory;
 - stock pinned vLLM-XPU image above; MTP-2, graph mode, PLE disk offload, Qwen4 reasoning/tool parsers;
 - language only, 32K tested in the standalone route; no vision or >32K claim.

@@ -244,8 +244,12 @@ details: [`docs/AUTOROUND4_NATIVE_FORMAT.md`](docs/AUTOROUND4_NATIVE_FORMAT.md).
 
 `qwen4-35b-autoround-vllm` · Intel AutoRound W4A16 safetensors served directly by stock vLLM-XPU · source: `intel-ai/Qwen4-35B-A3B-W4A16-BF16PLE-AutoRound` · Apache-2.0
 
-The same checkpoint as the local AutoRound variant, without GGUF conversion. Place (or symlink) the checkpoint
-directory under `models/intel-Qwen4-35B-A3B-W4A16-BF16PLE-AutoRound/`, then
+The same checkpoint as the local AutoRound variant, without GGUF conversion. A pinned byte-identical private mirror is
+at **`XeWay/Qwen4-35B-A3B-W4A16-AutoRound`** (upstream revision `98de0d6…`; 39 checkpoint files, 65.9 GB; model card
+plus preserved `UPSTREAM_README.md`; commit `8eae6e70…`). Download it manually to the local path (XeWay does not
+auto-download; the upstream public repo is also usable):
+`hf download XeWay/Qwen4-35B-A3B-W4A16-AutoRound --local-dir ~/.local/share/xestrata/models/intel-Qwen4-35B-A3B-W4A16-BF16PLE-AutoRound`.
+Place (or symlink) the checkout under `models/intel-Qwen4-35B-A3B-W4A16-BF16PLE-AutoRound/`, then
 `xeway get qwen4-35b-autoround-vllm W4A16` writes a `backend: vllm-xpu` config. XeWay runs the pinned stock image
 `vllm/vllm-openai-xpu@sha256:2bc19772cd5db314baa35f49767cba2feb484bda3ce8920614e99ea0f4f93e03` through
 `xeway_sidecar.py`, with MTP-2, graphs, PLE disk offload, Qwen4 reasoning/tool parsers, and no `--enforce-eager` or
