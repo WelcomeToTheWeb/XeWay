@@ -2734,6 +2734,21 @@ void dq_autoround2(const void* vx, int64_t ibs, const Out& o, int tid) {
     for (int j = 0; j < 8; ++j) v[j] = (float) ((bits >> (2 * j)) & 3u) * d + m;
     o.template put<8>(autoround2::kGroup * block + 8 * word, v);
 }
+// MXFP4 regrouped (mxfp4.hpp's BlockX8): 8 sub-blocks of 32 values, each 16 bytes split_half and one E8M0 scale.
+// tid 0..31 decodes 8 values: sub-block tid / 4, quarter tid % 4 (low nibbles values 0..15, high 16..31).
+template<typename Out>
+void dq_mxfp4(const void* vx, int64_t ibs, const Out& o, int tid) {
+    const mxfp4::BlockX8* b = static_cast<const mxfp4::BlockX8*>(vx) + ibs;
+    const int i = tid >> 2, part = tid & 3;
+    const float d = mxfp4::e8m0(b->e[i]);
+    const bool hi = part >= 2;
+    const uint8_t* q = b->qs + i * 16 + (part & 1) * 8;
+    float v[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j)
+        v[j] = mxfp4::kE2M1[hi ? (uint8_t) (q[j] >> 4) : (uint8_t) (q[j] & 0x0F)] * d;
+    o.template put<8>(tid * 8, v);
+}
 template<typename Out>
 void dq_q4_1(const void* vx, int64_t ibs, const Out& o, int tid) {
     const block_q4_1* x = (const block_q4_1*) vx + ibs * (QK_K / QK4_1);
@@ -2850,6 +2865,7 @@ inline void dq_dispatch(int ty, const void* vx, int64_t ibs, const Out& o, int t
         case 10: dq_q2_k(vx, ibs, o, tid); break;
         case 42: dq_q2_0(vx, ibs, o, tid); break;
         case 40: dq_nvfp4(vx, ibs, o, tid); break;
+        case kNativeMxfp4: dq_mxfp4(vx, ibs, o, tid); break;
         case 30: dq_bf16(vx, ibs, o, tid); break;   // the token embedding only (embed_type_supported)
         case 12: dq_q4_k(vx, ibs, o, tid); break;
         case 13: dq_q5_k(vx, ibs, o, tid); break;
@@ -3364,7 +3380,7 @@ bool in_iq_wmma(int t) {
 }
 bool is_iq(int t) {
     return in_iq_gemm(t) || t == 10 || t == 11 || t == 12 || t == 13 || t == 14 || t == 6 || t == 7 || t == 8 || t == 2 ||
-           t == 3 || t == nvfp4::kType || is_autoround_tier(t);
+           t == 3 || t == nvfp4::kType || t == kNativeMxfp4 || is_autoround_tier(t);
 }
 
 void require(bool ok, const char* what) {

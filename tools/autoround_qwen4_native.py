@@ -66,6 +66,11 @@ EXPERT_FORMATS = {
     "AutoRound8": (0x58530007, 128, 130),
     "AutoRound3": (0x58530008, 128, 52),
     "AutoRound2": (0x58530009, 128, 36),
+    # Native MXFP4 (kNativeMxfp4 = 0x58530005, BlockX8): 256 values in 136 bytes = 8 split_half 32-value
+    # blocks (16 code bytes each) after their 8 E8M0 scale bytes.  Checkpoint compressed-tensors MXFP4 stores
+    # even_low nibbles + U8 E8M0 scale per 32 values; the writer regroups and reorders nibbles without
+    # requantization.
+    "Mxfp4": (0x58530005, 256, 136),
 }
 
 
@@ -216,6 +221,38 @@ def autoround_packed_to_ar4_blocks(packed: np.ndarray, scale: np.ndarray) -> np.
     out[:, :, :64] = code_bytes
     out[:, :, 64:66] = scale_bytes
     return out
+
+
+def mxfp4_packed_to_blocks(packed: np.ndarray, scale: np.ndarray) -> np.ndarray:
+    """compressed-tensors MXFP4 U8 packed + U8 E8M0 scales -> kNativeMxfp4 BlockX8 rows.
+
+    packed: [out_f, in_f/2] U8, two E2M1 codes per byte in even_low order (value 2j low nibble, 2j+1 high).
+    scale: [out_f, in_f/32] U8 E8M0 exponent per 32 values.
+    Returns uint8 [out_f, (in_f/256) * 136]: for each 256-value superblock, e[8] (scales of its 8 sub-blocks),
+    then qs[128] = the 8 sub-blocks' 16-byte split_half code blocks (byte j low = value j, high = value j+16).
+    This is a nibble/order regrouping only; no value is re-quantized.
+    """
+    p = np.ascontiguousarray(packed, dtype=np.uint8)
+    sc = np.ascontiguousarray(scale, dtype=np.uint8)
+    if p.ndim != 2 or sc.ndim != 2:
+        raise ValueError("MXFP4 packed/scale must be 2-D")
+    out_f, half = p.shape
+    in_f = half * 2
+    if in_f % 256:
+        raise ValueError(f"Mxfp4 needs input width % 256 == 0, got {in_f}")
+    nb = in_f // 32
+    if sc.shape != (out_f, nb):
+        raise ValueError(f"MXFP4 scale shape {sc.shape}, expected {(out_f, nb)}")
+    b = p.reshape(out_f, nb, 16)
+    vals = np.empty((out_f, nb, 32), dtype=np.uint8)
+    vals[:, :, 0::2] = b & 0x0F
+    vals[:, :, 1::2] = b >> 4
+    qs = (vals[:, :, :16] | (vals[:, :, 16:] << 4)).astype(np.uint8)
+    ng = nb // 8
+    out = np.empty((out_f, ng, 136), dtype=np.uint8)
+    out[:, :, :8] = sc.reshape(out_f, ng, 8)
+    out[:, :, 8:] = qs.reshape(out_f, ng, 128)
+    return out.reshape(out_f, ng * 136)
 
 
 def _fp16_bytes(x: np.ndarray) -> np.ndarray:
@@ -1109,6 +1146,28 @@ class NativePackWriter:
         tmp.seek(0)
         return tmp, per * n_expert, n_expert
 
+    def _write_mxfp4_role(self, layer: int, slot: str, in_f: int, out_f: int,
+                          n_expert: int) -> tuple[object, int, int]:
+        """Write one layer's role in native MXFP4 BlockX8 layout from compressed-tensors weight_packed/scale."""
+        src = self._ar4_src()
+        if in_f % 256:
+            raise ValueError(f"Mxfp4 needs expert input width % 256 == 0, got {in_f}")
+        blocks = in_f // 32
+        row_blocks = out_f * (in_f // 256)
+        per = row_blocks * 136
+        tmp = tempfile.TemporaryFile(dir=self.out_dir)
+        for e in range(n_expert):
+            base = f"model.language_model.layers.{layer}.mlp.experts.{e}.{slot}"
+            pname, sname = base + ".weight_packed", base + ".weight_scale"
+            src.require(pname, "U8", [out_f, in_f // 2])
+            src.require(sname, "U8", [out_f, blocks])
+            raw_p = np.asarray(src.raw_view(pname), dtype=np.uint8).reshape(out_f, in_f // 2)
+            raw_s = np.asarray(src.raw_view(sname), dtype=np.uint8).reshape(out_f, blocks)
+            tmp.write(mxfp4_packed_to_blocks(raw_p, raw_s).tobytes())
+        tmp.flush()
+        tmp.seek(0)
+        return tmp, per * n_expert, n_expert
+
     def _quantize_tier_role(self, layer: int, slot: str, fmt: str, in_f: int, out_f: int,
                             n_expert: int) -> tuple[object, int, int]:
         """Quantize one layer's role from the tier source, returning (temp file, total bytes, per expert bytes)."""
@@ -1154,7 +1213,8 @@ class NativePackWriter:
         # Require contiguous 0..N-1 trunk layers
         if trunk != list(range(len(trunk))):
             raise ValueError(f"trunk expert layers are not contiguous 0..N-1: {trunk[:5]}...")
-        needs_tier = any(fmt not in ("Q4_0", "AutoRound4") for l in trunk for fmt in plan_formats[l].values())
+        needs_tier = any(fmt not in ("Q4_0", "AutoRound4", "Mxfp4")
+                         for l in trunk for fmt in plan_formats[l].values())
         if needs_tier and self.tier_model is None:
             raise ValueError("expert tier plan selects formats above Q4_0; pass --tier-model with a "
                              "higher-precision safetensors source (BF16/F16/F32 or blockwise F8_E4M3)")
@@ -1187,6 +1247,12 @@ class NativePackWriter:
                     elif fmt == "AutoRound4":
                         slot = {"gate": "gate_proj", "up": "up_proj", "down": "down_proj"}[role]
                         roles[role] = self._write_ar4_role(layer, slot, in_f, out_f, n_expert)
+                        want_bytes = expert_matrix_bytes(fmt, in_f, out_f) * n_expert
+                        if roles[role][1] != want_bytes:
+                            raise RuntimeError(f"{name}: {fmt} bytes {roles[role][1]} != {want_bytes}")
+                    elif fmt == "Mxfp4":
+                        slot = {"gate": "gate_proj", "up": "up_proj", "down": "down_proj"}[role]
+                        roles[role] = self._write_mxfp4_role(layer, slot, in_f, out_f, n_expert)
                         want_bytes = expert_matrix_bytes(fmt, in_f, out_f) * n_expert
                         if roles[role][1] != want_bytes:
                             raise RuntimeError(f"{name}: {fmt} bytes {roles[role][1]} != {want_bytes}")
@@ -1392,9 +1458,12 @@ class NativePackWriter:
         rows = 0
         dim = None
         ple_path = self.out_dir / "ple.bin"
+        mx_decoded = False
+        e4_lut = None
+        e8_lut = None
         with open(ple_path, "wb") as fh:
             for _k, name in shards:
-                info = src.require(name, "BF16")
+                info = src.where[name]
                 if len(info[2]) != 2:
                     raise ValueError(f"{name}: expected 2-D tensor")
                 if dim is None:
@@ -1402,23 +1471,58 @@ class NativePackWriter:
                 if int(info[2][1]) != dim:
                     raise ValueError(f"{name}: inconsistent head dim")
                 shard_rows = int(info[2][0])
-                if ple_format == "q8_0":
+                is_mxfp8 = info[1] in ("F8_E4M3", "F8_E4M3FN") and src.has(name + "_scale")
+                if is_mxfp8:
+                    mx_decoded = True
+                    sinfo = src.require(name + "_scale", "U8", [shard_rows, dim // 32])
                     if dim % 32:
-                        raise ValueError(f"Q8_0 PLE needs head_dim % 32 == 0, got {dim}")
+                        raise ValueError(f"MXFP8 PLE needs head_dim % 32 == 0, got {dim}")
+                    if e4_lut is None:
+                        e4_lut = e4m3fn_to_f32(np.arange(256, dtype=np.uint8))
+                    if e8_lut is None:
+                        ex = np.arange(256, dtype=np.uint32)
+                        bits = np.where(ex == 0, np.uint32(0x00400000), ex << 23).astype(np.uint32)
+                        e8_lut = bits.view(np.float32)
                     raw = src.raw_view(name)
+                    raw_s = src.raw_view(name + "_scale")
                     chunk = 32768
                     for r0 in range(0, shard_rows, chunk):
                         r1 = min(shard_rows, r0 + chunk)
-                        rb = raw[r0 * dim * 2:r1 * dim * 2]
-                        arr = A.bf16_to_f32(rb).reshape(r1 - r0, dim)
-                        fh.write(A.q8_0_rows(arr).tobytes())
+                        vals = e4_lut[raw[r0 * dim:r1 * dim]].reshape(r1 - r0, dim)
+                        srows = raw_s[r0 * (dim // 32):r1 * (dim // 32)].reshape(r1 - r0, dim // 32)
+                        scales = e8_lut[srows]
+                        arr = vals * np.repeat(scales, 32, axis=1)
+                        if ple_format == "q8_0":
+                            fh.write(A.q8_0_rows(arr).tobytes())
+                        else:
+                            u = arr.astype(np.float32).view(np.uint32)
+                            bf = ((u + np.uint32(0x7FFF) + ((u >> 16) & 1)) >> 16).astype("<u2")
+                            fh.write(bf.tobytes())
+                elif info[1] == "BF16":
+                    if ple_format == "q8_0":
+                        if dim % 32:
+                            raise ValueError(f"Q8_0 PLE needs head_dim % 32 == 0, got {dim}")
+                        raw = src.raw_view(name)
+                        chunk = 32768
+                        for r0 in range(0, shard_rows, chunk):
+                            r1 = min(shard_rows, r0 + chunk)
+                            rb = raw[r0 * dim * 2:r1 * dim * 2]
+                            arr = A.bf16_to_f32(rb).reshape(r1 - r0, dim)
+                            fh.write(A.q8_0_rows(arr).tobytes())
+                    else:
+                        fh.write(src.raw_view(name))
                 else:
-                    fh.write(src.raw_view(name))
+                    raise ValueError(f"{name}: unsupported PLE tensor dtype {info[1]}")
                 rows += shard_rows
         fmt = "Q8_0" if ple_format == "q8_0" else "BF16"
-        return {"status": "raw-q8_0" if ple_format == "q8_0" else "raw-bf16", "format": fmt,
-                "file": "ple.bin", "shards": len(shards), "rows": rows,
-                "head_dim": dim, "bytes": ple_path.stat().st_size}
+        status = "mxfp8-decoded-q8_0" if (mx_decoded and ple_format == "q8_0") else \
+                 "mxfp8-decoded-bf16" if mx_decoded else \
+                 ("raw-q8_0" if ple_format == "q8_0" else "raw-bf16")
+        out = {"status": status, "format": fmt, "file": "ple.bin", "shards": len(shards), "rows": rows,
+               "head_dim": dim, "bytes": ple_path.stat().st_size}
+        if mx_decoded:
+            out["source_format"] = "MXFP8 F8_E4M3 group-32 E8M0"
+        return out
 
     def _tokenizer(self, ckpt: pathlib.Path, vocab_size: int) -> dict:
         has_tok = (ckpt / "tokenizer-compat" / "tokenizer.json").is_file() or (ckpt / "tokenizer.json").is_file()
@@ -1501,9 +1605,15 @@ class NativePackWriter:
             for fmt in tier_formats
         }
         uniform_q4 = tier_formats == ["Q4_0"]
+        if "Mxfp4" in self.expert_format_bytes:
+            src_repo = os.environ.get("XEWAY_SOURCE_REPO", "intel-ai/Qwen4-35B-A3B-MXFP4-AutoRound")
+            src_rev = os.environ.get("XEWAY_SOURCE_REVISION", "unpinned")
+        else:
+            src_repo = "intel-ai/Qwen4-35B-A3B-W4A16-BF16PLE-AutoRound"
+            src_rev = "98de0d6ff9b8407189f1f2c6d505c1c3243fdb3d"
         source_info = {
-            "repository": "intel-ai/Qwen4-35B-A3B-W4A16-BF16PLE-AutoRound",
-            "revision": "98de0d6ff9b8407189f1f2c6d505c1c3243fdb3d",
+            "repository": src_repo,
+            "revision": src_rev,
             "checkpoint": str(ckpt.resolve()),
         }
         if self.tier_model is not None and not uniform_q4:
@@ -1521,7 +1631,10 @@ class NativePackWriter:
                 "ple": f"raw {ple.get('format', 'BF16')} table in ple.bin",
             }
         else:
-            if tier_formats == ["AutoRound4"]:
+            if tier_formats == ["Mxfp4"]:
+                method = ("AutoRound MXFP4 group-32 native layout: E2M1 split_half BlockX8, E8M0 scale per 32 "
+                          "(checkpoint nibble order regrouped, values unchanged)")
+            elif tier_formats == ["AutoRound4"]:
                 method = "AutoRound W4A16 group-128 native layout: packed codes unchanged, one fp16 scale per 128"
             elif tier_formats == ["AutoRound8"]:
                 method = "AutoRound INT8 group-128 native layout: symmetric int8 codes + one fp16 scale per 128"
@@ -1611,31 +1724,58 @@ def build_native_pack(ckpt: pathlib.Path, out_dir: pathlib.Path, hash_files: boo
     out_dir = pathlib.Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     cfg = json.loads((ckpt / "config.json").read_text(encoding="utf-8"))
-    # The native engine currently implements the AutoRound W4A16 group-128 expert layout (AutoRound4).  Other
-    # compressed-tensors AutoRound exports (MXFP4/MXFP8) or planned INT8/INT3/INT2 tiers need their own engine
-    # kernels/dense format; fail early with the actual tier instead of a missing weight_packed tensor.
+    # The native engine implements the AutoRound W4A16 group-128 expert layout (AutoRound4) and MXFP4
+    # (compressed-tensors mxfp4-pack-quantized experts, E8M0 scaling, with MXFP8 PLE n-gram shards decoded to the
+    # pack's PLE table).  Other compressed-tensors AutoRound exports or planned INT8/INT3/INT2 tiers need their
+    # own calibrated checkpoints/kernels; fail early with the actual tier.
     qcfg = cfg.get("quantization_config") or {}
+    mxfp4_ckpt = False
     if isinstance(qcfg, dict) and qcfg.get("quant_method") == "compressed-tensors":
         groups = qcfg.get("config_groups") or {}
+        glist = [g for g in groups.values() if isinstance(g, dict)] if isinstance(groups, dict) else []
+        mxfp4_groups = [
+            g for g in glist
+            if str(g.get("format") or "").startswith("mxfp4")
+            and isinstance(g.get("weights"), dict)
+            and g["weights"].get("num_bits") == 4
+            and str(g["weights"].get("type")) == "float"
+            and g["weights"].get("group_size") == 32
+        ]
         w = {}
-        if isinstance(groups, dict):
-            for g in groups.values():
-                if isinstance(g, dict) and isinstance(g.get("weights"), dict):
-                    w = g["weights"]
-                    break
+        for g in glist:
+            if isinstance(g.get("weights"), dict):
+                w = g["weights"]
+                break
         bits, kind, group = w.get("num_bits"), w.get("type"), w.get("group_size")
         fmt = qcfg.get("format")
-        if not (kind == "int" and bits == 4 and group == 128 and fmt == "pack-quantized"):
-            supported = "4-bit int group-128 pack-quantized (AutoRound W4A16)"
-            if kind == "float" or str(fmt or "").startswith("mxfp"):
-                why = ("MXFP4/MXFP8 compressed-tensors native expert/dense kernels are deferred; use the vLLM-XPU "
-                       "sidecar or convert a supported W4A16 checkpoint")
+        int4_ok = (kind == "int" and bits == 4 and group == 128 and fmt == "pack-quantized")
+        if mxfp4_groups:
+            other_groups = [g for g in glist if g not in mxfp4_groups]
+            other_ok = all(
+                g.get("format") == "mxfp8-quantized"
+                and isinstance(g.get("targets"), list) and len(g["targets"]) > 0
+                and all(isinstance(t, str) and ("ngram_embedding" in t or "ple_embedding" in t)
+                        for t in g["targets"])
+                for g in other_groups
+            )
+            if not other_ok:
+                raise ValueError("native pack writer supports MXFP4 expert checkpoints only when the other "
+                                 "quantized tensors are MXFP8 PLE n-gram shards; this mixed checkpoint quantizes "
+                                 "other modules")
+            mxfp4_ckpt = True
+        if not (int4_ok or mxfp4_ckpt):
+            supported = "AutoRound W4A16 group-128 pack-quantized or MXFP4 experts + MXFP8 PLE"
+            if str(fmt or "").startswith("mxfp8") or (kind == "float" and bits == 8):
+                why = ("MXFP8 compressed-tensors native expert kernels are not implemented; MXFP4 experts (with "
+                       "MXFP8 PLE decoded to the pack PLE table) or the vLLM-XPU sidecar are supported")
             elif bits in (8, 3, 2):
                 why = (f"AutoRound INT{bits} needs an AutoRound-calibrated checkpoint plus native expert kernels; "
                        "INT8/INT3/INT2 tiers are planned")
             else:
                 why = f"quantization {fmt!r} ({bits}-bit {kind}, group {group}) is not supported"
             raise ValueError(f"native pack writer supports {supported} only; {why}")
+    if mxfp4_ckpt and expert_tiers is None:
+        expert_tiers = ROOT / "tools/tier_plans/qwen4-35b-autoround-mxfp4.json"
     holder: dict = {}
 
     def factory(meta):

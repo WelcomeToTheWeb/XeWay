@@ -2380,6 +2380,7 @@ if(STRATA_NATIVE_EXPERTS)
     # the BF16 token embedding (--embd-gguf) gathered and dequantized bit for bit: synthetic, so in CTest
     add_test(NAME native_expert_parity_bf16_embd COMMAND native_expert_parity --bf16-embd)
     add_test(NAME native_expert_parity_ar4 COMMAND native_expert_parity --ar4)
+    add_test(NAME native_expert_parity_mxfp4 COMMAND native_expert_parity --mxfp4)
     add_test(NAME native_expert_parity_ar8 COMMAND native_expert_parity --ar8)
     add_test(NAME native_expert_parity_ar3 COMMAND native_expert_parity --ar3)
     add_test(NAME native_expert_parity_ar2 COMMAND native_expert_parity --ar2)

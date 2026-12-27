@@ -528,6 +528,27 @@ def _check_q4_0_autoround_expert(packed, scale, out_f, in_f, q4blob):
         raise AssertionError("expert 0 scales contain non-finite values")
 
 
+def _add_mxfp4_from_ct_exps(w, src: SourceCheckpoint, dst: str, layer: int, slot: str,
+                             shape: list[int]):
+    """Validate a compressed-tensors MXFP4 expert role and register its geometry callback.
+
+    Each expert matrix is `weight_packed` U8 [out_f, in_f/2] (two E2M1 codes per byte, even_low) plus
+    `weight_scale` U8 [out_f, in_f/32] (E8M0 exponents).  The native pack writer converts these bytes into
+    kNativeMxfp4 BlockX8 blocks directly; the GGUF callback is only a geometry holder.
+    """
+    out_f, in_f = int(shape[1]), int(shape[0])
+    n_expert = int(shape[2])
+    base = f"model.language_model.layers.{layer}.mlp.experts."
+    for e in range(n_expert):
+        src.require(f"{base}{e}.{slot}.weight_packed", "U8", [out_f, in_f // 2])
+        src.require(f"{base}{e}.{slot}.weight_scale", "U8", [out_f, in_f // 32])
+
+    def write(_f):
+        raise RuntimeError("MXFP4 experts are written by the native pack writer, not as GGUF blocks")
+
+    w.add_tensor(dst, "Q4_0", shape, write)
+
+
 def _add_q4_0_from_bf16_exps(w, src: SourceCheckpoint, dst: str, name_of,
                              n_expert: int, out_f: int, in_f: int, shape: list[int]):
     for e in range(n_expert):
@@ -607,6 +628,13 @@ def build_main_gguf(ckpt: pathlib.Path, out_path: pathlib.Path, cfg: dict | None
     v_heads_idx = gdn_v_tiled(ssm_k_heads, vpk, 1)
     layer_types = list(tc["layer_types"])[:n_layers]
 
+    qcfg = cfg.get("quantization_config") or {}
+    groups = qcfg.get("config_groups") if isinstance(qcfg, dict) else None
+    mxfp4_exps = isinstance(groups, dict) and any(
+        isinstance(g, dict) and str(g.get("format") or "").startswith("mxfp4")
+        and isinstance(g.get("weights"), dict) and g["weights"].get("num_bits") == 4
+        and str(g["weights"].get("type")) == "float" and g["weights"].get("group_size") == 32
+        for g in groups.values())
     meta = _metadata_from_config(cfg, src)
     w = StreamingGgufWriter(meta)
 
@@ -655,7 +683,12 @@ def build_main_gguf(ckpt: pathlib.Path, out_path: pathlib.Path, cfg: dict | None
         _add_raw_bf16(w, src, dp + "ffn_down_shexp.weight", hp + "mlp.shared_expert.down_proj.weight",
                       [n_ff, hidden])
         # Routed experts.
-        if exps_autoround:
+        if src_expert_fmt == "mxfp4":
+            for slot, gslot in (("gate_proj", "gate"), ("up_proj", "up"), ("down_proj", "down")):
+                out_f, in_f = (n_ff, hidden) if slot != "down_proj" else (hidden, n_ff)
+                _add_mxfp4_from_ct_exps(w, src, dp + f"ffn_{gslot}_exps.weight",
+                                        int(dp.split(".")[1]), slot, [in_f, out_f, n_expert])
+        elif exps_autoround:
             for slot, gslot in (("gate_proj", "gate"), ("up_proj", "up"), ("down_proj", "down")):
                 out_f, in_f = (n_ff, hidden) if slot != "down_proj" else (hidden, n_ff)
                 _add_q4_0_from_autoround_exps(w, src, dp + f"ffn_{gslot}_exps.weight",
@@ -711,7 +744,8 @@ def build_main_gguf(ckpt: pathlib.Path, out_path: pathlib.Path, cfg: dict | None
 
     for l in range(n_layers):
         hp = f"model.language_model.layers.{l}."
-        add_layer(hp, f"blk.{l}.", layer_types[l], exps_autoround=True, src_expert_fmt="autoround")
+        add_layer(hp, f"blk.{l}.", layer_types[l], exps_autoround=not mxfp4_exps,
+                  src_expert_fmt="mxfp4" if mxfp4_exps else "autoround")
         if src.has(hp + "ple.key_proj.weight"):
             _add_raw_bf16(w, src, f"blk.{l}.ple_key.weight", hp + "ple.key_proj.weight", [hidden, hc_dim])
             _add_raw_bf16(w, src, f"blk.{l}.ple_value.weight", hp + "ple.value_proj.weight", [hidden, hidden])

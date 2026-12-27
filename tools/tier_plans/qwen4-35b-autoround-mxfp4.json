@@ -1,0 +1,7 @@
+{
+  "version": 1,
+  "name": "qwen4-35b-autoround-mxfp4-v1",
+  "description": "All 40 routed-expert layers in XeWay's native MXFP4 layout (kNativeMxfp4 BlockX8): compressed-tensors E2M1 codes and E8M0 scales regrouped without requantization (4.25 bpw).",
+  "default": {"gate": "Mxfp4", "up": "Mxfp4", "down": "Mxfp4"},
+  "layers": []
+}

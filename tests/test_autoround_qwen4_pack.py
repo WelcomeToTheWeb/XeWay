@@ -288,6 +288,31 @@ class QuantHelpers(unittest.TestCase):
                                            GGMLQuantizationType[gtype]).astype(np.float32)
             self.assertEqual(float(np.abs(zero_back).max()), 0.0, name)
 
+    def test_mxfp4_packed_to_blocks_roundtrip(self):
+        rng = np.random.default_rng(23)
+        out_f, in_f = 2, 512
+        vals = rng.integers(0, 16, size=(out_f, in_f), dtype=np.uint8)
+        packed = (vals[:, 0::2] | (vals[:, 1::2] << 4)).astype(np.uint8)
+        scales = rng.integers(115, 131, size=(out_f, in_f // 32), dtype=np.uint8)
+        blocks = N.mxfp4_packed_to_blocks(packed, scales)
+        self.assertEqual(blocks.shape, (out_f, (in_f // 256) * 136))
+        self.assertEqual(blocks.nbytes, out_f * in_f * 17 // 32)
+        for r in range(out_f):
+            for sb in range(in_f // 32):
+                blk = blocks[r, (sb // 8) * 136:(sb // 8 + 1) * 136]
+                np.testing.assert_array_equal(blk[:8], scales[r, (sb // 8) * 8:(sb // 8) * 8 + 8])
+                q = blk[8 + (sb % 8) * 16:8 + (sb % 8 + 1) * 16]
+                # split_half: byte j low = value j, high = value j+16
+                got = np.empty(32, dtype=np.uint8)
+                got[0:16] = q & 0x0F
+                got[16:32] = q >> 4
+                np.testing.assert_array_equal(got, vals[r, sb * 32:(sb + 1) * 32])
+        # invalid width / scale shapes are refused
+        with self.assertRaises(ValueError):
+            N.mxfp4_packed_to_blocks(np.zeros((1, 64), dtype=np.uint8), np.zeros((1, 4), dtype=np.uint8))
+        self.assertEqual(N.expert_row_bytes("Mxfp4", 512), 2 * 136)
+        self.assertEqual(N.EXPERT_FORMATS["Mxfp4"][0], 0x58530005)
+
     def test_autoround_ar4_blocks_keep_words_and_scales(self):
         rng = np.random.default_rng(19)
         out_f, in_f = 3, 256
@@ -768,6 +793,86 @@ class NativePackBuild(PackBuild):
         want = N.autoround_packed_to_ar4_blocks(packed, scale).tobytes()
         self.assertEqual(raw[:per_matrix], want)
 
+    def test_native_pack_mxfp4_experts_and_mxfp8_ple(self):
+        root = self.tmp / "mxfp4_ckpt"
+        root.mkdir()
+        cfg = json.loads(json.dumps(self.cfg))
+        tc = cfg["text_config"]
+        tc.update({"hidden_size": 256, "moe_intermediate_size": 256, "shared_expert_intermediate_size": 256,
+                   "num_experts": 2, "num_experts_per_tok": 1})
+        cfg["quantization_config"] = {
+            "quant_method": "compressed-tensors", "format": "mixed-precision",
+            "config_groups": {
+                "group_0": {"format": "mxfp8-quantized",
+                            "targets": ["model.language_model.layers.1.ple.ple_embedding."
+                                        "ngram_embedding.shard_0.weight"],
+                            "weights": {"num_bits": 8, "type": "float", "group_size": 32}},
+                "group_1": {"format": "mxfp4-pack-quantized", "targets": ["Linear", "RoutedExperts"],
+                            "weights": {"num_bits": 4, "type": "float", "group_size": 32}},
+            },
+        }
+        (root / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+        T = _tensor_dict(tc)
+        n_ff, hidden = tc["moe_intermediate_size"], tc["hidden_size"]
+        rng = np.random.default_rng(31)
+        ple_pfx = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding."
+        for k in range(2):
+            # 1.0 in E4M3 (0x38) times E8M0 exponent 127 (2^0), rows=3, head dim 128
+            T[ple_pfx + f"shard_{k}.weight"] = (
+                "F8_E4M3", [3, 128], np.full((3, 128), 0x38, dtype=np.uint8).tobytes())
+            T[ple_pfx + f"shard_{k}.weight_scale"] = (
+                "U8", [3, 4], np.full((3, 4), 127, dtype=np.uint8).tobytes())
+        for l in range(4):
+            hp = f"model.language_model.layers.{l}.mlp.experts."
+            for e in range(2):
+                for slot, out_f, in_f in (("gate_proj", n_ff, hidden), ("up_proj", n_ff, hidden),
+                                          ("down_proj", hidden, n_ff)):
+                    vals = rng.integers(0, 16, size=(out_f, in_f), dtype=np.uint8)
+                    packed = (vals[:, 0::2] | (vals[:, 1::2] << 4)).astype(np.uint8)
+                    scales = rng.integers(121, 129, size=(out_f, in_f // 32), dtype=np.uint8)
+                    T[f"{hp}{e}.{slot}.weight_packed"] = ("U8", [out_f, in_f // 2], packed.tobytes())
+                    T[f"{hp}{e}.{slot}.weight_scale"] = ("U8", [out_f, in_f // 32], scales.tobytes())
+        _write_safetensors(root / "model.safetensors", T)
+        out = self.tmp / "native_mxfp4"
+        m = N.build_native_pack(root, out)
+        tid = N.EXPERT_FORMATS["Mxfp4"][0]
+        self.assertEqual(m["experts"]["format"], "Mxfp4")
+        self.assertEqual(m["quantization"]["experts"]["engine_pack"], "Mxfp4")
+        self.assertEqual(m["experts"]["formats"]["Mxfp4"]["ggml_type"], tid)
+        self.assertEqual(m["experts"]["formats"]["Mxfp4"]["roles"], 12)
+        per_matrix = 256 * (256 // 256) * 136
+        self.assertEqual(m["experts"]["bytes"], 4 * 3 * per_matrix * 2)
+        lines = [x for x in (out / "native_experts.txt").read_text().splitlines()
+                 if x and not x.startswith("#")]
+        self.assertEqual(len(lines), 4)
+        for line in lines:
+            l, gu, dt, off, blob = map(int, line.split())
+            self.assertEqual((gu, dt, blob), (tid, tid, 3 * per_matrix))
+        self.assertEqual(m["ple"]["status"], "mxfp8-decoded-q8_0")
+        self.assertEqual(m["ple"]["source_format"], "MXFP4 F8_E4M3 group-32 E8M0".replace("MXFP4", "MXFP8"))
+        self.assertEqual((m["ple"]["rows"], m["ple"]["head_dim"]), (6, 128))
+        # verify the first expert's first layer gate bytes are the exact regrouped BlockX8
+        raw = (out / "experts.bin").read_bytes()[:per_matrix]
+        src = A.SourceCheckpoint(root)
+        base = "model.language_model.layers.0.mlp.experts.0.gate_proj"
+        p = src.view(base + ".weight_packed", "u1", [256, 128])
+        sc = src.view(base + ".weight_scale", "u1", [256, 8])
+        self.assertEqual(raw, N.mxfp4_packed_to_blocks(p, sc).tobytes())
+        # the PLE table decodes to Q8_0 rows of 1.0
+        ple = (out / "ple.bin").read_bytes()
+        self.assertEqual(len(ple), 6 * (128 // 32) * 34)
+        blk = np.frombuffer(ple, dtype=np.uint8)[:34]
+        d = float(blk[:2].copy().view("<f2")[0])
+        q = blk[2:].view(np.int8)
+        self.assertTrue(np.all(q == 127))
+        self.assertAlmostEqual(d * 127.0, 1.0, places=2)
+        # zero-size/unsupported mixed quantization still refused
+        bad = json.loads(json.dumps(cfg))
+        bad["quantization_config"]["config_groups"]["group_0"]["targets"] = ["Linear"]
+        (root / "config.json").write_text(json.dumps(bad), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "MXFP8 PLE"):
+            N.build_native_pack(root, self.tmp / "bad_mxfp4")
+
     def test_native_pack_reuse_pack_symlinks_shared_files(self):
         ref = self.tmp / "reuse_ref"
         N.build_native_pack(self.tmp, ref)
@@ -799,7 +904,7 @@ class NativePackBuild(PackBuild):
 
     def test_native_pack_refuses_unsupported_autoround_tiers(self):
         cases = [
-            ("mxfp8", {"num_bits": 8, "type": "float", "group_size": 32}, "mxfp8-quantized", "MXFP4/MXFP8"),
+            ("mxfp8", {"num_bits": 8, "type": "float", "group_size": 32}, "mxfp8-quantized", "MXFP8"),
             ("int3", {"num_bits": 3, "type": "int", "group_size": 128}, "pack-quantized", "INT3"),
         ]
         for name, weights, fmt, why in cases:

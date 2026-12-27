@@ -35,6 +35,7 @@
 #include "strata/kernels/nvfp4.hpp"
 #include "strata/kernels/autoround4.hpp"
 #include "strata/kernels/autoround_tiers.hpp"
+#include "strata/kernels/mxfp4.hpp"
 #include "strata/platform/env.hpp"
 
 #include "ggml.h"
@@ -123,7 +124,10 @@ static int check_blob(const char* label, int l, const std::vector<uint8_t>& blob
     // those reads past the table (on Windows: garbage), so the check is skipped rather than read past it.
     const bool ar4 = strata::kernels::is_autoround_tier(f.gu_type) ||
                      strata::kernels::is_autoround_tier(f.up_type) ||
-                     strata::kernels::is_autoround_tier(f.d_type);
+                     strata::kernels::is_autoround_tier(f.d_type) ||
+                     f.gu_type == strata::kernels::kNativeMxfp4 ||
+                     f.up_type == strata::kernels::kNativeMxfp4 ||
+                     f.d_type == strata::kernels::kNativeMxfp4;
     if (!ar4 && (f.gu_type >= (int) GGML_TYPE_COUNT || f.d_type >= (int) GGML_TYPE_COUNT)) {
         std::printf("%s %d: the expert types %d/%d are past this ggml's type table (it has no host traits for the "
                     "trellis types): skipped\n", label, l, f.gu_type, f.d_type);
@@ -505,6 +509,7 @@ static int check_blob(const char* label, int l, const std::vector<uint8_t>& blob
                 default: return "AutoRound4";
             }
         }
+        if (t == strata::kernels::kNativeMxfp4) return "MXFP4";
         return ggml_type_name((ggml_type) t);
     };
     std::printf("%s %2d  %-8s/%-7s blob %8zu  cpu rel %.2e  gpu rel %.2e  cpu-gpu %.2e  %s\n", label, l,
@@ -563,6 +568,37 @@ static int check_ar4(void* s) {
     fill(blob.data() + f.down_off, H, FF, f.d_row);
     const int failures = check_blob("AutoRound4", 0, blob, f, s);
     std::printf("native_expert_parity --ar4: %d failures\n", failures);
+    return failures ? 1 : 0;
+}
+
+// --mxfp4: one synthetic MXFP4 group-32 expert (2048x512) in kNativeMxfp4 BlockX8 blocks, CPU vs GPU vs float.
+static int check_mxfp4(void* s) {
+    const int64_t H = 2048, FF = 512;
+    cpu::NativeFmt f;
+    std::string err;
+    if (!cpu::native_fmt(strata::kernels::kNativeMxfp4, strata::kernels::kNativeMxfp4, H, FF, f, err) ||
+        !strata::kernels::native_expert_supported(f.gu_type, f.d_type, H, FF, f.up_type)) {
+        std::printf("mxfp4: %s\n", err.empty() ? "unsupported layout" : err.c_str());
+        return 1;
+    }
+    XorShift32 rng{5150};
+    std::vector<uint8_t> blob(f.bytes);
+    auto fill = [&](uint8_t* p, int64_t rows, int64_t cols, size_t row_bytes) {
+        const int64_t blocks = cols / 256;
+        for (int64_t r = 0; r < rows; ++r) {
+            uint8_t* row = p + (size_t) r * row_bytes;
+            for (int64_t b = 0; b < blocks; ++b) {
+                auto* blk = reinterpret_cast<strata::kernels::mxfp4::BlockX8*>(row) + b;
+                for (int i = 0; i < 8; ++i) blk->e[i] = (uint8_t) (120 + (rng() & 7));
+                for (int j = 0; j < 128; ++j) blk->qs[j] = (uint8_t) (rng() >> 16);
+            }
+        }
+    };
+    fill(blob.data(), FF, H, f.gu_row);
+    fill(blob.data() + f.up_off, FF, H, f.up_row);
+    fill(blob.data() + f.down_off, H, FF, f.d_row);
+    const int failures = check_blob("MXFP4", 0, blob, f, s);
+    std::printf("native_expert_parity --mxfp4: %d failures\n", failures);
     return failures ? 1 : 0;
 }
 
@@ -1142,13 +1178,14 @@ int main(int argc, char** argv) {  // NOLINT(bugprone-exception-escape): an unca
     if (argc == 2 && std::string(argv[1]) == "--bih3-bench") return check_bih3_mmvq(strata::parity::stream(), true);
     if (argc == 2 && std::string(argv[1]) == "--bf16-embd") return check_bf16_embd(strata::parity::stream());
     if (argc == 2 && std::string(argv[1]) == "--ar4") return check_ar4(strata::parity::stream());
+    if (argc == 2 && std::string(argv[1]) == "--mxfp4") return check_mxfp4(strata::parity::stream());
     if (argc == 2 && std::string(argv[1]) == "--ar8") return check_ar_tier(strata::kernels::autoround8::kType, "AutoRound8", strata::parity::stream());
     if (argc == 2 && std::string(argv[1]) == "--ar3") return check_ar_tier(strata::kernels::autoround3::kType, "AutoRound3", strata::parity::stream());
     if (argc == 2 && std::string(argv[1]) == "--ar2") return check_ar_tier(strata::kernels::autoround2::kType, "AutoRound2", strata::parity::stream());
     if (argc == 3 && std::string(argv[1]) == "--synthetic") return check_synthetic(argv[2], strata::parity::stream());
     if (argc == 3 && std::string(argv[1]) == "--synthetic-hadamard")
         return check_synthetic(argv[2], strata::parity::stream(), true);
-    if (argc < 2) { std::fprintf(stderr, "usage: native_expert_parity <shard1.gguf> [layer ...] | --bf16-embd | --ar4 | --ar8 | --ar3 | --ar2 | --synthetic GU/DOWN[@HxFF] | --synthetic-hadamard GU/DOWN[@HxFF]\n"); return 2; }
+    if (argc < 2) { std::fprintf(stderr, "usage: native_expert_parity <shard1.gguf> [layer ...] | --bf16-embd | --ar4 | --mxfp4 | --ar8 | --ar3 | --ar2 | --synthetic GU/DOWN[@HxFF] | --synthetic-hadamard GU/DOWN[@HxFF]\n"); return 2; }
     strata::GgufFile gguf(argv[1]);
     std::vector<int> layers;
     for (int i = 2; i < argc; ++i) layers.push_back((int) std::strtol(argv[i], nullptr, 10));
