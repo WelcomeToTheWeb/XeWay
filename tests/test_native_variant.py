@@ -123,17 +123,83 @@ class NativeVariant(unittest.TestCase):
         self.assertEqual(t["download"], 0)
         self.assertEqual(t["resident"], 0)
         self.assertEqual(X.fetch_plan(self.e, t), {"link": {}, "get": [], "bytes": 0})
+        self.assertEqual(X.native_pack_estimate(self.e), (65917522354, 44172796674))
+        self.make_release()
         said = []
-        with mock.patch.object(X, "write_native_config") as w:
+        with mock.patch.object(X, "hf_files", side_effect=OSError("offline")):
             self.assertIsNone(X.fetch(self.e, t, say=said.append))
-        w.assert_not_called()
-        self.assertTrue(any("local native pack files are missing" in s for s in said))
+        self.assertTrue(any("cannot read the checkpoint file list" in s for s in said))
         planned = next(x for x in sizes if x["tier"] == "INT8")
         said = []
         with mock.patch.object(X, "write_native_config") as w:
             self.assertIsNone(X.fetch(self.e, planned, say=said.append))
         w.assert_not_called()
         self.assertTrue(any("planned, not built yet" in s for s in said))
+
+    def test_mxfp4_native_catalog_and_autopack_fields(self):
+        e = X.variant("qwen4-35b-autoround-mxfp4-native")
+        self.assertEqual(e["id"], "xeway-qwen4-35b-a3b-autoround-mxfp4-native")
+        self.assertEqual((e["tier"], e["local_kind"], e["geometry"]), ("MXFP4", "native-pack", "qwen4_35b_a3b"))
+        self.assertEqual(e["native_pack"]["repo"], "intel-ai/Qwen4-35B-A3B-MXFP4-AutoRound")
+        self.assertEqual(e["native_pack"]["revision"], "2e67c19a07784c076feb057d5dc239912941d4e1")
+        self.assertEqual(X.native_pack_estimate(e), (46539536050, 44676106912))
+        sizes = X.hf_sizes(e)
+        self.assertEqual([t["tier"] for t in sizes], ["MXFP4"])
+        self.assertFalse(sizes[0]["installed"])
+        self.assertTrue(sizes[0]["outpack"])
+        pack = self.models / e["dir"]
+        build_native_pack(pack)
+        t = X.hf_sizes(e)[0]
+        self.assertTrue(t["installed"])
+        self.assertIs(X.family_of({"id": "m", "cfg": {"args": ["--pack", str(pack)], "xeway": {}}}), e)
+
+    def test_autopack_downloads_reuses_checkpoint_and_runs_packer(self):
+        e = X.variant("qwen4-35b-autoround-mxfp4-native")
+        ap = e["native_pack"]
+        ckpt = self.models / ap["dir"]
+        ckpt.mkdir()
+        (ckpt / "config.json").write_text("{}")
+        (ckpt / "model.safetensors.index.json").write_text("{}")
+        here = self.root / "prefix"
+        (here / "tools").mkdir(parents=True)
+        script = here / "tools" / "autoround_qwen4_native.py"
+        script.write_text(
+            "import argparse, json, pathlib\n"
+            "p = argparse.ArgumentParser(); p.add_argument('--model'); p.add_argument('--out'); p.add_argument('--q8-dense', action='store_true')\n"
+            "p.add_argument('--expert-tiers'); p.add_argument('--mtp-experts'); p.add_argument('--ple-format')\n"
+            "a = p.parse_args(); out = pathlib.Path(a.out); out.mkdir(parents=True, exist_ok=True)\n"
+            "files = {'dense.bin': b'D', 'experts.bin': b'E', 'native_experts.txt': b'n_expert 1\\n',\n"
+            "         'ple.bin': b'P', 'model.meta': b'm', 'index.txt': b'i'}\n"
+            "for n, d in files.items(): (out / n).write_bytes(d)\n"
+            "(out / 'xeway_model.json').write_text(json.dumps({'format': 'xeway-native-auto-round-v1',\n"
+            "  'dense': {'pool_bytes': 1}, 'experts': {'bytes': 1},\n"
+            "  'files': [{'path': n, 'bytes': len(d)} for n, d in files.items()]}))\n"
+            "pathlib.Path(str(out) + '.args.json').write_text(json.dumps(vars(a)))\n")
+        rel = here / "release" / "xeway-test"
+        (rel / "engine").mkdir(parents=True)
+        (rel / "engine" / "strata").write_bytes(b"E")
+        (rel / "engine" / "xestrata-engine").write_bytes(b"E")
+        (rel / "BUILDINFO").write_text("release: xeway-test\ngeometry: qwen4_35b_a3b\n")
+        fake_list = [{"type": "file", "path": "config.json", "size": 2},
+                     {"type": "file", "path": "model.safetensors.index.json", "size": 2}]
+        said = []
+        with mock.patch.object(X, "HERE", here), mock.patch.object(X, "hf_files", return_value=fake_list), \
+                mock.patch.object(X, "disk_free", return_value=10 ** 12), \
+                mock.patch.object(X, "write_native_config", return_value="mid") as w:
+            t = X.hf_sizes(e)[0]
+            out = X.fetch(e, t, say=said.append)
+            self.assertEqual(out, "mid", said)
+            w.assert_called_once()
+            self.assertTrue(any("checkpoint ready" in s for s in said))
+            self.assertTrue(any("building the native pack" in s for s in said))
+            # the marker file written by the fake packer records the checkpoint and temp output arguments
+            marks = list(self.models.glob("*.args.json"))
+            self.assertEqual(len(marks), 1)
+            args = json.loads(marks[0].read_text())
+            self.assertEqual(args["model"], str(ckpt))
+            self.assertTrue(args["out"].endswith(".new"))
+            self.assertTrue(args["q8_dense"])
+            self.assertEqual(args["ple_format"], "q8_0")
 
     def test_ready_pack_sizes_and_memory(self):
         manifest = build_native_pack(self.pack)

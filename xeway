@@ -13,7 +13,10 @@
                            > access (local or network, port, API key on/off) > save as a preset and/or start. A quant
                            that is not here is downloaded at the end (checked against Hugging Face's sha256, packed,
                            given a config; starting again resumes). ? lists every key.
-    xeway version         this XeWay's version
+    xeway version [--check]  this XeWay's version, or its version against the latest GitHub release
+    xeway self-update [--check] [--yes]
+                           check GitHub Releases and update this installation through the normal upgrade path
+                           (per-user .run; system packages download the .deb/.rpm for the package manager)
     xeway list            the configured models (configs/*.json)
     xeway status          what runs, the server's status and every XPU
     xeway xpu             each Intel card: load, VRAM, temperatures, power, clock, the layers it holds, who uses it
@@ -1952,7 +1955,38 @@ CATALOG = [
      "quants": {"INT8": "AutoRound INT8 — planned (needs an AutoRound-calibrated INT8 checkpoint)",
                 "INT4": "AutoRound INT4 (W4A16) — current native pack: AutoRound4 group-128 experts (4.125 bpw), Q8_0 dense/PLE/head, native MTP/vision",
                 "INT3": "AutoRound INT3 — planned (needs an AutoRound-calibrated INT3 checkpoint)",
-                "INT2": "AutoRound INT2 — planned (needs an AutoRound-calibrated INT2 checkpoint)"}},
+                "INT2": "AutoRound INT2 — planned (needs an AutoRound-calibrated INT2 checkpoint)"},
+     "native_pack": {
+         "repo": "intel-ai/Qwen4-35B-A3B-W4A16-BF16PLE-AutoRound",
+         "revision": "98de0d6ff9b8407189f1f2c6d505c1c3243fdb3d",
+         "dir": "intel-Qwen4-35B-A3B-W4A16-BF16PLE-AutoRound",
+         "tier_plan": "tools/tier_plans/qwen4-35b-autoround-ar4.json",
+         "checkpoint_bytes": 65917522354, "pack_bytes": 44172796674,
+     }},
+    # Intel AutoRound MXFP4 in XeWay's own GGUF-free native pack (2026-12-27): the routed experts stay in
+    # kNativeMxfp4 BlockX8 (E2M1 + E8M0/32, 4.25 bpw), the MXFP8 PLE table is decoded to Q8_0; native MTP/vision.
+    # The TUI/xeway get downloads the public upstream checkpoint and runs tools/autoround_qwen4_native.py.
+    {"family": "qwen4-35b-autoround-mxfp4-native", "group": "qwen4", "author": "XeWay Native",
+     "title": "Qwen4-35B-A3B XeWay Native MXFP4", "arch": "qwen",
+     "kind": "native", "local": True, "local_kind": "native-pack",
+     "by": "XeWay Native pack with AutoRound MXFP4 quantization",
+     "engine": "unsloth", "geometry": "qwen4_35b_a3b",
+     "about": "XeWay Native pack: AutoRound MXFP4 E2M1 group-32 experts (4.25 bpw; MXFP8 PLE decoded to Q8_0, Q8_0 dense/head/draft); native MTP drafts, vision and video",
+     "source": "intel-ai/Qwen4-35B-A3B-MXFP4-AutoRound",
+     "dir": "intel-Qwen4-35B-A3B-MXFP4-AutoRound-native",
+     "id": "xeway-qwen4-35b-a3b-autoround-mxfp4-native", "tier": "MXFP4",
+     "ple": 20.27, "kv_token": 11.4e3, "seq_gib": 0.09, "max_ctx": 1048576,
+     "one_card": True, "one_extra_gib": -0.85, "vision": True, "match": "MXFP4-AutoRound-native",
+     "resident_bytes": 21079494144, "size_bytes": 44676106912,
+     "license": "Apache-2.0", "mmproj": {"path": "vision.safetensors"},
+     "quants": {"MXFP4": "AutoRound MXFP4 — native MXFP4 group-32 experts (E2M1 + E8M0/32, 4.25 bpw), Q8_0 dense/PLE/head, native MTP/vision"},
+     "native_pack": {
+         "repo": "intel-ai/Qwen4-35B-A3B-MXFP4-AutoRound",
+         "revision": "2e67c19a07784c076feb057d5dc239912941d4e1",
+         "dir": "intel-Qwen4-35B-A3B-MXFP4-AutoRound",
+         "tier_plan": "tools/tier_plans/qwen4-35b-autoround-mxfp4.json",
+         "checkpoint_bytes": 46539536050, "pack_bytes": 44676106912,
+     }},
     # Intel AutoRound W4A16 directly from safetensors via the stock vLLM-XPU sidecar (2026-12-27): the same checkpoint
     # as qwen4-35b-autoround without GGUF conversion (compressed-tensors WNA16 experts, MTP-2, PLE disk_offload).
     # Local-only: place (or symlink) the checkpoint directory in MODELS_DIR/<dir>; no Hub download.  Language-only and
@@ -2332,16 +2366,18 @@ def model_label(m: dict | None, fallback: str = "") -> tuple[str, str]:
     return (label, tag)
 
 
-def hf_files(repo: str, refresh: bool = False) -> list[dict]:
+def hf_files(repo: str, refresh: bool = False, revision: str | None = None) -> list[dict]:
     """A repository's file list from the Hub (path, bytes, sha256).  Cached 10 minutes."""
-    hit = _HF_CACHE.get(repo)
+    key = repo if not revision else f"{repo}@{revision}"
+    hit = _HF_CACHE.get(key)
     if hit and not refresh and time.time() - hit[0] < 600:
         return hit[1]
-    req = urllib.request.Request(f"https://huggingface.co/api/models/{repo}/tree/main?recursive=1",
-                                 headers={"User-Agent": "xeway"})
+    req = urllib.request.Request(
+        f"https://huggingface.co/api/models/{repo}/tree/{revision or 'main'}?recursive=1",
+        headers={"User-Agent": "xeway"})
     with urllib.request.urlopen(req, timeout=20) as r:
         files = [f for f in json.loads(r.read()) if f.get("type") == "file"]
-    _HF_CACHE[repo] = (time.time(), files)
+    _HF_CACHE[key] = (time.time(), files)
     return files
 
 
@@ -2412,11 +2448,13 @@ def local_sizes(e: dict) -> list[dict]:
                     files.append({"path": manifest_path.name, "name": manifest_path.name, "i": 1,
                                   "size": manifest_path.stat().st_size, "sha256": None})
         t = {"tier": tier, "sub": "", "label": tier, "dir": out_dir, "pack": out_dir,
-             "files": files, "download": total, "resident": resident,
+             "files": files, "download": total or (int(e.get("size_bytes") or 0) if not missing else 0),
+             "resident": resident,
              "about": (e.get("quants") or {}).get(tier, ""), "known": True,
              "id": e["id"], "parts": [], "drafter": None, "drafter_pack": None, "drafter_path": None,
              "mmproj": out_dir / Path(e["mmproj"]["path"]).name if e.get("mmproj") else None,
              "installed": not missing, "local_missing": missing,
+             "outpack": bool(e.get("native_pack")),
              "config": local_config_for(out_dir)}
         quants = e.get("quants") or {}
         if not quants:
@@ -3675,6 +3713,170 @@ def disk_error(need: dict) -> str:
             f"{need['free'] / 1e9:.1f} GB free - free {short / 1e9:.1f} GB more or pick a smaller quant")
 
 
+def native_pack_files(e: dict) -> tuple[list[dict], int]:
+    """The upstream checkpoint files for a native pack's `native_pack` catalog block (path, size, LFS sha256)."""
+    ap = e.get("native_pack") or {}
+    repo = str(ap.get("repo") or "")
+    if not repo:
+        raise ValueError("no native_pack.repo")
+    raw = hf_files(repo, refresh=True, revision=ap.get("revision"))
+    files, total = [], 0
+    for f in raw:
+        path = str(f.get("path") or "")
+        if not path or path.startswith(".") or f.get("type") not in (None, "file"):
+            continue
+        lfs = f.get("lfs") or {}
+        size = int(f.get("size") or lfs.get("size") or 0)
+        sha = lfs.get("oid") or None
+        files.append({"path": path, "name": path.rsplit("/", 1)[-1], "size": size, "sha256": sha})
+        total += size
+    if not any(x["path"] == "config.json" for x in files):
+        raise ValueError(f"{repo}: config.json is not in the file list")
+    return files, total
+
+
+def native_pack_estimate(e: dict) -> tuple[int, int]:
+    """(checkpoint bytes, pack bytes) known from the catalog, for TUI confirmations/disk warnings."""
+    ap = e.get("native_pack") or {}
+    return int(ap.get("checkpoint_bytes") or 0), int(ap.get("pack_bytes") or e.get("size_bytes") or 0)
+
+
+def fetch_native_pack(e: dict, t: dict, say=print, progress=None) -> str | None:
+    """Download the upstream safetensors checkpoint for a `native_pack` native family, run the bundled native
+    packer, and write the native --pack config.  Resumable; the checkpoint is kept under MODELS_DIR for rebuilds."""
+    progress = progress or (lambda *a, **k: None)
+    ap = e.get("native_pack") or {}
+    repo, rev = str(ap.get("repo") or ""), ap.get("revision")
+    rel = release_for(e)
+    if rel is None:
+        say(f"no release built for {e.get('geometry') or 'flash_next'} under release/ (./install.sh builds it): "
+            "nothing downloaded")
+        return None
+    script = HERE / "tools" / "autoround_qwen4_native.py"
+    if not script.is_file():
+        say(f"the native packer is missing from this install: {script}")
+        return None
+    ckpt_dir = MODELS_DIR / str(ap.get("dir") or repo.rsplit("/", 1)[-1])
+    pack_dir = Path(t["dir"])
+    try:
+        files, total = native_pack_files(e)
+    except Exception as ex:  # noqa: BLE001 - network/API errors are reported to the user
+        say(f"{e['title']} {t['label']}: cannot read the checkpoint file list from huggingface.co/{repo}: {ex}")
+        return None
+    missing = [x for x in files
+               if not (ckpt_dir / x["path"]).is_file()
+               or (ckpt_dir / x["path"]).stat().st_size != x["size"]]
+    have_parts = sum(p.stat().st_size for x in missing
+                     if (p := (ckpt_dir / x["path"]).with_name((ckpt_dir / x["path"]).name + ".part")).exists())
+    need_dl = max(0, sum(x["size"] for x in missing) - have_parts)
+    pack_bytes = int(ap.get("pack_bytes") or e.get("size_bytes") or 0)
+    free = disk_free(pack_dir.parent if pack_dir.parent.exists() else MODELS_DIR)
+    if need_dl + pack_bytes + FETCH_HEADROOM > free:
+        say(f"not enough disk: {need_dl / 1e9:.1f} GB checkpoint download + {pack_bytes / 1e9:.1f} GB pack + "
+            f"{FETCH_HEADROOM / GiB:.0f} GiB kept free, {free / 1e9:.1f} GB free in {pack_dir.parent} - free "
+            f"{(need_dl + pack_bytes + FETCH_HEADROOM - free) / 1e9:.1f} GB more or choose another disk")
+        return None
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+    pack_dir.parent.mkdir(parents=True, exist_ok=True)
+    if missing:
+        say(f"{e['title']} {t['label']}: downloading {need_dl / 1e9:.1f} GB checkpoint from "
+            f"huggingface.co/{repo} into {ckpt_dir}")
+        done = sum(x["size"] for x in files
+                   if (ckpt_dir / x["path"]).is_file()
+                   and (ckpt_dir / x["path"]).stat().st_size == x["size"])
+        pending = list(missing)
+        running: dict = {}
+        errors: list[str] = []
+        t0, start = time.monotonic(), done + have_parts
+        try:
+            while pending or running:
+                while pending and len(running) < 8:
+                    x = pending.pop(0)
+                    dst = ckpt_dir / x["path"]
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    part = dst.with_name(dst.name + ".part")
+                    pr = subprocess.Popen(
+                        ["curl", "-fL", "-sS", "-C", "-", "--retry", "20", "--retry-delay", "5",
+                         "--retry-all-errors", "-A", "xeway", "-o", str(part), hf_url(repo, x["path"], rev)],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+                    running[pr] = (x, part)
+                FETCH_PROCS[:] = list(running)
+                got = done + sum(p.stat().st_size for _x, p in running.values() if p.exists())
+                rate = max(0, got - start) / max(1e-3, time.monotonic() - t0)
+                progress(f"downloading checkpoint {got / max(1, total) * 100:.0f}% "
+                         f"({got / 1e9:.1f}/{total / 1e9:.1f} GB, {rate / 1e6:.0f} MB/s)")
+                for pr in [pr for pr in running if pr.poll() is not None]:
+                    x, part = running.pop(pr)
+                    err = (pr.stderr.read() or b"").decode(errors="replace").strip()[:160] if pr.stderr else ""
+                    if pr.returncode != 0:
+                        errors.append(f"{x['path']}: {err or 'curl failed'}")
+                    elif x["size"] and part.stat().st_size != x["size"]:
+                        errors.append(f"{x['path']}: {part.stat().st_size} bytes, expected {x['size']}")
+                    elif x["sha256"] and sha256_of(part) != x["sha256"]:
+                        part.rename(part.with_suffix(".bad"))
+                        errors.append(f"{x['path']}: sha256 mismatch (kept as .bad)")
+                    else:
+                        part.rename(ckpt_dir / x["path"])
+                        done += x["size"]
+                if errors:
+                    for pr in list(running):
+                        pr.kill()
+                        pr.wait()
+                    break
+                time.sleep(0.5)
+        finally:
+            for pr in running:
+                if pr.poll() is None:
+                    pr.kill()
+                    pr.wait()
+            FETCH_PROCS[:] = []
+        if errors:
+            say(f"{e['title']} {t['label']}: checkpoint download failed: {errors[0]}; run it again to resume")
+            return None
+    say(f"{e['title']} {t['label']}: checkpoint ready ({len(files)} files); building the native pack (several minutes)")
+    tmp_dir = pack_dir.with_name(pack_dir.name + ".new")
+    if tmp_dir.exists():
+        shutil.rmtree(tmp_dir)
+    py = rel / ".venv/bin/python"
+    cmd = [str(py if py.exists() else Path(sys.executable)), str(script),
+           "--model", str(ckpt_dir), "--out", str(tmp_dir),
+           "--q8-dense", "--mtp-experts", "q8_0", "--ple-format", "q8_0"]
+    plan = ap.get("tier_plan") or ap.get("plan")
+    if plan:
+        pp = Path(str(plan))
+        if not pp.is_absolute():
+            pp = HERE / pp
+        if pp.is_file():
+            cmd += ["--expert-tiers", str(pp)]
+    env = dict(os.environ)
+    env["XEWAY_SOURCE_REPO"] = repo
+    env["XEWAY_SOURCE_REVISION"] = str(rev or "unpinned")
+    progress(f"packing {t['label']} (native expert/PLE conversion, several minutes)")
+    pr = subprocess.Popen(cmd, cwd=str(HERE), env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    tp = time.monotonic()
+    while pr.poll() is None:
+        time.sleep(2)
+        progress(f"packing {t['label']} ... {int(time.monotonic() - tp)} s")
+    out, _ = pr.communicate()
+    if pr.returncode != 0:
+        lines = (out or "").strip().splitlines()
+        say(f"the native pack failed: {lines[-1] if lines else 'see the Log'}")
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        return None
+    if pack_dir.exists():
+        aside = pack_dir.with_name(f"{pack_dir.name}.incomplete-{time.strftime('%Y%m%d-%H%M%S')}")
+        pack_dir.rename(aside)
+        say(f"moved incomplete pack aside: {aside}")
+    tmp_dir.rename(pack_dir)
+    t2 = next((x for x in local_sizes(e)
+               if x["tier"] == t["tier"] and x.get("sub") == t.get("sub")), None)
+    if not t2 or not t2.get("installed"):
+        say(f"the native pack was written but is incomplete: "
+            f"{', '.join((t2 or {}).get('local_missing') or [])}")
+        return None
+    return write_native_config(e, t2, say)
+
+
 def fetch(e: dict, t: dict, say=print, progress=None) -> str | None:
     """Download size `t` of variant `e` (resumable, every file checked against its pinned or Hub sha256): its shards,
     the files that go beside it (a .strata model's tokenizer.json and chat template, a QSA indexer), its vision encoder
@@ -3689,6 +3891,8 @@ def fetch(e: dict, t: dict, say=print, progress=None) -> str | None:
             say(f"{e['title']} {t['label']}: planned, not built yet ({t.get('about', 'planned')})")
             return None
         if not t.get("installed"):
+            if e.get("local_kind") == "native-pack" and e.get("native_pack"):
+                return fetch_native_pack(e, t, say=say, progress=progress)
             if e.get("local_kind") == "checkpoint":
                 say(f"{e['title']} {t['label']}: local checkpoint files are missing under {t['dir']} "
                     f"({', '.join(t.get('local_missing') or [])}); place the checkpoint's config.json and "
@@ -7308,6 +7512,216 @@ def bench_cli(rest: list[str]) -> int:
     return 2
 
 
+# ---- XeWay's own releases (self-update): GitHub Releases of WelcomeToTheWeb/XeWay --------------------------------
+GITHUB_RELEASE_API = "https://api.github.com/repos/WelcomeToTheWeb/XeWay/releases/latest"
+SELF_UPDATE_FILE = STATE / "self-update.json"
+
+
+def _version_key(v: str) -> tuple[int, ...]:
+    import re as _re
+    nums = _re.findall(r"\d+", str(v or ""))
+    return tuple(int(x) for x in nums[:4]) if nums else (0,)
+
+
+def latest_release_info(refresh: bool = False) -> dict:
+    """The latest GitHub release (tag, notes, assets); cached for an hour in the state folder."""
+    cache = {}
+    try:
+        cache = json.loads(SELF_UPDATE_FILE.read_text())
+    except (OSError, ValueError):
+        cache = {}
+    if not refresh and isinstance(cache.get("latest"), dict) and time.time() - float(cache.get("checked") or 0) < 3600:
+        return cache["latest"]
+    req = urllib.request.Request(GITHUB_RELEASE_API, headers={"User-Agent": "xeway",
+                                                             "Accept": "application/vnd.github+json"})
+    with urllib.request.urlopen(req, timeout=15) as r:
+        d = json.loads(r.read())
+    latest = {"tag": str(d.get("tag_name") or ""), "name": str(d.get("name") or ""),
+              "body": str(d.get("body") or ""), "url": str(d.get("html_url") or ""),
+              "published": str(d.get("published_at") or ""),
+              "assets": [{"name": str(a.get("name") or ""), "url": str(a.get("browser_download_url") or ""),
+                          "size": int(a.get("size") or 0)} for a in (d.get("assets") or [])]}
+    try:
+        STATE.mkdir(parents=True, exist_ok=True)
+        SELF_UPDATE_FILE.write_text(json.dumps({"checked": int(time.time()), "latest": latest}) + "\n")
+    except OSError:
+        pass
+    return latest
+
+
+def check_self_update(refresh: bool = True, say=None) -> dict:
+    """Compare this XeWay's VERSION with the latest GitHub release."""
+    latest = latest_release_info(refresh)
+    cur = str(__version__)
+    lv = str(latest.get("tag") or "").lstrip("vV")
+    out = {"current": cur, "latest": lv, "tag": latest.get("tag") or (f"v{lv}" if lv else ""),
+           "name": latest.get("name") or "", "body": latest.get("body") or "", "url": latest.get("url") or "",
+           "assets": latest.get("assets") or [], "update": bool(lv) and _version_key(lv) > _version_key(cur),
+           "source_checkout": (HERE / ".git").exists(), "system_install": bool(SYSTEM_INSTALL)}
+    if say:
+        say(f"XeWay {cur}: latest release {out['tag'] or '?'}" + (" (update available)" if out["update"] else ""))
+    return out
+
+
+def known_self_update() -> dict:
+    """The cached release check without network access ({} if no check ran yet)."""
+    try:
+        cache = json.loads(SELF_UPDATE_FILE.read_text())
+    except (OSError, ValueError):
+        return {}
+    latest = cache.get("latest") if isinstance(cache, dict) else None
+    if not isinstance(latest, dict) or not latest.get("tag"):
+        return {}
+    cur = str(__version__)
+    lv = str(latest.get("tag") or "").lstrip("vV")
+    return {"current": cur, "latest": lv, "tag": latest.get("tag") or "",
+            "url": latest.get("url") or "", "update": _version_key(lv) > _version_key(cur),
+            "checked": cache.get("checked")}
+
+
+def _self_update_asset(info: dict) -> tuple[str, str] | None:
+    """(mode, asset name) for this install: per-user .run, system .deb/.rpm; None for a source checkout."""
+    if info.get("source_checkout"):
+        return None
+    ver = str(info.get("latest") or "")
+    if info.get("system_install"):
+        distro = ""
+        try:
+            kv = dict(line.strip().split("=", 1) for line in Path("/etc/os-release").read_text().splitlines()
+                      if "=" in line)
+            distro = (kv.get("ID", "") + " " + kv.get("ID_LIKE", "")).lower()
+        except OSError:
+            pass
+        if any(x in distro for x in ("debian", "ubuntu", "linuxmint")):
+            return "system-deb", f"xeway_{ver}-1_amd64.deb"
+        if any(x in distro for x in ("fedora", "rhel", "centos", "rocky", "alma")):
+            return "system-rpm", f"xeway-{ver}-1.x86_64.rpm"
+        return "system-pkg", ""
+    return "user", f"xeway-{ver}-linux-x86_64.run"
+
+
+def download_self_update(info: dict, say=print, progress=None) -> dict:
+    """Download and verify the release asset for this install (SHA256SUMS where the release ships it)."""
+    progress = progress or (lambda *a, **k: None)
+    pick = _self_update_asset(info)
+    if pick is None or not pick[1]:
+        raise ValueError("no installer asset for this install type; download from the release page")
+    mode, name = pick
+    assets = {a["name"]: a for a in info.get("assets") or []}
+    if name not in assets:
+        raise ValueError(f"the release {info.get('tag')} has no asset {name}")
+    update_dir = STATE / "updates"
+    update_dir.mkdir(parents=True, exist_ok=True)
+    dest = update_dir / name
+    expected = None
+    if "SHA256SUMS" in assets:
+        try:
+            with urllib.request.urlopen(urllib.request.Request(assets["SHA256SUMS"]["url"],
+                                                               headers={"User-Agent": "xeway"}), timeout=30) as r:
+                for line in r.read().decode(errors="replace").splitlines():
+                    bits = line.split()
+                    if len(bits) >= 2 and bits[-1].lstrip("*") == name:
+                        expected = bits[0]
+        except OSError as ex:
+            say(f"cannot read SHA256SUMS: {ex}")
+    if dest.is_file() and expected and sha256_of(dest) == expected:
+        return {"mode": mode, "asset": name, "path": dest, "version": info.get("latest")}
+    part = dest.with_name(dest.name + ".part")
+    url = assets[name]["url"]
+    size = int(assets[name].get("size") or 0)
+    t0, got = time.monotonic(), 0
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "xeway"})
+        with urllib.request.urlopen(req, timeout=120) as r, open(part, "wb") as fh:
+            while True:
+                chunk = r.read(1 << 20)
+                if not chunk:
+                    break
+                fh.write(chunk)
+                got += len(chunk)
+                rate = got / max(1e-3, time.monotonic() - t0) / 1e6
+                progress(f"downloading {name} {got / 1e6:.0f}/{size / 1e6:.0f} MB ({rate:.0f} MB/s)")
+    except Exception:
+        try:
+            part.unlink()
+        except OSError:
+            pass
+        raise
+    if size and got != size:
+        raise ValueError(f"{name}: {got} bytes downloaded, expected {size}")
+    if expected and sha256_of(part) != expected:
+        part.rename(part.with_suffix(".bad"))
+        raise ValueError(f"{name}: sha256 does not match the release's SHA256SUMS (kept as .bad)")
+    part.rename(dest)
+    return {"mode": mode, "asset": name, "path": dest, "version": info.get("latest"), "sha256": expected}
+
+
+def run_self_update(info: dict, say=print, progress=None, assume_yes: bool = True) -> tuple[bool, str]:
+    """Download+verify the latest release and run the normal installer/upgrade path for this install mode."""
+    progress = progress or (lambda *a, **k: None)
+    if not info.get("update"):
+        return True, f"XeWay {__version__} is up to date"
+    if info.get("source_checkout"):
+        return False, (f"source checkout: update with git pull and ./install.sh, or download "
+                       f"{info.get('url') or 'the release page'}")
+    try:
+        got = download_self_update(info, say=say, progress=progress)
+    except Exception as ex:  # noqa: BLE001 - download errors are shown to the user
+        return False, f"download failed: {ex}"
+    path, mode = Path(got["path"]), got["mode"]
+    say(f"downloaded {path} (sha256 verified)" if got.get("sha256") else f"downloaded {path}")
+    if mode == "user":
+        # the normal installer upgrades this prefix in place, keeping configs/presets/models/old releases
+        cmd = ["sh", str(path), "--yes", "--prefix", str(HERE)]
+        progress("running the XeWay installer upgrade")
+        pr = subprocess.Popen(cmd, cwd=str(HERE), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        for line in pr.stdout:
+            if line.strip():
+                say(line.rstrip())
+        rc = pr.wait()
+        if rc != 0:
+            return False, f"the installer upgrade stopped with exit code {rc} (the downloaded file is at {path})"
+        try:
+            path.unlink()
+        except OSError:
+            pass
+        return True, (f"XeWay updated to {got['version']}: restart xeway to run the new program; "
+                      "running models keep the old release until restarted")
+    # system package install: the downloaded package is ready for the distribution's package manager
+    tool = "apt install" if mode == "system-deb" else "dnf install" if mode == "system-rpm" else "your package manager's install"
+    return False, (f"downloaded {path}; system install (/opt/xeway): run sudo {tool} {path} to finish")
+
+
+def self_update_cli(argv: list[str], say=print) -> int:
+    check_only = "--check" in argv
+    try:
+        info = check_self_update(refresh=True)
+    except Exception as ex:  # noqa: BLE001
+        print(f"cannot check GitHub releases: {ex}")
+        return 1
+    if not info["update"]:
+        print(f"XeWay {info['current']} is up to date (latest release {info['tag'] or '?'})")
+        return 0
+    print(f"XeWay {info['current']} -> {info['latest']} ({info.get('url') or ''})")
+    body = (info.get("body") or "").strip()
+    if body:
+        print("\n".join(body.splitlines()[:12]))
+    if check_only:
+        return 0
+    if "--yes" not in argv:
+        if not sys.stdin.isatty():
+            print("not updating without a yes: run it in a terminal or add --yes")
+            return 1
+        if input("update XeWay? [y/N] ").strip().lower() != "y":
+            return 1
+    ok, msg = run_self_update(info, say=print, progress=lambda s: print("\r" + s[:110].ljust(110), end="", flush=True),
+                              assume_yes=True)
+    print()
+    print(msg)
+    notify("XeWay updated" if ok else "the XeWay update did not finish", ok)
+    return 0 if ok else 1
+
+
 def tui() -> int:
     """The terminal interface: the xeway_tui package beside this file (sidebar of sections, the model catalog with
     fit badges, the setup wizard, live monitoring).  It calls back into this module for everything it does."""
@@ -7321,8 +7735,19 @@ def main(argv: list[str]) -> int:
     if cmd not in ("version", "--version", "-V", "help", "--help", "-h"):
         migrate_old_name()
     if cmd in ("version", "--version", "-V"):
+        if "--check" in argv:
+            try:
+                info = check_self_update(refresh=True)
+            except Exception as ex:  # noqa: BLE001
+                print(f"cannot check GitHub releases: {ex}")
+                return 1
+            print(f"xeway {__version__} (latest release {info['tag'] or '?'}"
+                  f"{' - update available: xeway self-update' if info['update'] else ''})")
+            return 0
         print(f"xeway {__version__}")
         return 0
+    if cmd in ("self-update", "update-self", "upgrade"):
+        return self_update_cli(argv[2:])
     if cmd in ("help", "--help", "-h"):
         print(__doc__)
         return 0
@@ -7528,7 +7953,20 @@ def main(argv: list[str]) -> int:
             print("no such family or size: xeway sizes lists them")
             return 1
         if e.get("local"):
-            new = fetch(e, t)
+            if not t.get("installed") and not t.get("planned") and e.get("native_pack"):
+                ck, pk = native_pack_estimate(e)
+                free = disk_free(Path(t["dir"]).parent if Path(t["dir"]).parent.exists() else MODELS_DIR)
+                print(f"{e['title']} {t['label']}: downloads the {ck / 1e9:.1f} GB checkpoint from "
+                      f"huggingface.co/{e['native_pack']['repo']} and builds its ~{pk / 1e9:.1f} GB native pack into "
+                      f"{t['dir']} ({free / 1e9:.0f} GB free; needs about {(ck + pk) / 1e9 + 4:.0f} GB)")
+                if "--yes" not in argv:
+                    if not sys.stdin.isatty():
+                        print("not downloading without a yes: run it in a terminal or add --yes")
+                        return 1
+                    if input("download and pack? [y/N] ").strip().lower() != "y":
+                        return 1
+            new = fetch(e, t, progress=lambda s: print("\r" + s[:110].ljust(110), end="", flush=True))
+            print()
             notify(f"{t['label']}: " + (f"ready as {new}" if new else "the local artifact is not ready"), bool(new))
             return 0 if new else 1
         if e.get("needs") and release_for(e) is None:
