@@ -44,6 +44,10 @@ class IntelOnlyBuildProfile(unittest.TestCase):
         self.assertFalse((ROOT / "engine" / "third_party" / "main" / "comfy-kitchen").exists())
         self.assertNotIn("strata_hip_kitchen", self.cmake)
         self.assertNotIn("_strata_cutlass_src", self.cmake)
+        for rel in ("engine/third_party/main/aotriton", "engine/third_party/main/cudnn-frontend",
+                    "engine/tools/package/windows.sh", "engine/tools/package/windows_bundle.py",
+                    "engine/tools/package/win_rocm.sh", "engine/cmake/toolchain-windows-msvc.cmake"):
+            self.assertFalse((ROOT / rel).exists(), rel)
 
 
 class SeededRequestDeterminism(unittest.TestCase):
