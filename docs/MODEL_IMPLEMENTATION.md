@@ -93,6 +93,7 @@ Run every cell that XeWay advertises.  Do not infer a cell from a nearby one.
 
 | Dimension | Required evidence |
 |---|---|
+| Hardware | Intel Arc only, per [INTEL_SUPPORT_CONTRACT.md](INTEL_SUPPORT_CONTRACT.md): label each shape as measured on hardware, verified only by host/unit/mock tests, or unmeasured. Record GPU generation, model, card count, and VRAM class. |
 | Correctness | Reference per-layer/logit comparisons; prefill versus decode parity; repeated greedy runs; sampled-output sanity; quant-quality comparison where quants are offered. |
 | Context ladder | Short, medium, native/target boundary, and over-limit requests; long-context recall; follow-up cache reuse; recurrent/KV/indexer behavior at the boundary. |
 | Concurrency | 1, 2, and the advertised maximum; simultaneous short and long prompts; mixed sampling settings; MTP on/off where offered; cancellation and queue behavior; slot-state isolation. |
@@ -104,7 +105,9 @@ Run every cell that XeWay advertises.  Do not infer a cell from a nearby one.
 | Reliability | A production-like soak, resource-high-water marks, leak/fault checks, and restoration of the pre-existing production service after every GPU window. |
 
 Every result records **machine, quant, context, release**, and also layout, concurrency, modality, engine binary hash,
-command, and evidence path.  A number without those identifiers is not reusable evidence.
+storage filesystem/path class, command, and evidence path.  A number without those identifiers is not reusable
+evidence.  Benchmarks and qualification use local storage only (no CIFS/SMB/NFS); a network-share result is a storage
+experiment and must be labelled as such.
 
 ### Memory and advertised limits
 
@@ -130,6 +133,12 @@ while keeping the scalable implementation and fit logic intact.
 Copy this into the model's qualification report:
 
 - [ ] The capability contract is signed off, including native context, target concurrency, layouts, quants, and modalities.
+- [ ] Supported hardware is Intel Arc only (Alchemist and Battlemage); advertised shapes follow
+  [INTEL_SUPPORT_CONTRACT.md](INTEL_SUPPORT_CONTRACT.md), with measured vs. host-tested vs. unmeasured shapes labelled
+  and scalable fit/layout logic for smaller and larger card/VRAM counts.
+- [ ] The artifact tier and runtime path are recorded (Tier A Intel-native safetensors, sidecar-first; or Tier B GGUF).
+- [ ] Every benchmark/qualification number records local storage (no CIFS/SMB/NFS) and the required identity fields
+  from section 4; no NVIDIA/AMD support is claimed.
 - [ ] Every advertised artifact and quant is pinned, fetched, loaded, and tested; unsupported quants are not listed as supported.
 - [ ] Reference parity and deterministic correctness tests pass for prefill and decode.
 - [ ] Tokenizer, chat template, reasoning, tools, structured output, streaming, and error behavior pass through the public API.

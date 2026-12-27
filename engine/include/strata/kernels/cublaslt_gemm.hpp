@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later
-// include/strata/kernels/cublaslt_gemm.hpp - C4b: NVIDIA cublasLt heuristic + budgeted workspace + FP16/BF16/FP8
-// compute modes (contrib-llvm + CUDA only; compiles to zero-overhead no-op stubs in free / non-CUDA builds).
+// include/strata/kernels/cublaslt_gemm.hpp - legacy NVIDIA cublasLt entry points.  XeWay pruned the CUDA implementation
+// (Stage A vendor pruning); the functions are no-op stubs that return false on Intel Arc.
 #pragma once
 
 #include <cstdint>

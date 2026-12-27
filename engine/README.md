@@ -5,6 +5,11 @@ SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
 -->
 # XeStrata
 
+> **XeWay scope notice:** this is the inherited upstream XeStrata engine documentation. In XeWay, the engine is
+> supported on **Intel Arc GPUs only** (Alchemist and Battlemage, Linux); NVIDIA, AMD, and Windows statements below are
+> upstream history and are outside XeWay's support contract. See
+> [`../docs/INTEL_SUPPORT_CONTRACT.md`](../docs/INTEL_SUPPORT_CONTRACT.md).
+
 English | [日本語](README.ja.md)
 
 **XeStrata is an all-in-one local AI platform built to bring a ChatGPT-class experience to a single PC.**

@@ -4,6 +4,11 @@ SPDX-License-Identifier: LGPL-3.0-or-later
 -->
 # Installing XeStrata
 
+> **XeWay scope notice:** this is inherited upstream XeStrata install documentation. XeWay supports **Intel Arc
+> only** (Alchemist and Battlemage, Linux); NVIDIA, AMD, and Windows statements here are upstream history and are
+> outside XeWay's support contract. Use XeWay's root README and
+> [`../../docs/INTEL_SUPPORT_CONTRACT.md`](../../docs/INTEL_SUPPORT_CONTRACT.md).
+
 English | [日本語](INSTALL.ja.md)
 
 XeStrata has three installation paths depending on your OS and GPU.

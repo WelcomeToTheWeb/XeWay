@@ -7,6 +7,10 @@ SPDX-License-Identifier: LGPL-3.0-or-later
 > **Inherited XeStrata documentation.** For XeMaya's current model support, qualification limits and
 > direct oneAPI build, start with the [XeMaya documentation map](../DOCUMENTATION.md).
 > Upstream measurements and feature descriptions below are not fresh XeMaya validation.
+>
+> **XeWay scope notice:** in XeWay, multi-GPU scaling targets Intel Arc Alchemist and Battlemage only. Statements
+> about combining Intel, AMD, and NVIDIA GPUs are upstream history and out of scope for XeWay. See
+> [`../../docs/INTEL_SUPPORT_CONTRACT.md`](../../docs/INTEL_SUPPORT_CONTRACT.md).
 
 
 The model's layers can be spread over two or more GPUs in one PC.

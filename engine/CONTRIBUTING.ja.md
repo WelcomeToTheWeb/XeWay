@@ -6,6 +6,11 @@ SPDX-License-Identifier: LGPL-3.0-or-later
 
 [English](CONTRIBUTING.md) | 日本語
 
+> **XeWay の対象範囲:** XeWay はこのエンジンを **Intel Arc（Alchemist / Battlemage、Linux）のみ** 向けに同梱します。
+> 下記の上流 XeStrata のガイドラインはコード品質の基準として適用されますが、XeWay のテスト・検証・リリースゲートは
+> NVIDIA・AMD・ROCm・CUDA・Windows を対象にしません。XeWay の作業でそれらの対応や互換性の主張を追加しないでください。
+> [`../docs/INTEL_SUPPORT_CONTRACT.md`](../docs/INTEL_SUPPORT_CONTRACT.md) を参照してください。
+
 報告とプルリクエストを歓迎します。送る前に、次を読んでください。
 
 ## いちばん大切なルール: 型番に依存しない
