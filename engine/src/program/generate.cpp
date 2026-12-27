@@ -6315,10 +6315,13 @@ int main(int argc, char** argv) {
                (b0 == std::string::npos ? p0 : p0.substr(b0 + 1));
     };
     if (!o.tp_pack.empty()) {
-        if (o.tp_native.empty() || o.tp_device.empty() || (!o.mtp.empty() && o.tp_mtp.empty()) || multi_gpu ||
-            !native_pack) {
-            std::fprintf(stderr, "xestrata generate: the tensor-parallel layout needs --tp-native, --tp-device (and "
-                                 "--tp-mtp with --mtp), a native pack and no layer split\n");
+        // A GGUF model needs the second GGUF shard (--tp-native); a XeWay native pack has its own half pack on
+        // --tp-pack and no GGUF file, so it needs no --tp-native.
+        if ((!manifest_native && o.tp_native.empty()) || o.tp_device.empty() || (!o.mtp.empty() && o.tp_mtp.empty()) ||
+            multi_gpu || !native_pack) {
+            std::fprintf(stderr, "xestrata generate: the tensor-parallel layout needs --tp-device (and --tp-mtp with "
+                                 "--mtp), a native pack and no layer split%s\n",
+                         manifest_native ? "" : " (and --tp-native for a GGUF model shard)");
             return 2;
         }
         // not yet: the pipelined windows.  The prompt cache's checkpoints hold GPU 1's running state as their one
@@ -6401,6 +6404,12 @@ int main(int argc, char** argv) {
                 }
                 strata::gpu::free(hc_arena_t);
             }
+        } else if (manifest_native && !o.keep_canonical) {
+            // XeWay native pack: GPU 1 makes the same Q8_0 hyper-connection copies GPU 0 makes, on its own device.
+            if (!st.dense.load_hc_q8_only(st.wt, err)) {
+                std::fprintf(stderr, "xestrata generate: tensor parallel, CUDA%d: %s\n", st.dev, err.c_str());
+                return 1;
+            }
         }
         void* sbuf_t = nullptr;
         const bool session_ok = strata::gpu::alloc_device(&sbuf_t, strata::core::session_bytes(g, o.max_context, K, 0, -1)) &&
@@ -6413,8 +6422,19 @@ int main(int argc, char** argv) {
             return 1;
         }
         const strata::core::WeightRef* wo_t = st.wt.find("output.weight");
-        if (wo_t == nullptr ||
-            (!o.native_head_gguf.empty() && !st.head.load(tp_path(o.native_head_gguf), g.n_embd, wo_t->ne1, err))) {
+        bool head_t_ok = wo_t != nullptr;
+        if (head_t_ok && !o.native_head_gguf.empty())
+            head_t_ok = st.head.load(tp_path(o.native_head_gguf), g.n_embd, wo_t->ne1, err);
+        else if (head_t_ok && manifest_native) {
+            // The native pack's half carries the whole kind-6 output.weight; borrow it as GPU 1's native head so
+            // the split head and the split draft head can both run.
+            if (wo_t->native_data == nullptr || wo_t->native_type < 0)
+                err = "the native pack's output.weight has no native rows";
+            else
+                head_t_ok = st.head.attach(wo_t->native_data, wo_t->native_type, wo_t->ne0, wo_t->ne1, wo_t->bytes,
+                                           err);
+        }
+        if (!head_t_ok) {
             std::fprintf(stderr, "xestrata generate: tensor parallel, CUDA%d head: %s\n", st.dev,
                          wo_t == nullptr ? "output.weight is missing" : err.c_str());
             return 1;
@@ -9628,7 +9648,7 @@ int main(int argc, char** argv) {
     if (tp_st) {
         GpuStage& st = *tp_st;
         const strata::core::OnDevice on(st.dev);
-        tp_src.set_gguf(o.tp_native);
+        if (!o.tp_native.empty()) tp_src.set_gguf(o.tp_native);
         if (!tp_src.open(o.tp_pack, g.n_layers, g.n_expert, err)) {
             std::fprintf(stderr, "xestrata generate: tensor parallel, CUDA%d experts: %s\n", st.dev, err.c_str());
             return 1;
@@ -19092,8 +19112,10 @@ int main(int argc, char** argv) {
                         df2.note_rows(window.data(), a + 1, p);
                     }
                 } else if (!drafted && cur_mtp) {
+                    // The single-sync dev chain has no TP peer path yet: on tensor parallel use draft(), which
+                    // runs GPU 1's half on its worker beside GPU 0 (the seeded fixed-window requests take it).
                     const bool use_dev_chain = req_minp_rule && req_spec_min_p <= 0.0 && S_mtp_r >= 2 &&
-                                               !strata::core::MtpDrafter::top2_env();
+                                               !strata::core::MtpDrafter::top2_env() && !tp_st;
                     if (use_dev_chain) {
                         drafted = mtp.draft_chain_submit(ran_tree ? (a + 1) : T, outv.data(), p, a, S_mtp_r - 1, err);
                         mtp_chain_pending = drafted;
@@ -21622,7 +21644,7 @@ int main(int argc, char** argv) {
                 }
             } else if (!drafted && cur_mtp) {
                 const bool use_dev_chain = minp_rule && o.spec_min_p <= 0.0 && S_mtp >= 2 &&
-                                           !strata::core::MtpDrafter::top2_env();
+                                           !strata::core::MtpDrafter::top2_env() && !tp_st;
                 if (use_dev_chain) {
                     drafted = mtp.draft_chain_submit(ran_tree ? (a + 1) : T, outv.data(), p, a, S_mtp - 1, err);
                     mtp_chain_pending = drafted;

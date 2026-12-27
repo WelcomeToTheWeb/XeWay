@@ -61,9 +61,11 @@ Intel formats such as **AutoRound W4A16 / compressed-tensors**, FP8, and later I
   (**XeWay Native**): the promoted Tier A artifact uses **AutoRound4** group-128 experts (unchanged AutoRound packed
   words + one FP16 scale per 128 values, 4.125 bpw), Q8_0 dense/PLE/head, native MTP drafts and native vision, with
   no GGUF weight or metadata shard. Qualified 2026-12-27 on one B70 (131K core 20/20, tools 40/40, MTP parity 3/3,
-  vision 4/6 known test-image ambiguity, deterministic greedy quality 20/24 vs matched UD-Q4_K_XL 20/24,
-  throughput parity 150.5 vs 148.2 tok/s c=1 and 189.3 vs 189.6 c=2) — throughput parity, not a speed win. The
-  AutoRound quant plan is INT8, INT4, INT3 and INT2; the native engine now implements the INT8/INT3/INT2
+  vision 4/6 known test-image ambiguity, fixed quality 22/24 vs matched UD-Q4_K_XL 21/24, throughput
+  **161.2 vs 148.2 tok/s c=1 (+8.8%) and 203.2 vs 189.6 c=2 (+7.2%)** with the native HC_Q8 dense path), and on a
+  two-B70 tensor-parallel pair (load 24.01 s, parity 3/3, core 20/20, tools 40/40, vision 4/6, quality 21/24 parity
+  with baseline, **188.3 vs 148.2 tok/s c=1 (+27.1%) / 232.6 vs 189.6 c=2 (+22.7%)**, prompt cells 1.96–2.23 s
+  vs 1.68–1.88 s single-card). The AutoRound quant plan is INT8, INT4, INT3 and INT2; the native engine now implements the INT8/INT3/INT2
   `AutoRound8/3/2` expert formats and parity tests, with local FP8-derived expert packs built, but the catalog
   tiles stay planned until AutoRound-calibrated checkpoints and full quality/speed gates exist (INT4 remains the
   qualified pack). See

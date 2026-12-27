@@ -392,8 +392,8 @@ native head (--native)` because only the single-GPU native-pack branch attached 
 The last layer-split stage now attaches the pack's native `output.weight` (same attach path as one card), so
 `--layer-split 20 --split-device 1` with MTP works on two B70s: load 32.02 s, `2+2` -> `4`.  Two single-card replicas
 of the same pack on `xe0` and `xe1` also loaded (54.02 s concurrent) and each answered `4`.  Evidence:
-`ar4-qual-20261227/multicard/result.json`.  Tensor parallel and helper-card layouts remain not offered (`no_tensor`,
-`no_helper`).
+`ar4-qual-20261227/multicard/result.json`.  Helper-card layout remains not offered (`no_helper`); tensor parallel was
+added in Stage B10 below.
 
 **Stage A prune slice.**  Removed the NVIDIA CUTLASS int8 kernel/module block
 (`src/kernels/cuda/i8_gemm_cutlass.{cu,hpp}`, CMake FetchContent/object rules), the AMD HIP/comfy-kitchen module
@@ -455,6 +455,51 @@ Other contributors to the earlier parity:
 
 Evidence: `ar4-qual-20261227/ablation_summary.json` and `ablate/{baseline_hc0,native_hcq8,native_q2mtp}/`.
 
+## Stage B10 — native-pack tensor-parallel layout (2026-12-27)
+
+Native packs now support the tensor-parallel layout for Qwen4 on a pair of Intel Arc cards (the catalog's native
+family offers `one`, `split`, `tensor`, `replicas`; `no_helper` stays).
+
+- **Half splitter:** `engine/tools/native_pack_half.py --pack SRC --out HALF0 HALF1` writes the two halved native
+  packs used by the `qwen4_35b_a3b_tp2` engine: dense/index tensors cut by the same head/GDN/FFN rules as
+  `tools/tp_shard.py` (rows, columns, 1-D elements; native kind-6 Q8_0 rows cut by whole 32-value blocks), every
+  expert blob cut by half gate/up rows and half down columns, the native `mtp-rt/` dense tensors and Q8_0 expert
+  blobs cut the same way, `model.meta` with the seven halved shape keys, a derived `xeway_model.json` (`tp.rank`,
+  `tp.size`, source manifest SHA-256), and symlinks for the shared PLE/vision/tokenizer files.  No weight is
+  re-quantized.  Real AR4 halves at
+  `~/.local/share/xestrata/models/intel-Qwen4-35B-A3B-W4A16-AutoRound-native-tp2-r{0,1}`: each dense
+  3,183,968,000 B, experts 8,304,721,920 B, MTP dense 51,558,400 B + experts 427,819,008 B (~11.95 GB per half).
+- **xeway:** `tp_family` accepts `kind: native` native packs; `tp_halves` returns `<pack>-tp2-r0/r1` for native packs
+  (no `--native`/`--tp-native`); `tp_missing` checks the half manifest + native experts/index; `make_tp_halves`
+  calls the splitter with a local-disk headroom check; `layout_cfg` writes `--pack`/`--tp-pack`/`--mtp`/`--tp-mtp`/
+  `--tp-device`, selects `engine/xestrata-engine-tp2`, adds `--no-prefill-borrow`, and sets `TP_ENV`
+  (`XESTRATA_TP_BF16=1`, `STRATA_PREFILL_MMQ=1`, ...).  `xeway set <id> layout tensor`, the TUI, and
+  `xeway halves ID` build missing halves automatically.  `layout_choices` now honors `no_helper` independently.
+- **Engine:** the TP path accepts a manifest native pack without `--tp-native`, GPU 1 attaches the half pack's
+  whole kind-6 `output.weight` as its `NativeHead` (enabling the split target/draft head), GPU 1 builds its own
+  `NativeDense::load_hc_q8_only` Q8_0 HC copies, `FileExpertSource` only calls `set_gguf` when `--tp-native` is
+  present, and the single-sync `draft_chain_submit` path is bypassed on TP in favor of peer-aware `draft()` (the dev
+  chain has no TP-peer implementation; this fixed seeded fixed-window requests, which previously rejected every
+  draft and timed out the drafters' exchange ring).
+- **Build/release:** `build/engine-qwen4-verify-tp2` (`STRATA_GEOMETRY=qwen4_35b_a3b_tp2`) is packaged beside the
+  single engine by `tools/make_release.sh ... qwen4_35b_a3b:BUILD:TP_BUILD`.  Final release
+  `release/xeway-1.3.0-native-rc1`: `engine/xestrata-engine` SHA-256
+  `106f9f2524275889eabc344bc5134c5381b51fbcb2be2105b4d1f60caf1291fa`, `engine/xestrata-engine-tp2` SHA-256
+  `8b7facf13bb60b2243127848cfba8e819fa25e5534abe7688fda4d4d236e8340`, `MANIFEST.sha256` 544/544 OK
+  (`ddaa9cf2…`), features `... tensor-parallel tensor-cache tensor-save`.  Build binaries before RPATH patch:
+  single `19addb973a59d5642f616789745a5aedcedb15fffc9b72b18a4639d77a4638d7`, tp2
+  `23b98e23d328c55182e4600ad0e1c0e6bfa080250161331cd8614a5898304dd1`.
+- **Qualification (`ar4-qual-20261227/native_tp/full_xestrata_tpbf16/`, `xe0`+`xe1`, local NVMe, 131K, spec4,
+  batch 2, xeway `TP_ENV`):** parity **3/3**, load **24.01 s** (parity mtp 32.02 s / nomtp 24.01 s), 131K core
+  **20/20**, tools **40/40**, vision **4/6** (known white-field ambiguity), quality probe **21/24** (greedy 11/12 +
+  sampled 10/12; failures `q9`, `s9`, `s10`) vs baseline 21/24 and single-card 22/24; deterministic greedy-24
+  remains 20/24 vs 20/24.  Matched decode **188.3 tok/s c=1** (172.2–190.1) / **232.6 c=2** (230.3–238.2) vs
+  single-card 161.2 / 203.2 (**+16.8% / +14.5%**) and baseline 148.2 / 189.6 (**+27.1% / +22.7%**); prompt cells
+  **1.96–2.23 s** vs single 1.68–1.88 s and baseline 1.85–1.97 s.  No draft-ring wait warnings.  Tests:
+  `tests/test_native_tp_halves.py` (tool split exactness + xeway layout round-trip/fit) plus the focused suite.
+- **Still open:** helper-card layout for native packs (`no_helper`), 4/6/8-card pair measurement (built by xeway's
+  pair layout), smaller-VRAM/Alchemist measurement, and a full quality gate for the tokenizer-free local tier packs.
+
 ## Remaining work
 
 1. **AutoRound quant tiers INT8/INT3/INT2:** native formats/kernels (`AutoRound8/3/2`) and local expert packs are
@@ -463,8 +508,9 @@ Evidence: `ar4-qual-20261227/ablation_summary.json` and `ablate/{baseline_hc0,na
    (INT8/INT3 smoke pass; INT2 smoke quality visibly degraded); they stay local-only and catalog tiles stay planned
    until an AutoRound-calibrated checkpoint + full quality/benchmark gates exist.  MXFP4/MXFP8/FP8 compressed-tensors
    checkpoints remain on the sidecar path (no native expert/dense kernels).
-2. **Native-pack tensor parallel / helper layout:** layer split and two single-card replicas are smoke-tested; TP
-   halves for the native pack and helper-card layout are not implemented/qualified yet (`no_tensor`, `no_helper`).
+2. **Native-pack multi-card scaling:** tensor parallel on one two-B70 pair is qualified (Stage B10); layer split and
+   two replicas are smoke-tested.  Helper-card layout (`no_helper`), 4/6/8-card pair measurement, and Alchemist /
+   smaller-VRAM native-pack shapes remain unmeasured.
 3. **vLLM-XPU sidecar GPU lifecycle/vision:** the matched A/B is done; running the catalog sidecar config through
    real `xeway start/status/stop` on GPU (RAM guard refused beside production), and vision/>32K qualification, remain
    open (see its doc).

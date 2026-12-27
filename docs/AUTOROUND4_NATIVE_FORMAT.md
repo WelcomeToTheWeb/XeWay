@@ -73,7 +73,8 @@ python3 tools/autoround_qwen4_native.py \
   pack (`release_smoke_hcq8/`) loaded in 32.02 s and answered `4`.
 - Private Hub artifact: `XeWay/Model-INTx-Autoround` (private verified; `README.md`, `LICENSE`, and the frozen pack
   files with `xeway_model.json`; pack commit `4db5f31750edbbab04ce0743e1aecc9b8d881ae1`, model card refreshed with
-  the final HC_Q8 results at commit `c7592c962c166d8a001f848bcc4f57bf788c3f07`, license
+  the final HC_Q8 results at commit `c7592c962c166d8a001f848bcc4f57bf788c3f07` and the tensor-parallel
+  support/results at commit `bab8c623984c6d578c107d7c1c3e07a627efabce`, license
   `bedb798fd93b00afeebf5b09aa0b94a2fb8d71db`; remote `xeway_model.json` SHA-256 matches the frozen manifest).
 
 ### Performance
@@ -114,18 +115,40 @@ release was then rebuilt with the hook (engine `ce7fd1a4…`, MANIFEST 544/544 O
 
 ## Multi-card layouts (2026-12-27)
 
-The native pack runs on multiple Intel cards as a layer split or as replicas:
+The native pack runs on multiple Intel cards as a tensor-parallel pair, a layer split, or replicas:
 
+- **Two-card tensor parallel** (`xeway set <id> layout tensor` or `xeway halves ID`): `engine/tools/native_pack_half.py`
+  splits the frozen pack into two halved native packs (`<pack>-tp2-r0` and `<pack>-tp2-r1`; each dense
+  3,183,968,000 B, experts 8,304,721,920 B, MTP dense 51,558,400 B + experts 427,819,008 B; PLE/vision/tokenizer are
+  symlinks to the shared source files; ~24 GB extra local disk).  The halves keep the source quantization blocks
+  whole (AutoRound4 rows/columns, kind-6 Q8_0 blocks, Q8_0 MTP experts), halve `model.meta`, and carry a derived
+  `xeway_model.json`.  `xeway` selects `engine/xestrata-engine-tp2`, sets the tensor-layout environment
+  (`XESTRATA_TP_BF16=1`, `STRATA_PREFILL_MMQ=1`, ...), and passes `--tp-pack`, `--tp-mtp`, `--tp-device` with no
+  GGUF `--native`/`--tp-native`.  On `xe0`+`xe1` (`--tp-device 0000:07:00.0`,
+  `ONEAPI_DEVICE_SELECTOR=level_zero:0,1`, local NVMe, 131K, spec4, batch 2):
+  - load **24.01 s** (single card 30.01 s), 131K core **20/20**, tools **40/40**, MTP on/off parity **3/3**,
+    vision **4/6** (known visible ambiguity), fixed quality probe **21/24** (greedy 11/12 + sampled 10/12; failures
+    `q9`, `s9`, `s10`) vs matched UD-Q4_K_XL **21/24** and single-card AR4 **22/24**; deterministic greedy-24 remains
+    **20/24 vs 20/24**.
+  - matched decode: **188.3 tok/s c=1 / 232.6 tok/s c=2** vs single-card HC_Q8 **161.2 / 203.2**
+    (**+16.8% / +14.5%**) and baseline **148.2 / 189.6** (**+27.1% / +22.7%**); 5.4K prompt cells **1.96–2.23 s**
+    (single-card 1.68–1.88 s, baseline 1.85–1.97 s) — TP trades slower prefill exchanges for faster decode.
+  - Both GPUs build the Q8_0 HC copies, GPU 1 borrows the half pack's kind-6 `output.weight` as its native head
+    (split draft head `0..124160` / `124160..248320` on the two cards), and all 10,240 expert halves stay resident
+    (7.73 GiB experts on GPU 1; 23.64 GiB expert-cache room on GPU 0).  Seeded requests use the peer-aware `draft()`
+    path (`draft_chain_submit` is disabled on TP), so seeded requests run at full speed and no draft-ring waits time
+    out.  Evidence: `ar4-qual-20261227/native_tp/full_xestrata_tpbf16/`.
 - **Two-card layer split** (`--layer-split 20 --split-device 1`, `ONEAPI_DEVICE_SELECTOR=level_zero:0,1`):
-  the last layer-split stage now attaches the pack's native `output.weight` as its `NativeHead` (the single-GPU
+  the last layer-split stage attaches the pack's native `output.weight` as its `NativeHead` (the single-GPU
   native-pack attach path), so the native MTP draft layer binds on the last stage.  On `xe0`+`xe1`: load **32.02 s**,
   `2+2` -> `4`.
 - **Two single-card replicas** (the same pack on `xe0` and `xe1`, separate server processes): both loaded
   concurrently (54.02 s wall for both) and each answered `4`.
-- **Not offered:** tensor parallel (native TP halves not built/qualified) and helper card (all 10,240 experts fit one
-  card).  Catalog flags `no_tensor`, `no_helper` remain.
+- **Not offered / unmeasured:** helper card remains not offered (`no_helper`; all 10,240 experts fit one B70).
+  XeWay's pair layout builds 4/6/8-card pairs as replicas, but only one two-card pair was measured; Alchemist and
+  smaller-VRAM shapes are unmeasured.
 
-Evidence: `ar4-qual-20261227/multicard/result.json`.
+Evidence: `ar4-qual-20261227/native_tp/full_xestrata_tpbf16/` and `ar4-qual-20261227/multicard/result.json`.
 
 ## Full qualification on `xe0` (2026-12-27)
 

@@ -226,12 +226,20 @@ drafts and dynamic vision; private Hub artifact `XeWay/Model-INTx-Autoround`.
 same encoding as the GGUF reference). Fixed 24-question probe after seeded deterministic mode: **22/24** (greedy
 11/12 + sampled 11/12; only q9/s9 fail) vs matched UD-Q4_K_XL **21/24**; deterministic greedy-24 comparison
 **20/24 vs 20/24**. Seeded requests (`seed=N`) now fix the verify windows and disable lookup/copy-edit drafts so the
-same seed replays the same sampled text; greedy seedless requests still use the cost-aware window policy. Layer
-split (20/20) and two single-card replicas are smoke-tested on two cards (`xe0`+`xe1`); tensor parallel/helper are
-not offered. Matched decode with the HC_Q8 dense path: **161.2 tok/s c=1 / 203.2 c=2** vs baseline
-**148.2 / 189.6** (**+8.8% / +7.2%**), prompt cells 1.68–1.88 s vs 1.85–1.97 s, load 30.01 s. The earlier pre-HC_Q8
-measurement was 150.5 / 189.3 (+1.6% / −0.2%, parity); see the ablation in the format doc. Evidence and format
-details: [`docs/AUTOROUND4_NATIVE_FORMAT.md`](docs/AUTOROUND4_NATIVE_FORMAT.md).
+same seed replays the same sampled text; greedy seedless requests still use the cost-aware window policy. Matched
+decode with the HC_Q8 dense path: **161.2 tok/s c=1 / 203.2 c=2** vs baseline **148.2 / 189.6** (**+8.8% / +7.2%**),
+prompt cells 1.68–1.88 s vs 1.85–1.97 s, load 30.01 s. The earlier pre-HC_Q8 measurement was 150.5 / 189.3
+(+1.6% / −0.2%, parity); see the ablation in the format doc.
+
+**Two-card tensor parallel (2026-12-27, `xe0`+`xe1`, final release `106f9f25…` single / `8b7facf1…` tp2):** the
+halves are built by `engine/tools/native_pack_half.py` (`xeway set <id> layout tensor` or `xeway halves ID`; ~24 GB
+extra local disk).  Load **24.01 s**, parity **3/3**, core **20/20**, tools **40/40**, vision **4/6**, fixed
+quality **21/24** (11/12 + 10/12; failures q9/s9/s10) vs baseline 21/24 and single-card 22/24, deterministic greedy
+**20/24 vs 20/24**.  Matched decode **188.3 tok/s c=1 / 232.6 c=2** vs single-card **161.2 / 203.2**
+(**+16.8% / +14.5%**) and baseline **148.2 / 189.6** (**+27.1% / +22.7%**); prompt cells **1.96–2.23 s** (slower
+than single-card 1.68–1.88 s) — the usual TP trade-off.  Layer split (20/20) and two single-card replicas are
+smoke-tested; helper card is not offered; 4/6/8-card pairs and Alchemist are unmeasured/code-only. Evidence and
+format details: [`docs/AUTOROUND4_NATIVE_FORMAT.md`](docs/AUTOROUND4_NATIVE_FORMAT.md).
 
 | AutoRound tier | Status |
 | --- | --- |

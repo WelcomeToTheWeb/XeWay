@@ -1939,7 +1939,7 @@ CATALOG = [
     # self-contained pack directory goes in MODELS_DIR/<dir>; no GGUF weight or metadata shard, no Hub download.
     {"family": "qwen4-35b-autoround-native", "group": "qwen4", "author": "XeWay Native",
      "title": "Qwen4-35B-A3B XeWay Native", "arch": "qwen",
-     "kind": "native", "local": True, "local_kind": "native-pack", "no_tensor": True, "no_helper": True,
+     "kind": "native", "local": True, "local_kind": "native-pack", "no_helper": True,
      "by": "XeWay Native pack with AutoRound quantization",
      "engine": "unsloth", "geometry": "qwen4_35b_a3b",
      "about": "XeWay Native pack: AutoRound INT4 in the native AutoRound4 group-128 layout (4.125 bpw; Q8_0 dense/PLE, Q8_0 draft); native MTP drafts, vision and video; INT8, INT3 and INT2 planned",
@@ -3630,8 +3630,10 @@ def update_size(e: dict, t: dict, say=print, progress=None) -> bool:
     for m in users:
         cfg = undo_layout(m["cfg"])
         h = tp_halves(cfg) if (e.get("geometry") == "qwen4_35b_a3b") else None
-        if h and any(Path(x).exists() for x in h["native"]):
-            for x in h["native"]:
+        present = (any(Path(x).exists() for x in h["native"]) if h and h.get("native")
+                   else any(Path(x).exists() for x in h["pack"]) if h else False)
+        if h and present:
+            for x in h.get("native") or []:
                 put_aside(Path(x).parent, aside)
             for x in h["pack"]:
                 put_aside(Path(x), packs_aside)
@@ -5327,11 +5329,15 @@ def layout_of(cfg: dict) -> dict:
 
 
 def tp_family(e: dict | None) -> bool:
-    """Whether a family's shape has a halved one (engine/include/strata/core/geometries/*_tp2.hpp): Qwen4-35B-A3B, and
-    Qwen3.8-Flash-Next's GGUF families (2026-12-12: one chat +40% decode on two B70s, prompts read slower)."""
-    return bool(e) and e.get("kind") == "gguf" and not e.get("plain") and e.get("arch") == "qwen" and \
-        not e.get("no_tensor") and \
-        (e.get("geometry") or "flash_next") in ("qwen4_35b_a3b", "flash_next")
+    """Whether a family's shape has a halved one (engine/include/strata/core/geometries/*_tp2.hpp): Qwen4-35B-A3B
+    GGUF and XeWay native packs, and Qwen3.8-Flash-Next's GGUF families (2026-12-12: one chat +40% decode on two B70s,
+    prompts read slower)."""
+    if not e or e.get("no_tensor") or e.get("arch") != "qwen" or \
+            (e.get("geometry") or "flash_next") not in ("qwen4_35b_a3b", "flash_next"):
+        return False
+    if e.get("kind") == "gguf" and not e.get("plain"):
+        return True
+    return e.get("kind") == "native" and e.get("local_kind") == "native-pack"
 
 
 def tp_release(cfg: dict) -> bool:
@@ -5364,6 +5370,8 @@ def layout_choices(m: dict) -> tuple[list[str], str]:
     if e.get("no_tensor") and e.get("no_helper"):
         return [x for x in LAYOUTS if x not in ("tensor", "helper")], \
             "tensor parallel and helper card are not offered for this variant"
+    if e.get("no_helper"):
+        return [x for x in LAYOUTS if x != "helper"], "helper card is not offered for this variant"
     if e.get("no_tensor"):
         return [x for x in LAYOUTS if x != "tensor"], "tensor parallel is not offered for this variant"
     if not tp_family(e):
@@ -5371,12 +5379,26 @@ def layout_choices(m: dict) -> tuple[list[str], str]:
     return list(LAYOUTS), ""
 
 
+def is_native_pack_cfg(cfg: dict) -> bool:
+    """Whether `cfg` (before any layout) reads a self-contained XeWay native pack as its --pack."""
+    base = undo_layout(cfg)
+    pack = arg_of(base, "--pack")
+    return not arg_of(base, "--native") and bool(pack) and (Path(pack) / "xeway_model.json").is_file()
+
+
 def tp_halves(cfg: dict) -> dict:
     """Where the tensor layout's halves of a config's model live: {"native", "ple", "pack", "mtp"}, each a pair (GPU 0's
     half, GPU 1's): beside the model's file in tp2-r0/ and tp2-r1/ (tools/tp_shard.py writes them so), the packs beside
-    its pack with -tp2-r0 / -tp2-r1.  Read from the config as it is without a layout."""
+    its pack with -tp2-r0 / -tp2-r1.  A native pack has no model file: its two derived half packs are beside it and
+    tools/native_pack_half.py wrote them (native/ple are empty).  Read from the config as it is without a layout."""
     base = undo_layout(cfg)
     native, ple, pack, mtp = (arg_of(base, f) for f in ("--native", "--ple-gguf", "--pack", "--mtp"))
+    if is_native_pack_cfg(base):
+        out = {"native": [], "ple": [], "pack": [f"{pack}-tp2-r0", f"{pack}-tp2-r1"], "mtp": [None, None]}
+        if mtp:
+            rel = Path(mtp).relative_to(pack) if Path(mtp).is_relative_to(pack) else Path("mtp-rt")
+            out["mtp"] = [str(Path(out["pack"][r]) / rel) for r in (0, 1)]
+        return out
     if not native or not pack:
         raise ValueError("the tensor layout needs a model file (--native) and a pack (--pack)")
     def half(path, r):
@@ -5502,9 +5524,14 @@ def tp_missing(cfg: dict) -> list[str]:
         h = tp_halves(cfg)
     except ValueError as e:
         return out + [str(e)]
-    if not all(Path(x).is_file() for x in h["native"]):
+    native_pack = is_native_pack_cfg(cfg)
+    if h.get("native") and not all(Path(x).is_file() for x in h["native"]):
         out.append("the halves of the model's file (xeway halves ID makes them)")
-    if not all((Path(x) / "native_experts.txt").is_file() for x in h["pack"]):
+    if native_pack:
+        if not all((Path(x) / "xeway_model.json").is_file() and (Path(x) / "native_experts.txt").is_file() and
+                   (Path(x) / "index.txt").is_file() for x in h["pack"]):
+            out.append("the native pack's tensor-parallel halves (xeway halves ID makes them)")
+    elif not all((Path(x) / "native_experts.txt").is_file() for x in h["pack"]):
         out.append("the halves' packs (xeway halves ID makes them)")
     if arg_of(undo_layout(cfg), "--mtp") and not all(x and (Path(x) / "dense.txt").is_file() for x in h["mtp"]):
         out.append("the MTP draft layer's halves (xeway halves ID makes them)")
@@ -5525,6 +5552,28 @@ def make_tp_halves(m: dict, say=print, progress=None) -> bool:
     py = rel / ".venv/bin/python"
     py = str(py if py.exists() else sys.executable)
     h = tp_halves(cfg)
+    if is_native_pack_cfg(cfg):
+        pack = Path(arg_of(cfg, "--pack"))
+        if not all((Path(x) / "xeway_model.json").is_file() for x in h["pack"]):
+            parts = [pack / "dense.bin", pack / "experts.bin"]
+            rt = Path(arg_of(cfg, "--mtp")) if arg_of(cfg, "--mtp") else pack / "mtp-rt"
+            if rt.is_dir():
+                parts += [p for p in rt.iterdir() if p.is_file()]
+            missing = [str(p) for p in parts if not p.is_file()]
+            if missing:
+                raise ValueError("the native pack is incomplete: missing " + ", ".join(missing))
+            need = sum(p.stat().st_size for p in parts)
+            free = shutil.disk_usage(pack.parent).free
+            if free < need * 1.05:
+                raise ValueError(f"the halves need about {need / GiB:.0f} GiB on {pack.parent}, {free / GiB:.0f} GiB is free")
+            say(f"{m['id']}: splitting the native pack into two tensor-parallel halves ({need / GiB:.0f} GiB, minutes)")
+            progress("splitting the native pack into two halves")
+            r = subprocess.run([py, "-I", str(rel / "tools/native_pack_half.py"), "--pack", str(pack),
+                                "--out", h["pack"][0], h["pack"][1]], cwd=str(rel), capture_output=True, text=True)
+            if r.returncode != 0:
+                raise RuntimeError("native_pack_half: " + ((r.stderr or r.stdout).strip().splitlines() or ["failed"])[-1])
+        say(f"{m['id']}: the tensor layout's halves are ready")
+        return True
     native = Path(arg_of(cfg, "--native"))
     if not all(Path(x).is_file() for x in h["native"]):
         need = sum(f.stat().st_size for f in native.parent.glob(native.name.split("-00001-of-")[0] + "*.gguf"))
@@ -5736,15 +5785,17 @@ def layout_cfg(cfg: dict, layout: str, split_at=None, helper_mib: int | None = N
             res = 0
         arg("--resident-budget-gib", str(int(-(-res / 2 // GiB)) + 2 if res else 14))
         key("exe", str(Path(cfg["exe"]).parent / TP_ENGINE))
-        arg("--native", h["native"][0])
+        if h.get("native"):
+            arg("--native", h["native"][0])
         arg("--pack", h["pack"][0])
-        if arg_of(cfg, "--ple-gguf"):
+        if h.get("ple") and arg_of(cfg, "--ple-gguf"):
             arg("--ple-gguf", h["ple"][0])
         if arg_of(cfg, "--mtp"):
             arg("--mtp", h["mtp"][0])
             arg("--tp-mtp", h["mtp"][1])
         arg("--tp-pack", h["pack"][1])
-        arg("--tp-native", h["native"][1])
+        if h.get("native"):
+            arg("--tp-native", h["native"][1])
         arg("--tp-device", second)
         # what the engine does not take with it: the image generator (it wants VRAM beside every resident expert),
         # and where the release's engine lacks them on tensor parallel the conversation cache ("tensor-cache" on its
