@@ -251,12 +251,48 @@ degraded and has not passed a quality gate.  Evidence: `ar-tiers-qual-20261227/s
 Catalog tiles stay planned/non-selectable until a calibrated AutoRound checkpoint and full quality/benchmark gates
 exist; MXFP4/MXFP8/FP8 native kernels remain deferred.
 
+## Native MXFP4 experts (`kNativeMxfp4 = 0x58530005`)
+
+The upstream `intel-ai/Qwen4-35B-A3B-MXFP4-AutoRound` checkpoint (revision
+`2e67c19a07784c076feb057d5dc239912941d4e1`, 46.49 GB, 33 shards) stores its routed-expert projections in
+compressed-tensors MXFP4: `weight_packed` U8 `[out_f, in_f/2]` (two E2M1 codes per byte, `even_low`: value `2j`
+in the low nibble, `2j+1` in the high) plus `weight_scale` U8 `[out_f, in_f/32]` (one E8M0 exponent per 32
+values, 4.25 bpw).  Its PLE n-gram shards are MXFP8 (`weight` F8_E4M3 + `weight_scale` U8 E8M0 per 32 columns);
+all other tensors are BF16.
+
+XeWay's native pack keeps the experts in the engine's existing `kNativeMxfp4` layout without requantizing:
+
+| Offset in a 136-byte BlockX8 (256 values) | Bytes | Contents |
+|---:|---:|---|
+| 0 | 8 | E8M0 scale byte for each of the 8 32-value sub-blocks |
+| 8 | 128 | 8 sub-blocks of 16 code bytes in `split_half` order: byte `j` low nibble = value `j`, high nibble = value `j+16` |
+
+`tools/autoround_qwen4_native.py` writes this with the `Mxfp4` tier plan
+(`tools/tier_plans/qwen4-35b-autoround-mxfp4.json`): the writer checks the upstream U8 shapes, regroups the eight
+32-value blocks into `mxfp4::BlockX8`, and permutes nibbles from `even_low` to `split_half` (values and scales are
+unchanged).  `_write_ple` decodes the MXFP8 PLE shards (`e4m3fn * 2^(E8M0-127)`) into the pack's Q8_0 PLE table so
+no extra PLE format or kernel is needed.  `build_native_pack` accepts a compressed-tensors checkpoint only when its
+quantized groups are MXFP4 experts (with optional MXFP8 PLE shards); MXFP8-expert-only checkpoints and other mixed
+quantizations are refused with an explicit message.
+
+Engine paths:
+
+- GPU decode: the existing `Split<kNativeMxfp4>` / `Dec<kNativeMxfp4>` grouped-expert kernels in
+  `iq_kernels.cpp` / `iq_mmq_kernels.hpp`; `dq_mxfp4` was added to the FP16 dequant dispatch and `native_expert_supported`
+  accepts `kNativeMxfp4` for both gate/up and down.
+- CPU reference/fallback: `native_expert.cpp` decodes `BlockX8` rows, multi-token Q8_0 rows and layout geometry.
+- Parity: `build/engine-qwen4-verify/native_expert_parity --mxfp4` (CMake test `native_expert_parity_mxfp4`) on a
+  synthetic 2048×512 expert: CPU-vs-float `1.00e-2`, GPU-vs-float `1.22e-2`, CPU-vs-GPU `1.43e-2`, **0 failures**.
+- Writer tests: `tests/test_autoround_qwen4_pack.py` covers the nibble/scale regroup byte-for-byte, a full
+  synthetic MXFP4 checkpoint with MXFP8 PLE build (expert bytes, manifest, PLE decode to Q8_0 1.0 rows) and refusal
+  of mixed non-PLE MXFP8 modules.
+
 ## Tier roadmap (AutoRound quant plan and MXFP native support)
 
 | Tier | Upstream checkpoint status (2026-12-27) | Native engine status |
 |---|---|---|
 | INT4 W4A16 | `intel-ai/Qwen4-35B-A3B-W4A16-BF16PLE-AutoRound` present | **implemented and qualified** (`AutoRound4`, this pack) |
 | INT8 / INT3 / INT2 | no AutoRound-calibrated checkpoint published | **native formats/kernels implemented** (`AutoRound8/3/2`, parity pass) and local FP8-derived expert packs built; catalog remains planned until calibrated checkpoint + full quality/speed gates (INT2 smoke quality poor) |
-| MXFP4 | `MXFP4-AutoRound`, `MXFP4-Tuning-AutoRound` present (`compressed-tensors`, E2M1 + E8M0/32) | not wired for the Qwen4 native pack (writer refuses; use the vLLM-XPU sidecar) |
-| MXFP8 | `MXFP8-AutoRound` present (`compressed-tensors`, E4M3 + UE8M0/32) | not wired for the Qwen4 native pack (writer refuses; use the vLLM-XPU sidecar) |
+| MXFP4 | `MXFP4-AutoRound`, `MXFP4-Tuning-AutoRound` present (`compressed-tensors`, E2M1 + E8M0/32) | **native writer and kernels implemented** (`kNativeMxfp4` BlockX8 + MXFP8 PLE decoded to Q8_0; parity pass); pack/qualification status below |
+| MXFP8 | `MXFP8-AutoRound` present (`compressed-tensors`, E4M3 + UE8M0/32) | not yet wired for the Qwen4 native pack (writer refuses MXFP8 experts; use the vLLM-XPU sidecar) |
 | FP8 generic | — | native FP8/compressed-tensors kernels remain deferred (sidecar/GGUF path) |

@@ -48,6 +48,9 @@ class IntelOnlyBuildProfile(unittest.TestCase):
                     "engine/tools/package/windows.sh", "engine/tools/package/windows_bundle.py",
                     "engine/tools/package/win_rocm.sh", "engine/cmake/toolchain-windows-msvc.cmake"):
             self.assertFalse((ROOT / rel).exists(), rel)
+        self.assertNotIn("windows/cuda12.4", (ROOT / "engine/tools/package/build.sh").read_text())
+        for vendor in ("AOTriton", "cuDNN Frontend", "cudnn-frontend"):
+            self.assertNotIn(vendor, (ROOT / "engine/tools/package/engine_notices.py").read_text())
 
 
 class SeededRequestDeterminism(unittest.TestCase):
