@@ -212,7 +212,9 @@ for this variant yet. Full evidence and limitations:
 The same AutoRound checkpoint packed directly from safetensors by `tools/autoround_qwen4_native.py` into a
 self-contained native directory (`xeway_model.json`, `dense.bin`, **AutoRound4 group-128** `experts.bin` — the
 checkpoint's unchanged packed words plus one FP16 scale per 128 values, 4.125 bpw — Q8_0 `ple.bin`, native
-`mtp-rt/` and `vision.safetensors`; no GGUF weight or metadata shard). Keep the pack on local NVMe/SSD. The frozen
+`mtp-rt/` and `vision.safetensors`; no GGUF weight or metadata shard). Keep the pack on local NVMe/SSD. `xeway get`/the TUI can download the public upstream checkpoint and run
+`tools/autoround_qwen4_native.py` automatically (resume, disk check, SHA-256 verification; source checkpoint kept for
+rebuilds); `xeway self-update`/TUI `U` updates the XeWay program from GitHub Releases. The frozen
 INT4 pack is at `/home/webadmin/xeway-native-auto-round-ar4-v1` (44.2 GB total; experts **16.61 GB**, 8.33% smaller
 than Q4_0 repack; per-file SHA-256 in `xeway_model.json`), linked at
 `~/.local/share/xestrata/models/intel-Qwen4-35B-A3B-W4A16-AutoRound-native`; rebuild with
@@ -238,7 +240,8 @@ quality **21/24** (11/12 + 10/12; failures q9/s9/s10) vs baseline 21/24 and sing
 **20/24 vs 20/24**.  Matched decode **188.3 tok/s c=1 / 232.6 c=2** vs single-card **161.2 / 203.2**
 (**+16.8% / +14.5%**) and baseline **148.2 / 189.6** (**+27.1% / +22.7%**); prompt cells **1.96–2.23 s** (slower
 than single-card 1.68–1.88 s) — the usual TP trade-off.  Layer split (20/20) and two single-card replicas are
-smoke-tested; helper card is not offered; 4/6/8-card pairs and Alchemist are unmeasured/code-only. Evidence and
+smoke-tested; the helper-card layout is offered and smoke-tested (load 40.02 s, 2/2); 4/6/8-card pairs and Alchemist
+are unmeasured/code-only. Evidence and
 format details: [`docs/AUTOROUND4_NATIVE_FORMAT.md`](docs/AUTOROUND4_NATIVE_FORMAT.md).
 
 | AutoRound tier | Status |
@@ -246,7 +249,30 @@ format details: [`docs/AUTOROUND4_NATIVE_FORMAT.md`](docs/AUTOROUND4_NATIVE_FORM
 | INT8 | `AutoRound8` native expert kernel implemented and parity-tested; local FP8-derived pack built (`ar8`), catalog tile planned pending AutoRound-calibrated checkpoint + quality gate |
 | INT4 | **current native pack** — AutoRound4 group-128 experts, Q8_0 dense/PLE/head, Q8_0 draft, native vision |
 | INT3 | `AutoRound3` native expert kernel implemented and parity-tested; local FP8-derived pack built (`ar3`), catalog tile planned pending AutoRound-calibrated checkpoint + quality gate |
-| INT2 | `AutoRound2` native expert kernel implemented and parity-tested; local FP8-derived pack built (`ar2`), smoke quality degraded; catalog tile planned |
+| INT2 | `AutoRound2` native expert kernel implemented and parity-tested; local FP8-derived pack was built (removed to free disk), smoke quality degraded; catalog tile planned |
+| MXFP4 | `kNativeMxfp4` native writer/kernel qualified: 20/24 fixed quality, 155.7/202.2 tok/s c=1/c=2; catalog/TUI selectable (AR4 remains primary) |
+
+### Qwen4-35B-A3B XeWay Native MXFP4 (AutoRound, local)
+
+`qwen4-35b-autoround-mxfp4-native` · XeWay Native pack with AutoRound MXFP4 experts · source: `intel-ai/Qwen4-35B-A3B-MXFP4-AutoRound` · Apache-2.0
+
+A second native pack from the upstream MXFP4 checkpoint (revision `2e67c19a…`): routed experts stay in the native
+`kNativeMxfp4` BlockX8 layout (E2M1 codes, E8M0 scale per 32 values, 4.25 bpw; **17.11 GB** experts), the PLE table is
+decoded from the checkpoint's MXFP8 shards into Q8_0 (`21.76 GB`), dense/head/MTP/vision are the same native forms.
+Pack at `/home/webadmin/xeway-native-auto-round-mxfp4-v1` (`44,676,106,912 B`, 16 files, manifest SHA-256
+`ed6581643101ee709bd92fa6b097473f2916ee3fa5655162c37d803be9e02f58`), linked at
+`~/.local/share/xestrata/models/intel-Qwen4-35B-A3B-MXFP4-AutoRound-native`. The TUI/catalog family downloads the
+public checkpoint and runs the packer automatically; `xeway get qwen4-35b-autoround-mxfp4-native MXFP4` writes the
+config once ready.
+
+**Qualified 2026-12-27** (one B70 `xe0`, local NVMe, 131K, spec4 MTP, batch 2; build engine `91f94cde…`, evidence
+`ar4-qual-20261227/mxfp4_qual/`): parity **3/3**, load **28.02 s**, core **20/20**, tools **40/40**, vision **6/6**,
+quality **20/24** (greedy 11/12 + sampled 9/12; failures q9/s9/s10/s11) vs AR4 22/24 and baseline 21/24;
+deterministic greedy-24 20/24. Decode **155.7 tok/s c=1 / 202.2 c=2** (prompt cells 1.53–1.88 s) vs AR4
+**161.2 / 203.2** and baseline **148.2 / 189.6** — +5.1%/+6.6% over baseline, about 3% slower at c=1 and equal at
+c=2 vs AR4. Frozen release `release/xeway-1.3.0-native-rc2` (engine `6c20b085…`, tp2 `dd957faa…`) smoke-loaded it
+in 28.02 s (`mxfp4_qual/release_smoke/`). **Trade-off:** slightly lower fixed-probe quality than AutoRound INT4, so
+**AR4 remains the primary native pack**; MXFP4 is the qualified alternative for the upstream MXFP4 checkpoint.
 
 ### Qwen4-35B-A3B W4A16 AutoRound (vLLM-XPU sidecar, local)
 
@@ -265,7 +291,11 @@ CUDA-only Marlin flag. Docker is required; the checkpoint and BF16 PLE table mus
 qualification.
 
 The XeWay lifecycle (config, start/stop/restart, status, logs, router/aliases, API key, memory check, local-storage
-warning) is implemented and host-tested. The standalone vLLM-XPU measurements were tools 40/40 and 19/24 fixed
+warning) is implemented and host-tested; real GPU `xeway start/status/stop` lifecycle qualification passed **13/13**
+(clean start 90 s, tools 40/40, SSE streaming, reasoning/JSON, 30K needle, over-limit 400, 4×512 at 237 tok/s,
+MTP-2 acceptance 2.69–3.00; evidence `ar4-qual-20261227/sidecar_lifecycle/`). No `/v1/status` adapter; vision and
+>32K are outside the sidecar scope. The 44 GB figure is an admission estimate / Docker cgroup ceiling, not pinned
+host RAM; PLE is disk-offloaded. The standalone vLLM-XPU measurements were tools 40/40 and 19/24 fixed
 quality at 32K context, language only. Matched one-card/local-NVMe/32K/MTP A/B against native XeWay AutoRound4
 (2026-12-27, 3 repeats): native **145.0 / 237.1 tok/s** at c=1/c=4 vs vLLM-XPU **96.7 / 242.6 tok/s** (native
 +50.0% at c=1, −2.3% at c=4); load 34.0 vs 72.1 s, prefill 1.54–1.87 vs 4.26–8.88 s. The sidecar needs

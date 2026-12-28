@@ -74,7 +74,8 @@ python3 tools/autoround_qwen4_native.py \
 - Private Hub artifact: `XeWay/Model-INTx-Autoround` (private verified; `README.md`, `LICENSE`, and the frozen pack
   files with `xeway_model.json`; pack commit `4db5f31750edbbab04ce0743e1aecc9b8d881ae1`, model card refreshed with
   the final HC_Q8 results at commit `c7592c962c166d8a001f848bcc4f57bf788c3f07` and the tensor-parallel
-  support/results at commit `bab8c623984c6d578c107d7c1c3e07a627efabce`, license
+  support/results at commit `bab8c623984c6d578c107d7c1c3e07a627efabce` and MXFP4/helper/sidecar/TUI update at commit
+  `676d68b9a305eeeda149786b20ff04e27082c305`, license
   `bedb798fd93b00afeebf5b09aa0b94a2fb8d71db`; remote `xeway_model.json` SHA-256 matches the frozen manifest).
 
 ### Performance
@@ -144,7 +145,10 @@ The native pack runs on multiple Intel cards as a tensor-parallel pair, a layer 
   `2+2` -> `4`.
 - **Two single-card replicas** (the same pack on `xe0` and `xe1`, separate server processes): both loaded
   concurrently (54.02 s wall for both) and each answered `4`.
-- **Not offered / unmeasured:** helper card remains not offered (`no_helper`; all 10,240 experts fit one B70).
+- **Helper card:** offered (`no_helper` removed); smoke-tested on xe0+xe1 with `--expert-cache 6000
+  --expert-cache-device1 3000` (load 40.02 s, 2/2 answers; CUDA1 held 3000 additional experts / 4.53 GiB and served
+  2,400+ helper entries per request).  4/6/8-card pair counts and Alchemist/smaller-VRAM hardware remain unmeasured
+  (covered by xeway unit tests).
   XeWay's pair layout builds 4/6/8-card pairs as replicas, but only one two-card pair was measured; Alchemist and
   smaller-VRAM shapes are unmeasured.
 
@@ -241,7 +245,7 @@ vision/MTP/tokenizer are shared symlinks and only `experts.bin`/`native_experts.
 |---|---|---:|---:|---|---|
 | INT8 | `/home/webadmin/xeway-native-auto-round-ar8-v1` | 32,715,571,200 B | 60,278,917,786 B | `d66f513f08a352dcbb096889f1e750648552e19e24254e7016854a4f6c78eb3c` | `b9924ceeac9f6fa4ca6b0bb3651350be6bff25e87dcd7518785b392c25459650` |
 | INT3 | `/home/webadmin/xeway-native-auto-round-ar3-v1` | 13,086,228,480 B | 40,649,575,046 B | `cafdc9ecca6bc0ac1a52c069fd7816c3dac73308bad48cf5f7db8a164774d3d0` | `3b75382fb3fd61be5932175a906107c04f9cfdd72a840acb3d86eeef95275d7d` |
-| INT2 | `/home/webadmin/xeway-native-auto-round-ar2-v1` | 9,059,696,640 B | 36,623,043,155 B | `a14e3971856bacc9f7dc6c0417d84c00bb52ae133a95fa2ccbe6fd86f7293bb7` | `8db76cd5c5cd5b5ffdb8b4209d70a7a347056848336ba06a82e2999ed2fa1c58` |
+| INT2 | `/home/webadmin/xeway-native-auto-round-ar2-v1` (removed to free local disk; rebuildable with the same `--reuse-pack` command) | 9,059,696,640 B | 36,623,043,155 B | `a14e3971856bacc9f7dc6c0417d84c00bb52ae133a95fa2ccbe6fd86f7293bb7` | `8db76cd5c5cd5b5ffdb8b4209d70a7a347056848336ba06a82e2999ed2fa1c58` |
 
 GPU smoke on `xe0` (build engine `0dd59a8b…`, production untouched on `xe2/32124`):
 INT8 load 98.03 s (cold page cache after builds), `2+2` -> `4`, capital -> `Tokyo`;
@@ -249,7 +253,8 @@ INT3 load 24.01 s, `2+2` -> `4`, capital -> `Tokyo`;
 INT2 load 26.01 s, `2+2` -> `2` (wrong), capital -> sentence containing `Tokyo` (verbose) — 2-bit quality is visibly
 degraded and has not passed a quality gate.  Evidence: `ar-tiers-qual-20261227/smoke.json` and the tier-build logs.
 Catalog tiles stay planned/non-selectable until a calibrated AutoRound checkpoint and full quality/benchmark gates
-exist; MXFP4/MXFP8/FP8 native kernels remain deferred.
+exist; MXFP4 is implemented and qualified below, while MXFP8/FP8 compressed-tensors checkpoints remain on the
+vLLM-XPU sidecar path.
 
 ## Native MXFP4 experts (`kNativeMxfp4 = 0x58530005`)
 
@@ -287,12 +292,47 @@ Engine paths:
   synthetic MXFP4 checkpoint with MXFP8 PLE build (expert bytes, manifest, PLE decode to Q8_0 1.0 rows) and refusal
   of mixed non-PLE MXFP8 modules.
 
+### Real MXFP4 pack and qualification (2026-12-27)
+
+Built at `/home/webadmin/xeway-native-auto-round-mxfp4-v1` (linked as
+`~/.local/share/xestrata/models/intel-Qwen4-35B-A3B-MXFP4-AutoRound-native`; checkpoint at
+`/home/webadmin/mxfp4-ckpt`, linked as `.../intel-Qwen4-35B-A3B-MXFP4-AutoRound`; local NVMe).  `xeway_model.json`
+hashes 16 files totalling **44,676,106,912 B** (manifest SHA-256
+`ed6581643101ee709bd92fa6b097473f2916ee3fa5655162c37d803be9e02f58`):
+
+| File | Bytes | SHA-256 |
+|---|---:|---|
+| `experts.bin` | 17,112,760,320 | `3cf38cbdddd09e7f4bb031586d2d8c6b808c6ada91638c95420be8f7aa88cd02` |
+| `dense.bin` | 3,966,733,824 | `45e07ca346048447f2f3c5f9fc667728b44c7a0b23f886f63f8c78a809b8c142` |
+| `ple.bin` (MXFP8 decoded Q8_0) | 21,760,487,424 | `8b2222954b860739bab4f3a2f185a40d469af2e0853ef732ea803aeec390679c` |
+| `vision.safetensors` | 902,834,224 | `d0664fa9827f5b0781f6086a47e8a7ab7c57736b365ae5a7e8c1b2cdf6488772` |
+
+Qualification on one B70 (`xe0`, local NVMe, 131K context, `--spec 4` MTP, `--batch 2`; evidence
+`ar4-qual-20261227/mxfp4_qual/`, build engine `91f94cde…`):
+
+- Parity **3/3**, load **28.02 s** (parity mtp 34.02 s / nomtp 24.01 s), 131K core **20/20**, tools **40/40**,
+  vision **6/6** (video frame included), deterministic greedy-24 parity 20/24.
+- Fixed 24-question quality probe **20/24** (greedy 11/12 + sampled 9/12; failures q9, s9, s10, s11) vs native AR4
+  **22/24** and matched UD-Q4_K_XL **21/24** — MXFP4 is slightly lower quality than AR4 (consistent with the
+  upstream model card's 99.36% average recovery / NO-GO gate), so AR4 remains the primary INT4 native pack.
+- Matched decode **155.7 tok/s c=1** (153.5–163.1) / **202.2 c=2** (197.4–202.7), 5.4K prompt cells **1.53–1.88 s**
+  vs native AR4 **161.2 / 203.2**, **1.68–1.88 s**, and baseline UD-Q4_K_XL **148.2 / 189.6**.  MXFP4 is **+5.1%**
+  c=1 / **+6.6%** c=2 over the GGUF baseline, about **3% slower c=1** and equal c=2 vs AR4, with 0.5 GB more
+  experts on disk (4.25 vs 4.125 bpw).
+- Frozen release `release/xeway-1.3.0-native-rc2` (engine `6c20b085…`, tp2 `dd957faa…`, `MANIFEST.sha256`
+  `32c2acb1…`, 546/546 OK) smoke-loaded this pack in 28.02 s and answered `4` / `Tokyo` (`mxfp4_qual/release_smoke/`).
+
+TUI/CLI: `qwen4-35b-autoround-mxfp4-native` (and `qwen4-35b-autoround-native`) now carry a `native_pack` source;
+the TUI setup / `xeway get FAMILY SIZE` can download the upstream public checkpoint to local NVMe, run
+`tools/autoround_qwen4_native.py` with Q8_0 dense/PLE/MTP, validate the pack and write the `--pack` config (resume,
+disk check, SHA-256 verification, source checkpoint kept for rebuilds).
+
 ## Tier roadmap (AutoRound quant plan and MXFP native support)
 
 | Tier | Upstream checkpoint status (2026-12-27) | Native engine status |
 |---|---|---|
 | INT4 W4A16 | `intel-ai/Qwen4-35B-A3B-W4A16-BF16PLE-AutoRound` present | **implemented and qualified** (`AutoRound4`, this pack) |
 | INT8 / INT3 / INT2 | no AutoRound-calibrated checkpoint published | **native formats/kernels implemented** (`AutoRound8/3/2`, parity pass) and local FP8-derived expert packs built; catalog remains planned until calibrated checkpoint + full quality/speed gates (INT2 smoke quality poor) |
-| MXFP4 | `MXFP4-AutoRound`, `MXFP4-Tuning-AutoRound` present (`compressed-tensors`, E2M1 + E8M0/32) | **native writer and kernels implemented** (`kNativeMxfp4` BlockX8 + MXFP8 PLE decoded to Q8_0; parity pass); pack/qualification status below |
+| MXFP4 | `MXFP4-AutoRound`, `MXFP4-Tuning-AutoRound` present (`compressed-tensors`, E2M1 + E8M0/32) | **implemented and qualified** (`kNativeMxfp4` BlockX8 + MXFP8 PLE decoded to Q8_0; real pack, parity/load/core/tools/vision/quality/bench above); catalog/TUI selectable with trade-off note (AR4 remains primary) |
 | MXFP8 | `MXFP8-AutoRound` present (`compressed-tensors`, E4M3 + UE8M0/32) | not yet wired for the Qwen4 native pack (writer refuses MXFP8 experts; use the vLLM-XPU sidecar) |
 | FP8 generic | — | native FP8/compressed-tensors kernels remain deferred (sidecar/GGUF path) |

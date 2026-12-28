@@ -166,8 +166,9 @@ image and paired-frame video, interleaved media, ATEM tool calls, JSON/schema ou
 | **5 Log** | this session's activity and each server's log | `←→` log source, `↑↓` scroll, `G` end |
 | **6 Bench** | benchmark a model: pick a test, compare one setting, see tok/s and TTFT | `←→` change, `Space` pick value, `Enter` start, `s` stop |
 
-Everywhere: `1`-`6` jump to a section, `Tab` moves between the sidebar and the content, `n` starts a setup, `?` lists
-every key, `q` quits (servers keep running). Starting, stopping and removing always ask first. The UI needs at least
+Everywhere: `1`-`6` jump to a section, `Tab` moves between the sidebar and the content, `n` starts a setup, `U`
+checks GitHub Releases and updates XeWay through the normal installer upgrade path, `?` lists every key, `q` quits
+(servers keep running). Starting, stopping and removing always ask first. The UI needs at least
 80 x 24; it follows `NO_COLOR` and falls back to plain symbols on terminals without UTF-8.
 
 Or do the same from the command line:
@@ -238,7 +239,8 @@ terminal UI or with `xeway set`. `xeway router off` turns it off.
 | `xeway get FAMILY SIZE` | download, prepare and configure a model |
 | `xeway presets` / `xeway preset start NAME` | saved setups (a model plus how it runs) |
 | `xeway rm ID [--files]` | remove a model's config (and, with `--files`, its downloaded files) |
-| `xeway version` | the XeWay version |
+| `xeway version [--check]` | the XeWay version, or its version against the latest GitHub release |
+| `xeway self-update [--check] [--yes]` | update XeWay itself from the latest GitHub release (normal installer upgrade; per-user `.run`; system installs download the package for the package manager) |
 
 ## Settings
 

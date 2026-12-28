@@ -511,14 +511,46 @@ native family no longer sets `no_helper`).
   hardware-measured here), smaller-VRAM/Alchemist hardware measurement (fit is covered by unit tests), and a full
   quality gate for the tokenizer-free local tier packs.
 
+## Stage B11 — native MXFP4 pack, TUI auto-pack and self-update (2026-12-27)
+
+- **Native MXFP4:** `kNativeMxfp4` (`0x58530005`) writer + engine paths are documented and qualified in
+  [AUTOROUND4_NATIVE_FORMAT.md](AUTOROUND4_NATIVE_FORMAT.md): MXFP4 experts regrouped from compressed-tensors
+  `even_low` U8+E8M0 into `BlockX8` split_half (no requantization), MXFP8 PLE decoded into Q8_0, `dq_mxfp4`/CPU
+  decode paths, parity `--mxfp4` (0 failures) and `native_expert_parity_mxfp4` CTest.
+  Real pack `/home/webadmin/xeway-native-auto-round-mxfp4-v1` (44,676,106,912 B, manifest `ed658164…`), linked at
+  `~/.local/share/xestrata/models/intel-Qwen4-35B-A3B-MXFP4-AutoRound-native`; catalog variant
+  `qwen4-35b-autoround-mxfp4-native` is selectable and carries a `native_pack` download source.
+- **Qualification (`ar4-qual-20261227/mxfp4_qual/`, build engine `91f94cde…`, one B70 xe0, local NVMe, 131K, spec4,
+  batch 2):** parity **3/3**, load **28.02 s**, core **20/20**, tools **40/40**, vision **6/6**, quality **20/24**
+  (greedy 11/12 + sampled 9/12; failures q9/s9/s10/s11) vs AR4 22/24 / baseline 21/24, deterministic greedy-24
+  20/24; decode **155.7 tok/s c=1 / 202.2 c=2** vs AR4 **161.2 / 203.2** and baseline **148.2 / 189.6**; prompt cells
+  1.53–1.88 s.  AR4 remains the primary INT4 native pack; MXFP4 is the selectable alternative with honest trade-off.
+  Frozen release `release/xeway-1.3.0-native-rc2`: engine `6c20b085…`, `xestrata-engine-tp2` `dd957faa…`,
+  `MANIFEST.sha256` `32c2acb1…` 546/546 OK; frozen-release smoke loaded the MXFP4 pack in 28.02 s
+  (`mxfp4_qual/release_smoke/result.json`) and answered `4` / `Tokyo`.
+- **TUI/CLI auto-pack:** `xeway.get`/TUI install for native families with `native_pack` downloads the public upstream
+  checkpoint (resume, SHA-256 LFS check, disk headroom), runs the bundled `tools/autoround_qwen4_native.py` with
+  Q8_0 dense/PLE/MTP, validates `xeway_model.json`, and writes the native `--pack` config; AR4 and MXFP4 are wired
+  (CPU/unit tests `tests/test_native_variant.py`).  The source checkpoint is kept under `MODELS_DIR` for rebuilds.
+- **Self-update:** `xeway self-update [--check] [--yes]`, `xeway version --check`, and TUI `U` check GitHub Releases
+  (`WelcomeToTheWeb/XeWay`), verify the release asset against `SHA256SUMS`, and run the normal installer upgrade for
+  per-user Linux/WSL installs (`sh <.run> --yes --prefix HERE`; configs/presets/models/old releases stay); system
+  installs download the `.deb`/`.rpm` and show the package-manager command; source checkouts are never mutated.
+  Tests: `tests/test_self_update.py`.
+- **Sidecar lifecycle:** real `xeway start/status/stop` qualification 13/13 (90 s clean start, tools 40/40, SSE,
+  reasoning/JSON, 30K needle, over-limit 400, 4×512 237 tok/s, MTP-2 acceptance 2.69–3.00); no `/v1/status` adapter,
+  vision/>32K remain sidecar-excluded; 44 GiB is admission estimate/cgroup ceiling, not pinned RAM.  See its doc.
+- **Stage A remainder:** AOTriton/cuDNN CMake blocks, vendor license trees, Windows packaging scripts and notices
+  removed; `XEWAY_INTEL_ONLY` configure re-verified (see Stage B8 note).
+
 ## Remaining work
 
 1. **AutoRound quant tiers INT8/INT3/INT2:** native formats/kernels (`AutoRound8/3/2`) and local expert packs are
    built and parity-tested; upstream `intel-ai` still publishes no AutoRound-calibrated INT8/INT3/INT2 checkpoint
    (`W4A16`, `MXFP4`, `MXFP8`, `MXFP4-Tuning` only).  Local packs were derived from the blockwise-FP8 base source
    (INT8/INT3 smoke pass; INT2 smoke quality visibly degraded); they stay local-only and catalog tiles stay planned
-   until an AutoRound-calibrated checkpoint + full quality/benchmark gates exist.  MXFP4/MXFP8/FP8 compressed-tensors
-   checkpoints remain on the sidecar path (no native expert/dense kernels).
+   until an AutoRound-calibrated checkpoint + full quality/benchmark gates exist.  MXFP4 native is implemented and
+   qualified (trade-off above); MXFP8/FP8 compressed-tensors checkpoints remain on the sidecar path.
 2. **Native-pack multi-card scaling:** tensor parallel on one two-B70 pair is qualified (Stage B10), layer split,
    two replicas and the helper-card tier are smoke-tested, and xeway exposes all five layouts.  Measured 4/6/8-card
    pair runs and Alchemist / smaller-VRAM hardware runs remain open (covered by xeway unit tests, not claimed as

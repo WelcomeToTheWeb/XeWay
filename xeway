@@ -1971,7 +1971,7 @@ CATALOG = [
      "kind": "native", "local": True, "local_kind": "native-pack",
      "by": "XeWay Native pack with AutoRound MXFP4 quantization",
      "engine": "unsloth", "geometry": "qwen4_35b_a3b",
-     "about": "XeWay Native pack: AutoRound MXFP4 E2M1 group-32 experts (4.25 bpw; MXFP8 PLE decoded to Q8_0, Q8_0 dense/head/draft); native MTP drafts, vision and video",
+     "about": "XeWay Native pack: AutoRound MXFP4 E2M1 group-32 experts (4.25 bpw; MXFP8 PLE decoded to Q8_0, Q8_0 dense/head/draft); native MTP drafts, vision and video. Qualified 2026-12-27 (fixed quality 20/24 vs INT4 22/24); INT4 remains primary",
      "source": "intel-ai/Qwen4-35B-A3B-MXFP4-AutoRound",
      "dir": "intel-Qwen4-35B-A3B-MXFP4-AutoRound-native",
      "id": "xeway-qwen4-35b-a3b-autoround-mxfp4-native", "tier": "MXFP4",
@@ -1979,7 +1979,7 @@ CATALOG = [
      "one_card": True, "one_extra_gib": -0.85, "vision": True, "match": "MXFP4-AutoRound-native",
      "resident_bytes": 21079494144, "size_bytes": 44676106912,
      "license": "Apache-2.0", "mmproj": {"path": "vision.safetensors"},
-     "quants": {"MXFP4": "AutoRound MXFP4 — native MXFP4 group-32 experts (E2M1 + E8M0/32, 4.25 bpw), Q8_0 dense/PLE/head, native MTP/vision"},
+     "quants": {"MXFP4": "AutoRound MXFP4 — native MXFP4 group-32 experts (E2M1 + E8M0/32, 4.25 bpw), Q8_0 dense/PLE/head, native MTP/vision; 20/24 fixed probe vs INT4 22/24, 155.7/202.2 tok/s c=1/c=2"},
      "native_pack": {
          "repo": "intel-ai/Qwen4-35B-A3B-MXFP4-AutoRound",
          "revision": "2e67c19a07784c076feb057d5dc239912941d4e1",

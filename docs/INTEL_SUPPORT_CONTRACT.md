@@ -68,7 +68,12 @@ Intel formats such as **AutoRound W4A16 / compressed-tensors**, FP8, and later I
   vs 1.68–1.88 s single-card). The AutoRound quant plan is INT8, INT4, INT3 and INT2; the native engine now implements the INT8/INT3/INT2
   `AutoRound8/3/2` expert formats and parity tests, with local FP8-derived expert packs built, but the catalog
   tiles stay planned until AutoRound-calibrated checkpoints and full quality/speed gates exist (INT4 remains the
-  qualified pack). See
+  qualified pack). The native MXFP4 writer/kernels and real pack are also implemented and qualified (parity 3/3,
+  load 28.02 s, core 20/20, tools 40/40, vision 6/6, fixed quality 20/24 vs AR4 22/24, decode 155.7/202.2 tok/s
+  c=1/c=2 vs AR4 161.2/203.2); it is a selectable native alternative with an explicit quality trade-off while AR4
+  remains primary. The TUI/`xeway get` can download the public upstream checkpoint and pack native AR4/MXFP4
+  automatically, and `xeway self-update`/TUI `U` updates the program through the normal installer upgrade path.
+  See
   [XEWAY_NATIVE_ENGINE_IMPLEMENTATION.md](XEWAY_NATIVE_ENGINE_IMPLEMENTATION.md) and
   [AUTOROUND4_NATIVE_FORMAT.md](AUTOROUND4_NATIVE_FORMAT.md).
 
