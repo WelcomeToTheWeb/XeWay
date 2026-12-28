@@ -161,23 +161,25 @@ image and paired-frame video, interleaved media, ATEM tool calls, JSON/schema ou
 [MODELS.md](MODELS.md#muse-glimmer-15-experimental) lists the exact pinned artifacts, measured numbers, and generated-pack size.
 
 **Hy4.1-Flash (`AngelSlim/Hy4.1-flash-GGUF`, pinned revision `68a67da720ac2fe79f950a713855cbf538ee4915`) is gated
-behind `BUILDINFO` `hy4flash`, emitted automatically by `tools/make_release.sh`.** On the reference 2× Arc Pro B70
-machine (32 GB each, 91.7 GB RAM), **Q4_K_M** is qualified end to end on frozen release `xeway-1.3.2-hy41` (`engine`
-SHA-256 `15a2626b…836e`) at 32K serving context (`--layer-split auto`, `--mmap-experts`, `--draft off --spec 0`,
-`max_par=1`, Engram table streamed from mmap): all 14/14 live serve-mode checks passed across greedy repeatability,
-sampled generation, SSE streaming + stop sequences, all four reasoning efforts (`none`/`low`/`high`/`max` + HTTP 400
-invalid effort), tool calls and multi-turn tool results, `json_object` and strict `json_schema` output, 2.5K-token
-needle recall past the 512-token sliding window with prefix-cache reuse (3.3 s vs 110.9 s cold) and disk save, over-limit 400 refusal, concurrent request queueing + mid-stream cancellation
-recovery, and Anthropic `/v1/messages`. Benchmarked on local NVMe (32K context, 1 chat, unprofiled): on **3× Arc Pro B70** with `--resident-experts` (17.13 GiB
-page-locked RAM complement, zero expert file reads), **20–22 tok/s** base decode (**22.6–25.7 tok/s** with quantized
-`Q8e5` MTP sidecar drafting behind `BUILDINFO` `hy4flash-mtp`, up to **42.9 tok/s** on warm turns, 60–62.5% acceptance)
-and **321–397 tok/s** prefill (23K prompt in 60–63 s); on **2× Arc Pro B70**, **12.4–13.4 tok/s** decode with
-`--resident-experts` or **6–8 tok/s** (**40–97.5 tok/s** prefill, 84 s load) with `--mmap-experts`. Card scaling is dynamic across 1..N cards (`Q4_K_M` resident excluding the 59.01 GiB streamed Engram table is
-97.78 GiB, fitting 2+ cards with RAM/file spill and 4+ cards all-VRAM). **Q3_K** passes the static trunk gate only
-(unmeasured at runtime); **IQ2_AH** and **IQ2_CH** remain blocked (BF16 ordinary trunk projections); **SPARK** is
-blocked as Nvidia DGX Spark-only; embedded BF16 NextN stays off (`--draft off --spec 0`); and vision remains blocked
-because the pinned GGUF repository ships no projector (`mmproj`). See
-[MODELS.md](MODELS.md#hy41-flash-angelslim) and [docs/HY41FLASH_IMPLEMENTATION.md](docs/HY41FLASH_IMPLEMENTATION.md).
+behind `BUILDINFO` `hy4flash` and `hy4flash-mtp`, emitted automatically by `tools/make_release.sh`.** **Q4_K_M** is
+fully qualified across the complete capability matrix on frozen release `xeway-1.3.2-hy41` (`engine` SHA-256
+`249a4479…17d8`, 555/555 `MANIFEST.sha256` OK) across **1×, 2×, and 3× Intel Arc Pro B70** (dynamic 1..N card scaling,
+`Q4_K_M` resident 97.78 GiB excluding the 59.01 GiB streamed Engram table): up to **128K serving context** (exact
+needle recall at 2.7K, 32K, 69.5K, and **129.7K** tokens, 770× prefix-cache hit in 0.69 s, >128K HTTP 400 refusal),
+**cold-restart `.xsp` disk restore** with MTP (16.4K tokens in 2.11 s vs 51.70 s cold, 24.5× speedup), quantized
+**`Q8e5` MTP sidecar drafting** (**22.6–25.7 tok/s** 128-tok decode, up to **42.9 tok/s** warm, 60–62.5% acceptance,
+**321–397 tok/s** prefill on 3× B70 with `--resident-experts`; 20–22 tok/s base; 12.4–13.4 tok/s on 2× B70), full
+OpenAI (`/v1/chat/completions`, `/v1/completions`, `/v1/responses`) and Anthropic (`/v1/messages` sync + SSE) APIs,
+all four reasoning efforts (`none`/`low`/`high`/`max` + 400), sync/streamed/forced tool calls + results,
+`json_object` and strict `json_schema` (with and without thinking), separate **image generation**
+(`Qwen-Image-2.1-Turbo` Q8_0 via `xestrata-image`, 21.5 s inference beside Hy4.1-Flash without unloading), normal
+`xeway` config/start/status/stop/restart + router (`:32123`) + Web Console (3-card stage board & live 42×512 expert
+heat grid), failure injection, and a **24/24 mixed soak** (0 B service swap). Explicit limitations: **Q3_K** passes
+the static trunk gate only (unmeasured at runtime); **IQ2_AH** and **IQ2_CH** remain blocked (BF16 ordinary trunk
+projections); **SPARK** is blocked as Nvidia DGX Spark-only; raw embedded BF16 NextN stays refused unless converted via
+`hy4flash_mtp_q8.py`; vision/video remain blocked (the pinned GGUF repository ships no `mmproj` projector); audio/other
+modalities are `N/A`; and `max_par=1`. See [MODELS.md](MODELS.md#hy41-flash-angelslim) and
+[docs/HY41FLASH_IMPLEMENTATION.md](docs/HY41FLASH_IMPLEMENTATION.md).
 
 ### The terminal UI
 

@@ -7449,13 +7449,23 @@ class Service:
             rec["tool_calls"] = list(rec["tool_calls"].values())
             self.debug_log.request({k: v for k, v in rec.items() if not k.startswith("_")})
 
+    def _image_markers(self) -> tuple[str, str]:
+        """Return (image_pad_token, vision_start_token) for the active template/tokenizer."""
+        if getattr(self.template, "think_end_glued", False):
+            for sfx in ("", ":opensource", ":6124c78e"):
+                pad_s = f"<｜hy_image▁pad{sfx}｜>"
+                start_s = f"<｜hy_image▁start{sfx}｜>"
+                if len(self.tok.encode(pad_s, parse_special=True)) == 1 and len(self.tok.encode(start_s, parse_special=True)) == 1:
+                    return pad_s, start_s
+        return IMAGE_PAD, VISION_START
+
     def debug_prompt(self, ids, keys) -> None:
         """The prompt the engine reads, for the debug chat log: each picture's image tokens as one marker."""
         rec = getattr(self.request_trace, "debug", None)
         if rec is None:
             return
         try:
-            pad_tok = "[IMG]" if getattr(self, "mistral5", False) else IMAGE_PAD
+            pad_tok = "[IMG]" if getattr(self, "mistral5", False) else self._image_markers()[0]
             pad = self.tok.encode(pad_tok, parse_special=True)[0]
             parts: list[str] = []
             run: list[int] = []
@@ -8186,8 +8196,9 @@ class Service:
                     raise ValueError("this tokenizer is missing Mistral 5's [IMG] / [IMG_END] control tokens")
                 pad, img_end = img_ids[0], end_ids[0]
             elif not getattr(self, "glimmer", False):
-                pad = self.tok.encode(IMAGE_PAD, parse_special=True)[0]
-                start = self.tok.encode(VISION_START, parse_special=True)[0]
+                pad_tok_str, start_tok_str = self._image_markers()
+                pad = self.tok.encode(pad_tok_str, parse_special=True)[0]
+                start = self.tok.encode(start_tok_str, parse_special=True)[0]
 
             # Extract video frames and download image URLs outside the FIFO so slow ffmpeg/network I/O never stalls
             # other requests waiting on the GPU.
@@ -8303,7 +8314,7 @@ class Service:
             # one <|image_pad|> per image -> one per image token.  Only the markers the template writes for an image
             # (right after <|vision_start|>) are images: the same text inside a message (an agent reading these docs,
             # #150) is kept as plain text, or it took an image's place and the counts no longer matched.
-            literal = self.tok.encode(IMAGE_PAD, parse_special=False)
+            literal = self.tok.encode(pad_tok_str, parse_special=False)
             out, k = [], 0
             for j, t in enumerate(ids):
                 if t == pad and j > 0 and ids[j - 1] == start:

@@ -288,23 +288,48 @@ def layer_roles(config_path: str | None, first_pci: str | None, cards: list[str]
     pin = str(cfg.get("gpu_pci") or "")
     if not first_pci and pin:
         first_pci = pin if pin.count(":") == 2 else f"0000:{pin}"
-    if dev and dev.count(":") == 1:
-        dev = f"0000:{dev}"
-    # the text engine's first card: the server's, else the first card that is not the split's later one (a card
-    # behind a PCIe port before the processor's own graphics, which Level Zero lists after the cards)
-    first = first_pci if first_pci in cards else next((p for p in sorted(cards, key=integrated) if p != dev), None)
+    shown = re.search(r"level_zero:([\d,]+)", str((cfg.get("env") or {}).get("ONEAPI_DEVICE_SELECTOR") or ""))
+    own = [p for p in sorted(cards) if not integrated(p)]
+    sel_pcis = [own[int(i)] for i in shown.group(1).split(",") if i and int(i) < len(own)] if shown else own
+
+    def resolve_dev(token: str) -> str | None:
+        tok = token.strip()
+        if not tok:
+            return None
+        if tok.isdigit():
+            idx = int(tok)
+            if 0 <= idx < len(sel_pcis):
+                return sel_pcis[idx]
+            return own[idx] if 0 <= idx < len(own) else None
+        return f"0000:{tok}" if tok.count(":") == 1 else tok
+
+    split_devs = [p for p in (resolve_dev(x) for x in (dev or "").split(",")) if p]
+    # the text engine's first card: the server's, else the first selected card not in the split's later stages
+    first = (first_pci if first_pci in cards
+             else next((p for p in sel_pcis if p not in split_devs), None)
+             or next((p for p in sorted(cards, key=integrated) if p not in split_devs), None))
     if not first:
         return {}
     # the tensor layout: every card the engine is shown runs half of each layer
     if str(cfg.get("exe") or "").endswith("-tp2"):
-        shown = re.search(r"level_zero:([\d,]+)", str((cfg.get("env") or {}).get("ONEAPI_DEVICE_SELECTOR") or ""))
-        own = [p for p in sorted(cards) if not integrated(p)]
-        both = [own[int(i)] for i in shown.group(1).split(",") if i and int(i) < len(own)] if shown else own
-        return {p: {"role": "text", "layers": "half", "stage": 0} for p in both}
-    if not (split and split.isdigit() and dev):
+        return {p: {"role": "text", "layers": "half", "stage": 0} for p in sel_pcis}
+    if not (split and split != "off" and split_devs):
         return {first: {"role": "text", "layers": "all"}}
-    return {first: {"role": "text", "layers": f"0-{int(split) - 1}", "stage": 0},
-            dev: {"role": "text", "layers": f"{split}-end", "stage": 1}}
+    if split.isdigit() and len(split_devs) == 1:
+        return {first: {"role": "text", "layers": f"0-{int(split) - 1}", "stage": 0},
+                split_devs[0]: {"role": "text", "layers": f"{split}-end", "stage": 1}}
+    stages = [first] + [p for p in split_devs if p != first]
+    cuts = [int(x) for x in split.split(",") if x.strip().isdigit()]
+    if len(cuts) == len(stages) - 1 and cuts:
+        out = {}
+        lo = 0
+        for i, p in enumerate(stages):
+            hi = f"{cuts[i] - 1}" if i < len(cuts) else "end"
+            out[p] = {"role": "text", "layers": f"{lo}-{hi}", "stage": i}
+            if i < len(cuts):
+                lo = cuts[i]
+        return out
+    return {p: {"role": "text", "layers": "auto", "stage": i} for i, p in enumerate(stages)}
 
 
 class Sampler:

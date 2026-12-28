@@ -30,6 +30,37 @@ Notable changes to XeWay by release. Measured numbers apply to the setup named o
 - **Baseline MTP helper:** `engine/tools/mtp_rt_gguf.py` now accepts Unsloth MTP GGUF separate `hc_<g>_down.weight` /
   `hc_<g>_inject.weight` tensors.
 
+## 1.3.2 — 2026-12-26
+
+### Hy4.1-Flash (220B A12B) full release support
+
+- **Full-matrix qualification (`hy41flash-angelslim`, pinned `AngelSlim/Hy4.1-flash-GGUF` rev `68a67da7`):** gated on
+  `BUILDINFO` features `hy4flash` and `hy4flash-mtp` (emitted automatically by `tools/make_release.sh`). Qualified end
+  to end for **Q4_K_M** on frozen release `xeway-1.3.2-hy41` (`engine` SHA-256 `249a4479…17d8`, 555/555
+  `MANIFEST.sha256` OK) across **1×, 2×, and 3× Intel Arc Pro B70** with dynamic 1..N card scaling and streamed 59.01 GiB
+  Engram accounting (97.78 GiB resident remainder).
+- **MTP / NextN `Q8e5` sidecar drafting:** `engine/tools/hy4flash_mtp_q8.py` streams and requantizes embedded BF16
+  `blk.42` into a 2.44 GiB `Q8e5` sidecar (Q8_0 projections + Q5_0 experts, byte-identical to ggml Q5_0);
+  `expert_layout_from_gguf()` prefers `--mtp-gguf` over embedded same-index blocks (keeping INT8 XMX SG16 prompt
+  kernels active and saving 4.43 GiB VRAM on `xe2`). Auto-built and wired by `xeway` (`--draft auto --spec 3`) with
+  clean `--draft off --spec 0` fallback. Delivers **22.6–25.7 tok/s** 128-token decode (up to **42.9 tok/s** warm QA/tool
+  turns, 60–62.5% acceptance) and **321–397 tok/s** prefill on 3× Arc Pro B70 with `--resident-experts`.
+- **128K context ladder & cold-restart `.xsp` disk restore:** exact needle recall past the 512-token SWA window at
+  2.7K, 32K, 69.5K, and **129.7K** tokens (98.97% of 128K boundary), 770× follow-up prefix-cache hit (`0.69 s`), >128K
+  HTTP 400 refusal, and cold-restart `.xsp` disk restore with MTP (`16,357` cached tokens in `2.11 s` vs `51.70 s` cold,
+  24.5× speedup).
+- **APIs, layouts, image generation & soak:** verified full OpenAI (`/v1/chat/completions`, `/v1/completions`,
+  `/v1/responses`) and Anthropic (`/v1/messages` sync + SSE) APIs, all 4 reasoning efforts (`none`/`low`/`high`/`max` +
+  400, fixing `no_think` parser state), sync/streamed/forced tool calls + results, `json_object` + strict `json_schema`
+  (with and without thinking), 1×/2×/3× B70 layouts + restarts, `Qwen-Image-2.1-Turbo` Q8_0 image generation beside
+  Hy4.1-Flash (`21.5 s` inference on `xe1` without unloading, `0.73 s` follow-up chat), failure injection, and a 24/24
+  mixed soak through the router (`:32123`, `0 B` service swap).
+- **Web Console plain-tiered multi-card expert heat:** `console_view.py`, `xpu_stats.py`, and `console.js` now parse
+  `xestrata plain:` tiered MoE startup lines and multi-card `--layer-split auto --split-device 1,2,...` ordinal/PCI
+  stages, rendering sequential stage pipelines and live `--expert-usage` 42×512 heat grids out of the box.
+- **Qualification record:** full contract, pins, parity, benchmarks, and signed-off release gate in
+  [`docs/HY41FLASH_IMPLEMENTATION.md`](docs/HY41FLASH_IMPLEMENTATION.md).
+
 ## 1.3.0 — 2026-12-21
 
 ### Muse Glimmer 1.5 (30B) multimodal support

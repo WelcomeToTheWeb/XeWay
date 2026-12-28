@@ -1484,6 +1484,8 @@ bool Vision::read(const std::string& path, std::string& err) {
         glimmer_patch1_ = {};
         glimmer_fc3_ = {};
         pixtral_ = false;
+        hy4_ = false;
+        img_break_.clear();
         patch_merger_ = {};
         img_break_.clear();
         g_ = std::make_unique<GgufFile>(path);
@@ -1548,11 +1550,13 @@ bool Vision::read(const std::string& path, std::string& err) {
         const MetaValue* pt_root = g_->get("clip.projector_type");
         pixtral_ = (pt_root != nullptr && pt_root->type == MetaType::STRING && pt_root->s == "pixtral") ||
                    (pt != nullptr && pt->type == MetaType::STRING && pt->s == "pixtral");
+        hy4_ = (pt_root != nullptr && pt_root->type == MetaType::STRING && pt_root->s == "hy_v4_flash") ||
+               (pt != nullptr && pt->type == MetaType::STRING && pt->s == "hy_v4_flash");
         const bool inkling2 = pt != nullptr && pt->type == MetaType::STRING && pt->s == "inkling2v";
         has_cls_ = inkling2;
         neox_rope_ = !inkling2 && !pixtral_;
         gelu_erf_mlp_ = inkling2;
-        align_corners_ = !inkling2;
+        align_corners_ = !inkling2 && !hy4_;
         auto num = [&](const std::string& key, double def) {
             const MetaValue* v = g_->get(key);
             return v ? v->num() : def;
@@ -1694,6 +1698,45 @@ bool Vision::read(const std::string& path, std::string& err) {
             const void* data = g_->tensor_data(*ib);
             for (int64_t i = 0; i < out_dim_; ++i)
                 img_break_[(size_t) i] = weight_at(data, (int) ib->type, (size_t) i);
+            weight_bytes_ += (uint64_t) out_dim_ * 4;
+        } else if (hy4_) {
+            // Hy4.1-Flash projector (mtmd_graph_hy_v4): RMSNorm mm.pre_norm -> 2x2 stride-2 conv mm.0 (permuted from
+            // ggml [kw, kh, ic, oc] into 2x2 merge-order [oc, kh, kw, ic]) -> GELU(erf) -> 1x1 conv mm.2 -> append
+            // v.image_newline at the end of every merged row.
+            const TensorInfo* w0 = image::find_checked(*g_, "mm.0.weight");
+            const TensorInfo* b0 = image::find_checked(*g_, "mm.0.bias");
+            const TensorInfo* w2 = image::find_checked(*g_, "mm.2.weight");
+            const TensorInfo* b2 = image::find_checked(*g_, "mm.2.bias");
+            const TensorInfo* nl = image::find_checked(*g_, "v.image_newline");
+            if (w0 == nullptr || b0 == nullptr || w2 == nullptr || b2 == nullptr || nl == nullptr ||
+                !weight_type_ok((int) w0->type) || !weight_type_ok((int) w2->type) || !weight_type_ok((int) nl->type) ||
+                (int) b0->type != kTypeF32 || (int) b2->type != kTypeF32 ||
+                w0->shape.size() != 4 || (int64_t) w0->shape[0] != merge_ || (int64_t) w0->shape[1] != merge_ ||
+                (int64_t) w0->shape[2] != C_ || w2->shape.size() != 4 ||
+                w2->shape[0] != 1 || w2->shape[1] != 1 || (int64_t) w2->shape[2] != (int64_t) w0->shape[3] ||
+                (int64_t) w2->shape[3] != out_dim_ || (int64_t) nl->elements() != out_dim_)
+                throw std::runtime_error("vision: hy_v4_flash projector tensors do not match metadata");
+            const int64_t mid = (int64_t) w0->shape[3];
+            const int64_t in0 = C_ * merge_ * merge_;
+            std::vector<float> w0_perm((size_t) (mid * in0));
+            const void* w0_raw = g_->tensor_data(*w0);
+            for (int64_t oc = 0; oc < mid; ++oc)
+                for (int64_t ic = 0; ic < C_; ++ic)
+                    for (int64_t ky = 0; ky < merge_; ++ky)
+                        for (int64_t kx = 0; kx < merge_; ++kx) {
+                            const size_t src_i = (size_t) (((oc * C_ + ic) * merge_ + ky) * merge_ + kx);
+                            const size_t dst_i = (size_t) (oc * in0 + (ky * merge_ + kx) * C_ + ic);
+                            w0_perm[dst_i] = weight_at(w0_raw, (int) w0->type, src_i);
+                        }
+            std::vector<float> w2_flat((size_t) (out_dim_ * mid));
+            const void* w2_raw = g_->tensor_data(*w2);
+            for (size_t i = 0; i < w2_flat.size(); ++i) w2_flat[i] = weight_at(w2_raw, (int) w2->type, i);
+            final_ = {rms_norm("mm.pre_norm", C_),
+                      linear_from_f32(mid, in0, w0_perm.data(), reinterpret_cast<const float*>(g_->tensor_data(*b0))),
+                      linear_from_f32(out_dim_, mid, w2_flat.data(), reinterpret_cast<const float*>(g_->tensor_data(*b2)))};
+            img_break_.resize((size_t) out_dim_);
+            const void* nl_raw = g_->tensor_data(*nl);
+            for (int64_t i = 0; i < out_dim_; ++i) img_break_[(size_t) i] = weight_at(nl_raw, (int) nl->type, (size_t) i);
             weight_bytes_ += (uint64_t) out_dim_ * 4;
         } else if (inkling2) {
             final_ = {Norm{}, linear("mm.1"), linear("mm.2")};
@@ -1876,6 +1919,7 @@ void Vision::merger(const Merger& m, const float* x, int64_t rows, int64_t in_di
                       std::vector<float>& out) {
     const int64_t mm = merge_ * merge_;
     if (m.norm.w == nullptr) image::qi_f32_to_f16(x, rows * in_dim * mm, h16_, s_);
+    else if (hy4_ && m.norm.b == nullptr) image::qi_rms_norm16(x, m.norm.w, rows * mm, in_dim, eps_, h16_, s_);
     else if (norm_merged) image::qi_layer_norm16(x, m.norm.w, m.norm.b, rows, in_dim * mm, eps_, h16_, s_);
     else image::qi_layer_norm16(x, m.norm.w, m.norm.b, rows * mm, in_dim, eps_, h16_, s_);
     product(h16_, m.fc1, big_, rows);
@@ -1904,6 +1948,16 @@ void Vision::layout(const float* rgb, int64_t width, int64_t height, std::vector
         yx[1] = 0;
     }
     auto coord = [&](int64_t i, int64_t n, int64_t& lo, int64_t& hi, float& f) {
+        if (hy4_) {
+            // llama.cpp mtmd-subcontext.cpp hunyuanvl_pos_embd: sf = (target + 0.1) / n_grid, align_corners=False
+            const float sf = ((float) n + 0.1f) / (float) grid_;
+            const float g = ((float) i + 0.5f) / sf - 0.5f;
+            const int64_t y0 = (int64_t) std::floor(g);
+            lo = std::clamp<int64_t>(y0, 0, grid_ - 1);
+            hi = std::clamp<int64_t>(y0 + 1, 0, grid_ - 1);
+            f = std::clamp(g - (float) lo, 0.f, 1.f);
+            return;
+        }
         double g = 0.0;
         if (align_corners_) {
             g = n > 1 ? (double) i * (double) (grid_ - 1) / (double) (n - 1) : 0.0;
@@ -1926,7 +1980,11 @@ void Vision::layout(const float* rgb, int64_t width, int64_t height, std::vector
                             for (int64_t kx = 0; kx < patch_; ++kx)
                                 row[(c * patch_ + ky) * patch_ + kx] =
                                     rgb[(c * height + py * patch_ + ky) * width + px * patch_ + kx];
-                    if (has_cls_) {
+                    if (hy4_) {
+                        // Hy4.1-Flash ViT uses learned 2D position embeddings only (no 2D RoPE -> yx = 0 -> cos=1, sin=0)
+                        yx[(size_t) (2 * t)] = 0;
+                        yx[(size_t) (2 * t + 1)] = 0;
+                    } else if (has_cls_) {
                         // Axial 2D RoPE with CLS at 0: 1-indexed (w, h)
                         yx[(size_t) (2 * (t + 1))] = (int32_t) (px + 1);
                         yx[(size_t) (2 * (t + 1) + 1)] = (int32_t) (py + 1);
@@ -2335,6 +2393,22 @@ VisionOut Vision::encode(const float* rgb, int64_t width, int64_t height) {
             merger(deepstack_[(size_t) l.deepstack], x_patches, out.rows, C_, true, out.deepstack[(size_t) l.deepstack]);
     }
     merger(final_, x_patches, out.rows, C_, false, out.main);
+    if (hy4_) {
+        const int64_t gh = out.grid_h, gw = out.grid_w;
+        std::vector<float> with_nl((size_t) (gh * (gw + 1) * out_dim_));
+        for (int64_t y = 0; y < gh; ++y) {
+            std::memcpy(with_nl.data() + (size_t) (y * (gw + 1)) * out_dim_,
+                        out.main.data() + (size_t) (y * gw) * out_dim_, (size_t) (gw * out_dim_) * 4);
+            std::memcpy(with_nl.data() + (size_t) (y * (gw + 1) + gw) * out_dim_,
+                        img_break_.data(), (size_t) out_dim_ * 4);
+        }
+        out.image_grid_h = gh;
+        out.image_grid_w = gw;
+        out.grid_h = gh;
+        out.grid_w = gw + 1;
+        out.rows = gh * (gw + 1);
+        out.main = std::move(with_nl);
+    }
     return out;
 }
 
@@ -2354,7 +2428,8 @@ void Vision::merger_cpu(const Merger& m, const float* x, int64_t rows, int64_t i
     const int64_t mm = merge_ * merge_;
     const float* in = x;
     if (m.norm.w != nullptr) {
-        if (norm_merged) kc::vision_layer_norm(*pool_, x, rows, in_dim * mm, m.norm.w, m.norm.b, eps_, ch_.data());
+        if (hy4_ && m.norm.b == nullptr) kc::vision_rms_norm(*pool_, x, rows * mm, in_dim, m.norm.w, eps_, ch_.data());
+        else if (norm_merged) kc::vision_layer_norm(*pool_, x, rows, in_dim * mm, m.norm.w, m.norm.b, eps_, ch_.data());
         else kc::vision_layer_norm(*pool_, x, rows * mm, in_dim, m.norm.w, m.norm.b, eps_, ch_.data());
         in = ch_.data();
     }
@@ -2485,6 +2560,22 @@ VisionOut Vision::encode_cpu(const float* rgb, int64_t width, int64_t height) {
                        out.deepstack[(size_t) l.deepstack]);
     }
     merger_cpu(final_, x_patches, out.rows, C_, false, out.main);
+    if (hy4_) {
+        const int64_t gh = out.grid_h, gw = out.grid_w;
+        std::vector<float> with_nl((size_t) (gh * (gw + 1) * out_dim_));
+        for (int64_t y = 0; y < gh; ++y) {
+            std::memcpy(with_nl.data() + (size_t) (y * (gw + 1)) * out_dim_,
+                        out.main.data() + (size_t) (y * gw) * out_dim_, (size_t) (gw * out_dim_) * 4);
+            std::memcpy(with_nl.data() + (size_t) (y * (gw + 1) + gw) * out_dim_,
+                        img_break_.data(), (size_t) out_dim_ * 4);
+        }
+        out.image_grid_h = gh;
+        out.image_grid_w = gw;
+        out.grid_h = gh;
+        out.grid_w = gw + 1;
+        out.rows = gh * (gw + 1);
+        out.main = std::move(with_nl);
+    }
     return out;
 }
 

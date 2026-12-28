@@ -25,7 +25,7 @@ namespace {
 // by its measured speed (--draft auto, strata/spec/drafter_policy.hpp) and sets the MTP's window with --spec, so the
 // static knobs add nothing there.  --spec-min-p, --vision and --window-hashes are shared (shared_options.hpp).
 const char* const kQwen38Only[] = {
-    "--pack", "--ple-gguf", "--no-ple", "--ple-io", "--ple-row-cache", "--ple-inflight", "--ple-delay-us",
+    "--pack", "--no-ple", "--ple-io", "--ple-row-cache", "--ple-inflight", "--ple-delay-us",
     "--ple-sync-submit", "--embd-gguf", "--native-dense-gguf", "--native-head-gguf", "--native-flash-attn-short",
     "--no-fused-gr", "--no-fused-gdn", "--no-fast-attn", "--mtp-hnorm", "--shared-late", "--keep-canonical",
     "--cpu-oracle-q8-0", "--dump-final-r", "--dump-halves", "--dump-mixed", "--dump-residual", "--dump-layers",

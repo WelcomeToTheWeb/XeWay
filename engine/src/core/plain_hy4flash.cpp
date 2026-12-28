@@ -37,6 +37,7 @@
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/glm5.hpp"
 #include "strata/kernels/hy4flash.hpp"
+#include "strata/kernels/mrope.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/native_moe.hpp"
 #include "strata/kernels/native_qsa.hpp"
@@ -361,10 +362,25 @@ bool PlainModel::load_hy4flash(std::string& err) {
         if (!load_hblock(m, l, b, err)) return false;
         if (b.eng >= 0) h_eng_local_.push_back(l);
     }
-    if (!h_eng_local_.empty()) {   // the Engram tables: one tensor, read by row from the mapping
+    if (!h_eng_local_.empty()) {   // the Engram tables: one tensor, read by row from the mapping (main shards or --ple-gguf)
+        const GgufModel* em = &m;
+        if (!opt_.ple_gguf.empty()) {
+            try {
+                engram_model_ = std::make_unique<GgufModel>(GgufModel::open(opt_.ple_gguf));
+            } catch (const std::exception& e) {
+                err = std::string("plain model: --ple-gguf: ") + e.what();
+                return false;
+            }
+            em = engram_model_.get();
+        }
         size_t at = 0;
-        const TensorInfo* t = m.find("per_layer_token_embd.weight", &at);
-        if (t == nullptr || t->shape.size() != 2 || t->shape[0] != (uint64_t) s.engram_head_dim || !m.in_bounds(*t, at)) {
+        const TensorInfo* t = em->find("per_layer_token_embd.weight", &at);
+        bool shape_ok = t != nullptr && t->shape.size() >= 2 && t->shape[0] == (uint64_t) s.engram_head_dim;
+        if (shape_ok) {
+            for (size_t d = 2; d < t->shape.size(); ++d)
+                if (t->shape[d] != 1) shape_ok = false;
+        }
+        if (!shape_ok || !em->in_bounds(*t, at)) {
             err = "plain model: per_layer_token_embd.weight is missing or of another width";
             return false;
         }
@@ -372,7 +388,7 @@ bool PlainModel::load_hy4flash(std::string& err) {
         d_eng_row_ = d_eng_type_ == kF8E4M3 ? (size_t) s.engram_head_dim
                                             : k::cpu::native_row_bytes(d_eng_type_, s.engram_head_dim);
         if (d_eng_row_ == 0) { err = "plain model: the Engram table's type has no host dequantizer"; return false; }
-        d_eng_tab_ = m.shard(at).tensor_data(*t);
+        d_eng_tab_ = em->shard(at).tensor_data(*t);
         d_eng_rows_n_ = t->shape[1];
 #if !defined(_WIN32)
         {   // XeMaya: the table (60 GB on Maya-M, more than the RAM) is read a 96-byte row at a time at random: a
@@ -456,6 +472,21 @@ bool PlainModel::load_hy4flash(std::string& err) {
         if (b.idx && (!dalloc(h_icache_[(size_t) l], (uint64_t) (cells * 2 * ID), "the indexer's rows") ||
                       !dalloc(h_pooled_[(size_t) l], (uint64_t) (h_pools_ * ID), "the indexer's pools")))
             return false;
+    }
+
+    if (opt_.vision) {
+        std::vector<int32_t> pos3((size_t) opt_.max_cells * 3);
+        for (int64_t c = 0; c < opt_.max_cells; ++c)
+            for (int i = 0; i < 3; ++i) pos3[(size_t) (c * 3 + i)] = (int32_t) c;
+        if (!strata::gpu::alloc_device(&mrope_, pos3.size() * 4) ||
+            !strata::gpu::copy(mrope_, pos3.data(), pos3.size() * 4)) {
+            err = "plain model: the rotary positions' table";
+            return false;
+        }
+        allocs_.push_back(mrope_);
+        const auto& sec = s.rope_sections;
+        k::mrope_table_set(mrope_, (int) s.rope_dims, sec.size() >= 3 ? (int) sec[1] : 10,
+                           sec.size() >= 3 ? (int) sec[2] : 10);
     }
 
     // the window's buffers
@@ -681,8 +712,10 @@ void PlainModel::hy4flash_engram_prefetch(const HBlock& b, int64_t p) const {
 void PlainModel::hy4flash_engram_ahead(const int32_t* tokens, int T, int64_t pos) {
     if (h_eng_local_.empty() || d_eng_tab_ == nullptr) return;
     for (int t = 0; t < T; ++t) {
-        if (tokens[t] < 0 || tokens[t] >= n_vocab_ || pos + t >= opt_.max_cells) return;
-        h_dtok_[pos + t] = tokens[t];   // (stage_hy4flash writes the same)
+        const int64_t p = pos + t;
+        if (tokens[t] < 0 || tokens[t] >= n_vocab_ || p >= opt_.max_cells) return;
+        const bool is_img = emb_rows_ != nullptr && p >= 0 && p < (int64_t) emb_rows_->size() && (*emb_rows_)[(size_t) p] != nullptr;
+        h_dtok_[p] = is_img ? -1 : tokens[t];   // (stage_hy4flash writes the same)
     }
     for (int64_t l : h_eng_local_)
         for (int t = 0; t < T; ++t) hy4flash_engram_prefetch(hblocks_[(size_t) l], pos + t);
@@ -699,7 +732,8 @@ bool PlainModel::stage_hy4flash(const int32_t* tokens, int T, int64_t pos, std::
             err = "plain model: the embedding row could not be dequantized";
             return false;
         }
-        h_dtok_[p] = tokens[t];
+        const bool is_img = emb_rows_ != nullptr && p >= 0 && p < (int64_t) emb_rows_->size() && (*emb_rows_)[(size_t) p] != nullptr;
+        h_dtok_[p] = is_img ? -1 : tokens[t];
         h_dmeta_[t] = (int32_t) p;
         h_dmeta_[MT + t] = (int32_t) (p / KP);   // the pools that end before the token's own group
     }

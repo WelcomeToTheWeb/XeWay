@@ -261,7 +261,8 @@ class Hy41FlashIntegration(unittest.TestCase):
         self.assertIn("# Hy4.1-Flash capability contract", doc)
         self.assertIn("consistent internal\nstem is `hy41flash`", doc)
         template = json.loads((ROOT / "templates/hy41flash.json").read_text(encoding="utf-8"))
-        self.assertEqual(template["template"]["families"], ["hy41flash-angelslim"])
+        self.assertIn("hy41flash-angelslim", template["template"]["families"])
+        self.assertIn("hy41flash-unbound", template["template"]["families"])
         self.assertIn("Hy4.1-Flash", template["xeway"]["description"])
         self.assertEqual(frontend.HY41FLASH_FAMILY, "hy41flash")
         self.assertTrue(frontend.is_hy41flash({"xeway": {"family": "hy41flash-future-variant"}}))
@@ -798,7 +799,11 @@ class Hy41FlashIntegration(unittest.TestCase):
         modes, why = X.vision_modes(cfg)
         self.assertEqual(modes, ["off"])
         self.assertIn("UNVERIFIED", why)
-        self.assertIn("UNVERIFIED", X.images_supported(cfg, self.e))
+        # Image generation is qualified via xestrata-image and gated on binary presence in the release
+        self.assertIn("xestrata-image", X.images_supported(cfg, self.e))
+        img_bin = self.feature_release / "engine" / "xestrata-image"
+        img_bin.write_bytes(b"#!/bin/sh\n")
+        self.assertEqual(X.images_supported(cfg, self.e), "")
 
     def test_blocked_builds_cannot_fetch_or_write_config(self):
         for tier in ("IQ2_AH", "IQ2_CH", "SPARK"):
@@ -2309,6 +2314,14 @@ class Hy41FlashIntegration(unittest.TestCase):
         features = dict(M.features(X, self.e))
         for name in ("Vision", "Video", "Image gen", "MTP drafts", "Batching"):
             self.assertFalse(features[name], name)
+        # When a release lists hy4flash-mtp and ships xestrata-image, MTP drafts and Image gen turn on
+        mtp_rel = self.release_fixture("xeway-hy41-full", "shared-pass hy4flash hy4flash-mtp", 400)
+        (mtp_rel / "engine" / "xestrata-image").write_bytes(b"#!/bin/sh\n")
+        features_full = dict(M.features(X, self.e))
+        self.assertTrue(features_full["MTP drafts"])
+        self.assertTrue(features_full["Image gen"])
+        for name in ("Vision", "Video", "Batching"):
+            self.assertFalse(features_full[name], name)
         wz = object.__new__(M.Wizard)
         wz.e, wz.X = self.e, X
         self.assertEqual(wz.concurrencies(), [1])
@@ -2425,6 +2438,84 @@ class Hy41FlashIntegration(unittest.TestCase):
         self.assertIn("recorded bare tokenizer still has a suffixed template or vocab entry", error)
         self.assertEqual(tuple(path.read_bytes() for path in paths), before)
 
+    def test_unbound_catalog_pins_engram_mmproj_and_vision_gate(self):
+        ub = X.variant("hy41flash-unbound")
+        self.assertEqual(ub["repo"], "nokeepai/Hy4.1-flash-Unbound-v1.0-GGUF")
+        self.assertEqual(ub["revision"], "8d96ace875b6aa88e6a5e63922361092b8b846f7")
+        self.assertEqual(ub["tokenizer_suffix"], ":opensource")
+        self.assertEqual(ub["needs"], "hy4flash-vision")
+        self.assertTrue(ub["vision"])
+        self.assertEqual(ub["ple_part"], "Hy4.1-flash-Unbound-v1.0-engram-IQ4_NL.gguf")
+        self.assertEqual(ub["mmproj"]["path"], "mmproj-Hy4.1-flash-Unbound-v1.0-BF16.gguf")
+        self.assertFalse(ub.get("mtp_extract"))
+
+        ub_files = [{"type": "file", "path": path, "size": sz, "lfs": {"oid": sha}}
+                    for path, (sz, sha) in X.HY41FLASH_UNBOUND_PINS.items()]
+        with mock.patch.object(X, "hf_files", return_value=ub_files):
+            tiers = {t["tier"]: t for t in X.hf_sizes(ub)}
+        self.assertEqual(set(tiers), {"IQ2_M", "NKQ-Q3_K_M", "NKQ-IQ4_XS", "NKQ-Q4_K_M", "NKQ-Q6_K", "Q8_0"})
+        q4 = tiers["NKQ-Q4_K_M"]
+        # Backbone only (3 shards = 91.07 GiB); split Engram stays in parts (33.19 GiB)
+        self.assertEqual(len(q4["files"]), 3)
+        self.assertEqual(q4["resident"], 44583149024 + 44997067584 + 8203352032)
+        self.assertEqual(len(q4["parts"]), 1)
+        self.assertEqual(q4["parts"][0][1], "Hy4.1-flash-Unbound-v1.0-engram-IQ4_NL.gguf")
+        self.assertEqual(q4["mmproj"].name, "mmproj-Hy4.1-flash-Unbound-v1.0-BF16.gguf")
+
+        # Vision modes require hy4flash-vision on the release
+        vis_rel = self.release_fixture("xeway-hy41-vis", "shared-pass hy4flash hy4flash-vision", 500)
+        (vis_rel / "engine/xestrata-vision").write_bytes(b"#!/bin/sh\n")
+        q4["dir"].mkdir(parents=True, exist_ok=True)
+        (q4["dir"] / q4["files"][0]["name"]).write_bytes(b"stub-s1")
+        (q4["dir"] / X.HY41FLASH_UNBOUND_ENGRAM).write_bytes(b"stub-engram")
+        (q4["dir"] / X.HY41FLASH_UNBOUND_MMPROJ).write_bytes(b"stub-mmproj")
+
+        cfg_no_vis = {"exe": self.feature_exe, "arch": "hy_v4_flash",
+                      "args": ["--native", str(q4["dir"] / q4["files"][0]["name"])],
+                      "xeway": {"family": ub["family"]}}
+        modes_no, why_no = X.vision_modes(cfg_no_vis)
+        self.assertEqual(modes_no, ["off"])
+        self.assertIn("hy4flash-vision", why_no)
+
+        cfg_vis = {"exe": str(vis_rel / "engine/strata"), "arch": "hy_v4_flash",
+                   "args": ["--native", str(q4["dir"] / q4["files"][0]["name"])],
+                   "xeway": {"family": ub["family"]}}
+        modes_yes, _why_yes = X.vision_modes(cfg_vis)
+        self.assertEqual(modes_yes, ["off", "images"])
+
+        # write_config wires --ple-gguf, --vision, vision section, and :opensource tokenizer normalization
+        tok_dir = self.root / "configs" / q4["id"] / "tokenizer"
+        tok_dir.mkdir(parents=True, exist_ok=True)
+        os_vocab = {k.replace(SUFFIX, ":opensource"): v for k, v in VOCAB.items()}
+        os_vocab["<｜hy_image▁start:opensource｜>"] = 120118
+        os_vocab["<｜hy_image▁end:opensource｜>"] = 120119
+        os_vocab["<｜hy_image▁pad:opensource｜>"] = 120120
+        (tok_dir / "vocab.json").write_text(json.dumps(os_vocab), encoding="utf-8")
+        (tok_dir / "chat_template.jinja").write_text(
+            NORMALIZE_TEMPLATE.replace(SUFFIX, ":opensource"), encoding="utf-8")
+        self.assertIsNone(X.normalize_hy4_tokenizer(ub, q4, tok_dir))
+        norm_vocab = json.loads((tok_dir / "vocab.json").read_text())
+        self.assertIn("<｜hy_image▁pad｜>", norm_vocab)
+        self.assertEqual(norm_vocab["<｜hy_image▁pad｜>"], 120120)
+
+        empty_tok = self.root / "empty-ub-tok"
+        empty_tok.mkdir(exist_ok=True)
+        tmpl = {"id": "template-hy41flash",
+                "cfg": {"exe": str(vis_rel / "engine/strata"), "tokenizer": str(empty_tok),
+                        "args": ["--native", "old.gguf", "--max-context", "131072", "--layer-split", "auto",
+                                 "--split-device", "card1", "--draft", "off", "--spec", "0", "--mmap-experts"],
+                        "env": {"ONEAPI_DEVICE_SELECTOR": "level_zero:0,1"}, "xeway": {}},
+                "template": {"families": [ub["family"]]}}
+        with mock.patch.object(X, "template_for", return_value=tmpl), \
+                mock.patch.object(X, "running", return_value=None):
+            wrote = X.write_config(ub, q4, say=lambda _s: None)
+        self.assertEqual(wrote, q4["id"])
+        written = json.loads((self.root / "configs" / f"{wrote}.json").read_text())
+        self.assertEqual(X.arg_of(written, "--ple-gguf"), str(q4["dir"] / X.HY41FLASH_UNBOUND_ENGRAM))
+        self.assertIn("--vision", written["args"])
+        self.assertEqual(written["vision"]["mmproj"], str(q4["dir"] / X.HY41FLASH_UNBOUND_MMPROJ))
+        self.assertEqual(written["xeway"]["tokenizer"]["suffix"], ":opensource")
+
 
 class Hy41FlashServe(unittest.TestCase):
     def setUp(self):
@@ -2456,7 +2547,14 @@ class Hy41FlashServe(unittest.TestCase):
         legacy = RENDER_TEMPLATE.replace("['max', 'high', 'low', 'no_think']", "['no_think', 'high']")
         template = frontend.ChatTemplate(source=legacy)
         self.assertFalse(template.hy4_four_efforts)
+        self.assertTrue(template.hy4_two_efforts)
         self.assertIn("<think>high</think>", self.render(template, "low"))
+        # Two-effort (:opensource / Unbound) template maps max/xhigh -> high and none -> no_think
+        frontend.set_family(frontend.HY41FLASH_FAMILY)
+        for effort, expected in (("none", "no_think"), ("off", "no_think"), ("low", "high"),
+                                 ("medium", "high"), ("high", "high"), ("max", "high"), ("xhigh", "high")):
+            with self.subTest(effort=effort):
+                self.assertIn(f"<think>{expected}</think>", self.render(template, effort))
 
     def test_missing_hy41flash_template_never_uses_qwen_fallback(self):
         with tempfile.TemporaryDirectory() as tmp:

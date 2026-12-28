@@ -271,6 +271,8 @@ struct PlainOptions {
     /// XeMaya, Hy4-flash: the MTP draft block in a GGUF of its own, in the model's folder (--mtp-gguf; empty: the
     /// model's own block when it has one)
     std::string mtp_gguf;
+    /// Hy4-flash: optional standalone split Engram / per-layer embedding GGUF (--ple-gguf; empty: look in main shards)
+    std::string ple_gguf;
     /// The rope scaling, as llama.cpp's options: "yarn" / "linear" / "none" (empty: the file's), the factor (0: the
     /// file's), the trained context (0: the file's, else its context length).  llm-jp-4.1 at 256K: yarn, 4, 65536.
     std::string rope_scaling;
@@ -2065,6 +2067,7 @@ private:
     // the MTP block (has_mtp_): its file when not the model's, its block (hblocks_[n_layer]), its state at index
     // n_layer of h_kv_ / h_icache_ / h_pooled_, the trunk row before a prompt window (and its position)
     std::unique_ptr<GgufModel> mtp_model_;
+    std::unique_ptr<GgufModel> engram_model_;
     float* mtp_hprev_ = nullptr;
     int64_t mtp_hprev_pos_ = -1;
     bool record_mtp_hy4flash(int T, strata::gpu::Stream cs, std::string& err);

@@ -244,7 +244,11 @@ def features(X, e: dict) -> list[tuple[str, bool]]:
         label = {"dflash": "DFlash"}.get(kind, kind)
         out.append((f"{label} drafts", enabled))
     else:
-        out.append(("MTP drafts", e.get("arch") in ("qwen", "qwen35moe", "hy4", "nemochonk")))
+        has_mtp = e.get("arch") in ("qwen", "qwen35moe", "hy4", "nemochonk") or (
+            e.get("arch") == "hy_v4_flash" and bool(e.get("mtp_extract"))
+            and hasattr(X, "release_for") and hasattr(X, "release_lists")
+            and (rel := X.release_for(e)) is not None and X.release_lists(rel, "hy4flash-mtp"))
+        out.append(("MTP drafts", has_mtp))
     batching = False if e.get("memory_unknown") else (
         X.par_cap(e) if hasattr(X, "par_cap") else (e.get("max_par") or 16)) > 1
     out.append(("Batching", batching))

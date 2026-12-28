@@ -906,7 +906,7 @@ def artifact_recheck(m: dict, plan: dict, room: int | None = None, host: dict | 
 
 def state_paths(cfg: dict) -> set[str]:
     """The files a server writes: two servers must not share one."""
-    out = {arg_of(cfg, f) for f in ("--expert-profile-save", "--conversation-save")}
+    out = {arg_of(cfg, f) for f in ("--expert-profile-save", "--expert-usage", "--conversation-save")}
     out.add(cfg.get("log"))
     return {os.path.realpath(p) for p in out if p}
 
@@ -1931,10 +1931,68 @@ HY41FLASH_CAPABILITIES = {
                "reason": "BF16 ordinary trunk projections are refused by the host static gate; runtime support is UNVERIFIED"},
     "Q3_K": {"status": "static", "about": "Static trunk gate passed; runtime qualification open",
              "reason": "Ordinary trunk projections pass the host static gate only; real-weight runtime is UNVERIFIED and embedded BF16 NextN stays off"},
-    "Q4_K_M": {"status": "qualified", "about": "Qualified text backbone (xeway-1.3.2-hy41, 32K ctx, max_par=1); NextN off",
-               "reason": "Live serve-mode qualification passed (14/14 on xeway-1.3.2-hy41, 2x Arc Pro B70, 32K context, --mmap-experts, --draft off --spec 0); embedded BF16 NextN stays off and no vision projector is pinned"},
+    "Q4_K_M": {"status": "qualified", "about": "Qualified text backbone + MTP Q8e5 (xeway-1.3.2-hy41, 1-3+ cards, up to 128K ctx, max_par=1)",
+               "reason": "Full capability matrix qualified on xeway-1.3.2-hy41 (1x/2x/3x Arc Pro B70, 32K-128K context, Q8e5 MTP sidecar, cold-restart .xsp restore, image generation, router, web console, soak); vision remains blocked (no pinned mmproj) and max_par=1"},
     "SPARK": {"status": "blocked", "about": "Discovery only; Nvidia DGX Spark only",
               "reason": "Nvidia DGX Spark only (not an Intel Arc/XPU candidate); NVFP4 expert/runtime path is UNVERIFIED"},
+}
+HY41FLASH_UNBOUND_REPO = "nokeepai/Hy4.1-flash-Unbound-v1.0-GGUF"
+HY41FLASH_UNBOUND_REVISION = "8d96ace875b6aa88e6a5e63922361092b8b846f7"
+HY41FLASH_UNBOUND_ENGRAM = "Hy4.1-flash-Unbound-v1.0-engram-IQ4_NL.gguf"
+HY41FLASH_UNBOUND_ENGRAM_SIZE = 35640834624
+HY41FLASH_UNBOUND_ENGRAM_SHA = "d7a40ee13b084f8615b08327cb1ada0d5c25a22e5f24fb76ee6dfc7cd73ec77e"
+HY41FLASH_UNBOUND_MMPROJ = "mmproj-Hy4.1-flash-Unbound-v1.0-BF16.gguf"
+HY41FLASH_UNBOUND_MMPROJ_SIZE = 1044397792
+HY41FLASH_UNBOUND_MMPROJ_SHA = "39f6ed11a8b809fc3d4fd08eaa41336993bd6bd7e89e884ea22fba9f10b5b646"
+HY41FLASH_UNBOUND_PINS = {
+    HY41FLASH_UNBOUND_ENGRAM: (HY41FLASH_UNBOUND_ENGRAM_SIZE, HY41FLASH_UNBOUND_ENGRAM_SHA),
+    HY41FLASH_UNBOUND_MMPROJ: (HY41FLASH_UNBOUND_MMPROJ_SIZE, HY41FLASH_UNBOUND_MMPROJ_SHA),
+    "IQ2_M/Hy4.1-flash-Unbound-v1.0-IQ2_M-00001-of-00002.gguf":
+        (44859181504, "38de11f77e4a9094848779d713abcbaf981bc65ed0827541e43c1fe88e7f514f"),
+    "IQ2_M/Hy4.1-flash-Unbound-v1.0-IQ2_M-00002-of-00002.gguf":
+        (11371634880, "21dd80745fc486d942667a50cf27ce5dd6431658d3a14403e174d0c39cc587b3"),
+    "NKQ-Q3_K_M/Hy4.1-flash-Unbound-v1.0-NKQ-Q3_K_M-00001-of-00002.gguf":
+        (44902461248, "ac4026d5b833b753d9daebbb6574e0e663308c5f13cdf942eb37bb5684dc00c5"),
+    "NKQ-Q3_K_M/Hy4.1-flash-Unbound-v1.0-NKQ-Q3_K_M-00002-of-00002.gguf":
+        (33647571424, "98088ae7a5d3f12e24f494ebe77338cea18c088c684199aed1e4470a02cabc1e"),
+    "NKQ-IQ4_XS/Hy4.1-flash-Unbound-v1.0-NKQ-IQ4_XS-00001-of-00002.gguf":
+        (44526919008, "b22aa2174476c63a27b129be14a64bc10ebd58f327e396f9111704a57b5ef08d"),
+    "NKQ-IQ4_XS/Hy4.1-flash-Unbound-v1.0-NKQ-IQ4_XS-00002-of-00002.gguf":
+        (42384882976, "cb763cb6c23086203d7cfb76e0a817d410980486705cb26f8be9b0fb6c74fd74"),
+    "NKQ-Q4_K_M/Hy4.1-flash-Unbound-v1.0-NKQ-Q4_K_M-00001-of-00003.gguf":
+        (44583149024, "d187bc5e9524c37657e03cb454563dc44830ea25d2c0ebb3595403256a263170"),
+    "NKQ-Q4_K_M/Hy4.1-flash-Unbound-v1.0-NKQ-Q4_K_M-00002-of-00003.gguf":
+        (44997067584, "6be37ad38e93b941a5000357e63642135f540dcfe26e4bd5b27df58aad2af940"),
+    "NKQ-Q4_K_M/Hy4.1-flash-Unbound-v1.0-NKQ-Q4_K_M-00003-of-00003.gguf":
+        (8203352032, "f96c08352ed4d7e310ec160395696c6cc170c3e3d546e7a3e4578654aa156a45"),
+    "NKQ-Q6_K/Hy4.1-flash-Unbound-v1.0-NKQ-Q6_K-00001-of-00003.gguf":
+        (44239401440, "703869fab16b045a4f096a1d8d7bc9d394889591020b68c7720f47c215dca6fe"),
+    "NKQ-Q6_K/Hy4.1-flash-Unbound-v1.0-NKQ-Q6_K-00002-of-00003.gguf":
+        (44993298656, "628ef2824e0e8486329baf07738182ef4b223703fc7f6835d93354798491b8d9"),
+    "NKQ-Q6_K/Hy4.1-flash-Unbound-v1.0-NKQ-Q6_K-00003-of-00003.gguf":
+        (40628934112, "1981797c698714c243709fc5898364315526cc689372237692d77a824ebfe9b3"),
+    "Q8_0/Hy4.1-flash-Unbound-v1.0-Q8_0-00001-of-00004.gguf":
+        (43871064608, "7ec01c49cfe5337753d67b89bf304aec2e2db717e6b91527e37599870f60e24c"),
+    "Q8_0/Hy4.1-flash-Unbound-v1.0-Q8_0-00002-of-00004.gguf":
+        (44126485184, "feb466b828730136f5040f9b0b2bb0717165196a7b97811bf3d50c2a6561c0a8"),
+    "Q8_0/Hy4.1-flash-Unbound-v1.0-Q8_0-00003-of-00004.gguf":
+        (44123748352, "05cbf27d35737f0513cafd618919f9e9158696827af5d9500e53127903fb93b3"),
+    "Q8_0/Hy4.1-flash-Unbound-v1.0-Q8_0-00004-of-00004.gguf":
+        (33377334240, "88ef1485e40431efb9468b35f4a7f3600c2f2eec53eae8f5c008061196c59bea"),
+}
+HY41FLASH_UNBOUND_CAPABILITIES = {
+    "IQ2_M": {"status": "static", "about": "Imatrix 2-bit (52.4 GiB + 33.2 GiB Engram); vision mmproj",
+              "reason": "All trunk projections Q8_0 (static gate passed); real-weight runtime UNVERIFIED"},
+    "NKQ-Q3_K_M": {"status": "static", "about": "Nokeep-Q 3-bit (73.2 GiB + 33.2 GiB Engram); vision mmproj",
+                   "reason": "All trunk projections Q8_0 (static gate passed); real-weight runtime UNVERIFIED"},
+    "NKQ-IQ4_XS": {"status": "static", "about": "Nokeep-Q 4-bit i-quant (80.9 GiB + 33.2 GiB Engram); vision mmproj",
+                   "reason": "All trunk projections Q8_0 (static gate passed); real-weight runtime UNVERIFIED"},
+    "NKQ-Q4_K_M": {"status": "static", "about": "Nokeep-Q 4-bit flagship (91.1 GiB + 33.2 GiB Engram); vision mmproj",
+                   "reason": "All trunk projections Q8_0 (static gate passed); live qualification pending"},
+    "NKQ-Q6_K": {"status": "static", "about": "Nokeep-Q 6-bit (120.9 GiB + 33.2 GiB Engram); vision mmproj",
+                 "reason": "All trunk projections Q8_0 (static gate passed); real-weight runtime UNVERIFIED"},
+    "Q8_0": {"status": "static", "about": "8-bit reference (154.1 GiB + 33.2 GiB Engram); vision mmproj",
+             "reason": "All trunk projections Q8_0 (static gate passed); real-weight runtime UNVERIFIED"},
 }
 CATALOG = [
     # ---- Qwen3.8-Flash-Next (arch "qwen"): the variants the engine's registry lists (setup.py's FAMILIES, 1309-1457)
@@ -2196,7 +2254,7 @@ CATALOG = [
      "id": "xeway-hy41flash-angelslim-{tl}", "ple": 0, "memory_unknown": True, "artifact_bytes_fit": True,
      "max_ctx": 1048576, "vision": False, "match": "angelslim-hy41flash-", "tokenizer": "gguf",
      "tokenizer_suffix": ":6124c78e", "license": "Tencent Hy License 1.0", "args": ["--draft", "off", "--spec", "0", "--mmap-experts"],
-     "needs": "hy4flash", "pin": HY41FLASH_PINS, "capabilities": HY41FLASH_CAPABILITIES,
+     "needs": "hy4flash", "mtp_extract": True, "pin": HY41FLASH_PINS, "capabilities": HY41FLASH_CAPABILITIES,
      "mmap_streamed": HY41FLASH_MMAP, "resident_streamed": HY41FLASH_RESIDENT_STREAMED,
      "quants": {"IQ2_AH": "IQ2_AH, two shards", "IQ2_CH": "IQ2_CH, two shards",
                 "Q3_K": "Q3_K, two shards", "Q4_K_M": "Q4_K_M, two shards", "SPARK": "SPARK-4Bit, one file"}},
@@ -2360,6 +2418,38 @@ CATALOG = [
          "base_revision": "8b1fcd46eae2d962c3ccdab0d1dc929990ac2a07",
          "checkpoint_bytes": 60447863241, "pack_bytes": 60272485278,
      }},
+    # ---- Hy4.1-Flash Unbound v1.0 (nokeep labs): uncensored Nokeep-Q / imatrix ladder (6 builds, all Q8_0 trunk
+    #      projections, zero BF16 ordinary projections), standalone split IQ4_NL Engram table (33.2 GiB, streamed
+    #      via --ple-gguf and fetched via "parts" so backbone bytes stay clean for VRAM/RAM fit), and full BF16 SigLIP2
+    #      vision projector (mmproj-Hy4.1-flash-Unbound-v1.0-BF16.gguf, gated behind BUILDINFO hy4flash-vision).
+    {"family": "hy41flash-unbound", "group": "hy41flash", "author": "nokeep labs (Unbound)",
+     "title": "Hy4.1-Flash Unbound v1.0 (nokeep labs)", "arch": "hy_v4_flash", "serve_arch": "hy_v4_flash",
+     "kind": "gguf", "plain": True, "by": "nokeep labs' uncensored fine-tune of Tencent Hy4.1-Flash (Nokeep-Q + vision)",
+     "engine": "(XeWay: hy_v4_flash runner + vision)",
+     "about": "Uncensored 220B MoE; Nokeep-Q ladder, split IQ4_NL Engram (--ple-gguf), SigLIP2 vision, 1..N cards",
+     "repo": HY41FLASH_UNBOUND_REPO, "revision": HY41FLASH_UNBOUND_REVISION, "pinned_only": True,
+     "pattern": r"^(?P<dir>IQ2_M|NKQ-Q3_K_M|NKQ-IQ4_XS|NKQ-Q4_K_M|NKQ-Q6_K|Q8_0)/"
+                r"Hy4\.1-flash-Unbound-v1\.0-(?P<tier>IQ2_M|NKQ-Q3_K_M|NKQ-IQ4_XS|NKQ-Q4_K_M|NKQ-Q6_K|Q8_0)"
+                r"-(?P<i>\d{5})-of-(?P<n>\d{5})\.gguf$",
+     "dir": "nokeepai-Hy4.1-flash-Unbound-v1.0-{tier}", "pack": None, "pack_args": [],
+     "id": "xeway-hy41flash-unbound-{tl}", "ple": 0, "ple_part": HY41FLASH_UNBOUND_ENGRAM,
+     "memory_unknown": True, "artifact_bytes_fit": True,
+     "max_ctx": 1048576, "vision": True,
+     "mmproj": {"repo": HY41FLASH_UNBOUND_REPO, "path": HY41FLASH_UNBOUND_MMPROJ,
+                "size": HY41FLASH_UNBOUND_MMPROJ_SIZE, "sha256": HY41FLASH_UNBOUND_MMPROJ_SHA},
+     "vision_cfg": {"gpu": False, "max_tokens": 2116, "min_tokens": 4},
+     "parts": [(HY41FLASH_UNBOUND_REPO, HY41FLASH_UNBOUND_ENGRAM,
+                HY41FLASH_UNBOUND_ENGRAM_SIZE, HY41FLASH_UNBOUND_ENGRAM_SHA)],
+     "match": "Hy4.1-flash-Unbound-v1.0-", "tokenizer": "gguf",
+     "tokenizer_suffix": ":opensource", "license": "Tencent Hy License 1.0",
+     "args": ["--draft", "off", "--spec", "0", "--mmap-experts"],
+     "needs": "hy4flash-vision", "pin": HY41FLASH_UNBOUND_PINS, "capabilities": HY41FLASH_UNBOUND_CAPABILITIES,
+     "quants": {"IQ2_M": "2-bit imatrix (52.4 GiB + 33.2 GiB Engram)",
+                "NKQ-Q3_K_M": "Nokeep-Q 3-bit (73.2 GiB + 33.2 GiB Engram)",
+                "NKQ-IQ4_XS": "Nokeep-Q 4-bit i-quant (80.9 GiB + 33.2 GiB Engram)",
+                "NKQ-Q4_K_M": "Nokeep-Q 4-bit flagship (91.1 GiB + 33.2 GiB Engram)",
+                "NKQ-Q6_K": "Nokeep-Q 6-bit (120.9 GiB + 33.2 GiB Engram)",
+                "Q8_0": "8-bit reference (154.1 GiB + 33.2 GiB Engram)"}},
     # ---- NemoChonk Nano (Mistral 5 Nano, llama.cpp's `nemochonk`): 40 layers (8 NoPE MQA + 32 GDP, 28 latent MoE),
     #      scalable across 1..N cards (all-VRAM or NC_SPILL host-RAM routed experts) and 1..16 slots (--batch N), with
     #      Pixtral 1.7B image input (mmproj-BF16.gguf) and ox-ox's BF16 MTP head.  Phase 1 memory model: 11,520 B/tok/slot
@@ -3307,7 +3397,7 @@ ONE_PINNED = 4 * GiB          # page-locked beside those experts: the lend regio
 ONE_SPARE = 8 * GiB           # RAM left free past all that (the engine's own headroom)
 ONE_CONV_MIB, ONE_CONV_SLOTS, ONE_SAVE_MIB = 4096, 2, 4096
 ONE_DROP = ("--layer-split", "--split-device", "--vram-reserve-later-mib")
-ONE_FILES = ("--expert-profile", "--expert-profile-save", "--conversation-save")     # state of its own per layout
+ONE_FILES = ("--expert-profile", "--expert-profile-save", "--expert-usage", "--conversation-save")     # state of its own per layout
 ONE_CAPS = {"--conversation-cache-mib": ONE_CONV_MIB, "--conversation-cache-slots": ONE_CONV_SLOTS,
             "--conversation-save-mib": ONE_SAVE_MIB}
 
@@ -6445,7 +6535,7 @@ def hy4_mtp_sidecar(e: dict, t: dict) -> Path | None:
 
 def build_hy4_mtp_sidecar(e: dict, t: dict, rel: Path, say=print, progress=None) -> str | None:
     """Extract and requantize Hy4.1-Flash's embedded BF16 blk.42 into a Q8e5 MTP sidecar beside shard 1."""
-    if not _is_hy41_family(e) or capability_error(e, t):
+    if not _is_hy41_family(e) or not e.get("mtp_extract") or capability_error(e, t):
         return None
     if not release_lists(rel, "hy4flash-mtp"):
         return None
@@ -6586,6 +6676,12 @@ def write_plain_config(e: dict, t: dict, say=print) -> str | None:
             say("the QSA indexer file is not beside the model: the config was not written")
             return None
         args += ["--qsa-indexer", str(idx), "--qsa", "on"]
+    if e.get("ple_part"):
+        ple_p = t["dir"] / e["ple_part"]
+        if _regular_artifact_size(ple_p) is None:
+            say(f"the split Engram file {ple_p.name} is missing beside the model: no config written")
+            return None
+        args += ["--ple-gguf", str(ple_p)]
     args += e.get("args", [])
     if e.get("data"):
         import shutil
@@ -7246,6 +7342,15 @@ def write_config(e: dict, t: dict, say=print) -> str | None:
                     del a[i:i + (2 if has_val else 1)]
             i = a.index("--prefill") if "--prefill" in a else len(a)
             a[i:i] = ["--spec", "2", "--draft", "off"]
+    if e.get("ple_part"):
+        ple_p = t["dir"] / e["ple_part"]
+        if _regular_artifact_size(ple_p) is None:
+            say(f"the split Engram file {ple_p.name} is missing beside the model: no config written")
+            return None
+        set_arg(cfg, "--ple-gguf", str(ple_p))
+    if e.get("arch") == "hy_v4_flash" and e.get("vision") and release_has(cfg, "hy4flash-vision"):
+        if vision_on_write(e, t, cfg, shards[0], say) and "--vision" not in a:
+            a.append("--vision")
     if "--vision" in a and not vision_on_write(e, t, cfg, shards[0], say):
         while "--vision" in a:
             a.remove("--vision")
@@ -7254,6 +7359,13 @@ def write_config(e: dict, t: dict, say=print) -> str | None:
         v = arg_of(cfg, flag)
         if v:
             setarg(flag, str(Path(v).with_name(f"conv-save-{new}")))
+    v = arg_of(cfg, "--expert-usage")
+    if v:
+        setarg("--expert-usage", str(STATE / f"{new}.usage"))
+    if e["arch"] != "qwen":
+        v = arg_of(cfg, "--expert-profile-save")
+        if v:
+            setarg("--expert-profile-save", str(STATE / f"expert-profile-{new}.bin"))
     # the expert RAM budget is the template's, sized for its own model (IQ3_XXS: 14): a bigger size's experts past
     # its cards then came from the files (UD-Q5_K_XL, 2026-12-14: 14 GiB held 14 of the 46.8 GiB, 33.7 tok/s; 66 GiB
     # held all of it, 44.5 tok/s, prompts 35% faster).  This size's own: what its cards cannot hold and 2 GiB more.
@@ -7587,7 +7699,10 @@ def vision_modes(cfg: dict) -> tuple[list[str], str]:
     v = vision_section(cfg)
     fam = family_of({"cfg": cfg}) or {}
     if fam.get("arch") == "hy_v4_flash":
-        return ["off"], "Hy4.1-Flash has no pinned projector/mmproj; external projector compatibility is UNVERIFIED"
+        if not fam.get("vision"):
+            return ["off"], "Hy4.1-Flash has no pinned projector/mmproj; external projector compatibility is UNVERIFIED"
+        if not release_has(cfg, "hy4flash-vision"):
+            return ["off"], "Hy4.1-Flash pictures need a release with hy4flash-vision"
     if v is None:
         # no section yet: the modes are offered when a reader could be attached, and save_vision attaches it on the
         # first turn-on
@@ -9350,9 +9465,7 @@ def images_supported(cfg: dict | None = None, e: dict | None = None) -> str:
     release that ships xestrata-image can enable it (Qwen families reserve VRAM for gpu_policy=keep; other families
     use gpu_policy=auto)."""
     e = e or family_of({"cfg": cfg or {}})
-    if (e or {}).get("arch") == "hy_v4_flash":
-        return "image generation beside Hy4.1-Flash is UNVERIFIED; no host or GPU qualification has been performed"
-    rel = release_of(cfg) if cfg else ((release_for(e) if e else None) or default_release())
+    rel = (release_of(cfg) if (cfg and cfg.get("exe")) else None) or (release_for(e) if e else None) or default_release()
     if rel is None or not (rel / "engine/xestrata-image").is_file():
         return "the release has no image engine (xestrata-image): run ./install.sh"
     return ""

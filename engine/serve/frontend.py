@@ -62,6 +62,7 @@ def keep_thinking_switch(source: str) -> str:
 HY41FLASH_ARCH = "hy_v4_flash"
 HY41FLASH_FAMILY = "hy41flash"
 HY4_FOUR_EFFORTS = frozenset(("max", "high", "low", "no_think"))
+HY4_TWO_EFFORTS = frozenset(("high", "no_think"))
 HY4_EFFORT = {"none": "no_think", "off": "no_think", "minimal": "no_think", "disabled": "no_think",
               "false": "no_think", "no_think": "no_think", "low": "low", "medium": "high", "high": "high",
               "xhigh": "max", "max": "max", "maximum": "max"}
@@ -92,6 +93,14 @@ def is_hy4_four_effort_template(source: str) -> bool:
         return False
     match = re.search(r"reasoning_effort\s+not\s+in\s+\[([^\]]+)\]", source)
     return match is not None and set(re.findall(r"['\"]([^'\"]+)['\"]", match.group(1))) == HY4_FOUR_EFFORTS
+
+
+def is_hy4_two_effort_template(source: str) -> bool:
+    """Whether a Hy4 template declares exactly high/no_think (upstream tencent/Hy4.1-flash & Unbound v1.0)."""
+    if "hy_start_token" not in source:
+        return False
+    match = re.search(r"reasoning_effort\s+not\s+in\s+\[([^\]]+)\]", source)
+    return match is not None and set(re.findall(r"['\"]([^'\"]+)['\"]", match.group(1))) == HY4_TWO_EFFORTS
 
 
 def hy4_effort(value) -> str:
@@ -166,6 +175,7 @@ class ChatTemplate:
         # straight before the answer or a call, no line break, so #537's quoted-tag rule does not apply to it
         self.think_end_glued = "hy_start_token" in self.source
         self.hy4_four_efforts = is_hy4_four_effort_template(self.source)
+        self.hy4_two_efforts = is_hy4_two_effort_template(self.source)
         # XeWay: GLM-5.3-Flash's thinking efforts (low/high/max, its always-open <think>); Hy4-flash writes GLM's
         # calls but keeps its own efforts (no_think/high/max, read from the template's reasoning_effort as before)
         self.glm_thinking = self.call_form == "glm" and not self.think_end_glued
@@ -256,8 +266,14 @@ class ChatTemplate:
             # the pinned four-effort Hy4.1-Flash template keeps low and maps the other client names through hy4_effort.
             effort = "no_think" if kwargs.get("enable_thinking") is False else kwargs.pop("reasoning_effort")
             if effort is not None:
-                kwargs["reasoning_effort"] = hy4_effort(effort) if self.hy4_four_efforts else {
-                    "none": "no_think", "low": "high", "medium": "high", "xhigh": "max"}.get(str(effort), str(effort))
+                if self.hy4_four_efforts:
+                    kwargs["reasoning_effort"] = hy4_effort(effort)
+                elif self.hy4_two_efforts:
+                    kwargs["reasoning_effort"] = (
+                        "no_think" if hy4_effort(effort) == "no_think" else "high")
+                else:
+                    kwargs["reasoning_effort"] = {
+                        "none": "no_think", "low": "high", "medium": "high", "xhigh": "max"}.get(str(effort), str(effort))
         elif self.harmony and kwargs.get("reasoning_effort") == "xhigh":   # Harmony's efforts: low, medium and high
             kwargs = {**kwargs, "reasoning_effort": "high"}
         elif self.qwen4_efforts:

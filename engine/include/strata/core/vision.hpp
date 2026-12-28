@@ -97,6 +97,8 @@ public:
     VisionOut encode_pair(const float* first_rgb, const float* second_rgb, int64_t width, int64_t height, bool video);
     /// Pixtral/Mistral3 encoding works on CPU (open_cpu), GPU (open), and Dynamic Vision Loan (open_staged).
     bool pixtral() const { return pixtral_; }
+    /// Hy4.1-Flash (hy_v4_flash) vision encoder (CPU, GPU, Dynamic Vision Loan).
+    bool hy4() const { return hy4_; }
     int64_t image_longest_edge() const { return image_longest_edge_; }
     const std::array<float, 3>& image_mean() const { return image_mean_; }
     const std::array<float, 3>& image_std() const { return image_std_; }
@@ -210,6 +212,7 @@ private:
     float eps_ = 1e-6f, rope_theta_ = 10000.f;
     std::array<float, 3> image_mean_{0.5f, 0.5f, 0.5f}, image_std_{0.5f, 0.5f, 0.5f};
     bool pixtral_ = false;
+    bool hy4_ = false;
     bool has_cls_ = false;
     bool neox_rope_ = true;
     bool gelu_erf_mlp_ = false;

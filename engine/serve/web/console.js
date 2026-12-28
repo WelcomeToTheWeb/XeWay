@@ -137,8 +137,9 @@ function wayCards() {
   return own.length ? own : all.slice(0, many);
 }
 // cards beside each other (each runs every layer, or half of each) instead of one after the other
-const sideBySide = (cards) => cards.length > 1 && (S.experts?.tensor || cards.every((c) => !/^\d/.test(c.layers || "")));
+const sideBySide = (cards) => cards.length > 1 && (S.experts?.tensor || cards.every((c) => !/^\d/.test(c.layers || "") && c.layers !== "auto"));
 const layersOf = (c, i) => (S.experts?.tensor || c.layers === "half" ? tr("c.halfLayers", "half of each layer") : !c.layers ? "" : c.layers === "all" ? tr("c.allLayers", "all layers")
+  : c.layers === "auto" && S.experts?.cards?.[i] ? tr("c.layers", "layers {r}", {r: `${S.experts.cards[i].first}–${S.experts.cards[i].last}`})
   : tr("c.layers", "layers {r}", {r: c.layers.replace("end", S.experts?.cards?.[i]?.last ?? "").replace("-", "–")}));
 const unitsOnCard = (x, i) => (x.units || []).filter((u) => x.tensor ? (i < x.cards.length && (u[2] === null || u[2] === i)) : u[2] === i);
 const heldExperts = (x) => !x?.known || x.whole ? 0 : x.tensor ? Math.max(0, ...x.cards.map((c) => c.held)) : x.cards.reduce((a, c) => a + c.held, 0);
