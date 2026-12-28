@@ -1210,6 +1210,19 @@ def build_derived_pack(base_pack: pathlib.Path, out_dir: pathlib.Path, *, expert
         shutil.copytree(tok_src, tok_dst)
     if (base / "LICENSE").is_file():
         shutil.copyfile(base / "LICENSE", out / "LICENSE")
+    dfly_src, dfly_dst = base / "dfly", out / "dfly"
+    if (bm.get("drafter") is not None) and dfly_src.is_dir():
+        if dfly_dst.exists():
+            shutil.rmtree(dfly_dst)
+        dfly_dst.mkdir(parents=True, exist_ok=True)
+        for name in ("tensors.bin", "tensors.txt"):
+            src = dfly_src / name
+            if not src.is_file():
+                raise FileNotFoundError(f"--from-pack lacks {src}")
+            dst = dfly_dst / name
+            if dst.exists() or dst.is_symlink():
+                dst.unlink()
+            os.symlink(src.resolve(), dst)
     base_files = {f["path"]: f for f in bm.get("files") or []}
     files = []
     for p in [out / "model.meta", out / "tensors.txt", out / "tensors.bin", out / "experts.bin",
@@ -1236,6 +1249,15 @@ def build_derived_pack(base_pack: pathlib.Path, out_dir: pathlib.Path, *, expert
             rec = {"path": rel, "bytes": p.stat().st_size}
             if hash_files:
                 rec["sha256"] = _sha256(p)
+            files.append(rec)
+    if dfly_dst.is_dir():
+        for name in ("tensors.txt", "tensors.bin"):
+            p = dfly_dst / name
+            rel = f"dfly/{name}"
+            rec = {"path": rel, "bytes": p.stat().st_size}
+            if hash_files:
+                rec["sha256"] = (_sha256(p) if not base_files.get(rel, {}).get("sha256")
+                                 else base_files[rel]["sha256"])
             files.append(rec)
     man = copy.deepcopy(bm)
     man["created"] = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")

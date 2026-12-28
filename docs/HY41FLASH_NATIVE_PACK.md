@@ -151,5 +151,6 @@ through the iq dequant kernels. Real-weight qualification is still pending.
 - Staging the built pack and its derived tiers to private HF repos and removing the local source
   artifacts after verification (catalog prebuilt repos not yet pinned).
 - Real-weight GPU qualification on 1/2/3+ Arc cards and any speed figures on Intel Arc.
-- Native Hy4.1 vision adapter and DFly draft in the native pack.
+- Native Hy4.1 vision adapter in the native pack; DFly2.1 drafter weights are converted into the
+  `dfly/` sidecar, but the native engine runtime wiring for DFly drafting is still open.
 - The source checkpoint's tokenizer/template parity test against the reference prompt protocol.

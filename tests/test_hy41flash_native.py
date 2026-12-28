@@ -322,6 +322,11 @@ class Hy41NativeTests(unittest.TestCase):
         self.assertEqual(idx["dfly.logit_correction.down_proj.weight"][1], [128, 32])
         self.assertEqual(idx["dfly.lm_head.weight"][0], "Q8_0")
         self.assertIn("dfly/tensors.bin", [f["path"] for f in man["files"]])
+        # a derived tier inherits the base pack's drafter sidecar via symlinks
+        derived = self.root / "pack-dfly-int4"
+        dm = H.build_derived_pack(out, derived, expert_tier="INT4", hash_files=False)
+        self.assertEqual(dm["drafter"]["layers"], 1)
+        self.assertTrue((derived / "dfly" / "tensors.bin").is_symlink())
         # attach to an existing base pack without the sidecar
         dout = self.root / "pack-attach"
         H.build_pack(self.ckpt, dout, hash_files=False)
