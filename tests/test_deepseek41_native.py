@@ -280,9 +280,12 @@ class DeepSeek41NativeTests(unittest.TestCase):
         tokens, added = D.tokenizer_tokens(self.ckpt, 8)
         _, cv = D.engram_token_map(tokens, added)
         self.assertEqual(cv, self.info["config"]["text_config"]["engram_compressed_vocab_size"])
-        self.assertEqual(D.mxfp4_blocks_to_f32(
-            D.N.mxfp4_packed_to_blocks(np.zeros((1, 128), np.uint8), np.full((1, 8), 127, np.uint8)),
-            1, 256).shape, (1, 256))
+        rng = np.random.default_rng(3)
+        packed = rng.integers(0, 256, size=(2, 384), dtype=np.uint8)
+        scales = rng.integers(124, 131, size=(2, 24), dtype=np.uint8)
+        want = D._mxfp4_decode(packed, scales)
+        got = D.mxfp4_blocks_to_f32(D.N.mxfp4_packed_to_blocks(packed, scales), 2, 768)
+        self.assertTrue(np.array_equal(want, got))
 
 
 if __name__ == "__main__":
