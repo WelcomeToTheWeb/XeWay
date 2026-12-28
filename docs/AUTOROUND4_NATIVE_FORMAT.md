@@ -236,25 +236,24 @@ MMQ prompt products (with the min/bias term for INT3/INT2 in `has_min`), CPU row
 (`native_expert.cpp`), `native_expert_supported`/layout geometry, and `native_expert_parity --ar8/--ar3/--ar2`
 (2048×512 synthetic expert, CPU vs GPU vs float reference: **0 failures**, CPU/GPU relative error ~1e-2).
 
-Tier plans: `tools/tier_plans/qwen4-35b-autoround-{int8,int3,int2}.json`.  Real local packs were built from the
-local blockwise-FP8 base source (`/home/webadmin/model-staging/Qwen4-35B-A3B-FP8-96ea0a85`, not an
-AutoRound-calibrated checkpoint) with `--reuse-pack /home/webadmin/xeway-native-auto-round-ar4-v1`, so dense/PLE/
-vision/MTP/tokenizer are shared symlinks and only `experts.bin`/`native_experts.txt`/manifest are new:
+Tier plans: `tools/tier_plans/qwen4-35b-autoround-{int8,int3,int2}.json`.  The earlier local blockwise-FP8-derived
+experiments were superseded on 2026-12-28.  The catalog INT3/INT2 packs are now derived from the AutoRound
+compressed-tensors checkpoint's own INT4 expert weights (`intel-ai/Qwen4-35B-A3B-W4A16-BF16PLE-AutoRound`, revision
+`98de0d6ff9b8407189f1f2c6d505c1c3243fdb3d`; `--tier-model` same checkpoint) with `--reuse-pack
+/home/webadmin/xeway-native-auto-round-ar4-v1`, so dense/PLE/vision/MTP/tokenizer are shared and only
+`experts.bin`/`native_experts.txt`/manifest are new.  The complete packs are staged privately on the Hub and wired
+into the one XeWay Native family entry (`qwen4-35b-autoround-native`, INT4/INT3/INT2 tiles):
 
-| Tier | Pack path | Expert bytes | Total runtime bytes | Manifest SHA-256 | Experts SHA-256 |
-|---|---|---:|---:|---|---|
-| INT8 | `/home/webadmin/xeway-native-auto-round-ar8-v1` | 32,715,571,200 B | 60,278,917,786 B | `d66f513f08a352dcbb096889f1e750648552e19e24254e7016854a4f6c78eb3c` | `b9924ceeac9f6fa4ca6b0bb3651350be6bff25e87dcd7518785b392c25459650` |
-| INT3 | `/home/webadmin/xeway-native-auto-round-ar3-v1` | 13,086,228,480 B | 40,649,575,046 B | `cafdc9ecca6bc0ac1a52c069fd7816c3dac73308bad48cf5f7db8a164774d3d0` | `3b75382fb3fd61be5932175a906107c04f9cfdd72a840acb3d86eeef95275d7d` |
-| INT2 | `/home/webadmin/xeway-native-auto-round-ar2-v1` (removed to free local disk; rebuildable with the same `--reuse-pack` command) | 9,059,696,640 B | 36,623,043,155 B | `a14e3971856bacc9f7dc6c0417d84c00bb52ae133a95fa2ccbe6fd86f7293bb7` | `8db76cd5c5cd5b5ffdb8b4209d70a7a347056848336ba06a82e2999ed2fa1c58` |
+| Tier | Private staged repository (pack files) | Expert bytes | Pack bytes (files + manifest) | Manifest SHA-256 |
+|---|---|---:|---:|---|
+| INT4 | `XeWay/Model-INTx-Autoround` rev `251c3f724993b24ecfeda8dd4abf39bb8839cd76` | 16,609,443,840 B | 44,172,796,674 B | `xeway_model.json` in repo |
+| INT3 | `XeWay/Qwen4-35B-A3B-AutoRound-Native-INT3` rev `65c530d6d5b837923e1daa5c6fe8d2588b57aba9` | 13,086,228,480 B | 40,649,581,590 B | `4f17d8a4a14dae89faebe923ed6deab6a0fd4fbe0a259ebd2050609519ed5593` |
+| INT2 | `XeWay/Qwen4-35B-A3B-AutoRound-Native-INT2` rev `c3d7c3f2690091a3a511530b27fa9afa270b702b` | 9,059,696,640 B | 36,623,049,695 B | `f91dc6ef9037f90e4e8137b0a07d6be02a72971932ae59d0c20c249b436ad21d` |
 
-GPU smoke on `xe0` (build engine `0dd59a8b…`, production untouched on `xe2/32124`):
-INT8 load 98.03 s (cold page cache after builds), `2+2` -> `4`, capital -> `Tokyo`;
-INT3 load 24.01 s, `2+2` -> `4`, capital -> `Tokyo`;
-INT2 load 26.01 s, `2+2` -> `2` (wrong), capital -> sentence containing `Tokyo` (verbose) — 2-bit quality is visibly
-degraded and has not passed a quality gate.  Evidence: `ar-tiers-qual-20261227/smoke.json` and the tier-build logs.
-Catalog tiles stay planned/non-selectable until a calibrated AutoRound checkpoint and full quality/benchmark gates
-exist; MXFP4 is implemented and qualified below, while MXFP8/FP8 compressed-tensors checkpoints remain on the
-vLLM-XPU sidecar path.
+The INT4/INT3/INT2 tiles download the complete staged pack from those private repositories via the TUI/`xeway get`
+(no local re-quantization or upstream checkpoint download is needed for Qwen4 now).  INT3/INT2 bytes were built and
+uploaded; full quality/speed gates for those two tiers remain open, so INT4 stays the qualified primary pack and
+MXFP4 stays the qualified alternative.  MXFP8/FP8 compressed-tensors checkpoints remain on the vLLM-XPU sidecar path.
 
 ## Native MXFP4 experts (`kNativeMxfp4 = 0x58530005`)
 
@@ -332,7 +331,7 @@ disk check, SHA-256 verification, source checkpoint kept for rebuilds).
 | Tier | Upstream checkpoint status (2026-12-27) | Native engine status |
 |---|---|---|
 | INT4 W4A16 | `intel-ai/Qwen4-35B-A3B-W4A16-BF16PLE-AutoRound` present | **implemented and qualified** (`AutoRound4`, this pack) |
-| INT8 / INT3 / INT2 | no AutoRound-calibrated checkpoint published | **native formats/kernels implemented** (`AutoRound8/3/2`, parity pass) and local FP8-derived expert packs built; catalog remains planned until calibrated checkpoint + full quality/speed gates (INT2 smoke quality poor) |
+| INT8 / INT3 / INT2 | no AutoRound-calibrated INT8/3/2 checkpoint published; INT3/INT2 are quantized from Qwen4's own AutoRound INT4 experts | **native formats/kernels implemented** (`AutoRound8/3/2`, parity pass); INT3/INT2 packs staged privately and wired as tiles; INT8 tile planned; full INT3/INT2 quality/speed gates remain open |
 | MXFP4 | `MXFP4-AutoRound`, `MXFP4-Tuning-AutoRound` present (`compressed-tensors`, E2M1 + E8M0/32) | **implemented and qualified** (`kNativeMxfp4` BlockX8 + MXFP8 PLE decoded to Q8_0; real pack, parity/load/core/tools/vision/quality/bench above); catalog/TUI selectable with trade-off note (AR4 remains primary) |
 | MXFP8 | `MXFP8-AutoRound` present (`compressed-tensors`, E4M3 + UE8M0/32) | not yet wired for the Qwen4 native pack (writer refuses MXFP8 experts; use the vLLM-XPU sidecar) |
 | FP8 generic | — | native FP8/compressed-tensors kernels remain deferred (sidecar/GGUF path) |

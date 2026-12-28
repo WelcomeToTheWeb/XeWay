@@ -1,0 +1,7 @@
+{
+  "version": 1,
+  "name": "qwen38-flash-next-autoround-int3-v1",
+  "description": "All 48 routed-expert layers of Qwen3.8-Flash-Next in XeWay native AutoRound3 group-128 layout (3-bit affine codes + fp16 scale/bias per 128, derived from the AutoRound INT4 expert weights).",
+  "default": {"gate": "AutoRound3", "up": "AutoRound3", "down": "AutoRound3"},
+  "layers": []
+}

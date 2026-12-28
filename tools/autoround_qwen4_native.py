@@ -1,6 +1,12 @@
 # SPDX-FileCopyrightText: 2026 the XeWay contributors
 # SPDX-License-Identifier: MIT
-"""Build a GGUF-free XeWay native pack (v1) directly from the AutoRound Qwen4 checkpoint.
+"""Build a GGUF-free XeWay native pack (v1) directly from an AutoRound Qwen4-family checkpoint.
+
+Supports the original Qwen4 compressed-tensors pack-quantized checkpoint and Qwen3.8-Flash-Next's
+AutoRound GPTQ g128 checkpoint (Intel/Qwen3.8-Flash-Next-W4A16-AutoRound).  Every weight comes from
+the selected checkpoint's own tensors: GPTQ qweight/scales/qzeros are transposed into AutoRound4
+group-128 blocks without re-quantization, and INT3/INT2 tiers are derived from those same AutoRound
+INT4 expert weights by `--tier-model` (no other model's checkpoint is needed).
 
 Output directory (``--out``):
 
@@ -355,6 +361,20 @@ def e4m3fn_to_f32(raw) -> np.ndarray:
     return (val * sign).astype(np.float32)
 
 
+def tier_source_format(path: pathlib.Path) -> str:
+    """What one expert matrix in `path` is stored as (for the manifest's tier_source record)."""
+    try:
+        src = A.SourceCheckpoint(path)
+        base = "model.language_model.layers.0.mlp.experts.0.gate_proj"
+        if src.has(base + ".qweight"):
+            return "AutoRound AutoGPTQ W4A16 group-128 qweight/scales/qzeros"
+        if src.has(base + ".weight_packed"):
+            return "AutoRound compressed-tensors W4A16 group-128 weight_packed/weight_scale"
+    except Exception:  # noqa: BLE001 - a non-standard checkpoint falls through to the generic description
+        pass
+    return "BF16/F16/F32 or blockwise F8_E4M3 + .weight_scale_inv"
+
+
 class TierSource:
     """A higher-precision safetensors checkpoint used for expert roles above the AutoRound INT4 tier.
 
@@ -372,7 +392,42 @@ class TierSource:
     def read_matrix(self, layer: int, expert: int, slot: str) -> np.ndarray:
         base = f"model.language_model.layers.{layer}.mlp.experts.{expert}.{slot}.weight"
         if not self.src.has(base):
-            raise KeyError(f"tier model {self.path} has no {base}")
+            # A compressed-tensors AutoRound checkpoint stores weight_packed/weight_scale; decode it to
+            # float32 so INT3/INT2 tiers can be derived from this same checkpoint (no other model source).
+            pbase = base[:-len(".weight")]
+            pname, psname = pbase + ".weight_packed", pbase + ".weight_scale"
+            if self.src.has(pname):
+                pinfo = self.src.require(pname, "I32")
+                if len(pinfo[2]) != 2:
+                    raise ValueError(f"{pname}: expected a 2-D matrix, got shape {pinfo[2]}")
+                out_f, words = int(pinfo[2][0]), int(pinfo[2][1])
+                in_f = words * 8
+                sinfo = self.src.require(psname, "F16", [out_f, in_f // 128])
+                packed = self.src.view(pname, "<i4", [out_f, words])
+                scale = self.src.view(psname, "<f2", [out_f, in_f // 128])
+                vals = A.compressed_autoround_dequant_rows(packed, scale, out_f, in_f)
+                if not np.isfinite(vals).all():
+                    raise ValueError(f"{pname}: non-finite value in tier source")
+                return vals
+            # AutoRound auto_gptq checkpoints store qweight/scales/qzeros; decode likewise.
+            qbase = base[:-len(".weight")]
+            qname, sname, zname = qbase + ".qweight", qbase + ".scales", qbase + ".qzeros"
+            if not self.src.has(qname):
+                raise KeyError(f"tier model {self.path} has no {base} or {qname}")
+            qinfo = self.src.require(qname, "I32")
+            qshape = qinfo[2]
+            if len(qshape) != 2:
+                raise ValueError(f"{qname}: expected a 2-D matrix, got shape {qshape}")
+            in_f, out_f = int(qshape[0]) * 8, int(qshape[1])
+            sinfo = self.src.require(sname, "F16", [in_f // 128, out_f])
+            zinfo = self.src.require(zname, "I32", [in_f // 128, out_f // 8])
+            qw = self.src.view(qname, "<i4", [in_f // 8, out_f])
+            sc = self.src.view(sname, "<f2", [in_f // 128, out_f])
+            qz = self.src.view(zname, "<i4", [in_f // 128, out_f // 8])
+            vals = A.gptq_dequant_rows(qw, sc, qz, out_f, in_f)
+            if not np.isfinite(vals).all():
+                raise ValueError(f"{qname}: non-finite value in tier source")
+            return vals
         info = self.src.require(base)
         dtype, shape = info[1], info[2]
         if len(shape) != 2:
@@ -656,7 +711,8 @@ class NativePackWriter:
     def __init__(self, metadata: list[tuple[str, str, object]], out_dir: pathlib.Path, hash_files: bool = True,
                  q8_dense: bool = False, mtp_experts: str = "q2_0", ple_format: str = "q8_0",
                  expert_tiers=None, tier_model: pathlib.Path | str | None = None,
-                 reuse_pack: pathlib.Path | str | None = None):
+                 reuse_pack: pathlib.Path | str | None = None,
+                 ple_model: pathlib.Path | str | None = None):
         self.metadata = metadata
         self.out_dir = pathlib.Path(out_dir)
         self.hash_files = hash_files
@@ -665,6 +721,7 @@ class NativePackWriter:
         self.ple_format = ple_format if ple_format in ("bf16", "q8_0") else "q8_0"
         self.expert_tiers_input = expert_tiers
         self.tier_model = pathlib.Path(tier_model) if tier_model else None
+        self.ple_model = pathlib.Path(ple_model) if ple_model else None
         self.reuse_dir = pathlib.Path(reuse_pack) if reuse_pack else None
         self._tier_source = None
         self._ar4_source = None
@@ -1133,14 +1190,29 @@ class NativePackWriter:
         tmp = tempfile.TemporaryFile(dir=self.out_dir)
         for e in range(n_expert):
             base = f"model.language_model.layers.{layer}.mlp.experts.{e}.{slot}"
-            pname, sname = base + ".weight_packed", base + ".weight_scale"
-            src.require(pname, "I32", [out_f, in_f // 8])
-            src.require(sname, "F16", [out_f, blocks])
-            raw_p = np.asarray(src.raw_view(pname), dtype=np.uint8).reshape(out_f, blocks, 64)
-            raw_s = np.asarray(src.raw_view(sname), dtype=np.uint8).reshape(out_f, blocks, 2)
-            out = np.empty((out_f, blocks, 66), dtype=np.uint8)
-            out[:, :, :64] = raw_p
-            out[:, :, 64:66] = raw_s
+            if src.has(base + ".weight_packed"):
+                pname, sname = base + ".weight_packed", base + ".weight_scale"
+                src.require(pname, "I32", [out_f, in_f // 8])
+                src.require(sname, "F16", [out_f, blocks])
+                raw_p = np.asarray(src.raw_view(pname), dtype=np.uint8).reshape(out_f, blocks, 64)
+                raw_s = np.asarray(src.raw_view(sname), dtype=np.uint8).reshape(out_f, blocks, 2)
+                out = np.empty((out_f, blocks, 66), dtype=np.uint8)
+                out[:, :, :64] = raw_p
+                out[:, :, 64:66] = raw_s
+            elif src.has(base + ".qweight"):
+                # AutoRound auto_gptq layout: qweight I32 [in/8, out], scales F16 [groups, out],
+                # qzeros I32 [groups, out/8] symmetric 0x77777777.  Transpose the little-endian words and
+                # scales into the same row-major group-128 code bytes + fp16 scale as compressed-tensors.
+                qname, sname, zname = base + ".qweight", base + ".scales", base + ".qzeros"
+                src.require(qname, "I32", [in_f // 8, out_f])
+                src.require(sname, "F16", [blocks, out_f])
+                src.require(zname, "I32", [blocks, out_f // 8])
+                qw = np.asarray(src.raw_view(qname), dtype=np.uint8).view("<i4").reshape(in_f // 8, out_f)
+                sc = np.asarray(src.raw_view(sname), dtype=np.uint8).view("<f2").reshape(blocks, out_f)
+                qz = np.asarray(src.raw_view(zname), dtype=np.uint8).view("<i4").reshape(blocks, out_f // 8)
+                out = A.gptq_to_ar4_blocks(qw, sc, qz, out_f, in_f)
+            else:
+                raise KeyError(f"{base}: neither weight_packed nor qweight present")
             tmp.write(out.tobytes())
         tmp.flush()
         tmp.seek(0)
@@ -1444,7 +1516,27 @@ class NativePackWriter:
 
     def _write_ple(self, ckpt: pathlib.Path, ple_format: str | None = None) -> dict:
         ple_format = ple_format or self.ple_format
-        src = A.SourceCheckpoint(ckpt)
+        ple_ckpt = self.ple_model if self.ple_model is not None else ckpt
+        src = A.SourceCheckpoint(ple_ckpt)
+        # An optional separate FP8 PLE table may carry one scalar scale (F8_E4M3 shards +
+        # ngram_embedding.weight_scale BF16 [1]); read it once before the shard loop.  The Qwen3.8
+        # pack uses the checkpoint's own BF16 PLE shards, not this path.
+        global_scale = None
+        for gname in src.where:
+            if gname.endswith(".ngram_embedding.weight_scale"):
+                ginfo = src.require(gname)
+                graw = src.raw_view(gname)
+                if ginfo[1] == "BF16":
+                    gv = A.bf16_to_f32(graw).reshape(-1)
+                elif ginfo[1] == "F16":
+                    gv = np.asarray(graw.view("<f2"), dtype=np.float32).reshape(-1)
+                elif ginfo[1] == "F32":
+                    gv = np.asarray(graw.view("<f4"), dtype=np.float32).reshape(-1)
+                else:
+                    raise ValueError(f"{gname}: unsupported PLE scale dtype {ginfo[1]}")
+                if gv.size != 1 or not np.isfinite(gv).all():
+                    raise ValueError(f"{gname}: expected one finite scalar, got shape {ginfo[2]}")
+                global_scale = float(gv[0])
         shards = []
         for name in src.where:
             if ".layers." in name and ".ple.ple_embedding.ngram_embedding.shard_" in name and name.endswith(".weight"):
@@ -1459,6 +1551,7 @@ class NativePackWriter:
         dim = None
         ple_path = self.out_dir / "ple.bin"
         mx_decoded = False
+        fp8_decoded = False
         e4_lut = None
         e8_lut = None
         with open(ple_path, "wb") as fh:
@@ -1498,6 +1591,25 @@ class NativePackWriter:
                             u = arr.astype(np.float32).view(np.uint32)
                             bf = ((u + np.uint32(0x7FFF) + ((u >> 16) & 1)) >> 16).astype("<u2")
                             fh.write(bf.tobytes())
+                elif info[1] in ("F8_E4M3", "F8_E4M3FN"):
+                    if global_scale is None:
+                        raise ValueError(f"{name}: FP8 PLE table has no ngram_embedding.weight_scale")
+                    if ple_format == "q8_0" and dim % 32:
+                        raise ValueError(f"Q8_0 PLE needs head_dim % 32 == 0, got {dim}")
+                    fp8_decoded = True
+                    if e4_lut is None:
+                        e4_lut = e4m3fn_to_f32(np.arange(256, dtype=np.uint8))
+                    raw = src.raw_view(name)
+                    chunk = 32768
+                    for r0 in range(0, shard_rows, chunk):
+                        r1 = min(shard_rows, r0 + chunk)
+                        arr = e4_lut[raw[r0 * dim:r1 * dim]].reshape(r1 - r0, dim) * np.float32(global_scale)
+                        if ple_format == "q8_0":
+                            fh.write(A.q8_0_rows(arr).tobytes())
+                        else:
+                            u = np.ascontiguousarray(arr, dtype=np.float32).view(np.uint32)
+                            bf = ((u + np.uint32(0x7FFF) + ((u >> 16) & 1)) >> 16).astype("<u2")
+                            fh.write(bf.tobytes())
                 elif info[1] == "BF16":
                     if ple_format == "q8_0":
                         if dim % 32:
@@ -1515,13 +1627,16 @@ class NativePackWriter:
                     raise ValueError(f"{name}: unsupported PLE tensor dtype {info[1]}")
                 rows += shard_rows
         fmt = "Q8_0" if ple_format == "q8_0" else "BF16"
-        status = "mxfp8-decoded-q8_0" if (mx_decoded and ple_format == "q8_0") else \
-                 "mxfp8-decoded-bf16" if mx_decoded else \
-                 ("raw-q8_0" if ple_format == "q8_0" else "raw-bf16")
+        status = ("mxfp8-decoded-" if mx_decoded else "fp8-decoded-" if fp8_decoded else "raw-") + \
+                 ("q8_0" if ple_format == "q8_0" else "bf16")
         out = {"status": status, "format": fmt, "file": "ple.bin", "shards": len(shards), "rows": rows,
                "head_dim": dim, "bytes": ple_path.stat().st_size}
+        if self.ple_model is not None:
+            out["ple_checkpoint"] = str(ple_ckpt.resolve())
         if mx_decoded:
             out["source_format"] = "MXFP8 F8_E4M3 group-32 E8M0"
+        elif fp8_decoded:
+            out["source_format"] = f"F8_E4M3 scalar weight_scale {global_scale}"
         return out
 
     def _tokenizer(self, ckpt: pathlib.Path, vocab_size: int) -> dict:
@@ -1545,7 +1660,9 @@ class NativePackWriter:
             reuse_manifest = json.loads((self.reuse_dir / "xeway_model.json").read_text(encoding="utf-8"))
             for entry in reuse_manifest.get("files", []):
                 rel = entry["path"]
-                if rel in ("experts.bin", "native_experts.txt", "xeway_model.json"):
+                # model.meta is rewritten below: never symlink it back into the frozen pack (writing through
+                # that link would touch the reference pack).
+                if rel in ("experts.bin", "native_experts.txt", "model.meta", "xeway_model.json"):
                     continue
                 src = self.reuse_dir / rel
                 dst = self.out_dir / rel
@@ -1605,8 +1722,14 @@ class NativePackWriter:
             for fmt in tier_formats
         }
         uniform_q4 = tier_formats == ["Q4_0"]
-        if "Mxfp4" in self.expert_format_bytes:
-            src_repo = os.environ.get("XEWAY_SOURCE_REPO", "intel-ai/Qwen4-35B-A3B-MXFP4-AutoRound")
+        if os.environ.get("XEWAY_SOURCE_REPO"):
+            src_repo = os.environ["XEWAY_SOURCE_REPO"]
+            src_rev = os.environ.get("XEWAY_SOURCE_REVISION", "unpinned")
+        elif "Mxfp4" in self.expert_format_bytes:
+            src_repo = "intel-ai/Qwen4-35B-A3B-MXFP4-AutoRound"
+            src_rev = "unpinned"
+        elif cfg.get("quantization_config", {}).get("quant_method") == "auto-round":
+            src_repo = "Intel/Qwen3.8-Flash-Next-W4A16-AutoRound"
             src_rev = os.environ.get("XEWAY_SOURCE_REVISION", "unpinned")
         else:
             src_repo = "intel-ai/Qwen4-35B-A3B-W4A16-BF16PLE-AutoRound"
@@ -1616,11 +1739,19 @@ class NativePackWriter:
             "revision": src_rev,
             "checkpoint": str(ckpt.resolve()),
         }
+        tcfg = cfg.get("text_config", {})
+        hidden_size = int(tcfg.get("hidden_size", 0))
+        geometry = os.environ.get("XEWAY_GEOMETRY")
+        if not geometry:
+            if n_layers == 48 and hidden_size == 2560:
+                geometry = "flash_next"
+            else:
+                geometry = "qwen4_35b_a3b"
         if self.tier_model is not None and not uniform_q4:
             source_info["tier_source"] = {
                 "checkpoint": str(self.tier_model.resolve()),
                 "roles": "all expert roles whose format is not Q4_0",
-                "format": "BF16/F16/F32 or blockwise F8_E4M3 + .weight_scale_inv",
+                "format": tier_source_format(self.tier_model),
             }
         if uniform_q4:
             expert_quant = {
@@ -1663,7 +1794,7 @@ class NativePackWriter:
             "created": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "source": source_info,
             "architecture": "qwen4exp",
-            "geometry": "qwen4_35b_a3b",
+            "geometry": geometry,
             "config": {
                 "hidden_size": int(cfg["text_config"]["hidden_size"]),
                 "num_hidden_layers": n_layers,
@@ -1718,7 +1849,8 @@ def roles_n_expert(writer: NativePackWriter) -> int:
 def build_native_pack(ckpt: pathlib.Path, out_dir: pathlib.Path, hash_files: bool = True,
                       q8_dense: bool = False, mtp_experts: str = "q2_0", ple_format: str = "q8_0",
                       expert_tiers=None, tier_model: pathlib.Path | str | None = None,
-                      reuse_pack: pathlib.Path | str | None = None) -> dict:
+                      reuse_pack: pathlib.Path | str | None = None,
+                      ple_model: pathlib.Path | str | None = None) -> dict:
     """Run the converter's tensor mapping through NativePackWriter and write the native pack."""
     ckpt = pathlib.Path(ckpt)
     out_dir = pathlib.Path(out_dir)
@@ -1730,7 +1862,20 @@ def build_native_pack(ckpt: pathlib.Path, out_dir: pathlib.Path, hash_files: boo
     # own calibrated checkpoints/kernels; fail early with the actual tier.
     qcfg = cfg.get("quantization_config") or {}
     mxfp4_ckpt = False
-    if isinstance(qcfg, dict) and qcfg.get("quant_method") == "compressed-tensors":
+    gptq_ckpt = False
+    if isinstance(qcfg, dict) and qcfg.get("quant_method") == "auto-round":
+        bits = int(qcfg.get("bits", 0) or 0)
+        group = int(qcfg.get("group_size", 0) or 0)
+        fmt = qcfg.get("packing_format")
+        if not (bits == 4 and group == 128 and bool(qcfg.get("sym", True))
+                and str(fmt or "").startswith("auto_round:auto_gptq")):
+            raise ValueError(f"native pack writer supports AutoRound GPTQ only at 4-bit group-128 symmetric "
+                             f"(auto_round:auto_gptq); got bits={bits} group={group} sym={qcfg.get('sym')} "
+                             f"format={fmt!r}")
+        if qcfg.get("data_type") != "int":
+            raise ValueError(f"native pack writer supports integer AutoRound GPTQ, got data_type={qcfg.get('data_type')!r}")
+        gptq_ckpt = True
+    elif isinstance(qcfg, dict) and qcfg.get("quant_method") == "compressed-tensors":
         groups = qcfg.get("config_groups") or {}
         glist = [g for g in groups.values() if isinstance(g, dict)] if isinstance(groups, dict) else []
         mxfp4_groups = [
@@ -1776,12 +1921,16 @@ def build_native_pack(ckpt: pathlib.Path, out_dir: pathlib.Path, hash_files: boo
             raise ValueError(f"native pack writer supports {supported} only; {why}")
     if mxfp4_ckpt and expert_tiers is None:
         expert_tiers = ROOT / "tools/tier_plans/qwen4-35b-autoround-mxfp4.json"
+    if gptq_ckpt and expert_tiers is None:
+        default_plan = ROOT / "tools/tier_plans/qwen38-flash-next-autoround-int4.json"
+        if default_plan.is_file():
+            expert_tiers = default_plan
     holder: dict = {}
 
     def factory(meta):
         w = NativePackWriter(meta, out_dir, hash_files=hash_files, q8_dense=q8_dense, mtp_experts=mtp_experts,
                              ple_format=ple_format, expert_tiers=expert_tiers, tier_model=tier_model,
-                             reuse_pack=reuse_pack)
+                             reuse_pack=reuse_pack, ple_model=ple_model)
         holder["w"] = w
         return w
 
@@ -1814,16 +1963,21 @@ def main() -> int:
     ap.add_argument("--expert-tiers", metavar="PLAN.json",
                     help="per-layer/role expert format plan (version 1 JSON; see docs/NATIVE_TIERED_EXPERTS.md)")
     ap.add_argument("--tier-model", metavar="DIR",
-                    help="higher-precision safetensors checkpoint (BF16/F16/F32 or blockwise FP8) used for roles "
-                         "whose --expert-tiers format is not Q4_0")
+                    help="source checkpoint for roles whose --expert-tiers format is not Q4_0: a BF16/F16/F32 or "
+                         "blockwise-FP8 safetensors checkpoint, or an AutoRound checkpoint (compressed-tensors "
+                         "weight_packed/weight_scale or GPTQ qweight/scales/qzeros) to derive tiers from its own "
+                         "INT4 experts")
     ap.add_argument("--reuse-pack", metavar="DIR",
                     help="an existing native pack whose unchanged dense/PLE/vision/MTP/tokenizer files are symlinked "
                          "into the new pack; only experts.bin, native_experts.txt and the manifest are written")
+    ap.add_argument("--ple-model", metavar="DIR",
+                    help="optional separate checkpoint directory holding the PLE n-gram table (e.g. the Qwen3.8 "
+                         "fp8 PLE table shards, or a checkpoint whose PLE shards were split out)")
     args = ap.parse_args()
     manifest = build_native_pack(pathlib.Path(args.model), pathlib.Path(args.out), hash_files=not args.no_hash,
                                  q8_dense=args.q8_dense, mtp_experts=args.mtp_experts, ple_format=args.ple_format,
                                  expert_tiers=args.expert_tiers, tier_model=args.tier_model,
-                                 reuse_pack=args.reuse_pack)
+                                 reuse_pack=args.reuse_pack, ple_model=args.ple_model)
     print(json.dumps({"format": manifest["format"], "dense": manifest["dense"], "experts": manifest["experts"],
                       "ple": manifest["ple"], "tokenizer": manifest["tokenizer"]}, indent=2))
     return 0

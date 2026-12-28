@@ -23,9 +23,13 @@ Version **1.3.0** · Linux · Intel Arc only (Battlemage and Alchemist) · [mode
 - **Big models on desktop GPUs.** Mixture-of-experts models from 6 GB up to 94 GB: the experts that don't fit in VRAM
   sit in RAM, and the most used ones are cached on the card. Example: Qwen3.8 Flash-Next (an 84 GB model) decodes at
   about 75 tok/s on a single 32 GB Arc Pro B70.
-- **Intel-native quantization.** The catalog includes Intel's **AutoRound W4A16** Qwen4 variant, prepared locally for
-  XeWay's Intel GGUF path: higher fixed quality than UD-Q4_K_XL (21/24 vs 19/24) at throughput parity, with a local
-  NVMe/SSD requirement for its BF16 PLE table. See [MODELS.md](MODELS.md#qwen4-35b-a3b-w4a16-autoround-intel-local).
+- **Intel-native quantization.** XeWay Native carries the GGUF-free AutoRound packs for **Qwen4-35B-A3B** (AutoRound
+  W4A16 INT4: higher fixed quality than UD-Q4_K_XL, 21/24 vs 19/24, at throughput parity; INT3/INT2 staged privately)
+  and **Qwen3.8-Flash-Next** (one **XeWay Native** model entry with INT4/INT3/INT2, built from Intel's own AutoRound
+  checkpoint; one-card measured: basic 5/5, quality 19/24 vs matched Unsloth UD-Q4_K_XL 20/24, decode 38.2/40.9 vs
+  29.6/30.5 tok/s c=1/c=2). Keep the packs on local NVMe/SSD; the TUI/`xeway get` downloads the staged private packs
+  prebuilt (private Hub token). See [MODELS.md](MODELS.md#qwen4-35b-a3b-w4a16-autoround-intel-local) and
+  [MODELS.md](MODELS.md#qwen38-flash-next-xeway-native-autoround-int4int3int2-staged).
 - **Fast decoding.** Speculative decoding with each model's MTP draft layer: about 125 tok/s on Qwen4-35B-A3B on one
   card.
 - **Drop-in APIs.** OpenAI (`/v1/chat/completions`, `/v1/responses`, `/v1/completions`), Anthropic (`/v1/messages`),

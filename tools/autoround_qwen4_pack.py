@@ -305,6 +305,84 @@ def autoround_packed_to_q4_0_rows(packed: np.ndarray, scale: np.ndarray) -> np.n
     return result.reshape(out_f, in_f // 32 * 18)
 
 
+AR_QZEROS_CONSTANT = 0x77777777
+
+
+def gptq_validate(qweight: np.ndarray, scales: np.ndarray, qzeros: np.ndarray,
+                  out_f: int, in_f: int, group: int = 128) -> None:
+    """Check AutoRound ``auto_round:auto_gptq`` g128 symmetric expert matrices (qweight/scales/qzeros).
+
+    Layout: qweight I32 [in/8, out] (8 codes per word along the input, lowest code first), scales F16
+    [in/group, out], qzeros I32 [in/group, out/8] all ``0x77777777`` (AutoRound's symmetric marker;
+    values decode as ``(code - 8) * scale``).
+    """
+    if in_f <= 0 or out_f <= 0 or in_f % group:
+        raise ValueError(f"GPTQ matrix {out_f}x{in_f} is not a multiple of group {group}")
+    groups = in_f // group
+    qw = np.asarray(qweight, dtype="<i4")
+    sc = np.asarray(scales, dtype="<f2")
+    qz = np.asarray(qzeros, dtype="<i4")
+    if qw.shape != (in_f // 8, out_f):
+        raise ValueError(f"GPTQ qweight shape {list(qw.shape)}, expected [{in_f // 8}, {out_f}]")
+    if sc.shape != (groups, out_f):
+        raise ValueError(f"GPTQ scales shape {list(sc.shape)}, expected [{groups}, {out_f}]")
+    if qz.shape != (groups, out_f // 8):
+        raise ValueError(f"GPTQ qzeros shape {list(qz.shape)}, expected [{groups}, {out_f // 8}]")
+    if qz.size and not np.all(qz == np.int32(AR_QZEROS_CONSTANT)):
+        raise ValueError(f"GPTQ qzeros are not symmetric 0x{AR_QZEROS_CONSTANT:08x} everywhere")
+
+
+def compressed_autoround_dequant_rows(packed: np.ndarray, scale: np.ndarray,
+                                      out_f: int, in_f: int) -> np.ndarray:
+    """compressed-tensors AutoRound INT4 group-128 rows -> float32 [out, in] (for tier requantization)."""
+    if in_f <= 0 or in_f % 128 or out_f <= 0:
+        raise ValueError(f"compressed-tensors AutoRound shape {out_f}x{in_f} is not group-128")
+    p = np.ascontiguousarray(packed, dtype="<i4")
+    s = np.ascontiguousarray(scale, dtype="<f2")
+    blocks = in_f // 128
+    if p.shape != (out_f, in_f // 8):
+        raise ValueError(f"AutoRound weight_packed shape {list(p.shape)}, expected [{out_f}, {in_f // 8}]")
+    if s.shape != (out_f, blocks):
+        raise ValueError(f"AutoRound weight_scale shape {list(s.shape)}, expected [{out_f}, {blocks}]")
+    b = p.view(np.uint8).reshape(out_f, blocks, 64)
+    codes = np.empty((out_f, blocks, 128), dtype=np.uint8)
+    codes[:, :, 0::2] = b & 0x0F
+    codes[:, :, 1::2] = b >> 4
+    sc = s.astype(np.float32)[:, :, None]
+    return ((codes.astype(np.float32) - 8.0) * sc).reshape(out_f, in_f)
+
+
+def gptq_to_ar4_blocks(qweight: np.ndarray, scales: np.ndarray, qzeros: np.ndarray,
+                       out_f: int, in_f: int, group: int = 128) -> np.ndarray:
+    """AutoRound GPTQ g128 expert tensors -> native AutoRound4 blocks [out, in/128, 66] (layout-only)."""
+    gptq_validate(qweight, scales, qzeros, out_f, in_f, group)
+    blocks = in_f // group
+    if group != 128:
+        raise ValueError(f"AutoRound4 is group-128, got group {group}")
+    qbytes = np.ascontiguousarray(qweight, dtype="<i4").view(np.uint8).reshape(
+        blocks, 16, out_f, 4).transpose(2, 0, 1, 3).reshape(out_f, blocks, 64)
+    sbytes = np.ascontiguousarray(scales, dtype="<f2").view(np.uint8).reshape(
+        blocks, out_f, 2).transpose(1, 0, 2).reshape(out_f, blocks, 2)
+    out = np.empty((out_f, blocks, 66), dtype=np.uint8)
+    out[:, :, :64] = qbytes
+    out[:, :, 64:66] = sbytes
+    return out
+
+
+def gptq_dequant_rows(qweight: np.ndarray, scales: np.ndarray, qzeros: np.ndarray,
+                      out_f: int, in_f: int, group: int = 128) -> np.ndarray:
+    """Decode AutoRound GPTQ g128 symmetric weights -> float32 [out, in] (for tier requantization)."""
+    gptq_validate(qweight, scales, qzeros, out_f, in_f, group)
+    qw = np.asarray(qweight, dtype="<i4")
+    sc = np.asarray(scales, dtype="<f2")
+    raw = np.ascontiguousarray(qw.T).view(np.uint8)      # [out, in/2] code pairs
+    codes = np.empty((out_f, in_f), dtype=np.uint8)
+    codes[:, 0::2] = raw & 0x0F
+    codes[:, 1::2] = raw >> 4
+    scale = np.repeat(sc.T.astype(np.float32), group, axis=1)
+    return (codes.astype(np.float32) - 8.0) * scale
+
+
 def _metadata_from_config(cfg: dict, src: SourceCheckpoint) -> list[tuple[str, str, object]]:
     tc = cfg["text_config"]
     arch = "qwen4exp"
@@ -334,8 +412,9 @@ def _metadata_from_config(cfg: dict, src: SourceCheckpoint) -> list[tuple[str, s
     ssm_inner = int(tc["linear_num_value_heads"]) * int(tc["linear_value_head_dim"])
     meta: list[tuple[str, str, object]] = [
         ("general.architecture", "string", arch),
-        ("general.name", "string", "Qwen4-35B-A3B W4A16 (AutoRound, BF16 PLE)"),
-        ("general.license", "string", "apache-2.0"),
+        ("general.name", "string", os.environ.get("XEWAY_MODEL_NAME")
+         or cfg.get("_name_or_path") or "Qwen4-35B-A3B W4A16 (AutoRound, BF16 PLE)"),
+        ("general.license", "string", os.environ.get("XEWAY_MODEL_LICENSE", "apache-2.0")),
         ("general.quantization_version", "u32", 2),
         (f"{arch}.block_count", "u32", n_layers + n_mtp),
         (f"{arch}.nextn_predict_layers", "u32", n_mtp),
@@ -528,6 +607,28 @@ def _check_q4_0_autoround_expert(packed, scale, out_f, in_f, q4blob):
         raise AssertionError("expert 0 scales contain non-finite values")
 
 
+def _add_q4_0_from_gptq_exps(w, src: SourceCheckpoint, dst: str, layer: int, slot: str,
+                              shape: list[int]):
+    """Validate AutoRound GPTQ g128 symmetric expert tensors and register their Q4_0 callback."""
+    out_f, in_f = int(shape[1]), int(shape[0])
+    n_expert = int(shape[2])
+    base = f"model.language_model.layers.{layer}.mlp.experts."
+    for e in range(n_expert):
+        src.require(f"{base}{e}.{slot}.qweight", "I32", [in_f // 8, out_f])
+        src.require(f"{base}{e}.{slot}.scales", "F16", [in_f // 128, out_f])
+        src.require(f"{base}{e}.{slot}.qzeros", "I32", [in_f // 128, out_f // 8])
+
+    def write(f):
+        for e in range(n_expert):
+            qw = src.view(f"{base}{e}.{slot}.qweight", "<i4", [in_f // 8, out_f])
+            sc = src.view(f"{base}{e}.{slot}.scales", "<f2", [in_f // 128, out_f])
+            qz = src.view(f"{base}{e}.{slot}.qzeros", "<i4", [in_f // 128, out_f // 8])
+            mat = gptq_dequant_rows(qw, sc, qz, out_f, in_f)
+            f.write(q4_0_rows(mat).tobytes())
+
+    w.add_tensor(dst, "Q4_0", shape, write)
+
+
 def _add_mxfp4_from_ct_exps(w, src: SourceCheckpoint, dst: str, layer: int, slot: str,
                              shape: list[int]):
     """Validate a compressed-tensors MXFP4 expert role and register its geometry callback.
@@ -635,6 +736,10 @@ def build_main_gguf(ckpt: pathlib.Path, out_path: pathlib.Path, cfg: dict | None
         and isinstance(g.get("weights"), dict) and g["weights"].get("num_bits") == 4
         and str(g["weights"].get("type")) == "float" and g["weights"].get("group_size") == 32
         for g in groups.values())
+    gptq_exps = (isinstance(qcfg, dict) and qcfg.get("quant_method") == "auto-round"
+                 and int(qcfg.get("bits", 0) or 0) == 4 and int(qcfg.get("group_size", 0) or 0) == 128
+                 and bool(qcfg.get("sym", True))
+                 and str(qcfg.get("packing_format", "")).startswith("auto_round:auto_gptq"))
     meta = _metadata_from_config(cfg, src)
     w = StreamingGgufWriter(meta)
 
@@ -694,6 +799,12 @@ def build_main_gguf(ckpt: pathlib.Path, out_path: pathlib.Path, cfg: dict | None
                 _add_q4_0_from_autoround_exps(w, src, dp + f"ffn_{gslot}_exps.weight",
                                               int(dp.split(".")[1]), slot,
                                               [in_f, out_f, n_expert])
+        elif src_expert_fmt == "gptq":
+            for slot, gslot in (("gate_proj", "gate"), ("up_proj", "up"), ("down_proj", "down")):
+                out_f, in_f = (n_ff, hidden) if slot != "down_proj" else (hidden, n_ff)
+                _add_q4_0_from_gptq_exps(w, src, dp + f"ffn_{gslot}_exps.weight",
+                                         int(dp.split(".")[1]), slot,
+                                         [in_f, out_f, n_expert])
         else:
             exp_base = hp + "mlp.experts"
             for slot, gslot in (("gate_proj", "gate"), ("up_proj", "up"), ("down_proj", "down")):
@@ -744,8 +855,8 @@ def build_main_gguf(ckpt: pathlib.Path, out_path: pathlib.Path, cfg: dict | None
 
     for l in range(n_layers):
         hp = f"model.language_model.layers.{l}."
-        add_layer(hp, f"blk.{l}.", layer_types[l], exps_autoround=not mxfp4_exps,
-                  src_expert_fmt="mxfp4" if mxfp4_exps else "autoround")
+        add_layer(hp, f"blk.{l}.", layer_types[l], exps_autoround=not (mxfp4_exps or gptq_exps),
+                  src_expert_fmt="mxfp4" if mxfp4_exps else ("gptq" if gptq_exps else "autoround"))
         if src.has(hp + "ple.key_proj.weight"):
             _add_raw_bf16(w, src, f"blk.{l}.ple_key.weight", hp + "ple.key_proj.weight", [hidden, hc_dim])
             _add_raw_bf16(w, src, f"blk.{l}.ple_value.weight", hp + "ple.value_proj.weight", [hidden, hidden])
@@ -941,6 +1052,24 @@ def _build_mmproj_tensors(w, src: SourceCheckpoint, out_path: pathlib.Path, dept
             "header_bytes": header, "data_bytes": data, "depth": depth}
 
 
+def promote_template_specials(tk, tmpl: str | None) -> list[str]:
+    """Promote added tokens the chat template writes (e.g. <think>) to CONTROL (type 3).
+
+    Some checkpoints mark protocol literals in `added_tokens` with special=false; Hugging Face still matches
+    every added token whole, but the engine's type-1 tokens go through BPE and would split <think> into pieces.
+    Returns the promoted literals.
+    """
+    promoted: list[str] = []
+    if not tmpl:
+        return promoted
+    for name, idx in list(tk.special_ids.items()):
+        if (isinstance(idx, int) and 0 <= idx < len(tk.token_types)
+                and tk.token_types[idx] != 3 and name in tmpl):
+            tk.token_types[idx] = 3
+            promoted.append(name)
+    return promoted
+
+
 def make_tokenizer(ckpt: pathlib.Path, pack_dir: pathlib.Path, vocab_size: int) -> None:
     """Write the engine tokenizer/ directory from the checkpoint's tokenizer-compat files.
 
@@ -957,12 +1086,19 @@ def make_tokenizer(ckpt: pathlib.Path, pack_dir: pathlib.Path, vocab_size: int) 
     if not tok_json.is_file():
         tok_json = ckpt / "tokenizer.json"
     tmpl_path = tok_dir / "chat_template.jinja"
+    if not tmpl_path.is_file():
+        tmpl_path = ckpt / "chat_template.jinja"
     tmpl = tmpl_path.read_text(encoding="utf-8") if tmpl_path.is_file() else None
     sys.path.insert(0, str(ENGINE_TOOLS))
     import strata_tokenizer as ST  # noqa: E402
     tk = ST.Tokenizer.from_hf(tok_json)
     tk.pre = "qwen4"
     tk.ignore_merges = ST.PRE_TYPES["qwen4"][1]
+    # The chat template writes protocol literals such as <think> and <tool_call> as whole tokens.  Some
+    # checkpoints mark them added_tokens with special=false; HF still matches added tokens whole, while the
+    # engine's type-1 tokens go through BPE and split them into pieces.  Promote any added token the template
+    # uses to a CONTROL literal (3) so its rendered prompt and the model's own tags use the same token ids.
+    promote_template_specials(tk, tmpl)
     if len(tk.tokens) > vocab_size:
         raise ValueError(f"tokenizer vocab {len(tk.tokens)} exceeds model vocab_size {vocab_size}")
     for i in range(len(tk.tokens), vocab_size):

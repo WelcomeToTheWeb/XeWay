@@ -65,10 +65,13 @@ Intel formats such as **AutoRound W4A16 / compressed-tensors**, FP8, and later I
   **161.2 vs 148.2 tok/s c=1 (+8.8%) and 203.2 vs 189.6 c=2 (+7.2%)** with the native HC_Q8 dense path), and on a
   two-B70 tensor-parallel pair (load 24.01 s, parity 3/3, core 20/20, tools 40/40, vision 4/6, quality 21/24 parity
   with baseline, **188.3 vs 148.2 tok/s c=1 (+27.1%) / 232.6 vs 189.6 c=2 (+22.7%)**, prompt cells 1.96–2.23 s
-  vs 1.68–1.88 s single-card). The AutoRound quant plan is INT8, INT4, INT3 and INT2; the native engine now implements the INT8/INT3/INT2
-  `AutoRound8/3/2` expert formats and parity tests, with local FP8-derived expert packs built, but the catalog
-  tiles stay planned until AutoRound-calibrated checkpoints and full quality/speed gates exist (INT4 remains the
-  qualified pack). The native MXFP4 writer/kernels and real pack are also implemented and qualified (parity 3/3,
+  vs 1.68–1.88 s single-card). The AutoRound quant plan is INT8, INT4, INT3 and INT2; the native engine implements
+  the INT8/INT3/INT2 `AutoRound8/3/2` expert formats and parity tests.  On 2026-12-28 Qwen4 INT3/INT2 were rebuilt
+  from Qwen4's own AutoRound compressed-tensors checkpoint and staged privately (one XeWay Native family entry;
+  INT4/INT3/INT2 prebuilt tiles, INT8 planned), and Qwen3.8-Flash-Next XeWay Native INT4/INT3/INT2 were staged and
+  one-card measured (basic 5/5, INT4 quality 19/24 vs UD-Q4_K_XL 20/24, decode 38.2/40.9 vs 29.6/30.5 tok/s c1/c2;
+  see [`QWEN38_AUTOROUND_NATIVE.md`](QWEN38_AUTOROUND_NATIVE.md)).  INT4 remains the qualified Qwen4 pack; full
+  quality/speed gates for the new INT3/INT2 tiers stay open. The native MXFP4 writer/kernels and real pack are also implemented and qualified (parity 3/3,
   load 28.02 s, core 20/20, tools 40/40, vision 6/6, fixed quality 20/24 vs AR4 22/24, decode 155.7/202.2 tok/s
   c=1/c=2 vs AR4 161.2/203.2); it is a selectable native alternative with an explicit quality trade-off while AR4
   remains primary. The TUI/`xeway get` can download the public upstream checkpoint and pack native AR4/MXFP4

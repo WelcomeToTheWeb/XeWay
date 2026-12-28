@@ -156,11 +156,11 @@ class NativeVariant(unittest.TestCase):
         with mock.patch.object(X, "hf_files", side_effect=AssertionError("Hub must not be called")):
             sizes = X.hf_sizes(self.e)
         self.assertEqual([t["tier"] for t in sizes], ["INT8", "INT4", "INT3", "INT2"])
-        self.assertEqual([bool(t.get("planned")) for t in sizes], [True, False, True, True])
+        self.assertEqual([bool(t.get("planned")) for t in sizes], [True, False, False, False])
         t = next(x for x in sizes if not x.get("planned"))
         self.assertFalse(t["installed"])
         self.assertIn("xeway_model.json", t["local_missing"])
-        self.assertEqual(t["download"], 0)
+        self.assertEqual(t["download"], 44172796674)
         self.assertEqual(t["resident"], 0)
         self.assertEqual(X.fetch_plan(self.e, t), {"link": {}, "get": [], "bytes": 0})
         self.assertEqual(X.native_pack_estimate(self.e), (65917522354, 44172796674))
@@ -168,7 +168,7 @@ class NativeVariant(unittest.TestCase):
         said = []
         with mock.patch.object(X, "hf_files", side_effect=OSError("offline")):
             self.assertIsNone(X.fetch(self.e, t, say=said.append))
-        self.assertTrue(any("cannot read the checkpoint file list" in s for s in said))
+        self.assertTrue(any("cannot read the staged pack file list" in s for s in said))
         planned = next(x for x in sizes if x["tier"] == "INT8")
         said = []
         with mock.patch.object(X, "write_native_config") as w:
@@ -291,6 +291,7 @@ class NativeVariant(unittest.TestCase):
         self.assertEqual(X.arg_of(cfg, "--spec"), "4")
         self.assertEqual(X.arg_of(cfg, "--expert-profile"), str(profile))
         self.assertEqual(X.arg_of(cfg, "--max-context"), "131072")
+        self.assertEqual(X.arg_of(cfg, "--prefill"), "4096")
         self.assertEqual(X.arg_of(cfg, "--ple-io"), "direct")
         self.assertIn("--vision", a)
         self.assertNotIn("--native", a)
@@ -306,6 +307,133 @@ class NativeVariant(unittest.TestCase):
         self.assertEqual(cfg["xeway"]["port"], 32124)
         self.assertEqual(cfg["gpu_pci"], "0000:03:00.0")
         self.assertTrue((self.configs / t["id"] / "tokenizer" / "vocab.json").is_file())
+
+    def test_one_native_entry_per_family_with_tiers(self):
+        for fam, group, tiers, geometry in (
+                (FAMILY, "qwen4", ("INT8", "INT4", "INT3", "INT2"), "qwen4_35b_a3b"),
+                ("qwen38-flash-next-autoround-native", "qwen38", ("INT4", "INT3", "INT2"), "flash_next")):
+            e = X.variant(fam)
+            self.assertIsNotNone(e)
+            self.assertEqual((e["group"], e["geometry"]), (group, geometry))
+            self.assertEqual(list(e["quants"]), list(tiers))
+            sizes = X.hf_sizes(e)
+            self.assertEqual([t["tier"] for t in sizes], list(tiers))
+            for tier in tiers:
+                if tier == "INT8":
+                    self.assertTrue(next(t for t in sizes if t["tier"] == tier).get("planned"))
+                    continue
+                self.assertNotIn("planned", next(t for t in sizes if t["tier"] == tier))
+                cfg = e["native_pack"]["tiers"][tier]
+                self.assertTrue((ROOT / cfg["tier_plan"]).is_file())
+                plan = json.loads((ROOT / cfg["tier_plan"]).read_text())
+                fmt = {"INT4": "AutoRound4", "INT3": "AutoRound3", "INT2": "AutoRound2"}[tier]
+                self.assertEqual(plan["default"], {"gate": fmt, "up": fmt, "down": fmt})
+                t = next(t for t in sizes if t["tier"] == tier)
+                if tier != e["tier"]:
+                    self.assertTrue(t["prebuilt_repo"].endswith("-" + tier))
+                    self.assertTrue(t["id"].endswith("-" + tier.lower()))
+        # no per-GGUF or per-tier extra catalog entries
+        for name in ("qwen4-35b-autoround-native-int3", "qwen38-flash-next-autoround-native-int4"):
+            self.assertIsNone(X.variant(name))
+
+    def test_prebuilt_qwen38_pack_downloads_staged_files_and_configures(self):
+        import io
+        import shutil
+        import urllib.parse
+        e = X.variant("qwen38-flash-next-autoround-native")
+        src = self.root / "staged-src"
+        build_native_pack(src)
+        files = [{"type": "file", "path": p.relative_to(src).as_posix(), "size": p.stat().st_size}
+                 for p in sorted(src.rglob("*")) if p.is_file()]
+        dst_pack = self.models / e["dir"]
+        class FakePopen:
+            def __init__(self, cmd, **kw):
+                out = Path(cmd[cmd.index("-o") + 1])
+                url = cmd[-1]
+                path = urllib.parse.unquote(url.split("/resolve/", 1)[1].split("/", 1)[1])
+                out.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(src / path, out)
+                self.returncode = 0
+                self.stderr = io.BytesIO(b"")
+            def poll(self):
+                return 0
+            def wait(self):
+                return 0
+        rel = self.root / "release" / "xeway-test"
+        (rel / "engine").mkdir(parents=True)
+        (rel / "engine" / "strata").write_bytes(b"E")
+        (rel / "BUILDINFO").write_text("release: xeway-test\ngeometry: flash_next\n")
+        host = {"cards": 1, "vram": 32 * GiB, "ram": 64 * GiB, "card_vram": 32 * GiB,
+                "vram_use": 30.5 * GiB, "ram_use": 56 * GiB}
+        said = []
+        with mock.patch.object(X, "hf_files", return_value=files), \
+                mock.patch.object(X, "release_for", lambda ev: rel), \
+                mock.patch.object(X, "geometry_profile", lambda *a, **k: None), \
+                mock.patch.object(X, "host_memory", lambda cards=None: host), \
+                mock.patch.object(X, "fit", lambda *a, **k: {"words": "all in VRAM", "over": 0, "unknown": False}), \
+                mock.patch.object(X, "_intel_cards", lambda: [("0000:03:00.0", "/sys/a")]), \
+                mock.patch.object(X, "running", lambda *a, **k: None), \
+                mock.patch.object(X.subprocess, "Popen", FakePopen):
+            t = X.hf_sizes(e)[0]
+            self.assertFalse(t["installed"])
+            self.assertEqual(X.fetch(e, t, say=said.append), t["id"])
+        self.assertTrue(any("downloading staged pack" in s for s in said))
+        self.assertTrue((dst_pack / "xeway_model.json").is_file())
+        cfg = json.loads((self.configs / f"{t['id']}.json").read_text())
+        self.assertEqual(X.arg_of(cfg, "--pack"), str(dst_pack))
+        self.assertEqual(X.arg_of(cfg, "--prefill"), "4096")
+        self.assertEqual(cfg["xeway"]["family"], e["family"])
+        self.assertEqual(X.native_pack_estimate(e)[0], 181239790801)
+
+    def test_prebuilt_qwen38_int3_tier_download_uses_tier_repo_and_dir(self):
+        import io
+        import shutil
+        import urllib.parse
+        e = X.variant("qwen38-flash-next-autoround-native")
+        src = self.root / "staged-int3-src"
+        man = build_native_pack(src)
+        man["experts"]["format"] = "AutoRound3"
+        man["experts"]["formats"] = {"AutoRound3": {"ggml_type": 0x58530008, "roles": 144, "bytes": 2000}}
+        (src / "xeway_model.json").write_text(json.dumps(man))
+        files = [{"type": "file", "path": p.relative_to(src).as_posix(), "size": p.stat().st_size}
+                 for p in sorted(src.rglob("*")) if p.is_file()]
+        seen_urls = []
+        class FakePopen:
+            def __init__(self, cmd, **kw):
+                out = Path(cmd[cmd.index("-o") + 1])
+                url = cmd[-1]
+                seen_urls.append(url)
+                path = urllib.parse.unquote(url.split("/resolve/", 1)[1].split("/", 1)[1])
+                out.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(src / path, out)
+                self.returncode = 0
+                self.stderr = io.BytesIO(b"")
+            def poll(self):
+                return 0
+            def wait(self):
+                return 0
+        rel = self.root / "release" / "xeway-test"
+        (rel / "engine").mkdir(parents=True)
+        (rel / "engine" / "strata").write_bytes(b"E")
+        (rel / "BUILDINFO").write_text("release: xeway-test\ngeometry: flash_next\n")
+        host = {"cards": 1, "vram": 32 * GiB, "ram": 64 * GiB, "card_vram": 32 * GiB,
+                "vram_use": 30.5 * GiB, "ram_use": 56 * GiB}
+        with mock.patch.object(X, "hf_files", return_value=files), \
+                mock.patch.object(X, "release_for", lambda ev: rel), \
+                mock.patch.object(X, "geometry_profile", lambda *a, **k: None), \
+                mock.patch.object(X, "host_memory", lambda cards=None: host), \
+                mock.patch.object(X, "fit", lambda *a, **k: {"words": "all in VRAM", "over": 0, "unknown": False}), \
+                mock.patch.object(X, "_intel_cards", lambda: [("0000:03:00.0", "/sys/a")]), \
+                mock.patch.object(X, "running", lambda *a, **k: None), \
+                mock.patch.object(X.subprocess, "Popen", FakePopen):
+            t = next(x for x in X.hf_sizes(e) if x["tier"] == "INT3")
+            self.assertEqual(X.fetch(e, t, say=lambda s: None), t["id"])
+        self.assertTrue(any("XeWay/Qwen3.8-Flash-Next-AutoRound-Native-INT3/resolve/" in u for u in seen_urls))
+        self.assertTrue((self.models / "intel-Qwen3.8-Flash-Next-AutoRound-native-int3" / "xeway_model.json").is_file())
+        cfg = json.loads((self.configs / f"{t['id']}.json").read_text())
+        self.assertEqual(X.arg_of(cfg, "--pack"),
+                         str(self.models / "intel-Qwen3.8-Flash-Next-AutoRound-native-int3"))
+        self.assertEqual(X.quant_of({"id": t["id"], "cfg": cfg}), "INT3")
 
     def test_vision_toggle_reattaches_dynamic_section(self):
         build_native_pack(self.pack)

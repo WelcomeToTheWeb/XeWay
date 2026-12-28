@@ -218,7 +218,12 @@ than Q4_0 repack; per-file SHA-256 in `xeway_model.json`), linked at
 `~/.local/share/xestrata/models/intel-Qwen4-35B-A3B-W4A16-AutoRound-native`; rebuild with
 `python3 tools/autoround_qwen4_native.py --model <checkpoint> --out <dir> --q8-dense --mtp-experts q8_0 --ple-format q8_0 --expert-tiers tools/tier_plans/qwen4-35b-autoround-ar4.json`.
 `xeway get qwen4-35b-autoround-native INT4` writes a config that reads only `--pack`, with the pack's native MTP
-drafts and dynamic vision; private Hub artifact `XeWay/Model-INTx-Autoround`.
+drafts and dynamic vision.  One XeWay Native catalog entry (`qwen4-35b-autoround-native`) carries the INT4, INT3
+and INT2 tiles; staged private repositories are `XeWay/Model-INTx-Autoround` (INT4, rev `251c3f72…`),
+`XeWay/Qwen4-35B-A3B-AutoRound-Native-INT3` (rev `65c530d6…`) and
+`XeWay/Qwen4-35B-A3B-AutoRound-Native-INT2` (rev `c3d7c3f2…`).  The INT3/INT2 packs are derived from the same
+AutoRound checkpoint's own INT4 expert weights, not another model's quantization; their complete staged packs are
+downloaded directly by the TUI/`xeway get`.
 
 **Qualified 2026-12-27** (one Arc Pro B70 `xe0`, local NVMe, 131K context, rebuilt frozen release
 `xeway-1.3.0-native-rc1`, engine SHA-256 `ce7fd1a4...` with the native `XESTRATA_HC_Q8` dense path): 131K core
@@ -246,8 +251,8 @@ format details: [`docs/AUTOROUND4_NATIVE_FORMAT.md`](docs/AUTOROUND4_NATIVE_FORM
 | --- | --- |
 | INT8 | `AutoRound8` native expert kernel implemented and parity-tested; local FP8-derived pack built (`ar8`), catalog tile planned pending AutoRound-calibrated checkpoint + quality gate |
 | INT4 | **current native pack** — AutoRound4 group-128 experts, Q8_0 dense/PLE/head, Q8_0 draft, native vision |
-| INT3 | `AutoRound3` native expert kernel implemented and parity-tested; local FP8-derived pack built (`ar3`), catalog tile planned pending AutoRound-calibrated checkpoint + quality gate |
-| INT2 | `AutoRound2` native expert kernel implemented and parity-tested; local FP8-derived pack was built (removed to free disk), smoke quality degraded; catalog tile planned |
+| INT3 | `AutoRound3` native expert kernel implemented and parity-tested; staged from Qwen4's own AutoRound INT4 experts at `XeWay/Qwen4-35B-A3B-AutoRound-Native-INT3` (40,649,581,590 B pack; manifest `4f17d8a4…`); catalog tile wired prebuilt; full quality/speed gate open |
+| INT2 | `AutoRound2` native expert kernel implemented and parity-tested; staged from Qwen4's own AutoRound INT4 experts at `XeWay/Qwen4-35B-A3B-AutoRound-Native-INT2` (36,623,049,695 B pack; manifest `f91dc6ef…`); catalog tile wired prebuilt; full quality/speed gate open |
 | MXFP4 | `kNativeMxfp4` native writer/kernel qualified: 20/24 fixed quality, 155.7/202.2 tok/s c=1/c=2; catalog/TUI selectable (AR4 remains primary) |
 
 ### Qwen4-35B-A3B XeWay Native MXFP4 (AutoRound, local)
@@ -347,6 +352,40 @@ The large one: a 512-expert MoE whose files are 66–94 GB. The experts that do 
 engine keeps the most used ones on the card (an expert cache that learns from your traffic and is saved between
 starts). It runs on one card with a lot of RAM, or split across two cards. Its MTP draft layer (about 5 GB, from the
 original checkpoint) is downloaded and prepared on the first setup.
+
+### Qwen3.8-Flash-Next XeWay Native (AutoRound INT4/INT3/INT2, staged)
+
+`qwen38-flash-next-autoround-native` · **Family: Qwen3.8-Flash-Next · Model: XeWay Native · Quants: INT4, INT3, INT2**
+
+GGUF-free Intel-native packs built by `tools/autoround_qwen4_native.py` from `Intel/Qwen3.8-Flash-Next-W4A16-AutoRound`
+revision `4c67bf686b7f7fd386bae6b07ab59e8ff1d5b897` (GPTQ group-128 symmetric routed experts + BF16 dense/PLE/vision).
+The INT4 pack keeps the checkpoint's packed words/scales in `AutoRound4` (62,285,414,400 B experts; Q8_0 dense/head
+and own Q8_0 PLE 54,400,261,120 B; native `mtp-rt/` and `vision.safetensors`; 127,149,168,097 B total including the
+6,319 B manifest). INT3/INT2 are quantized by our native writer from that same checkpoint's AutoRound INT4 experts
+in `AutoRound3`/`AutoRound2` layouts (49,073,356,800 B / 33,973,862,400 B experts; 113,937,110,727 B / 98,837,616,321 B
+complete packs). Dense/head/PLE/MTP/vision/tokenizer come only from the same checkpoint; no other model's weights or
+PLE is mixed in. The tokenizer promotes the template's protocol literals (`<think>`, `</think>`, `<tool_call>`,
+`<tool_response>` and closing tags) to CONTROL tokens because the checkpoint marks them added tokens with
+`special=false`, which Hugging Face matches whole but the engine's BPE path would split.
+
+One catalog entry carries the three quant tiles; private staged Hub repositories are
+`XeWay/Qwen3.8-Flash-Next-AutoRound-Native-INT4` (INT4 pack commit `23638005…` + model card), `…-INT3`
+(rev `be01cd8e…`) and `…-INT2` (rev `903266cb…`). The TUI/`xeway get` downloads the complete staged pack with private
+Hub token auth into `MODELS_DIR` (no local re-quantization); uninstalled tiles show their staged pack bytes. The
+existing GGUF variants of Qwen3.8-Flash-Next stay unchanged.
+
+**Measured 2026-12-28** (one Arc Pro B70 `xe0`, local ext4 SSD, 32K context, int8 KV, MTP spec4, dynamic CPU vision,
+dev engine `xe0.2.23-3`, SHA-256 `9fe728ec…`; production untouched on `xe2:32124`, verified ready after every run):
+basic **5/5** native and baseline; INT3/INT2 basic smoke **5/5** each and expert gate bytes exact for layer0-expert0
+and layer47-expert511 vs source re-quantization. Matched bench (parallel 2, prefill 4096, 52 GiB resident budget,
+4 prompts × 512 tokens, median of 2 repeats): native **c=1 38.2 tok/s (37.2, 39.2); c=2 40.9 tok/s (40.9, 41.0)**
+vs Unsloth `UD-Q4_K_XL` **c=1 29.6 tok/s (30.4, 28.8); c=2 30.5 tok/s (30.6, 30.4)** (40 GiB budget earlier gave native 31.2 / 35.4). Fixed 24-question probe
+(thinking on): native **19/24** (greedy 10/12 + sampled 9/12; failures q4, q9, s9, s10, s11) vs baseline **20/24**
+(greedy 9/12 + sampled 11/12; q9, q10, s9 wrong and q11 timed out at the probe's 1200 s limit, counted not answered).
+Evidence: `/home/webadmin/model-staging/autoround/qwen38-flash-next-w4a16-xeway/`; details and format in
+[`docs/QWEN38_AUTOROUND_NATIVE.md`](docs/QWEN38_AUTOROUND_NATIVE.md). Only the one-B70 shape is measured here;
+smaller VRAM, more cards and Alchemist remain unmeasured (no local cap is baked into the catalog). Until the
+frozen-release gates pass the tiers are staged/private, not release-qualified defaults.
 
 ### Swift 1.5 (UkisAI, GSQ-RCO)
 

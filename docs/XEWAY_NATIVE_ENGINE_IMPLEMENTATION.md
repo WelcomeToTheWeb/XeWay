@@ -273,10 +273,10 @@ GPU tests on `xe0`:
 (`xeway_model.json`, `dense.bin`, `experts.bin`, `ple.bin`, `mtp-rt/`, `vision.safetensors`, `tokenizer/`) from
 `MODELS_DIR/<dir>`:
 
-- the quants pane lists the AutoRound quant plan **INT8, INT4, INT3, INT2**; INT4 is the current pack, while INT8,
-  INT3 and INT2 are marked planned (not installable until built and qualified). The current real checkpoint is the
-  W4A16 (INT4) AutoRound export; INT8/INT3/INT2 require AutoRound-quantized checkpoints or requantization in the
-  native writer plus their own accuracy/speed gates, and are not implemented yet;
+- the quants pane lists the AutoRound quant plan **INT8, INT4, INT3, INT2** in one XeWay Native entry; INT4/INT3/INT2
+  download complete prebuilt private staged packs (Qwen4 INT4/INT3/INT2 and Qwen3.8 INT4/INT3/INT2 are wired), while
+  INT8 stays planned.  INT3/INT2 tiers are derived by the native writer from the same checkpoint's own AutoRound INT4
+  experts (2026-12-28); full quality/speed gates for the new tiers stay open;
 
 - catalog sizes and install checks come from the manifest's file list (sizes, dense/expert resident bytes, PLE bytes);
 - `model_need` uses the pack's `dense.pool_bytes + experts.bytes` as resident and the PLE table as the non-resident
@@ -426,8 +426,12 @@ AutoRound-calibrated checkpoint) at `xeway-native-auto-round-ar{8,3,2}-v1`: expe
 13,086,228,480 B (INT3), 9,059,696,640 B (INT2); manifests `d66f513f…`, `cafdc9ec…`, `a14e3971…`; GPU smoke on
 `xe0`: INT8 `4`/`Tokyo`, INT3 `4`/`Tokyo`, INT2 `2` (wrong)/verbose `Tokyo` (quality degraded, no quality gate).
 Frozen release rebuilt then (engine `61bce113…`, MANIFEST 544/544 OK `d011da77…`; later rebuilt with the HC_Q8 hook
-to final engine `ce7fd1a4…`, MANIFEST `0b28c7a3…`).  Catalog tiers remain planned until calibrated AutoRound
-checkpoints and full quality/speed gates are available.
+to final engine `ce7fd1a4…`, MANIFEST `0b28c7a3…`).  On 2026-12-28 INT3/INT2 were rebuilt from Qwen4's own
+AutoRound compressed-tensors checkpoint (not FP8) and staged privately at `XeWay/Qwen4-35B-A3B-AutoRound-Native-INT3`
+(rev `65c530d6…`) and `…-INT2` (rev `c3d7c3f2…`), wired as prebuilt tiles; INT4 is staged at
+`XeWay/Model-INTx-Autoround` (rev `251c3f72…`).  Qwen3.8-Flash-Next native INT4/INT3/INT2 is staged at
+`XeWay/Qwen3.8-Flash-Next-AutoRound-Native-INT4/INT3/INT2` (see [`QWEN38_AUTOROUND_NATIVE.md`](QWEN38_AUTOROUND_NATIVE.md)).
+Full quality/speed gates for the new tiers remain open.
 
 ## Why native was only at parity with UD-Q4_K_XL (2026-12-27 ablation)
 
@@ -546,11 +550,11 @@ native family no longer sets `no_helper`).
 ## Remaining work
 
 1. **AutoRound quant tiers INT8/INT3/INT2:** native formats/kernels (`AutoRound8/3/2`) and local expert packs are
-   built and parity-tested; upstream `intel-ai` still publishes no AutoRound-calibrated INT8/INT3/INT2 checkpoint
-   (`W4A16`, `MXFP4`, `MXFP8`, `MXFP4-Tuning` only).  Local packs were derived from the blockwise-FP8 base source
-   (INT8/INT3 smoke pass; INT2 smoke quality visibly degraded); they stay local-only and catalog tiles stay planned
-   until an AutoRound-calibrated checkpoint + full quality/benchmark gates exist.  MXFP4 native is implemented and
-   qualified (trade-off above); MXFP8/FP8 compressed-tensors checkpoints remain on the sidecar path.
+   built and parity-tested.  Qwen4 INT3/INT2 and Qwen3.8 INT4/INT3/INT2 are staged privately as complete prebuilt
+   packs and wired into one XeWay Native entry per family (Qwen3.8 measured 2026-12-28: basic 5/5 all tiers,
+   INT4 quality 19/24 vs Unsloth UD-Q4_K_XL 20/24, decode 38.2/40.9 vs 29.6/30.5 tok/s c1/c2; see
+   [`QWEN38_AUTOROUND_NATIVE.md`](QWEN38_AUTOROUND_NATIVE.md)).  INT8 stays planned; full quality/speed gates for the
+   new tiers remain open.  MXFP4 native is implemented and qualified; MXFP8/FP8 remain on the sidecar path.
 2. **Native-pack multi-card scaling:** tensor parallel on one two-B70 pair is qualified (Stage B10), layer split,
    two replicas and the helper-card tier are smoke-tested, and xeway exposes all five layouts.  Measured 4/6/8-card
    pair runs and Alchemist / smaller-VRAM hardware runs remain open (covered by xeway unit tests, not claimed as
@@ -562,10 +566,12 @@ native family no longer sets `no_helper`).
 4. **Stage A physical pruning:** CUTLASS/HIP-kitchen modules, AOTriton/cuDNN CMake blocks, vendor license trees and
    Windows packaging scripts are removed and the `XEWAY_INTEL_ONLY` configure is re-verified; remaining inherited
    vendor prose/setup.py paths are incidental upstream code outside the Intel support contract.
-5. **Hub distribution:** `XeWay/Model-INTx-Autoround` holds the private AR4 pack and the refreshed final HC_Q8 model
-   card; the AutoRound safetensors checkpoint is mirrored privately at `XeWay/Qwen4-35B-A3B-W4A16-AutoRound` (same
-   upstream revision, 39 files, 65.9 GB, model card + preserved upstream README).  INT8/INT3/INT2 tier packs stay
-   local/planned until calibrated checkpoints and gates; when pushed they go in subfolders of the INTx repo.
+5. **Hub distribution:** `XeWay/Model-INTx-Autoround` holds the private AR4 pack and HC_Q8 model card; Qwen4
+   INT3/INT2 are in `XeWay/Qwen4-35B-A3B-AutoRound-Native-INT3` (rev `65c530d6…`) and `…-INT2` (rev `c3d7c3f2…`);
+   Qwen3.8 INT4/INT3/INT2 are in `XeWay/Qwen3.8-Flash-Next-AutoRound-Native-INT4/INT3/INT2` (final revisions
+   `92f3c3ac…`, `be01cd8e…`, `903266cb…`).  The AutoRound safetensors checkpoints remain mirrored privately at
+   `XeWay/Qwen4-35B-A3B-W4A16-AutoRound` (39 files, 65.9 GB) and source `Intel/Qwen3.8-Flash-Next-W4A16-AutoRound`.
+   INT8 tiles stay planned.
 6. **Other models / NemoChonk Nano:** Hy4-Flash and Qwen3.6-35B families are removed from the catalog.  NemoChonk
    Nano already has a dedicated XeStrata native runner and qualified GGUF catalog families; the GGUF-free native-pack
    migration pinned the base revision/72->40(+MTP) geometry, resolved local storage, and built the AutoRound-first

@@ -381,6 +381,26 @@ class QuantHelpers(unittest.TestCase):
             raw = z.reshape(-1)
             self.assertEqual(int(raw[-4:].max()) if size > 0 else 0, 0)
 
+    def test_gptq_layout_matches_compressed_tensors(self):
+        rng = np.random.default_rng(31)
+        out_f, in_f = 8, 256
+        codes = rng.integers(0, 16, size=(out_f, in_f), dtype=np.uint8)
+        words = _pack_autoround_words(codes)                        # [out, in/8] compressed-tensors order
+        scales = rng.random((out_f, in_f // 128)).astype(np.float16)
+        groups = in_f // 128
+        qweight = np.ascontiguousarray(words.T)                    # AutoGPTQ [in/8, out]
+        qzeros = np.full((groups, out_f // 8), 0x77777777, dtype=np.int32)
+        got = A.gptq_to_ar4_blocks(qweight, scales.T, qzeros, out_f, in_f)
+        want = N.autoround_packed_to_ar4_blocks(words, scales)
+        np.testing.assert_array_equal(got, want)
+        dec = A.gptq_dequant_rows(qweight, scales.T, qzeros, out_f, in_f)
+        ref = (codes.astype(np.float32) - 8.0) * np.repeat(scales.astype(np.float32), 128, axis=1)
+        np.testing.assert_allclose(dec, ref)
+        bad = qzeros.copy()
+        bad[0, 0] = 0x78888888
+        with self.assertRaises(ValueError):
+            A.gptq_dequant_rows(qweight, scales.T, bad, out_f, in_f)
+
     def test_e4m3_and_fp8_tier_source(self):
         self.assertTrue(np.isnan(N.e4m3fn_to_f32(np.array([0x7F], dtype=np.uint8))[0]))
         np.testing.assert_allclose(N.e4m3fn_to_f32(np.array([0x38, 0xB8, 0x7E], dtype=np.uint8)),
@@ -403,6 +423,23 @@ class QuantHelpers(unittest.TestCase):
         self.assertEqual(got.shape, (out_f, in_f))
         np.testing.assert_allclose(got, np.float32(0.5))
 
+    def test_compressed_autoround_tier_source_uses_same_checkpoint(self):
+        rng = np.random.default_rng(37)
+        out_f, in_f = 4, 256
+        codes = rng.integers(0, 16, size=(out_f, in_f), dtype=np.uint8)
+        words = _pack_autoround_words(codes)
+        scales = rng.random((out_f, in_f // 128)).astype(np.float16)
+        tmp = Path(tempfile.mkdtemp(prefix="ct-tier-test-"))
+        self.addCleanup(lambda: shutil.rmtree(tmp, ignore_errors=True))
+        wname = "model.language_model.layers.0.mlp.experts.3.gate_proj"
+        _write_safetensors(tmp / "model.safetensors", {
+            wname + ".weight_packed": ("I32", [out_f, in_f // 8], words.tobytes()),
+            wname + ".weight_scale": ("F16", [out_f, in_f // 128], scales.tobytes()),
+        })
+        got = N.TierSource(tmp).read_matrix(0, 3, "gate_proj")
+        want = (codes.astype(np.float32) - 8.0) * np.repeat(scales.astype(np.float32), 128, axis=1)
+        np.testing.assert_allclose(got, want)
+
     def test_tier_plan_validation(self):
         plan = N.load_expert_tier_plan({"version": 1, "default": {"gate": "Q4_0", "up": "Q4_0", "down": "Q4_0"},
                                         "layers": [{"range": [0, 1], "down": "Q5_0"},
@@ -424,6 +461,21 @@ class QuantHelpers(unittest.TestCase):
                 N.load_expert_tier_plan(bad, 4)
         with self.assertRaises(ValueError):
             N.expert_row_bytes("Q5_0", 100)
+
+
+class TokenizerHelpers(unittest.TestCase):
+    def test_promote_template_specials_marks_only_template_literals(self):
+        class T:
+            pass
+        tk = T()
+        tk.tokens = ["a", "<think>", "</think>", "<unused>"]
+        tk.token_types = [1, 1, 1, 1]
+        tk.special_ids = {"<think>": 1, "</think>": 2, "<unused>": 3}
+        got = A.promote_template_specials(tk, "<think>x</think>")
+        self.assertEqual(got, ["<think>", "</think>"])
+        self.assertEqual(tk.token_types, [1, 3, 3, 1])
+        self.assertEqual(A.promote_template_specials(tk, None), [])
+        self.assertEqual(tk.token_types, [1, 3, 3, 1])
 
 
 class PackBuild(unittest.TestCase):
@@ -501,6 +553,82 @@ class PackBuild(unittest.TestCase):
 
 class NativePackBuild(PackBuild):
     """The GGUF-free native pack v1 written directly from the same synthetic checkpoint."""
+
+    def test_native_pack_compressed_tensors_tier_from_own_checkpoint(self):
+        plan = {"version": 1, "default": {"gate": "AutoRound3", "up": "AutoRound3", "down": "AutoRound3"}}
+        out = self.tmp / "native_ct_int3"
+        m = N.build_native_pack(self.tmp, out, q8_dense=True, expert_tiers=plan, tier_model=self.tmp)
+        self.assertEqual(m["experts"]["format"], "AutoRound3")
+        self.assertEqual(m["experts"]["experts_per_layer"], 256)
+        self.assertEqual((out / "experts.bin").stat().st_size, 4 * 256 * (128 * 128 * 3 // 128) * 52)
+        self.assertIn("tier_source", m["source"])
+
+    def test_native_pack_gptq_checkpoint_with_separate_fp8_ple(self):
+        cfg = _tiny_config()
+        cfg["quantization_config"] = {
+            "bits": 4, "data_type": "int", "group_size": 128, "sym": True,
+            "quant_method": "auto-round", "packing_format": "auto_round:auto_gptq",
+        }
+        tensors = _tensor_dict(cfg["text_config"])
+        tensors.update(_vision_tensor_dict(cfg["vision_config"]))
+        # Replace compressed-tensors expert tensors with AutoGPTQ qweight/scales/qzeros triplets.
+        base = "model.language_model.layers."
+        for name in [n for n in tensors if ".mlp.experts." in n and ".weight_packed" in n]:
+            stem = name[:-len(".weight_packed")]
+            shape = tensors[name][1]
+            out_f, words = shape[0], shape[1]
+            in_f = words * 8
+            del tensors[name]
+            del tensors[stem + ".weight_scale"]
+            codes = np.full((out_f, in_f), 9, dtype=np.uint8)
+            tensors[stem + ".qweight"] = (
+                "I32", [in_f // 8, out_f],
+                np.ascontiguousarray(_pack_autoround_words(codes).T).tobytes())
+            tensors[stem + ".scales"] = (
+                "F16", [in_f // 128, out_f],
+                np.full((in_f // 128, out_f), 0.25, dtype="<f2").tobytes())
+            tensors[stem + ".qzeros"] = (
+                "I32", [in_f // 128, out_f // 8],
+                np.full((in_f // 128, out_f // 8), 0x77777777, dtype="<i4").tobytes())
+        ckpt = self.tmp / "gptq"
+        ckpt.mkdir()
+        (ckpt / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+        _write_safetensors(ckpt / "model.safetensors", tensors)
+
+        # Separate FP8 PLE table (F8_E4M3 shards + scalar BF16 weight_scale), as with Qwen3.8.
+        ple = self.tmp / "ple"
+        ple.mkdir()
+        tc = cfg["text_config"]
+        ple_hd = tc["hidden_size"] // ((tc["ngram_size"] - 1) * tc["heads_per_ngram"])
+        ple_pfx = "model.language_model.layers.1.ple.ple_embedding."
+        pt = {
+            ple_pfx + "ngram_embedding.shard_0.weight": (
+                "F8_E4M3", [3, ple_hd], np.full(3 * ple_hd, 0x38, dtype=np.uint8).tobytes()),
+            ple_pfx + "ngram_embedding.shard_1.weight": (
+                "F8_E4M3", [3, ple_hd], np.full(3 * ple_hd, 0x38, dtype=np.uint8).tobytes()),
+            ple_pfx + "ngram_embedding.weight_scale": ("BF16", [1], b"\x00\x40"),  # 2.0
+        }
+        _write_safetensors(ple / "model.safetensors", pt)
+
+        out = self.tmp / "native_gptq"
+        m = N.build_native_pack(ckpt, out, q8_dense=True, ple_model=ple)
+        self.assertEqual(m["experts"]["format"], "AutoRound4")
+        self.assertEqual(m["experts"]["experts_per_layer"], 256)
+        self.assertEqual(m["ple"]["status"], "fp8-decoded-q8_0")
+        self.assertEqual(m["ple"]["source_format"].split()[0], "F8_E4M3")
+        # expert blob starts with the unchanged 64 code bytes + fp16 scale; code 9 -> (9-8)*0.25
+        a = np.frombuffer((out / "experts.bin").read_bytes()[:66 * 256], dtype=np.uint8)
+        blk = a.reshape(256, 66)
+        # gate first row starts with 9,9 nibbles -> byte 0x99; scale 0.25 fp16 bytes 00 34
+        self.assertEqual(int(blk[0, 0]), 0x99)
+        self.assertEqual(float(blk[0, 64:66].copy().view("<f2")[0]), 0.25)
+        # INT3 derived from the same GPTQ checkpoint as tier source
+        plan = {"version": 1, "default": {"gate": "AutoRound3", "up": "AutoRound3", "down": "AutoRound3"}}
+        out3 = self.tmp / "native_gptq_int3"
+        m3 = N.build_native_pack(ckpt, out3, q8_dense=True, ple_model=ple, expert_tiers=plan,
+                                 tier_model=ckpt)
+        self.assertEqual(m3["experts"]["format"], "AutoRound3")
+        self.assertEqual((out3 / "experts.bin").stat().st_size, 4 * 256 * (128 * 128 * 3 // 128) * 52)
 
     def test_native_pack_writes_dense_experts_ple_metadata_without_gguf(self):
         out = self.tmp / "native"
