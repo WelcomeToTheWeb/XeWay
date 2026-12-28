@@ -245,6 +245,14 @@ class Hy41NativeTests(unittest.TestCase):
         self.assertEqual(cfg["vocab_size"], 16)
         self.assertEqual(cfg["special_ids"].get("tokenizer.ggml.eos_token_id"), 5)
 
+    def test_mxfp4_block_decode_order(self):
+        rng = np.random.default_rng(5)
+        packed = rng.integers(0, 256, size=(2, 384), dtype=np.uint8)
+        scales = rng.integers(124, 131, size=(2, 24), dtype=np.uint8)
+        want = H._mxfp4_decode(packed, scales)
+        got = H.mxfp4_blocks_to_f32(H.N.mxfp4_packed_to_blocks(packed, scales), 2, 768)
+        self.assertTrue(np.array_equal(want, got))
+
     def test_derived_tier_from_base_pack(self):
         out = self.root / "pack"
         H.build_pack(self.ckpt, out, hash_files=False)

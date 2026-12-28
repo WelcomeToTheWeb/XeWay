@@ -169,9 +169,8 @@ def mxfp4_blocks_to_f32(blob: np.ndarray, rows: int, cols: int) -> np.ndarray:
     b = raw.reshape(rows, ng, 136)
     e = b[:, :, :8]
     qs = b[:, :, 8:].reshape(rows, ng, 8, 16)
-    codes = np.empty((rows, ng, 8, 32), dtype=np.uint8)
-    codes[:, :, :, 0::2] = qs & 0x0F
-    codes[:, :, :, 1::2] = qs >> 4
+    # split_half: byte j holds value j in the low nibble and value j + 16 in the high nibble (engine mxfp4_row_to_float)
+    codes = np.concatenate([qs & 0x0F, qs >> 4], axis=-1).astype(np.uint8)
     vals = MXFP4_LUT[codes]
     fac = np.ldexp(np.float32(1.0), e.astype(np.int32) - 127).astype(np.float32)
     return (vals * fac[:, :, :, None]).reshape(rows, cols)
@@ -1007,7 +1006,7 @@ def build_derived_pack(base_pack: pathlib.Path, out_dir: pathlib.Path, *, expert
     }
     tasks = [(l, e0) for l in range(n_moe) for e0 in range(0, E, 8)]
     import multiprocessing as mp
-    workers = max(1, min(8, (os.cpu_count() or 4) - 1))
+    workers = max(1, min(16, (os.cpu_count() or 4) - 1))
     done_per_layer = [0] * n_moe
     with mp.get_context("fork").Pool(workers, initializer=_derived_worker_init, initargs=(ctx,)) as pool:
         for l, e0 in pool.imap_unordered(_derived_worker_task, tasks, chunksize=1):
