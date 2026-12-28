@@ -19,8 +19,8 @@ Notable changes to XeWay by release. Measured numbers apply to the setup named o
   Qwen3.8-Flash-Next, model XeWay Native, quants INT4 INT3 INT2) with private prebuilt pack download and token auth.
   Staged commits: INT4 `92f3c3ac8934a16d3faad9a24d60e38f7017e832` 127,149,168,097 B; INT3
   `be01cd8ef0ddfdac92d460b3342557529f1e8be1` 113,937,110,727 B; INT2 `903266cbd555e5ac6c3c3b2b5ad2dc55b57a40d9`
-  98,837,616,321 B.  Qwen4 INT4/INT3/INT2 staged repos are wired prebuilt too (`Model-INTx-Autoround` rev `251c3f72…`,
-  INT3 rev `65c530d6…`, INT2 rev `c3d7c3f2…`).
+  98,837,616,321 B.  Qwen4 INT4/INT3/INT2 staged repos are wired prebuilt too (`XeWay/Qwen4-35B-A3B-AutoRound-Native-INT4` rev `64a617d1…`,
+  INT3 rev `ebbc2d03…`, INT2 rev `ed71770a…`).
 - **Qualification evidence (one B70 xe0, local SSD, 32K, dev engine `xe0.2.23-3`):** INT4 basic 5/5, INT3/INT2 basic
   5/5 each and expert gate bytes exact; matched bench (parallel 2, prefill 4096, resident 52 GiB) native **38.2 c=1 /
   40.9 c=2 tok/s** vs Unsloth `UD-Q4_K_XL` **29.6 / 30.5**; fixed quality probe **19/24 vs baseline 20/24** (q11
