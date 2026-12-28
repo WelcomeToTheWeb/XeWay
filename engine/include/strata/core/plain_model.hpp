@@ -102,6 +102,10 @@ struct VheadDev;
 }
 }
 
+namespace strata::artifact {
+class NativeTensorStore;
+}
+
 namespace strata::core {
 
 /// The prompt's rows a part of a .yskn product (PlainModel::prompt_yskn): the rotated input and output rows of the
@@ -2072,6 +2076,7 @@ private:
     PlainOptions opt_;
     ModelSpec spec_;
     std::unique_ptr<GgufModel> model_;
+    std::unique_ptr<strata::artifact::NativeTensorStore> nc_store_;   ///< NemoChonk GGUF-free native pack
     std::unique_ptr<strata::artifact::SafeTensorsDir> st_dir_;   ///< safetensors directory (DeepSeek-V2 non-MLA)
     bool load_block_st(int64_t l, Block& b, std::string& err);
     bool upload_st_bf16(const std::string& name, int64_t expect_out, int64_t expect_in, W& out, std::string& err);

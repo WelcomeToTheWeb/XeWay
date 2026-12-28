@@ -42,6 +42,7 @@ option(STRATA_PORTABLE "ggml-cpu for any AVX2 CPU; OFF: -march=native" ON)
 # Intel oneAPI's icpx is not taken (the contrib-icpx mode was removed on 2026-10-15): intel/llvm reaches every maker's
 # GPUs.
 set(STRATA_LICENSE contrib CACHE STRING "build mode: free or contrib")
+option(XEWAY_INTEL_ONLY "XeWay: Intel Arc only (Linux free build; no CUDA/HIP/oneMKL/Windows)" OFF)
 option(XEMAYA_ALLOW_ICPX "XeMaya: accept Intel oneAPI's icpx as the SYCL compiler (Intel GPUs only; XeWay: OFF, DPC++ 7 as upstream)" OFF)
 # icpx defaults to -fp-model=fast; precise keeps the host references, the CPU experts and the device kernels on the
 # same IEEE arithmetic as intel/llvm and g++ (as XeStrata's contrib-icpx mode did before c75beb882).
@@ -56,6 +57,19 @@ if(STRATA_LICENSE STREQUAL "contrib-icpx")
                       ".tools/intel-llvm/install/bin/clang++), or -DSTRATA_LICENSE=free")
 elseif(NOT STRATA_LICENSE MATCHES "^(free|contrib)$")
   message(FATAL_ERROR "STRATA_LICENSE=${STRATA_LICENSE}: free or contrib")
+endif()
+if(XEWAY_INTEL_ONLY)
+  if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    message(FATAL_ERROR "XEWAY_INTEL_ONLY supports Linux only (Intel Arc Alchemist/Battlemage)")
+  endif()
+  if(NOT STRATA_LICENSE STREQUAL "free")
+    message(FATAL_ERROR "XEWAY_INTEL_ONLY requires -DSTRATA_LICENSE=free (no CUDA/oneMKL/contrib build)")
+  endif()
+  set(STRATA_CUDA_ARCHS "" CACHE STRING "NVIDIA architectures (disabled: XEWAY_INTEL_ONLY)" FORCE)
+  set(STRATA_HIP_ARCHS "" CACHE STRING "AMD architectures (disabled: XEWAY_INTEL_ONLY)" FORCE)
+  set(STRATA_ONEMKL OFF CACHE STRING "oneMKL backend (disabled: XEWAY_INTEL_ONLY free build)" FORCE)
+  add_compile_definitions(XEWAY_INTEL_ONLY=1)
+  message(STATUS "XeWay: Intel Arc only build (free; no CUDA/HIP/oneMKL/Windows)")
 endif()
 # The GPUs a contrib build makes code and links libraries for; "auto" (the default) takes this PC's cards, of every
 # maker it has: an Intel card (on the PCI bus, from sysfs) wants the oneMKL backend, each NVIDIA card's compute
@@ -749,118 +763,7 @@ if(STRATA_ENABLE_XE)
   target_include_directories(strata_kernels PRIVATE third_party/main/ggml)
   # Packed embeddings require separate multiply/add rounding; parity also checks signed zero.
   target_compile_options(strata_kernels PRIVATE -fno-fast-math -ffp-contract=off)
-  # NVIDIA GPUs from sm_80 on (contrib-llvm): i8_gemm's product (int8 sums scaled into BF16) through CUTLASS
-  # (BSD-3-Clause, header-only, the tag pinned here; third_party/main/cutlass), src/kernels/cuda/i8_gemm_cutlass.cu.
-  # The SYCL compiler builds it as CUDA, never nvcc: the device side alone into each architecture's code, embedded in
-  # the program (i8_gemm_cutlass_images.cpp) and loaded through NVIDIA's driver; the host side alone into the
-  # kernel's parameters, with no CUDA runtime to link.  The CUDA headers are the toolkit's (on Windows the cross
-  # build's) ahead of a distribution's in /usr/include, and CUTLASS reads their version from the macros nvcc defines, as
-  # its own CMake gives clang (without them its tensor-op instructions compile to nothing).
-  if(_strata_cuda_archs AND STRATA_LICENSE STREQUAL "contrib")
-    set(_strata_cutlass_sm "")
-    foreach(arch IN LISTS _strata_cuda_archs)
-      if(arch MATCHES "^sm_([0-9]+)" AND CMAKE_MATCH_1 GREATER_EQUAL 80)
-        list(APPEND _strata_cutlass_sm ${CMAKE_MATCH_1})
-      endif()
-    endforeach()
-    set(_strata_cutlass_inc "${_strata_cuda_root}/include")
-    if(WIN32 AND EXISTS "${STRATA_CUDA_WINDOWS_LIBS}/include/cuda.h")
-      set(_strata_cutlass_inc "${STRATA_CUDA_WINDOWS_LIBS}/include")
-    endif()
-    set(_strata_cutlass_ver "")
-    if(EXISTS "${_strata_cutlass_inc}/cuda.h")
-      file(STRINGS "${_strata_cutlass_inc}/cuda.h" _strata_cutlass_ver REGEX "^#define CUDA_VERSION [0-9]+")
-    endif()
-    if(_strata_cutlass_sm AND _strata_cutlass_ver MATCHES "([0-9]+)$")
-      math(EXPR _strata_cutlass_major "${CMAKE_MATCH_1} / 1000")
-      math(EXPR _strata_cutlass_minor "(${CMAKE_MATCH_1} % 1000) / 10")
-      include(FetchContent)
-      FetchContent_Populate(strata_cutlass QUIET
-        URL https://github.com/NVIDIA/cutlass/archive/refs/tags/v4.8.1.tar.gz
-        URL_HASH SHA256=71fc2892e8bcd929398b5aa72e3393af1bad0cae9814cd75661ca88e688c2159
-        DOWNLOAD_EXTRACT_TIMESTAMP FALSE SOURCE_DIR ${CMAKE_BINARY_DIR}/_deps/strata_cutlass-src
-        SUBBUILD_DIR ${CMAKE_BINARY_DIR}/_deps/strata_cutlass-subbuild)
-      list(SORT _strata_cutlass_sm COMPARE NATURAL)
-      list(GET _strata_cutlass_sm 0 _strata_cutlass_oldest)
-      separate_arguments(_strata_cutlass_flags NATIVE_COMMAND "${CMAKE_CXX_FLAGS}")   # a cross build's roots
-      if(CMAKE_CXX_COMPILER_TARGET)
-        list(APPEND _strata_cutlass_flags --target=${CMAKE_CXX_COMPILER_TARGET})
-      endif()
-      if(WIN32)
-        # MSVC's ABI: CUTLASS's 128-bit integers as clang's own, not MSVC's intrinsics (clang lacks _udiv128); and
-        # libcu++ told the objects are COFF's in the device compile too, whose nvptx target says ELF (else it asks
-        # alignments COFF does not take)
-        list(APPEND _strata_cutlass_flags -DCUTLASS_UINT128_NATIVE -D_LIBCUDACXX_OBJECT_FORMAT_COFF=1)
-        # and the C runtime the engine's other objects take (the DLL one, /MD: CMake adds it to its own compiles
-        # alone), else lld-link refuses the mix (/failifmismatch RuntimeLibrary)
-        list(APPEND _strata_cutlass_flags ${CMAKE_CXX_COMPILE_OPTIONS_MSVC_RUNTIME_LIBRARY_MultiThreadedDLL})
-      else()
-        list(APPEND _strata_cutlass_flags -fPIC)
-      endif()
-      list(APPEND _strata_cutlass_flags -x cuda ${_strata_cuda_base_opts} -std=c++17 -O3 -w -DNDEBUG
-           -D__CUDACC_VER_MAJOR__=${_strata_cutlass_major} -D__CUDACC_VER_MINOR__=${_strata_cutlass_minor}
-           -isystem ${_strata_cutlass_inc}/cccl)
-      # a distribution's toolkit has its headers in the compiler's own /usr/include: named again with -isystem it moves
-      # ahead of libstdc++'s, whose <cmath> then finds no <math.h> with #include_next (Ubuntu's CUDA 12.4)
-      if(NOT _strata_cutlass_inc IN_LIST CMAKE_CXX_IMPLICIT_INCLUDE_DIRECTORIES)
-        list(APPEND _strata_cutlass_flags -isystem ${_strata_cutlass_inc})
-      endif()
-      list(APPEND _strata_cutlass_flags -I${strata_cutlass_SOURCE_DIR}/include -I${CMAKE_SOURCE_DIR}/src/kernels/cuda)
-      set(_strata_cutlass_src ${CMAKE_SOURCE_DIR}/src/kernels/cuda/i8_gemm_cutlass.cu)
-      set(_strata_cutlass_hdr ${CMAKE_SOURCE_DIR}/src/kernels/cuda/i8_gemm_cutlass.hpp)
-      set(_strata_cutlass_dir ${CMAKE_BINARY_DIR}/cutlass)
-      file(MAKE_DIRECTORY ${_strata_cutlass_dir})
-      # each architecture's code, and the oldest one's PTX for newer GPUs (their driver compiles it), written into
-      # i8_gemm_cutlass_images.cpp by cmake/StrataEmbed.cmake
-      set(_strata_cutlass_images "")
-      set(_strata_cutlass_sms "")
-      set(_strata_cutlass_ptx "")
-      foreach(sm IN LISTS _strata_cutlass_sm ITEMS ptx)
-        if(sm STREQUAL "ptx")
-          set(_out ${_strata_cutlass_dir}/i8_gemm_sm_${_strata_cutlass_oldest}.ptx)
-          set(_mode -S --cuda-gpu-arch=sm_${_strata_cutlass_oldest})
-          list(APPEND _strata_cutlass_sms ${_strata_cutlass_oldest})
-          list(APPEND _strata_cutlass_ptx true)
-        else()
-          set(_out ${_strata_cutlass_dir}/i8_gemm_sm_${sm}.cubin)
-          set(_mode -c --cuda-gpu-arch=sm_${sm})
-          list(APPEND _strata_cutlass_sms ${sm})
-          list(APPEND _strata_cutlass_ptx false)
-        endif()
-        # the headers it includes in a depfile (CUTLASS's among them: a new CUTLASS compiles it again)
-        add_custom_command(OUTPUT ${_out}
-          COMMAND ${CMAKE_CXX_COMPILER} ${_strata_cutlass_flags} --cuda-device-only ${_mode} ${_strata_cutlass_src}
-                  -o ${_out} -MD -MF ${_out}.d
-          DEPENDS ${_strata_cutlass_src} ${_strata_cutlass_hdr} DEPFILE ${_out}.d
-          COMMENT "CUTLASS's int8 product for NVIDIA ${sm}" VERBATIM)
-        list(APPEND _strata_cutlass_images ${_out})
-      endforeach()
-      list(JOIN _strata_cutlass_images "," _strata_cutlass_list)
-      list(JOIN _strata_cutlass_sms "," _strata_cutlass_sms)
-      list(JOIN _strata_cutlass_ptx "," _strata_cutlass_ptx)
-      add_custom_command(OUTPUT ${_strata_cutlass_dir}/i8_gemm_cutlass_images.cpp
-        COMMAND ${CMAKE_COMMAND} -DOUT=${_strata_cutlass_dir}/i8_gemm_cutlass_images.cpp
-                -DIMAGES=${_strata_cutlass_list} -DSMS=${_strata_cutlass_sms} -DPTXS=${_strata_cutlass_ptx}
-                -P ${CMAKE_SOURCE_DIR}/cmake/StrataEmbed.cmake
-        DEPENDS ${_strata_cutlass_images} ${CMAKE_SOURCE_DIR}/cmake/StrataEmbed.cmake
-        COMMENT "CUTLASS's int8 product: its code into the program" VERBATIM)
-      set(_strata_cutlass_host ${_strata_cutlass_dir}/i8_gemm_cutlass_host${CMAKE_CXX_OUTPUT_EXTENSION})
-      add_custom_command(OUTPUT ${_strata_cutlass_host}
-        COMMAND ${CMAKE_CXX_COMPILER} ${_strata_cutlass_flags} --cuda-host-only
-                --cuda-gpu-arch=sm_${_strata_cutlass_oldest} -c ${_strata_cutlass_src} -o ${_strata_cutlass_host}
-                -MD -MF ${_strata_cutlass_host}.d
-        DEPENDS ${_strata_cutlass_src} ${_strata_cutlass_hdr} DEPFILE ${_strata_cutlass_host}.d
-        COMMENT "CUTLASS's int8 product: its parameters" VERBATIM)
-      target_sources(strata_kernels_cuda_host PRIVATE ${_strata_cutlass_dir}/i8_gemm_cutlass_images.cpp
-                     ${_strata_cutlass_host})
-      set_source_files_properties(${_strata_cutlass_host} PROPERTIES EXTERNAL_OBJECT ON GENERATED ON)
-      target_include_directories(strata_kernels_cuda_host PRIVATE src/kernels/cuda)
-      target_include_directories(strata_kernels PRIVATE src/kernels/cuda)
-      set_property(SOURCE src/kernels/xe/i8_gemm.cpp APPEND PROPERTY COMPILE_DEFINITIONS STRATA_CUTLASS=1)
-      set(_strata_cutlass ON)   # its license text goes with the packages
-    endif()
-  endif()
-
+  # NVIDIA CUTLASS int8 product removed (XeWay supports Intel Arc only).
   # ---- strata_engine (P2.S5): the composed layer, the session loop, the expert sources and caches, the
   # verify window and the MTP drafter.  Host code over strata_core's GPU operations (strata/core/gpu.hpp).
   add_library(strata_engine STATIC src/core/layer.cpp src/core/session.cpp src/core/expert_source.cpp
@@ -1433,310 +1336,10 @@ if(STRATA_ENABLE_XE)
                  src/image/florence2.cpp src/image/qi_attn_train.cpp
                  APPEND PROPERTY COMPILE_DEFINITIONS STRATA_ONEDNN=1)
   endif()
-  # AMD GPUs: aotriton's flash attention (MIT, https://github.com/ROCm/aotriton, release 0.15b): its library for the
-  # build's ROCm (hip's version) and its kernels' images for the build's AMD architectures, fetched (their SHA-256
-  # checked) and unpacked beside the build, or STRATA_AOTRITON_ROOT, a folder of its own; the packages carry both.  A
-  # ROCm without its build, or an architecture without images, takes XeStrata's own kernel.
-  # Windows: AOTriton has no Windows release, and builds the library alone there (its NOIMAGE mode; the images are the
-  # same as Linux's), from its source (the tag's archive, its SHA-256 checked), with a patch of XeStrata's
-  # (third_party/main/aotriton/patches: HIP's headers and import library given, the build machine's Python) and xz's
-  # liblzma (0BSD) linked in, both cross-built with this build's toolchain; HIP's are the Windows HIP adapter's
-  # (tools/intel_llvm_build.py --windows, beside STRATA_SYCL_WINDOWS).
-  set(STRATA_AOTRITON_ROOT "" CACHE PATH "aotriton's folder (include/, lib/ with its images) for the image attention")
-  set(_strata_aot_hip_win "${STRATA_SYCL_WINDOWS}/../hip")
-  if(_strata_hip_archs AND (NOT WIN32 OR EXISTS "${_strata_aot_hip_win}/lib/amdhip64.lib"))
-    if(NOT WIN32)
-      strata_hip_prefixes(_strata_aot_prefixes)
-      find_package(hip QUIET PATHS ${_strata_aot_prefixes})
-    endif()
-    set(_strata_aot_dir "${STRATA_AOTRITON_ROOT}")
-    if(NOT _strata_aot_dir AND (hip_FOUND OR WIN32))
-      set(_strata_aot_base https://github.com/ROCm/aotriton/releases/download/0.15b/aotriton-0.15b)
-      set(_strata_aot_rocm6.4 e40882633181319f50ed713bd23831e884216c007ea55043c5875d47986273f9)
-      set(_strata_aot_rocm7.0 3588920badfa69dcdcf89c1f056e39764c2dbc96d75ab31a7bccc0efd9b66844)
-      set(_strata_aot_rocm7.1 73188eb425d5e1e519a0236aae269d2aec4c0cebb4726832c6581c01dd31b0e6)
-      set(_strata_aot_rocm7.2 6b70339be879ca7ba03c145f54ec213503ea97b955df3c96755e7f0b3235b6c3)
-      set(_strata_aot_rocm7.14 e5ee9522a7ae0aa43bb92752a8e87edaacde00c4bf357f0423f0ca406389de9e)
-      set(_strata_aot_rocm7.15 4faffe8dd7dcc59c0db16c0a9eb1d88d0cd423df10bc88264dca74ad93870c96)
-      set(_strata_aot_rocm7.16 dce419812204cc11ba4d470c736395efd20dbdd7f509ee89333c70d316131d6e)
-      set(_strata_aot_rocm7.17 5fb6869c5cea979ec512d29949b7a513e9544d377082360f151ec07ca4a6e9af)
-      set(_strata_aot_rocm7.18 5cfeec9dae4b37c8152c0ad75f8c54b94faa517fa6dc9818f348ebeac38a429c)
-      set(_strata_aot_gfx110x 9b1bb0f3bfef08845d2b955a006890f287c46b537c07da497e5e084d90d7be35)
-      set(_strata_aot_gfx115x 352e9e5b99c230d7da854f86bac6d14930ab8a811275d39899eae030c6d161ab)
-      set(_strata_aot_gfx117x bd00d282c743a97d1e94b1593bd9aef81293a381cc0d0c0f4e7bb2382c52f283)
-      set(_strata_aot_gfx120x 4605621b2422e4a3b28b3357d70e60c55ca57de6179df0a9788ef0b487eda64b)
-      set(_strata_aot_gfx1250 230d10fc13aee49aaeb7227bed879bae41a082457fabecfc0a5c97f047875122)
-      set(_strata_aot_gfx90a 42189997e3f44bbcde9d2ce6ebedbeaf373c280299d03ec7933be73e0c6243d3)
-      set(_strata_aot_gfx942 11f5c0fa8c4b13efcd466261adf1fd6b5bdbe00c03ad35bcf3d53e075dd18846)
-      set(_strata_aot_gfx950 5030077f0388bbbf4d68841a7465d91cfa7b652a3134a73e73f5639c45b6df93)
-      set(_strata_aot_rocm "rocm${hip_VERSION_MAJOR}.${hip_VERSION_MINOR}")
-      if(WIN32 OR DEFINED _strata_aot_${_strata_aot_rocm})
-        set(_strata_aot_files "")
-        if(NOT WIN32)
-          set(_strata_aot_files "manylinux_2_28_x86_64-${_strata_aot_rocm}-shared")
-        endif()
-        foreach(strata_arch IN LISTS _strata_hip_archs)
-          # the images' families: gfx1200 and gfx1201 are gfx120x's, gfx1100 to gfx1103 gfx110x's, and so on
-          string(REGEX REPLACE "^(gfx1[012][0-9])[0-9a-f]$" "\\1x" _strata_family "${strata_arch}")
-          if(DEFINED _strata_aot_${_strata_family})
-            list(APPEND _strata_aot_files "images-amd-${_strata_family}")
-          elseif(DEFINED _strata_aot_${strata_arch})
-            list(APPEND _strata_aot_files "images-amd-${strata_arch}")
-          endif()
-        endforeach()
-        list(REMOVE_DUPLICATES _strata_aot_files)
-        set(_strata_aot_dir ${CMAKE_BINARY_DIR}/_deps/aotriton/aotriton)
-        foreach(strata_f IN LISTS _strata_aot_files)
-          string(REGEX REPLACE "^manylinux_2_28_x86_64-(rocm[0-9.]+)-shared$" "\\1" _strata_key "${strata_f}")
-          string(REGEX REPLACE "^images-amd-" "" _strata_key "${_strata_key}")
-          set(_strata_tar ${CMAKE_BINARY_DIR}/_deps/aotriton/${strata_f}.tar.gz)
-          if(NOT EXISTS ${_strata_tar}.done)
-            file(DOWNLOAD ${_strata_aot_base}-${strata_f}.tar.gz ${_strata_tar}
-                 EXPECTED_HASH SHA256=${_strata_aot_${_strata_key}} STATUS _strata_st)
-            list(GET _strata_st 0 _strata_code)
-            if(NOT _strata_code EQUAL 0)
-              message(FATAL_ERROR "aotriton: ${strata_f}: ${_strata_st}")
-            endif()
-            execute_process(COMMAND ${CMAKE_COMMAND} -E tar xzf ${_strata_tar}
-                            WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/_deps/aotriton COMMAND_ERROR_IS_FATAL ANY)
-            file(TOUCH ${_strata_tar}.done)
-            file(REMOVE ${_strata_tar})
-          endif()
-        endforeach()
-        if(WIN32)
-          include(ExternalProject)
-          set(_strata_xz_dir ${CMAKE_BINARY_DIR}/_deps/aotriton/xz)
-          ExternalProject_Add(strata_xz
-            URL https://github.com/tukaani-project/xz/releases/download/v5.8.4/xz-5.8.4.tar.gz
-            URL_HASH SHA256=0014c7886930454fe8bd4228665b51af55eeae560ea135c9c4cd33f55b2591d9
-            DOWNLOAD_EXTRACT_TIMESTAMP FALSE PREFIX ${CMAKE_BINARY_DIR}/_deps/aotriton/xz-build
-            CMAKE_ARGS ${_strata_win_ep} -DCMAKE_INSTALL_PREFIX=${_strata_xz_dir} -DBUILD_SHARED_LIBS=OFF
-              -DBUILD_TESTING=OFF -DXZ_TOOL_XZ=OFF -DXZ_TOOL_XZDEC=OFF -DXZ_TOOL_LZMADEC=OFF -DXZ_TOOL_LZMAINFO=OFF
-              -DXZ_TOOL_SCRIPTS=OFF -DXZ_DOC=OFF -DXZ_NLS=OFF -DXZ_THREADS=vista)
-          # the release's commit and tree, which its images' signatures carry (the source is its archive, no clone)
-          ExternalProject_Add(strata_aotriton_win
-            URL https://github.com/ROCm/aotriton/archive/refs/tags/0.15b.tar.gz
-            URL_HASH SHA256=ab7f20c2ede75b68a5cca3c6228765018be16a32859f7a9a53abe2e82ac07b44
-            DOWNLOAD_EXTRACT_TIMESTAMP FALSE PREFIX ${CMAKE_BINARY_DIR}/_deps/aotriton/win-build
-            PATCH_COMMAND patch -p1 -i
-              ${CMAKE_SOURCE_DIR}/third_party/main/aotriton/patches/0001-windows-cross-build.patch
-            CONFIGURE_COMMAND ${CMAKE_COMMAND} -E env AOTRITON_CI_SUPPLIED_SHA1=ebcd732348ed216d98e71a18c0ae341c7742a935
-              AOTRITON_GIT_TREESHA1=162eacc0555cea7afd748764d51d474b84797f61
-              ${CMAKE_COMMAND} -G Ninja -S <SOURCE_DIR> -B <BINARY_DIR> ${_strata_win_ep}
-              -DCMAKE_INSTALL_PREFIX=${_strata_aot_dir} -DAOTRITON_NOIMAGE_MODE=ON -DAOTRITON_NO_PYTHON=ON
-              -DAOTRITON_HIP_WINDOWS=${_strata_aot_hip_win} -Dliblzma_DIR=${_strata_xz_dir}/lib/cmake/liblzma
-              -DCMAKE_FIND_ROOT_PATH_MODE_PACKAGE=BOTH
-            BUILD_COMMAND ${CMAKE_COMMAND} --build <BINARY_DIR>
-            INSTALL_COMMAND ${CMAKE_COMMAND} --install <BINARY_DIR>
-            DEPENDS strata_xz
-            BUILD_BYPRODUCTS ${_strata_aot_dir}/lib/aotriton_v2.lib)
-        endif()
-      else()
-        message(STATUS "aotriton has no build for ROCm ${hip_VERSION}: the image attention on AMD GPUs takes "
-                       "XeStrata's own kernel")
-      endif()
-    endif()
-    set(_strata_aot_libs "")
-    if(WIN32 AND TARGET strata_aotriton_win)
-      set(_strata_aot_libs ${_strata_aot_dir}/lib/aotriton_v2.lib ${_strata_aot_hip_win}/lib/amdhip64.lib)
-      set(_strata_hip_inc ${_strata_aot_hip_win}/include)
-    elseif(NOT WIN32 AND _strata_aot_dir AND EXISTS ${_strata_aot_dir}/lib/libaotriton_v2.so AND TARGET hip::amdhip64)
-      # hip's headers for its file only (its stream type), not hip::host's options for the SYCL sources; a system
-      # folder (Fedora's /usr/include) stays out of -I, which would break the C++ headers' #include_next
-      get_target_property(_strata_hip_inc hip::amdhip64 INTERFACE_INCLUDE_DIRECTORIES)
-      list(REMOVE_ITEM _strata_hip_inc ${CMAKE_CXX_IMPLICIT_INCLUDE_DIRECTORIES} /usr/include)
-      set(_strata_aot_libs ${_strata_aot_dir}/lib/libaotriton_v2.so hip::amdhip64)
-    endif()
-    if(_strata_aot_libs)
-      # a module of its own, which the image engine opens on an AMD GPU only (it needs AMD's HIP runtime, which a
-      # machine with other makers' GPUs need not have), beside the engine, the same on Linux and Windows
-      add_library(strata_sdpa_aotriton SHARED src/kernels/xe/sdpa_aotriton_module.cpp)
-      # aotriton's headers as a system folder: on Windows they put dllimport on its enums, which clang ignores
-      target_include_directories(strata_sdpa_aotriton SYSTEM PRIVATE ${_strata_aot_dir}/include)
-      target_include_directories(strata_sdpa_aotriton PRIVATE ${_strata_hip_inc})
-      target_compile_definitions(strata_sdpa_aotriton PRIVATE __HIP_PLATFORM_AMD__)
-      target_link_libraries(strata_sdpa_aotriton PRIVATE strata_sycl ${_strata_aot_libs})
-      if(TARGET strata_aotriton_win)
-        add_dependencies(strata_sdpa_aotriton strata_aotriton_win)
-      endif()
-      add_dependencies(strata_kernels strata_sdpa_aotriton)
-      set_property(SOURCE src/kernels/xe/sdpa_aotriton.cpp APPEND PROPERTY COMPILE_DEFINITIONS STRATA_AOTRITON=1)
-      target_link_libraries(strata_kernels PRIVATE ${CMAKE_DL_LIBS})
-      set(_strata_aotriton_lib ${_strata_aot_dir}/lib)   # for the packages
-    endif()
-  endif()
-  # AMD GPUs with WMMA (RDNA3 and RDNA4), in both modes: i8_gemm's product and flash_attn_i8's attention through
-  # comfy-kitchen's HIP kernels
-  # (Apache-2.0, the tag pinned here; third_party/main/comfy-kitchen), in a module of their own
-  # (src/kernels/hip/kitchen_module.cpp) that i8_gemm.cpp opens on an AMD GPU only, as the image attention's aotriton:
-  # they need AMD's HIP runtime.  The SYCL compiler builds them as HIP, with XeStrata's patch (the bf16 WMMA builtins'
-  # operands as it declares them) and the ROCm device library functions HIP's headers call that it no longer declares
-  # (src/kernels/hip/ocml_f16_declares.hpp).  Linux only for now.  After oneMath: hip's package found before it gave
-  # hip::host this compiler's compiler-rt, which intel/llvm's install lacks, and oneMath's rocBLAS backend failed to
-  # link.
-  set(_strata_kitchen_archs "")
-  foreach(arch IN LISTS _strata_hip_archs)
-    if(arch MATCHES "^gfx1[12][0-9a-f][0-9a-f]$")
-      list(APPEND _strata_kitchen_archs ${arch})
-    endif()
-  endforeach()
-  if(_strata_kitchen_archs AND NOT WIN32)
-    strata_hip_prefixes(_strata_kitchen_prefixes)
-    find_package(hip QUIET PATHS ${_strata_kitchen_prefixes})
-  endif()
-  set(STRATA_KITCHEN_SOURCE "" CACHE STRING
-      "comfy-kitchen's source archive (a local file or URL) to build from (empty: fetch the pinned tag)")
-  if(_strata_kitchen_archs AND NOT WIN32 AND TARGET hip::amdhip64)
-    include(FetchContent)
-    # the patch by git apply (a build container may lack patch), kept from the build folder's own repository (a build
-    # inside a checkout), in which git apply would skip the paths outside its folder without a word
-    find_package(Git REQUIRED)
-    if(STRATA_KITCHEN_SOURCE)
-      set(_strata_kitchen_url URL ${STRATA_KITCHEN_SOURCE})
-    else()
-      set(_strata_kitchen_url
-        URL https://github.com/Comfy-Org/comfy-kitchen/archive/refs/tags/v0.2.42.tar.gz
-        URL_HASH SHA256=9e68c366691d62fe4ac6a381d7d5c7f092bb1b8124cf61c0e974f54e3fab21e3)
-    endif()
-    FetchContent_Populate(strata_kitchen QUIET ${_strata_kitchen_url}
-      PATCH_COMMAND ${CMAKE_COMMAND} -E env GIT_CEILING_DIRECTORIES=${CMAKE_BINARY_DIR}/_deps ${GIT_EXECUTABLE} apply
-                    ${CMAKE_SOURCE_DIR}/third_party/main/comfy-kitchen/patches/0001-wmma-bf16-operands.patch
-                    ${CMAKE_SOURCE_DIR}/third_party/main/comfy-kitchen/patches/0002-big-tiled-long-k.patch
-      DOWNLOAD_EXTRACT_TIMESTAMP FALSE SOURCE_DIR ${CMAKE_BINARY_DIR}/_deps/strata_kitchen-src
-      SUBBUILD_DIR ${CMAKE_BINARY_DIR}/_deps/strata_kitchen-subbuild)
-    set(_strata_kitchen_hip ${strata_kitchen_SOURCE_DIR}/comfy_kitchen/backends/hip)
-    set(_strata_kitchen_dir ${CMAKE_BINARY_DIR}/kitchen)
-    # its architecture_config.h, as its CMake makes it: the WMMA generation by the device compile's target
-    set(_strata_kitchen_gfx11 "")
-    set(_strata_kitchen_gfx12 "")
-    foreach(arch IN LISTS _strata_kitchen_archs)
-      if(arch MATCHES "^gfx12")
-        list(APPEND _strata_kitchen_gfx12 "defined(__${arch}__)")
-      else()
-        list(APPEND _strata_kitchen_gfx11 "defined(__${arch}__)")
-      endif()
-    endforeach()
-    list(JOIN _strata_kitchen_gfx11 " || " COMFY_HIP_GFX11_CONDITION)
-    list(JOIN _strata_kitchen_gfx12 " || " COMFY_HIP_GFX12_CONDITION)
-    if(NOT COMFY_HIP_GFX11_CONDITION)
-      set(COMFY_HIP_GFX11_CONDITION 0)
-    endif()
-    if(NOT COMFY_HIP_GFX12_CONDITION)
-      set(COMFY_HIP_GFX12_CONDITION 0)
-    endif()
-    configure_file(${_strata_kitchen_hip}/architecture_config.h.in ${_strata_kitchen_dir}/architecture_config.h @ONLY)
-    list(GET _strata_kitchen_archs 0 _strata_kitchen_first)
-    strata_hip_device_libs(${_strata_kitchen_first} _strata_kitchen_libs)
-    # HIP's headers: hip's package's, a system folder (Fedora's /usr/include) left to the compiler's own search
-    get_target_property(_strata_kitchen_inc hip::amdhip64 INTERFACE_INCLUDE_DIRECTORIES)
-    list(REMOVE_ITEM _strata_kitchen_inc ${CMAKE_CXX_IMPLICIT_INCLUDE_DIRECTORIES} /usr/include)
-    get_filename_component(_strata_kitchen_rocm "${hip_DIR}/../../.." ABSOLUTE)
-    set(_strata_kitchen_flags -x hip -std=c++20 -O3 -fPIC -DNDEBUG -w --rocm-path=${_strata_kitchen_rocm}
-        --rocm-device-lib-path=${_strata_kitchen_libs}
-        -include ${CMAKE_SOURCE_DIR}/src/kernels/hip/ocml_f16_declares.hpp -I${_strata_kitchen_dir})
-    foreach(dir IN LISTS _strata_kitchen_inc)
-      list(APPEND _strata_kitchen_flags -isystem ${dir})
-    endforeach()
-    foreach(arch IN LISTS _strata_kitchen_archs)
-      list(APPEND _strata_kitchen_flags --offload-arch=${arch})
-    endforeach()
-    set(_strata_kitchen_objs "")
-    foreach(src ops/gemm_int8 sage_attention/quant_qk_int8 sage_attention/quant_v_int8 sage_attention/int8_attn)
-      string(REPLACE "/" "_" _name ${src})
-      set(_obj ${_strata_kitchen_dir}/${_name}${CMAKE_CXX_OUTPUT_EXTENSION})
-      add_custom_command(OUTPUT ${_obj}
-        COMMAND ${CMAKE_CXX_COMPILER} ${_strata_kitchen_flags} -c ${_strata_kitchen_hip}/${src}.hip -o ${_obj}
-                -MD -MF ${_obj}.d
-        DEPENDS ${_strata_kitchen_hip}/${src}.hip ${CMAKE_SOURCE_DIR}/src/kernels/hip/ocml_f16_declares.hpp
-        DEPFILE ${_obj}.d
-        COMMENT "comfy-kitchen's ${src} for AMD ${_strata_kitchen_archs}" VERBATIM)
-      list(APPEND _strata_kitchen_objs ${_obj})
-    endforeach()
-    add_library(strata_hip_kitchen SHARED src/kernels/hip/kitchen_module.cpp ${_strata_kitchen_objs})
-    set_source_files_properties(${_strata_kitchen_objs} PROPERTIES EXTERNAL_OBJECT ON GENERATED ON)
-    target_include_directories(strata_hip_kitchen PRIVATE ${_strata_kitchen_inc})
-    target_compile_definitions(strata_hip_kitchen PRIVATE __HIP_PLATFORM_AMD__)
-    target_link_libraries(strata_hip_kitchen PRIVATE hip::amdhip64 strata_warnings)
-    add_dependencies(strata_kernels strata_hip_kitchen)
-    set_property(SOURCE src/kernels/xe/i8_gemm.cpp src/kernels/xe/flash_attn_i8.cpp APPEND PROPERTY
-                 COMPILE_DEFINITIONS STRATA_HIP_KITCHEN=1)
-    target_link_libraries(strata_kernels PRIVATE ${CMAKE_DL_LIBS})
-    set(_strata_kitchen ON)   # its license text goes with the packages
-  endif()
-  # NVIDIA GPUs (contrib-llvm): cuDNN's SDPA and the VAEs' convolutions through cudnn-frontend (Apache-2.0,
-  # header-only, the tag pinned here), which opens cuDNN at run time (libcudnn.so.9, cudnn64_9.dll: the user's
-  # installation, not free software; without it the engine's own kernel).  cuDNN's headers (cudnn.h, the same for
-  # Linux and Windows) are found under STRATA_CUDNN_ROOT, CUDNN_PATH or the CUDA toolkit's folder, outside a cross
-  # build's roots too; the build goes on without them.
-  set(STRATA_CUDNN_ROOT "" CACHE PATH "cuDNN's folder (its include/cudnn.h), for the image attention on NVIDIA GPUs")
-  if(_strata_cuda_archs AND STRATA_LICENSE STREQUAL "contrib")
-    find_path(_strata_cudnn_inc cudnn.h NO_CACHE NO_CMAKE_FIND_ROOT_PATH
-              HINTS "${STRATA_CUDNN_ROOT}/include" "$ENV{CUDNN_PATH}/include" "${_strata_cuda_root}/include")
-    if(_strata_cudnn_inc)
-      include(FetchContent)
-      FetchContent_Populate(strata_cudnn_fe QUIET
-        URL https://github.com/NVIDIA/cudnn-frontend/archive/refs/tags/v1.33.0.tar.gz
-        URL_HASH SHA256=135a2c56c91dc6b1eca6a75369a0c8c8a3747da95c099be31b4f2a9788f91ce6
-        DOWNLOAD_EXTRACT_TIMESTAMP FALSE SOURCE_DIR ${CMAKE_BINARY_DIR}/_deps/strata_cudnn_fe-src
-        SUBBUILD_DIR ${CMAKE_BINARY_DIR}/_deps/strata_cudnn_fe-subbuild)
-      # built into strata_kernels_cuda_host (linked publicly by strata_kernels): plain models share kernels::cudnn_sdpa
-      target_sources(strata_kernels_cuda_host PRIVATE src/kernels/xe/sdpa_cudnn.cpp)
-      # the CUDA runtime's headers cudnn.h includes: on Windows the cross build's (above, oneMath's cuBLAS), as the
-      # toolkit's can sit among the build machine's C library's
-      set(_strata_cudnn_cuda_inc ${_strata_cuda_root}/include)
-      if(WIN32 AND EXISTS "${STRATA_CUDA_WINDOWS_LIBS}/include/cuda_runtime_api.h")
-        set(_strata_cudnn_cuda_inc ${STRATA_CUDA_WINDOWS_LIBS}/include)
-      endif()
-      # cudnn-frontend and cuDNN's headers are third-party: system includes keep clang-tidy's analyzer from
-      # reporting their own fields (cudnn-frontend's uninitialized INode::tag) as findings in this source.
-      target_include_directories(strata_kernels_cuda_host SYSTEM PRIVATE
-                   ${strata_cudnn_fe_SOURCE_DIR}/include ${_strata_cudnn_inc})
-      # -isystem (not -I): intel/llvm's -fsycl --cuda-path adds the toolkit's include as a late -internal-isystem
-      # after /usr/include, so a plain -I gets deduplicated there and picks up /usr/include/cuda_runtime_api.h
-      # (e.g. CUDA 12.4) on the host pass instead of the chosen toolkit's, compiling the wrong CUDART_VERSION.
-      # Skip /usr/include itself: passing -isystem/usr/include breaks libstdc++'s #include_next <stdlib.h>.
-      if(NOT _strata_cudnn_cuda_inc STREQUAL "/usr/include")
-        set_property(SOURCE src/kernels/xe/sdpa_cudnn.cpp APPEND PROPERTY COMPILE_OPTIONS
-                     "-isystem${_strata_cudnn_cuda_inc}")
-      endif()
-      set_property(SOURCE src/kernels/xe/sdpa_cudnn.cpp APPEND PROPERTY COMPILE_DEFINITIONS
-                   CUDNN_FRONTEND_SKIP_JSON_LIB)
-      if(WIN32)
-        # cudnn-frontend's own loading takes only CUDA 13's runtime on Windows (v1.33.0's cudnn_frontend_shim.h stops
-        # the build before it), so on Windows cuDNN and the CUDA runtime are linked by their import libraries
-        # (cuDNN's lib/x64, STRATA_CUDA_WINDOWS_LIBS) and loaded when cuDNN is first used (/DELAYLOAD): the engine
-        # starts without them, and open_cudnn loads them first, from where the user installed them.
-        find_library(_strata_cudnn_lib cudnn NO_CACHE NO_CMAKE_FIND_ROOT_PATH REQUIRED
-                     HINTS "${_strata_cudnn_inc}/../lib/x64" "${_strata_cudnn_inc}/../lib")
-        # the runtime's DLL is named by its major version (cudart64_12.dll), the one of the headers it is built with
-        file(STRINGS "${_strata_cudnn_cuda_inc}/cuda_runtime_api.h" _strata_cudart_ver
-             REGEX "^#define CUDART_VERSION +[0-9]+")
-        string(REGEX REPLACE ".* ([0-9]+)$" "\\1" _strata_cudart_ver "${_strata_cudart_ver}")
-        math(EXPR _strata_cudart_major "${_strata_cudart_ver} / 1000")
-        # and NVRTC, which only cudnn-frontend's experimental engines call (Sm100RmsNormSiluEngine: no graph of the
-        # engine's), so its DLL (nvrtc64_120_0.dll) is never loaded
-        target_link_libraries(strata_kernels_cuda_host PRIVATE ${_strata_cudnn_lib}
-                              "${STRATA_CUDA_WINDOWS_LIBS}/cudart.lib"
-                              "${STRATA_CUDA_WINDOWS_LIBS}/nvrtc.lib" delayimp)
-        target_link_options(strata_kernels_cuda_host INTERFACE "LINKER:/DELAYLOAD:cudnn64_9.dll"
-                            "LINKER:/DELAYLOAD:cudart64_${_strata_cudart_major}.dll"
-                            "LINKER:/DELAYLOAD:nvrtc64_${_strata_cudart_major}0_0.dll")
-      else()
-        set_property(SOURCE src/kernels/xe/sdpa_cudnn.cpp APPEND PROPERTY COMPILE_DEFINITIONS
-                     NV_CUDNN_FRONTEND_USE_DYNAMIC_LOADING)
-      endif()
-      set_property(SOURCE src/kernels/xe/sdpa_cudnn.cpp APPEND PROPERTY COMPILE_OPTIONS -w)   # its headers' warnings
-      set_property(SOURCE src/kernels/xe/image_sdpa.cpp src/image/qi_vae.cpp src/image/mf_vae.cpp
-                   src/image/yolo_detect.cpp src/image/hunyuanimage3_vae.cpp src/upscale/esrgan.cpp
-                   src/image/aux_net.cpp src/image/qi_attn_train.cpp src/kernels/xe/prompt_attn.cpp
-                   APPEND PROPERTY COMPILE_DEFINITIONS STRATA_CUDNN=1)
-      target_link_libraries(strata_kernels_cuda_host PRIVATE ${CMAKE_DL_LIBS})
-      set(_strata_cudnn_frontend ON)   # its license text goes with the packages
-    else()
-      message(STATUS "cuDNN's headers (cudnn.h) not found: the image attention on NVIDIA GPUs takes XeStrata's own "
-                     "kernel (STRATA_CUDNN_ROOT gives cuDNN's folder)")
-    endif()
-  endif()
+  # XeWay is Intel Arc only: inherited AOTriton (AMD) and cuDNN Frontend / cuBLASLt (NVIDIA) build blocks were
+  # removed with their vendored license trees.  The empty variables keep the shared tuning/packaging metadata sane.
+  set(_strata_aotriton_lib "")
+  set(_strata_cudnn_frontend OFF)
   if(STRATA_LICENSE STREQUAL "free")
     set(_strata_tune_build free)
   else()
@@ -2003,6 +1606,11 @@ if(STRATA_ENABLE_XE)
     target_include_directories(mmvq_parity PRIVATE third_party/main/ggml)
     target_link_libraries(mmvq_parity PRIVATE strata_kernels strata_kernels_cpu)
     add_test(NAME mmvq_parity COMMAND mmvq_parity)
+    # AutoRoundG64Rot128 dense: CPU rows, MMVQ, NemoChonk MMQ prompt and H128 activation rotation (synthetic)
+    add_executable(ar64_parity src/kernels/ar64_parity.cpp)
+    target_link_libraries(ar64_parity PRIVATE strata_kernels strata_kernels_cpu strata_artifact)
+    add_test(NAME ar64_parity COMMAND ar64_parity)
+    set_tests_properties(ar64_parity PROPERTIES TIMEOUT 120)
     # the prompt's int8 expert products, in the form the GPU takes (Intel's XMX, NVIDIA's and AMD's matrix engines,
     # dp4a), against ggml's dequantizers on synthetic weights (.strata's rows against quant/sk_codecs.cpp's)
     add_executable(iq_mmq_parity src/kernels/iq_mmq_parity.cpp)
@@ -2584,6 +2192,11 @@ if(STRATA_NATIVE_EXPERTS)
     set_tests_properties(latent_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
     # the BF16 token embedding (--embd-gguf) gathered and dequantized bit for bit: synthetic, so in CTest
     add_test(NAME native_expert_parity_bf16_embd COMMAND native_expert_parity --bf16-embd)
+    add_test(NAME native_expert_parity_ar4 COMMAND native_expert_parity --ar4)
+    add_test(NAME native_expert_parity_mxfp4 COMMAND native_expert_parity --mxfp4)
+    add_test(NAME native_expert_parity_ar8 COMMAND native_expert_parity --ar8)
+    add_test(NAME native_expert_parity_ar3 COMMAND native_expert_parity --ar3)
+    add_test(NAME native_expert_parity_ar2 COMMAND native_expert_parity --ar2)
     # bih3 R1Q2 matrix rows, K=2..14, against the scalar CPU reference
     add_test(NAME native_expert_parity_bih3_mmvq COMMAND native_expert_parity --bih3-mmvq)
     set_tests_properties(native_expert_parity_bih3_mmvq PROPERTIES TIMEOUT 120)
@@ -2802,9 +2415,6 @@ foreach(strata_target IN LISTS strata_targets)
   elseif(_strata_type STREQUAL "EXECUTABLE" AND strata_target MATCHES "^strata-")
     string(REGEX REPLACE "^strata-" "xestrata-" _strata_name ${strata_target})
     set_target_properties(${strata_target} PROPERTIES OUTPUT_NAME ${_strata_name})
-  elseif(strata_target STREQUAL "strata_sdpa_aotriton" OR strata_target STREQUAL "strata_hip_kitchen")
-    string(REGEX REPLACE "^strata_" "xestrata_" _strata_name ${strata_target})
-    set_target_properties(${strata_target} PROPERTIES OUTPUT_NAME ${_strata_name})
   endif()
 endforeach()
 
@@ -2815,8 +2425,7 @@ set(_strata_parts "")
 foreach(part_cond
         onemath=onemath onemath_rocblas=onemath_blas_rocblas onemath_cublas=onemath_blas_cublas
         onemkl=_strata_onemkl cuda=_strata_cuda_archs hip=_strata_hip_archs onednn=strata_dnnl
-        aotriton=_strata_aotriton_lib cudnn_frontend=_strata_cudnn_frontend kitchen=_strata_kitchen
-        cutlass=_strata_cutlass xgrammar=strata_xgrammar)
+        aotriton=_strata_aotriton_lib cudnn_frontend=_strata_cudnn_frontend xgrammar=strata_xgrammar)
   string(REPLACE "=" ";" _strata_part_cond "${part_cond}")
   list(GET _strata_part_cond 0 _strata_part_name)
   list(GET _strata_part_cond 1 _strata_part_what)

@@ -12,7 +12,7 @@ import urllib.request
 from pathlib import Path
 
 from serve.frontend import ChatTemplate
-from serve.server import ByteTokenizer, EngineDied, Service, add_carry, carry_leg, request_timings, serve
+from serve.server import ByteTokenizer, EngineDied, Service, StrataEngine, add_carry, carry_leg, request_timings, serve
 from serve.test_server import ThinkingEngine
 
 
@@ -208,6 +208,20 @@ class SlotLegAccounting(unittest.TestCase):
         total = add_carry(carry, {"generated": 5, "decode_ms": 50.0, "prompt_ms": 1.0})
         self.assertEqual((total["generated"], total["decode_ms"], total["prompt_ms"]), (35, 450.0, 50.0))
         self.assertNotIn("prompt_read", total)
+
+    def test_bdone_carries_slot_mtp_draft_counts(self):
+        eng = object.__new__(StrataEngine)
+        eng.last = {"prompt_ms": 10.0, "decode_ms": 5.0, "generated": 1, "finish": "length"}
+        StrataEngine._apply_bdone(eng, ["BDONE", "0", "64", "stop", "100.0", "40", "60", "55"])
+        self.assertEqual((eng.last["drafts_accepted"], eng.last["drafts_offered"], eng.last["drafts_evaluated"]),
+                         (40, 60, 55))
+        self.assertEqual((eng.last["generated"], eng.last["decode_ms"], eng.last["finish"]), (64, 105.0, "stop"))
+        # an older engine's 5-field line leaves the admission's figures alone
+        eng.last = {"prompt_ms": 10.0, "decode_ms": 5.0, "generated": 1, "finish": "length",
+                    "drafts_accepted": 2, "drafts_offered": 3}
+        StrataEngine._apply_bdone(eng, ["BDONE", "0", "8", "length", "20.0"])
+        self.assertEqual((eng.last["drafts_accepted"], eng.last["drafts_offered"]), (2, 3))
+        self.assertEqual((eng.last["generated"], eng.last["decode_ms"]), (8, 25.0))
 
     def test_prompt_n_is_what_was_read(self):
         # the slot already held the whole prompt: 1 token read, the conversation cache off (reused 0)

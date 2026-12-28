@@ -17,6 +17,10 @@
 #include <utility>
 #include <vector>
 
+namespace strata::artifact {
+class NativeTensorStore;
+}
+
 namespace strata::core {
 
 class NemoChonk {
@@ -45,6 +49,10 @@ public:
     NemoChonk& operator=(const NemoChonk&) = delete;
 
     bool load(const GgufModel& m, const ModelSpec& s, const Options& opt, std::string& err);
+    /// Load from a GGUF-free XeWay native pack (xeway_model.json + model.meta + tensors.txt/tensors.bin); the
+    /// store must outlive this object (the embedding rows point into its mapping).  MTP block 40 in the same
+    /// pack is used when opt.mtp is empty.
+    bool load(const strata::artifact::NativeTensorStore& m, const ModelSpec& s, const Options& opt, std::string& err);
     /// The next T tokens from position pos() on; `logits` (host, vocab floats; null: none) the last token's.
     bool forward(const int32_t* tokens, int64_t T, float* logits, std::string& err);
     /// The same, sampled on the GPU with the sampler set (set_sampler; a row's draw counter is its position): `picks`

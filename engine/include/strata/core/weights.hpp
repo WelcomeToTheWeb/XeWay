@@ -119,6 +119,10 @@ struct LoadReport {
 
 class WeightTable {
 public:
+    WeightTable() = default;
+    ~WeightTable();
+    WeightTable(const WeightTable&) = delete;
+    WeightTable& operator=(const WeightTable&) = delete;
     /// The arena size the index asks for, readable WITHOUT loading anything - so a caller can size its
     /// `DeviceArena` before committing to the load, and a plan that cannot fit is refused at startup rather
     /// than halfway through a 5 GB upload.
@@ -153,6 +157,7 @@ private:
     friend class NativeDense;
     std::map<std::string, WeightRef> table_;
     LoadReport report_;
+    void* native_q8_scratch_ = nullptr;   ///< shared Q8_1 scratch for table rows served as native Q8_0
 };
 
 }  // namespace strata::core

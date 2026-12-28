@@ -105,6 +105,17 @@ void moe_grouped_s2(const unsigned long long* grp_ptr, const int32_t* grp_start,
                     const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups, int64_t cap_entries,
                     const uint8_t* x_q8_0, const float* x_scales, void* scratch, float* out, void* stream,
                     int n_embd = 0, int n_ff = 0);
+/// The Q4_0 draft-expert blob: gate/up rows interleaved, codes then fp16 scales per 32-value block (same grouping
+/// and activation buffers as moe_grouped_s2).
+void moe_grouped_q4(const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups,
+                    const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups, int64_t cap_entries,
+                    const uint8_t* x_q8_0, const float* x_scales, void* scratch, float* out, void* stream,
+                    int n_embd = 0, int n_ff = 0);
+/// The Q8_0 draft-expert blob: gate/up interleaved, 32-value signed codes then fp16 scales per block.
+void moe_grouped_q8(const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups,
+                    const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups, int64_t cap_entries,
+                    const uint8_t* x_q8_0, const float* x_scales, void* scratch, float* out, void* stream,
+                    int n_embd = 0, int n_ff = 0);
 /// The same for a window of `window_rows` rows (a group holds at most one entry a row): up to 8 rows it is the call
 /// above, a wider window (up to 16) runs the kernels a second time over the entries past a group's eighth.
 void moe_grouped_s2_window(const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups,

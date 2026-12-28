@@ -160,6 +160,12 @@ void bf16_to_f16(const uint16_t* x, uint16_t* y, int64_t n, void* stream) {
     if (n <= 0) return;
     kernels::bf16_to_f16<kernels::F16Range::finite_saturate>(Q(stream), x, y, n);
 }
+void f16_to_bf16(const uint16_t* x, uint16_t* y, int64_t n, void* stream) {
+    if (n <= 0) return;
+    Q(stream).parallel_for(sycl::range<1>((size_t) n), [=](sycl::id<1> i) {
+        y[i] = bf(kernels::f16_gpu::f32_from_f16(x[i]));
+    });
+}
 void round_f16(const float* x, float* y, int64_t n, void* stream) {
     if (n <= 0) return;
     Q(stream).parallel_for(sycl::range<1>((size_t) n), [=](sycl::id<1> i) { y[i] = kernels::f32_from_f16(hf(x[i])); });

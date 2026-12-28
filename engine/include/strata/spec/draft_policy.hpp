@@ -18,7 +18,9 @@
 // to the machine and the context length. Its sizes are part of what it verifies: the same row of a 3-token window and
 // of a 4-token window got different argmaxes (XeStrata's own products and dense kernels, RX 9060 XT, 2026-11-14), so
 // the sizes moving with the measured times move the answer's last bits. A run whose answer must be the same every time
-// fixes them (--spec-window min-p --spec-min-p 0) and turns the suffix drafts off (--suffix-draft 0).
+// fixes them (--spec-window min-p --spec-min-p 0) and turns the suffix drafts off (--suffix-draft 0). A serve request
+// with an explicit sampling seed (seed=N) gets this deterministic rule automatically: fixed MTP windows, no suffix or
+// copy-edit lookup windows, Gumbel off and one fixed seed/position draw per token.
 //
 // Fixed costs (--draft-costs, opt-in; upstream 4079483b6 .. fc66df986): the windows of the cost-aware rule follow the
 // measured round times, so two starts whose times differ choose different windows and print different tokens.  A

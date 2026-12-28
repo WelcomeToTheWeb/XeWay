@@ -45,6 +45,9 @@
 #include "strata/artifact/rad_reader.hpp"
 #include "strata/artifact/safetensors_dir.hpp"
 #include "strata/artifact/strata_manifest.hpp"
+#include "strata/artifact/xeway_meta.hpp"
+#include "strata/artifact/xeway_native.hpp"
+#include "strata/artifact/xeway_tensor_store.hpp"
 #include "strata/image/safetensors.hpp"
 #include "strata/kernels/iqr.hpp"
 #include "strata/kernels/matrix_report.hpp"
@@ -2033,6 +2036,25 @@ bool PlainModel::load(const PlainOptions& opt, std::string& err) {
             err = std::string("plain model: ") + e.what();
             return false;
         }
+    } else if (strata::artifact::is_xeway_native_pack_dir(opt_.gguf)) {
+        try {
+            nc_store_ = std::make_unique<strata::artifact::NativeTensorStore>(opt_.gguf);
+            if (Runtime::get().device().get_backend() == sycl::backend::ext_oneapi_level_zero)
+                nc_store_->drop_cache();
+            strata::artifact::XewayMeta xm;
+            std::string merr;
+            if (!strata::artifact::read_xeway_meta(opt_.gguf + "/model.meta", xm, merr) ||
+                !strata::artifact::read_model_spec_meta(xm, spec_, merr)) {
+                err = "plain model: " + merr;
+                return false;
+            }
+        } catch (const std::exception& e) {
+            err = std::string("plain model: ") + e.what();
+            return false;
+        }
+        if (spec_.arch == ModelArch::NemoChonk) return load_nemochonk(err);
+        err = "plain model: native pack architecture '" + spec_.arch_name + "' is not supported by the plain loader";
+        return false;
     } else {
         // On Level Zero (xe) the device's allocations need free RAM beside them, and the file cache does not count as free
         // there: the model's files left in the cache by a program that read them just before refused the VRAM tier's

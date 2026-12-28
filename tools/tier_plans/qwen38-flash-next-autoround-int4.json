@@ -1,0 +1,7 @@
+{
+  "version": 1,
+  "name": "qwen38-flash-next-autoround-int4-v1",
+  "description": "All 48 routed-expert layers of Qwen3.8-Flash-Next in XeWay native AutoRound4 group-128 layout (checkpoint packed GPTQ codes + fp16 scales, unpacked to row-major blocks, weights unchanged).",
+  "default": {"gate": "AutoRound4", "up": "AutoRound4", "down": "AutoRound4"},
+  "layers": []
+}

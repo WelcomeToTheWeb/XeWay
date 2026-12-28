@@ -12,6 +12,8 @@
 #include "nemochonk_snapshot.hpp"
 #include "strata/core/on_device.hpp"
 #include "strata/core/vision_loan.hpp"
+#include "strata/artifact/xeway_tensor_store.hpp"
+#include "strata/kernels/autoround_g64.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/expert_act.hpp"
@@ -53,6 +55,7 @@ struct Mat {
     const float* f32 = nullptr;      // a narrow matrix's F32 copy for a prompt's rows (f32_gemm_rows)
     int type = -1;
     int64_t n_in = 0, n_out = 0;
+    bool ar64_rot = false;   // AutoRoundG64Rot128: rotate the activation by H128 before the product
 };
 
 struct Layer {
@@ -96,6 +99,27 @@ void to_float(uint32_t type, const uint8_t* src, float* dst, int64_t n) {
     tr->to_float(src, dst, n);
 }
 
+// The NemoChonk runner reads its weights through one of two stores: a GGUF model (the qualified path) or a
+// GGUF-free XeWay native pack (xeway_tensor_store.hpp).
+struct TensorModel {
+    const GgufModel* gguf = nullptr;
+    const strata::artifact::NativeTensorStore* native = nullptr;
+    static TensorModel from_gguf(const GgufModel& g) { TensorModel t; t.gguf = &g; return t; }
+    static TensorModel from_native(const strata::artifact::NativeTensorStore& n) { TensorModel t; t.native = &n; return t; }
+    const TensorInfo* find(const std::string& name, size_t* shard = nullptr) const {
+        if (gguf != nullptr) return gguf->find(name, shard);
+        return native->find(name, shard);
+    }
+    bool in_bounds(const TensorInfo& t, size_t shard) const {
+        if (gguf != nullptr) return gguf->in_bounds(t, shard);
+        return native->in_bounds(t, shard);
+    }
+    const uint8_t* data(size_t shard, const TensorInfo& t) const {
+        if (gguf != nullptr) return gguf->shard(shard).tensor_data(t);
+        return native->tensor_data(t);
+    }
+};
+
 }  // namespace
 
 // a range of layers [lb, le) on one GPU: the first takes the embedding, the last the head; the residual streams go
@@ -103,7 +127,7 @@ void to_float(uint32_t type, const uint8_t* src, float* dst, int64_t n) {
 struct NcStage {
     using Options = NemoChonk::Options;
     using Dump = NemoChonk::Dump;
-    const GgufModel* m = nullptr;
+    TensorModel m;
     ModelSpec s;
     Options opt;
     int dev = 0;
@@ -204,6 +228,7 @@ struct NcStage {
     void* xq = nullptr;
     float *gq = nullptr, *gk = nullptr, *gv = nullptr, *qkv = nullptr, *mixed = nullptr, *beta = nullptr, *g = nullptr,
           *o = nullptr, *z = nullptr, *y = nullptr;
+    float* ar_in = nullptr;   // rotated activation rows for AutoRoundG64Rot128 linears (T * N floats)
     float *q = nullptr, *kk = nullptr, *vv = nullptr, *att = nullptr, *ik = nullptr, *xn = nullptr, *iq = nullptr,
           *iw = nullptr, *scores = nullptr;
     int32_t* sel = nullptr;
@@ -642,7 +667,7 @@ struct NcStage {
         auto* blob = walloc<uint8_t>(E * (int64_t) eb, err);
         if (blob == nullptr) return false;
         using Block = k::mxfp4::BlockX8;
-        const uint8_t* src = m->shard(sh).tensor_data(*t);
+        const uint8_t* src = m.data(sh, *t);
         constexpr int64_t kBatch = 16;
         std::vector<uint8_t> host((size_t) kBatch * eb);
         for (int64_t e0 = 0; e0 < E; e0 += kBatch) {
@@ -677,7 +702,7 @@ struct NcStage {
         auto* blob = walloc<uint8_t>(E * (int64_t) eb, err);
         if (blob == nullptr) return false;
         using Block = k::mxfp4::BlockX8;
-        const uint8_t *pu = m->shard(su).tensor_data(*tu), *pd = m->shard(sd).tensor_data(*td);
+        const uint8_t *pu = m.data(su, *tu), *pd = m.data(sd, *td);
         constexpr int64_t kBatch = 16;
         std::vector<uint8_t> host((size_t) kBatch * eb);
         for (int64_t e0 = 0; e0 < E; e0 += kBatch) {
@@ -741,8 +766,8 @@ struct NcStage {
     }
 
     const TensorInfo* find(const std::string& name, size_t& sh) const {
-        const TensorInfo* t = m->find(name, &sh);
-        return t != nullptr && m->in_bounds(*t, sh) ? t : nullptr;
+        const TensorInfo* t = m.find(name, &sh);
+        return t != nullptr && m.in_bounds(*t, sh) ? t : nullptr;
     }
     bool has(const std::string& name) const {
         size_t sh = 0;
@@ -779,7 +804,7 @@ struct NcStage {
             return nullptr;
         }
         std::vector<float> host((size_t) n);
-        to_float(t->type, m->shard(sh).tensor_data(*t), host.data(), n);
+        to_float(t->type, m.data(sh, *t), host.data(), n);
         float* d = dalloc<float>(n, err);
         if (d == nullptr || !put(d, host.data(), (size_t) n * 4, err)) return nullptr;
         return d;
@@ -793,7 +818,7 @@ struct NcStage {
         const uint64_t b = tensor_payload_bytes(*t);
         if (b == 0) { err = "nemochonk: " + name + " has a type or shape this reader cannot size"; return nullptr; }
         uint8_t* d = host ? walloc<uint8_t>((int64_t) b, err) : dalloc<uint8_t>((int64_t) b, err);
-        if (d == nullptr || !put(d, m->shard(sh).tensor_data(*t), b, err)) return nullptr;
+        if (d == nullptr || !put(d, m.data(sh, *t), b, err)) return nullptr;
         return d;
     }
 
@@ -807,6 +832,7 @@ struct NcStage {
             err = "nemochonk: " + name + " is not {" + std::to_string(n_in) + ", " + std::to_string(n_out) + "}";
             return false;
         }
+        if (ti->type == k::autoround_g64::kType) return mat_autoround_g64(name, n_in, n_out, w, err);
         // a float matrix (Unsloth's F32 indexer.proj, the BF16 dense ones of a UD-Q8 file) as Q8_0
         if (ti->type == GGML_TYPE_F32 || ti->type == GGML_TYPE_F16 || ti->type == GGML_TYPE_BF16)
             return mat_q8(name, n_in, n_out, w, err);
@@ -845,7 +871,7 @@ struct NcStage {
             const TensorInfo* ti2 = find(name, sh);
             std::vector<float> f((size_t) (n_in * n_out));
             const size_t in_row = ggml_row_size((ggml_type) ti2->type, n_in);
-            const uint8_t* src = m->shard(sh).tensor_data(*ti2);
+            const uint8_t* src = m.data(sh, *ti2);
             for (int64_t r = 0; r < n_out; ++r) to_float(ti2->type, src + (size_t) r * in_row, f.data() + r * n_in, n_in);
             float* d = dalloc<float>(n_in * n_out, err);
             if (d == nullptr || !put(d, f.data(), f.size() * 4, err)) return false;
@@ -859,7 +885,7 @@ struct NcStage {
     // Their free-memory-sized set can change prompt numerics; the default path keeps every verify cap identical.
     // The recurrent layers' q, k and v first, as one [q; k; v] matrix a layer
     static constexpr size_t kF16Spare = (size_t) 1536 << 20;
-    struct F16Want { const GgufModel* m; std::string name; Mat* w; };
+    struct F16Want { TensorModel m; std::string name; Mat* w; };
     std::vector<F16Want> f16_want;
     bool fp16_copies(std::string& err) {
         size_t free_b = 0, copied = 0, left = 0;
@@ -869,7 +895,7 @@ struct NcStage {
             return true;
         }
         size_t room = free_b > kF16Spare ? free_b - kF16Spare : 0;
-        const GgufModel* keep = m;
+        TensorModel keep = m;
         const auto want_of = [&](const Mat* w) {
             return std::find_if(f16_want.begin(), f16_want.end(), [w](const F16Want& x) { return x.w == w; });
         };
@@ -922,7 +948,7 @@ struct NcStage {
         size_t sh = 0;
         const TensorInfo* t = find(name, sh);
         if (t == nullptr) { err = "nemochonk: no tensor " + name; return false; }
-        const uint8_t* src = m->shard(sh).tensor_data(*t);
+        const uint8_t* src = m.data(sh, *t);
         const size_t in_row = ggml_row_size((ggml_type) t->type, cols), out_row = (size_t) cols * 2;
         const int nth = (int) std::clamp<unsigned>(std::thread::hardware_concurrency(), 1, 16);
         const int64_t batch = std::max<int64_t>(1, (int64_t) (kStaging / out_row));
@@ -958,7 +984,7 @@ struct NcStage {
             err = "nemochonk: no dequantizer for " + name + "'s type " + t->type_name();
             return nullptr;
         }
-        const uint8_t* src = m->shard(sh).tensor_data(*t);
+        const uint8_t* src = m.data(sh, *t);
         const size_t in_row = ggml_row_size((ggml_type) t->type, cols), out_row = ggml_row_size(GGML_TYPE_Q8_0, cols);
         auto* d = host ? walloc<uint8_t>(nrows * (int64_t) out_row, err)
                        : dalloc<uint8_t>(nrows * (int64_t) out_row, err);
@@ -992,6 +1018,68 @@ struct NcStage {
         w.n_out = n_out;
         return w.data != nullptr && prompt_copies(name, n_in, n_out, w, err) && q8_to_rows(w, err);
     }
+
+    // AutoRound W4A16 group-64 pre-rotated dense linears (native type AutoRoundG64Rot128).  The packed weights go
+    // to the GPU unchanged (native_mmvq / iq_mmq read the int4 G64 blocks directly) and the activation is rotated
+    // by the normalized block-Hadamard H128 in proj().  A narrow alpha/beta matrix also gets its F32 prompt copy
+    // (the 96 rows of the 32 GDP layers: a few MiB, dequantized and de-rotated once at load).
+    static void hadamard128(float* v) {
+        for (int len = 1; len < 128; len <<= 1)
+            for (int i = 0; i < 128; i += 2 * len)
+                for (int j = 0; j < len; ++j) {
+                    const float a = v[i + j], b = v[i + j + len];
+                    v[i + j] = a + b;
+                    v[i + j + len] = a - b;
+                }
+        constexpr float s = 0.08838834764831845f;   // 1 / sqrt(128)
+        for (int i = 0; i < 128; ++i) v[i] *= s;
+    }
+    bool mat_autoround_g64(const std::string& name, int64_t n_in, int64_t n_out, Mat& w, std::string& err) {
+        if (n_in <= 0 || n_in % k::autoround_g64::kHadamardBlock != 0 || n_out <= 0) {
+            err = "nemochonk: " + name + " AutoRoundG64Rot128 needs n_in % 128 == 0 and n_out > 0";
+            return false;
+        }
+        size_t sh = 0;
+        const TensorInfo* t = find(name, sh);
+        if (t == nullptr) { err = "nemochonk: no tensor " + name; return false; }
+        const size_t in_row = k::autoround_g64::row_bytes(n_in);
+        if (in_row == 0 || (size_t) t->elements() != (size_t) n_in * (size_t) n_out) {
+            err = "nemochonk: " + name + " is not a " + std::to_string(n_in) + " x " + std::to_string(n_out) +
+                  " AutoRoundG64Rot128 matrix";
+            return false;
+        }
+        w.type = k::autoround_g64::kType;
+        w.n_in = n_in;
+        w.n_out = n_out;
+        w.ar64_rot = true;
+        w.data = raw(name, t, err);
+        if (w.data == nullptr) return false;
+        if (n_out % 16 != 0 && n_out <= 256) {
+            const uint8_t* src = m.data(sh, *t);
+            std::vector<float> host((size_t) n_in * (size_t) n_out);
+            for (int64_t r = 0; r < n_out; ++r) {
+                const uint8_t* srow = src + (size_t) r * in_row;
+                float* row = host.data() + (size_t) r * (size_t) n_in;
+                for (int64_t g = 0; g < n_in / 64; ++g) {
+                    const uint8_t* blk = srow + (size_t) g * k::autoround_g64::kBlockBytes;
+                    uint16_t shb = (uint16_t) (blk[32] | ((uint16_t) blk[33] << 8));
+                    ggml_fp16_t hb;
+                    std::memcpy(&hb, &shb, 2);
+                    const float d = ggml_fp16_to_fp32(hb);
+                    for (int j = 0; j < 32; ++j) {
+                        const uint8_t by = blk[j];
+                        row[(size_t) g * 64 + (size_t) 2 * j] = ((float) (by & 0x0F) - 8.0f) * d;
+                        row[(size_t) g * 64 + (size_t) 2 * j + 1] = ((float) (by >> 4) - 8.0f) * d;
+                    }
+                }
+                for (int64_t b = 0; b < n_in; b += 128) hadamard128(row + b);
+            }
+            float* f = dalloc<float>(n_in * n_out, err);
+            if (f == nullptr || !put(f, host.data(), host.size() * 4, err)) return false;
+            w.f32 = f;
+        }
+        return true;
+    }
     bool kv_cells(Layer& b, std::string& err) {
         b.idx = (int) kc.size();
         uint16_t* k_ = dalloc<uint16_t>(opt.cells * HD, err);
@@ -1005,9 +1093,9 @@ struct NcStage {
     }
 
     // the MTP head (llama.cpp's build_mtp): one MQA layer and one latent-MoE layer after [enorm(e) | hnorm(h)]
-    bool load_mtp(const GgufModel& mm, std::string& err) {
-        const GgufModel* keep = m;
-        m = &mm;
+    bool load_mtp(const TensorModel& mm, std::string& err) {
+        TensorModel keep = m;
+        m = mm;
         const bool ok = load_mtp_tensors(err);
         m = keep;
         mtp = ok;
@@ -1197,9 +1285,9 @@ struct NcStage {
         return true;
     }
 
-    bool load(const GgufModel& model, const ModelSpec& spec, const Options& o_, int64_t lb_, int64_t le_, int dev_,
-              const GgufModel* mtp_model, std::string& err) {
-        m = &model;
+    bool load(const TensorModel& model, const ModelSpec& spec, const Options& o_, int64_t lb_, int64_t le_, int dev_,
+              const TensorModel* mtp_model, std::string& err) {
+        m = model;
         s = spec;
         opt = o_;
         spill = std::getenv("NC_SPILL") != nullptr && std::getenv("NC_SPILL")[0] == '1';
@@ -1228,7 +1316,7 @@ struct NcStage {
         size_t sh = 0;
         const TensorInfo* te = find("token_embd.weight", sh);
         if (te == nullptr || (int64_t) te->shape[0] != N) { err = "nemochonk: no token_embd.weight of n_embd rows"; return false; }
-        embd = m->shard(sh).tensor_data(*te);
+        embd = m.data(sh, *te);
         embd_type = te->type;
         embd_row = ggml_row_size((ggml_type) te->type, N);
         n_vocab = (int64_t) te->shape[1];
@@ -1264,7 +1352,8 @@ struct NcStage {
         if (opt.max_t < 1 || opt.max_t > opt.chunk) { err = "nemochonk: max_t must be 1..chunk"; return false; }
         // a chunk's buffers
         const int64_t T = opt.chunk, maxin = std::max({2 * N, Fmax, NH * HD, H * V});
-        if (!(x = dalloc<float>(T * N, err)) || !(st = dalloc<float>(T * N * 3, err)) || !(tmp = dalloc<float>(T * N, err)) ||
+        if (!(x = dalloc<float>(T * N, err)) || !(ar_in = dalloc<float>(T * N, err)) ||
+            !(st = dalloc<float>(T * N * 3, err)) || !(tmp = dalloc<float>(T * N, err)) ||
             !(cur = dalloc<float>(T * N, err)) || !(rt = dalloc<float>(T * N, err)) || !(upd = dalloc<float>(T * N, err)) ||
             !(aux = dalloc<float>(T * N, err)) || !(xq = dalloc<uint8_t>(T * maxin / 32 * 36, err)) ||
             !(gq = dalloc<float>(T * QW, err)) || !(gk = dalloc<float>(T * KW, err)) || !(gv = dalloc<float>(T * VW, err)) ||
@@ -1526,26 +1615,33 @@ struct NcStage {
     }
 
     void proj(const Mat& w, const float* in, float* out_, int64_t T) {
+        // AutoRoundG64Rot128 weights are stored pre-rotated (W' = W R); rotate the activation by R = H128 first,
+        // then the direct int4 G64 MMVQ/MMQ/F32 products below compute W x.
+        const float* xin = in;
+        if (w.ar64_rot) {
+            k::hadamard_rows(in, ar_in, T, w.n_in, k::autoround_g64::kHadamardBlock, nullptr, cs);
+            xin = ar_in;
+        }
         // a prompt's rows (wider than this run's decode window): the grouped MMQ (XMX) as one expert of T rows, each
         // weight row read once; a window's: the MMVQ, whose 9..16-row forms keep every column bit-identical to one row.
         // NC_PROMPT_MMVQ=1: the MMVQ always
         static const bool mmvq_only = std::getenv("NC_PROMPT_MMVQ") != nullptr;
         if (T > row_exact_rows() && w.f32 != nullptr) {
-            k::f32_gemm_rows(in, w.n_in, w.f32, out_, w.n_out, w.n_in, w.n_out, T, cs);
+            k::f32_gemm_rows(xin, w.n_in, w.f32, out_, w.n_out, w.n_in, w.n_out, T, cs);
             return;
         }
         if (T > row_exact_rows() && w.f16 != nullptr && xh != nullptr) {
-            k::nc_to_f16(in, xh, T * w.n_in, cs);
+            k::nc_to_f16(xin, xh, T * w.n_in, cs);
             k::xmx_gemm(k::XmxType::f16, xh, w.f16, out_, T, w.n_out, w.n_in, w.n_out, cs);
             return;
         }
         if (T > row_exact_rows() && !mmvq_only && pbounds != nullptr && w.n_out % 128 == 0 && w.n_in % 32 == 0 &&
             k::nc_mmq_type_ok(w.type)) {
-            k::nc_mmq_quantize(w.type, in, nullptr, xqm, w.n_in, T, cs);
+            k::nc_mmq_quantize(w.type, xin, nullptr, xqm, w.n_in, T, cs);
             k::nc_mmq_grouped(w.type, w.data, 0, w.n_out, w.n_in, 1, xqm, T, pbounds + 2 * T, T, iota, out_, cs);
             return;
         }
-        k::quantize_q8_1(in, xq, w.n_in, T, k::Q81Rule::Decode, cs);
+        k::quantize_q8_1(xin, xq, w.n_in, T, k::Q81Rule::Decode, cs);
         k::native_mmvq(w.type, w.data, xq, out_, (int) w.n_in, (int) w.n_out, (int) T, cs);
     }
 
@@ -2353,11 +2449,64 @@ bool NemoChonk::load(const GgufModel& m, const ModelSpec& s, const Options& opt,
                   " GPUs (the split points must rise and lie inside the model)";
             return false;
         }
-        if (!opt.mtp.empty() && n == s.n_layer) p_->mtp_model = std::make_unique<GgufModel>(GgufModel::open(opt.mtp));
+        const TensorModel main = TensorModel::from_gguf(m);
+        TensorModel mtp_view;
+        bool have_mtp = false;
+        if (!opt.mtp.empty() && n == s.n_layer) {
+            p_->mtp_model = std::make_unique<GgufModel>(GgufModel::open(opt.mtp));
+            mtp_view = TensorModel::from_gguf(*p_->mtp_model);
+            have_mtp = true;
+        }
         for (size_t i = 0; i + 1 < cut.size(); ++i) {
             auto st = std::make_unique<NcStage>();
             const int dev = opt.devices.empty() ? 0 : opt.devices[i];
-            if (!st->load(m, s, opt, cut[i], cut[i + 1], dev, i + 2 == cut.size() ? p_->mtp_model.get() : nullptr, err))
+            if (!st->load(main, s, opt, cut[i], cut[i + 1], dev,
+                          i + 2 == cut.size() && have_mtp ? &mtp_view : nullptr, err))
+                return false;
+            p_->stages.push_back(std::move(st));
+        }
+        p_->xfer.resize((size_t) (opt.chunk * s.n_embd * 3));
+        return true;
+    } catch (const std::exception& e) {
+        err = std::string("nemochonk: load: ") + e.what();
+        return false;
+    }
+}
+
+bool NemoChonk::load(const strata::artifact::NativeTensorStore& m, const ModelSpec& s, const Options& opt,
+                     std::string& err) {
+    try {
+        p_->opt = opt;
+        if (opt.slots < 1) { err = "nemochonk: slots must be at least 1"; return false; }
+        p_->usage_rows = opt.usage ? s.n_moe_layers() : 0;
+        const int64_t n = opt.layers > 0 ? std::min(opt.layers, s.n_layer) : s.n_layer;
+        std::vector<int64_t> cut{0};
+        for (int64_t c : opt.split)
+            if (c > cut.back() && c < n) cut.push_back(c);
+        cut.push_back(n);
+        if (cut.size() - 1 != std::max<size_t>(opt.devices.size(), 1) && !opt.split.empty()) {
+            err = "nemochonk: " + std::to_string(cut.size() - 1) + " layer ranges for " + std::to_string(opt.devices.size()) +
+                  " GPUs (the split points must rise and lie inside the model)";
+            return false;
+        }
+        const TensorModel main = TensorModel::from_native(m);
+        TensorModel mtp_view;
+        bool have_mtp = false;
+        if (n == s.n_layer) {
+            if (!opt.mtp.empty()) {
+                p_->mtp_model = std::make_unique<GgufModel>(GgufModel::open(opt.mtp));
+                mtp_view = TensorModel::from_gguf(*p_->mtp_model);
+                have_mtp = true;
+            } else if (m.find("blk." + std::to_string(s.n_layer) + ".nextn.eh_proj.weight") != nullptr) {
+                mtp_view = main;   // the MTP layer (block 40) lives in the same native tensor store
+                have_mtp = true;
+            }
+        }
+        for (size_t i = 0; i + 1 < cut.size(); ++i) {
+            auto st = std::make_unique<NcStage>();
+            const int dev = opt.devices.empty() ? 0 : opt.devices[i];
+            if (!st->load(main, s, opt, cut[i], cut[i + 1], dev,
+                          i + 2 == cut.size() && have_mtp ? &mtp_view : nullptr, err))
                 return false;
             p_->stages.push_back(std::move(st));
         }
