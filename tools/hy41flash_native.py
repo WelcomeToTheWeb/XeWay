@@ -39,6 +39,9 @@ import autoround_qwen4_pack as A  # noqa: E402
 
 FORMAT = "xeway-native-plain-v1"
 TENSOR_INDEX_FORMAT = "xeway-tensor-index-v1"
+DFLY_FORMAT = "xeway-dfly-native-v1"
+DFLY_PREFIX = "model.dfly_layers."
+DFLY_TENSOR_PREFIX = "dfly."
 ALIGN = 64
 ARCH = "hy_v4_flash"
 ENGRAM_SEED_STRIDE = 10007
@@ -205,6 +208,11 @@ class PlainPackWriter:
         self.dense_pool_bytes = 0
         self.tensors_sha256 = None
         self.expert_sha256 = None
+        self.dfly_targets: list[tuple[str, str, list[int], object]] = []
+        self.dfly_written: list[dict] = []
+        self.dfly_file_bytes = 0
+        self.dfly_sha256 = None
+        self.dfly_meta: dict | None = None
 
     # ---------------------------------------------------------------- source helpers
     def has(self, name: str) -> bool:
@@ -293,6 +301,159 @@ class PlainPackWriter:
 
     def add_chunked_tensor(self, name: str, dtype: str, gguf_shape: list[int], chunks, nbytes: int):
         self.targets.append((name, dtype, [int(x) for x in gguf_shape], (chunks, nbytes)))
+
+    # ---------------------------------------------------------------- DFly2.1 drafter (Hy4.1's own MTP/draft head)
+    def _dfly_config(self) -> dict:
+        """The checkpoint's dfly_* settings: config.json keeps them at the top level, some exports nest them."""
+        cfg = {**self.config.get("text_config", {}), **self.config}
+        return cfg
+
+    def _add_dfly_f32(self, suffix: str, array_shape=None):
+        src = DFLY_PREFIX + suffix
+        if not self.has(src):
+            raise KeyError(f"missing source tensor {src}")
+        w = self.read_float(src)
+        if array_shape is not None and list(w.shape) != list(array_shape):
+            raise ValueError(f"{src}: shape {list(w.shape)} != expected {list(array_shape)}")
+        a = np.ascontiguousarray(w, dtype=np.float32)
+        self.dfly_targets.append((DFLY_TENSOR_PREFIX + suffix, "F32", _gguf_shape(a.shape), lambda a=a: a.tobytes()))
+
+    def _read_dfly_matrix(self, suffix: str) -> np.ndarray:
+        wname = DFLY_PREFIX + suffix + ".weight"
+        pname = DFLY_PREFIX + suffix + ".weight_packed"
+        sname = DFLY_PREFIX + suffix + ".weight_scale"
+        if self.has(wname):
+            return self.read_matrix_float(DFLY_PREFIX + suffix)
+        if not self.has(pname) or not self.has(sname):
+            raise KeyError(f"missing source matrix {wname} (or {pname} + {sname})")
+        pdt, pshape = self.dtype_shape(pname)
+        sdt, sshape = self.dtype_shape(sname)
+        if pdt != "U8" or sdt != "U8" or len(pshape) != 2 or len(sshape) != 2:
+            raise ValueError(f"{pname}: expected packed U8 [rows, cols/2] and U8 scale [rows, cols/32], "
+                             f"got {pdt} {pshape} / {sdt} {sshape}")
+        packed = np.asarray(self.raw(pname), dtype=np.uint8).reshape(pshape)
+        scales = np.asarray(self.raw(sname), dtype=np.uint8).reshape(sshape)
+        return _mxfp4_decode(packed, scales)
+
+    def _add_dfly_q8(self, suffix: str):
+        w = np.ascontiguousarray(self._read_dfly_matrix(suffix), dtype=np.float32)
+        q = A.q8_0_rows(w)
+        self.dfly_targets.append((DFLY_TENSOR_PREFIX + suffix + ".weight", "Q8_0",
+                                  [w.shape[1], w.shape[0]], lambda q=q: q.tobytes()))
+
+    def plan_dfly(self):
+        cfg = self._dfly_config()
+        layers = int(cfg.get("dfly_num_hidden_layers") or 0)
+        if layers <= 0:
+            self.dfly_meta = None
+            return
+        if not self.has(DFLY_PREFIX + "0.input_layernorm.weight"):
+            raise KeyError(f"config.json declares {layers} DFly layers but the checkpoint has no {DFLY_PREFIX}* tensors")
+        mask_id = int(cfg["dfly_mask_token_id"])
+        target_kv = [int(x) for x in cfg["dfly_target_kv_layers"]]
+        target_idx = [int(x) for x in cfg["dfly_target_index_layer"]]
+        if len(target_kv) != layers or len(target_idx) != layers:
+            raise ValueError(f"DFly target_kv_layers {target_kv} / target_index_layer {target_idx} do not match {layers} layers")
+        fusion = str(cfg.get("dfly_mtp_fusion") or "slot0")
+        block_size = int(cfg.get("dfly_block_size") or 0)
+        has_own_head = bool(cfg.get("dfly_has_own_lm_head"))
+        for i in range(layers):
+            p = f"{i}."
+            for v in ("input_layernorm.weight", "post_attention_layernorm.weight",
+                      "self_attn.q_a_layernorm.weight", "self_attn.kv_a_layernorm.weight",
+                      "self_attn.post_proj_norm.weight", "self_attn.learnable_sink_param"):
+                self._add_dfly_f32(p + v)
+            for m in ("self_attn.q_a_proj", "self_attn.q_b_proj",
+                      "self_attn.kv_a_proj_with_mqa", "self_attn.kv_b_proj",
+                      "self_attn.o_proj", "self_attn.linear_gate",
+                      "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj"):
+                self._add_dfly_q8(p + m)
+        for v in ("final_norm.weight", "mtp_fusion.enorm.weight", "mtp_fusion.hnorm.weight",
+                  "mtp_fusion.gate", "mtp_fusion.gate1", "mtp_fusion.gate2",
+                  "confidence_head.proj.weight", "confidence_head.proj.bias",
+                  "logit_correction.hidden_norm.weight", "logit_correction.embed_norm.weight",
+                  "logit_correction.slot_scale"):
+            self._add_dfly_f32(v)
+        self._add_dfly_q8("mtp_fusion.eh_proj")
+        self._add_dfly_q8("logit_correction.gate_proj")
+        self._add_dfly_q8("logit_correction.up_proj")
+        self._add_dfly_q8("logit_correction.down_proj")
+        self._add_dfly_q8("logit_correction.out_proj")
+        if has_own_head:
+            self._add_dfly_q8("lm_head")
+        self.dfly_meta = {
+            "kind": "dfly2.1",
+            "format": DFLY_FORMAT,
+            "dir": "dfly",
+            "status": "weights-only",
+            "layers": layers,
+            "block_size": block_size,
+            "max_drafts": max(0, block_size - 1),
+            "mask_token_id": mask_id,
+            "target_kv_layers": target_kv,
+            "target_index_layers": target_idx,
+            "target_index_topk": int(cfg.get("dfly_target_index_topk") or 2048),
+            "context_local_window": int(cfg.get("dfly_context_local_window") or 0),
+            "mtp_fusion": fusion,
+            "use_mtp_fuse012": bool(cfg.get("dfly_use_mtp_fuse012")),
+            "enable_logit_correction": bool(cfg.get("dfly_enable_logit_correction")),
+            "logit_correction_rank": int(cfg.get("dfly_logit_correction_rank") or 0),
+            "logit_correction_intermediate_size": int(cfg.get("dfly_logit_correction_intermediate_size") or 0),
+            "logit_correction_num_slots": int(cfg.get("dfly_logit_correction_num_slots") or 0),
+            "enable_confidence_head": bool(cfg.get("dfly_enable_confidence_head")),
+            "confidence_head_with_lc": bool(cfg.get("dfly_confidence_head_with_lc")),
+            "has_own_lm_head": has_own_head,
+            "lm_head": "dfly.lm_head.weight" if has_own_head else "shared",
+            "rms_norm_eps": float(cfg.get("dfly_rms_norm_eps") or 1e-5),
+            "quantization": "F32 vectors; Q8_0 projections and drafter head (BF16/MXFP8/MXFP4 decoded before Q8_0)",
+            "note": "Hy4.1 DFly2.1 drafter from this checkpoint's own model.dfly_layers.* tensors; "
+                    "runtime wiring is separate from the trunk pack.",
+        }
+
+    def write_dfly(self):
+        if self.dfly_meta is None:
+            return None
+        d = self.out / "dfly"
+        d.mkdir(parents=True, exist_ok=True)
+        path = d / "tensors.bin"
+        tmp = path.with_suffix(".bin.part")
+        records = []
+        offset = 0
+        with open(tmp, "wb") as raw_f:
+            wf = HashWriter(raw_f, self.hash_files)
+            for name, dtype, shape, prod in self.dfly_targets:
+                want = _payload_bytes(dtype, shape)
+                pad = (-offset) % ALIGN
+                if pad:
+                    wf.write(b"\0" * pad)
+                    offset += pad
+                start = offset
+                data = prod()
+                if len(data) != want:
+                    raise RuntimeError(f"{name}: wrote {len(data)} bytes, expected {want}")
+                wf.write(data)
+                offset += want
+                records.append({"name": name, "type": dtype, "shape": shape, "offset": start, "bytes": want})
+            if offset % ALIGN:
+                wf.write(b"\0" * ((-offset) % ALIGN))
+                offset += (-offset) % ALIGN
+            self.dfly_file_bytes = raw_f.tell()
+            self.dfly_sha256 = wf.hexdigest()
+        tmp.replace(path)
+        with open(d / "tensors.txt", "w", encoding="utf-8", newline="\n") as f:
+            f.write("# xeway native tensor index v1 -- Hy4.1 DFly2.1 drafter -- generated by tools/hy41flash_native.py\n")
+            f.write(f"# align {ALIGN} file tensors.bin total_bytes {self.dfly_file_bytes} tensors {len(records)}\n")
+            f.write("# name type shape offset bytes\n")
+            for r in records:
+                f.write(f"{r['name']} {r['type']} {','.join(str(x) for x in r['shape'])} {r['offset']} {r['bytes']}\n")
+        self.dfly_written = records
+        meta = dict(self.dfly_meta)
+        meta["tensor_store"] = {
+            "file": "dfly/tensors.bin", "index": "dfly/tensors.txt", "format": TENSOR_INDEX_FORMAT,
+            "alignment": ALIGN, "tensors": len(records), "bytes": self.dfly_file_bytes,
+        }
+        self.dfly_meta = meta
+        return meta
 
     # ---------------------------------------------------------------- Hy4 plan
     def plan_hy4(self):
@@ -814,6 +975,7 @@ class PlainPackWriter:
     def finish(self):
         self.write_meta()
         self.write_tensors(reuse=self.reuse_pack)
+        drafter = self.write_dfly()
         tokenizer = self.copy_tokenizer()
         lic = None
         if (self.dir / "LICENSE").is_file():
@@ -847,6 +1009,12 @@ class PlainPackWriter:
                     if self.hash_files:
                         rec["sha256"] = _sha256(p)
                     files.append(rec)
+        if drafter is not None:
+            for p in (self.out / "dfly" / "tensors.txt", self.out / "dfly" / "tensors.bin"):
+                rec = {"path": p.relative_to(self.out).as_posix(), "bytes": p.stat().st_size}
+                if self.hash_files:
+                    rec["sha256"] = self.dfly_sha256 if p.name == "tensors.bin" else _sha256(p)
+                files.append(rec)
 
         tier = self.expert_tier
         created = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -890,6 +1058,8 @@ class PlainPackWriter:
             "tokenizer": tokenizer,
             "files": files,
         }
+        if drafter is not None:
+            manifest["drafter"] = drafter
         payload = sum(f["bytes"] for f in files)
         total = payload
         for _ in range(4):
@@ -1098,7 +1268,42 @@ def build_pack(model_dir: pathlib.Path, out_dir: pathlib.Path, *, hash_files: bo
     w = PlainPackWriter(model_dir, out_dir, hash_files=hash_files, expert_tier=expert_tier,
                         reuse_pack=reuse_pack, repository=repository, revision=revision)
     w.plan_hy4()
+    w.plan_dfly()
     return w.finish()
+
+
+def attach_dfly(pack_dir: pathlib.Path, source_dir: pathlib.Path, *, hash_files: bool = True) -> dict:
+    """Write a DFly2.1 drafter sidecar into an existing native pack and update its manifest (main files untouched)."""
+    pack = pathlib.Path(pack_dir)
+    manifest_path = pack / "xeway_model.json"
+    if not manifest_path.is_file():
+        raise FileNotFoundError(f"{pack}: no xeway_model.json")
+    w = PlainPackWriter(pathlib.Path(source_dir), pack, hash_files=hash_files)
+    w.plan_dfly()
+    if w.dfly_meta is None:
+        raise ValueError(f"{source_dir}: checkpoint has no DFly drafter weights/config")
+    drafter = w.write_dfly()
+    man = json.loads(manifest_path.read_text(encoding="utf-8"))
+    files = [f for f in man.get("files", []) if not str(f.get("path", "")).startswith("dfly/")]
+    for p in (pack / "dfly" / "tensors.txt", pack / "dfly" / "tensors.bin"):
+        rec = {"path": p.relative_to(pack).as_posix(), "bytes": p.stat().st_size}
+        if hash_files:
+            rec["sha256"] = w.dfly_sha256 if p.name == "tensors.bin" else _sha256(p)
+        files.append(rec)
+    man["drafter"] = drafter
+    man["files"] = files
+    payload = sum(int(f["bytes"]) for f in files)
+    total = payload
+    for _ in range(4):
+        man["total_bytes"] = total
+        text = json.dumps(man, indent=2) + "\n"
+        actual = payload + len(text.encode("utf-8"))
+        if actual == total:
+            break
+        total = actual
+    man["total_bytes"] = total
+    manifest_path.write_text(json.dumps(man, indent=2) + "\n", encoding="utf-8")
+    return man
 
 
 def main() -> int:
@@ -1113,7 +1318,16 @@ def main() -> int:
     ap.add_argument("--reuse-pack", type=pathlib.Path, default=None,
                     help="existing same-source pack whose dense/PLE/tokenizer files are reused (symlinked)")
     ap.add_argument("--no-hash", action="store_true", help="skip SHA-256 in the manifest")
+    ap.add_argument("--attach-dfly", action="store_true",
+                    help="with --model SOURCE_DIR and --out PACK: add the DFly2.1 drafter sidecar to an existing pack")
     args = ap.parse_args()
+    if args.attach_dfly:
+        if args.model is None:
+            ap.error("--attach-dfly needs --model SOURCE_DIR")
+        man = attach_dfly(args.out, args.model, hash_files=not args.no_hash)
+        print(json.dumps({"format": man["format"], "drafter": man.get("drafter"),
+                          "total_bytes": man["total_bytes"]}, indent=2))
+        return 0
     if args.from_pack is not None:
         if args.model is not None or args.reuse_pack is not None:
             ap.error("--from-pack cannot be combined with --model or --reuse-pack")

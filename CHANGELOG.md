@@ -47,8 +47,11 @@ Notable changes to XeWay by release. Measured numbers apply to the setup named o
   `XeWay/Hy4.1-Flash-AutoRound-Native-MXFP4` rev `1999b68a…`; derived INT4/INT3/INT2 packs built
   from the base pack's own MXFP4 experts and staged at `XeWay/Hy4.1-Flash-AutoRound-Native-INT4`
   rev `2511330d…`, `…-INT3` rev `4648613a…`, `…-INT2` rev `22b41acd…`; the derived INT4 pack
-  also passed a one-B70 load/generate smoke. Full qualification remains open; text pack only
-  (vision/DFly draft absent).
+  also passed a one-B70 load/generate smoke. **DFly2.1 drafter sidecar started:** converter now
+  exports the checkpoint's own `model.dfly_layers.*` tensors into `dfly/` (weights-only; 92 tensors,
+  1,300,008,192 B real sidecar verified from pinned shards) and records the full `dfly_*` config;
+  engine DFly drafting runtime is still pending. Full qualification remains open; text pack only
+  (vision absent).
   Details: [`docs/HY41FLASH_NATIVE_PACK.md`](docs/HY41FLASH_NATIVE_PACK.md).
 
 ## 1.3.2 — 2026-12-26

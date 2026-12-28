@@ -33,7 +33,7 @@ def write_shard(path: pathlib.Path, items: list[tuple[str, str, list[int], bytes
         f.write(data)
 
 
-def make_checkpoint(d: pathlib.Path) -> dict:
+def make_checkpoint(d: pathlib.Path, *, with_dfly: bool = False) -> dict:
     d.mkdir(parents=True, exist_ok=True)
     vocab, hidden, ff, latent, E = 16, 256, 256, 256, 2
     n_layer = 2
@@ -65,6 +65,17 @@ def make_checkpoint(d: pathlib.Path) -> dict:
             "engram_pad_id": 0, "engram_seed": 7, "use_dsa": True, "use_compressed_indexer": True,
         }
     }
+    if with_dfly:
+        cfg.update({
+            "dfly_num_hidden_layers": 1, "dfly_mask_token_id": 7, "dfly_target_kv_layers": [1],
+            "dfly_target_index_layer": [1], "dfly_target_index_topk": 8, "dfly_block_size": 8,
+            "dfly_use_mtp_fuse012": True, "dfly_mtp_fusion": "fuse012",
+            "dfly_enable_logit_correction": True, "dfly_logit_correction_rank": 32,
+            "dfly_logit_correction_intermediate_size": 128, "dfly_logit_correction_num_slots": 7,
+            "dfly_enable_confidence_head": True, "dfly_confidence_head_with_lc": True,
+            "dfly_has_own_lm_head": True, "dfly_enable_hidden_correction": False,
+            "dfly_rms_norm_eps": 1e-5,
+        })
     (d / "config.json").write_text(json.dumps(cfg, indent=2))
     # tiny valid tokenizer fixture
     vocab_map = {"a": 0, "b": 1, "c": 2, "hello": 3}
@@ -178,6 +189,58 @@ def make_checkpoint(d: pathlib.Path) -> dict:
                 rng.integers(0, 256, size=[E, hidden, ff // 2], dtype=np.uint8).tobytes())
             add(p + "mlp.experts.down_proj.weight_scale", "U8", [E, hidden, ff // 32],
                 scales([E, hidden, ff // 32]))
+    if with_dfly:
+        dp = "model.dfly_layers."
+        ql, kvl, qk_nope, qk_rope, v_head = 64, 64, 32, 16, 32
+        heads, ffn, lc_int, lc_rank = 2, 128, 128, 32
+
+        def dfly_f8(name, shape):
+            # MXFP8 matrix: F8_E4M3 codes + U8 E8M0 scale per 32 values
+            add(dp + name + ".weight", "F8_E4M3", shape, rng.integers(0, 0x7E, size=shape, dtype=np.uint8).tobytes())
+            add(dp + name + ".weight_scale", "U8", [shape[0], shape[1] // 32],
+                rng.integers(125, 130, size=[shape[0], shape[1] // 32], dtype=np.uint8).tobytes())
+
+        def dfly_mxfp4(name, rows, cols):
+            add(dp + name + ".weight_packed", "U8", [rows, cols // 2],
+                rng.integers(0, 256, size=[rows, cols // 2], dtype=np.uint8).tobytes())
+            add(dp + name + ".weight_scale", "U8", [rows, cols // 32],
+                rng.integers(125, 130, size=[rows, cols // 32], dtype=np.uint8).tobytes())
+
+        p = dp + "0."
+        for n in ("input_layernorm.weight", "post_attention_layernorm.weight",
+                  "self_attn.q_a_layernorm.weight", "self_attn.kv_a_layernorm.weight",
+                  "self_attn.post_proj_norm.weight"):
+            add(p + n, "BF16", [hidden], bf16([hidden]))
+        add(p + "self_attn.learnable_sink_param", "BF16", [heads], bf16([heads]))
+        add(p + "self_attn.q_a_proj.weight", "BF16", [ql, hidden], bf16([ql, hidden]))
+        dfly_f8("0.self_attn.q_b_proj", [heads * (qk_nope + qk_rope), ql])
+        add(p + "self_attn.kv_a_proj_with_mqa.weight", "BF16", [kvl + qk_rope, hidden], bf16([kvl + qk_rope, hidden]))
+        add(p + "self_attn.kv_b_proj.weight", "BF16", [heads * (qk_nope + v_head), kvl], bf16([heads * (qk_nope + v_head), kvl]))
+        dfly_f8("0.self_attn.o_proj", [hidden, heads * v_head])
+        dfly_f8("0.self_attn.linear_gate", [heads * v_head, hidden])
+        dfly_f8("0.mlp.gate_proj", [ffn, hidden])
+        dfly_f8("0.mlp.up_proj", [ffn, hidden])
+        dfly_f8("0.mlp.down_proj", [hidden, ffn])
+        for n, sh in (("final_norm.weight", [hidden]), ("mtp_fusion.enorm.weight", [hidden]),
+                      ("mtp_fusion.hnorm.weight", [hidden]), ("mtp_fusion.gate", [hidden]),
+                      ("mtp_fusion.gate1", [hidden]), ("mtp_fusion.gate2", [hidden]),
+                      ("confidence_head.proj.weight", [1, hidden + lc_rank]),
+                      ("confidence_head.proj.bias", [1]),
+                      ("logit_correction.hidden_norm.weight", [hidden]),
+                      ("logit_correction.embed_norm.weight", [hidden]),
+                      ("logit_correction.slot_scale", [7])):
+            add(dp + n, "BF16", sh, bf16(sh))
+        add(dp + "mtp_fusion.eh_proj.weight", "BF16", [hidden, 2 * hidden], bf16([hidden, 2 * hidden]))
+        dfly_mxfp4("0.logit_correction.gate_proj", lc_int, 2 * hidden)
+        dfly_mxfp4("0.logit_correction.up_proj", lc_int, 2 * hidden)
+        dfly_mxfp4("0.logit_correction.down_proj", lc_rank, lc_int)
+        # shape keys of logit_correction live under the dfly prefix (model.dfly_layers.logit_correction.*)
+        items[:] = [it for it in items if not it[0].startswith(dp + "0.logit_correction.")]
+        dfly_mxfp4("logit_correction.gate_proj", lc_int, 2 * hidden)
+        dfly_mxfp4("logit_correction.up_proj", lc_int, 2 * hidden)
+        dfly_mxfp4("logit_correction.down_proj", lc_rank, lc_int)
+        dfly_mxfp4("logit_correction.out_proj", vocab, lc_rank)
+        dfly_f8("lm_head", [vocab, hidden])
     write_shard(d / "model.safetensors", items)
     return {"rows": rows}
 
@@ -235,6 +298,36 @@ class Hy41NativeTests(unittest.TestCase):
             self.assertEqual(dm["experts"]["format"], tier)
             self.assertEqual(dm["experts"]["engine_format"], fmt_name)
             self.assertTrue((dout / "tensors.bin").is_symlink())
+
+    def test_dfly_sidecar_export_and_attach(self):
+        dckpt = self.root / "ckpt-dfly"
+        make_checkpoint(dckpt, with_dfly=True)
+        out = self.root / "pack-dfly"
+        man = H.build_pack(dckpt, out, hash_files=False)
+        dr = man["drafter"]
+        self.assertEqual(dr["kind"], "dfly2.1")
+        self.assertEqual(dr["format"], H.DFLY_FORMAT)
+        self.assertEqual(dr["layers"], 1)
+        self.assertEqual(dr["target_kv_layers"], [1])
+        self.assertEqual(dr["lm_head"], "dfly.lm_head.weight")
+        self.assertTrue((out / "dfly" / "tensors.bin").is_file())
+        idx = {}
+        for line in (out / "dfly" / "tensors.txt").read_text().splitlines():
+            if line and not line.startswith("#"):
+                n, t, sh, off, nb = line.split()
+                idx[n] = (t, [int(x) for x in sh.split(",")], int(off), int(nb))
+        self.assertEqual(idx["dfly.0.self_attn.q_b_proj.weight"][0], "Q8_0")
+        self.assertEqual(idx["dfly.0.self_attn.q_b_proj.weight"][1], [64, 2 * 48])
+        self.assertEqual(idx["dfly.logit_correction.gate_proj.weight"][1], [512, 128])
+        self.assertEqual(idx["dfly.logit_correction.down_proj.weight"][1], [128, 32])
+        self.assertEqual(idx["dfly.lm_head.weight"][0], "Q8_0")
+        self.assertIn("dfly/tensors.bin", [f["path"] for f in man["files"]])
+        # attach to an existing base pack without the sidecar
+        dout = self.root / "pack-attach"
+        H.build_pack(self.ckpt, dout, hash_files=False)
+        am = H.attach_dfly(dout, dckpt, hash_files=False)
+        self.assertEqual(am["drafter"]["layers"], 1)
+        self.assertTrue((dout / "dfly" / "tensors.bin").is_file())
 
     def test_tokenizer_export_hy4_protocol(self):
         out = self.root / "pack"
