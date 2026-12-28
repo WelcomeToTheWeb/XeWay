@@ -1,0 +1,404 @@
+# SPDX-FileCopyrightText: 2026 the XeWay contributors
+# SPDX-License-Identifier: MIT
+"""Host-only tests for tools/nemochonk_native.py (no GPU, no model download)."""
+from __future__ import annotations
+
+import json
+import struct
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+import numpy as np
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "tools"))
+
+import nemochonk_native as N  # noqa: E402
+
+
+def _write_safetensors(path: Path, tensors: dict[str, tuple[str, list[int], bytes]]) -> None:
+    header = {}
+    body = bytearray()
+    for name, (dtype, shape, raw) in tensors.items():
+        o0 = len(body)
+        body += raw
+        header[name] = {"dtype": dtype, "shape": shape, "data_offsets": [o0, len(body)]}
+    h = json.dumps(header, separators=(",", ":")).encode()
+    h += b" " * ((-len(h)) % 8)
+    path.write_bytes(struct.pack("<Q", len(h)) + h + bytes(body))
+
+
+def _bf16(shape, fill: float = 0.0) -> tuple[str, list[int], bytes]:
+    arr = np.full(int(np.prod(shape)), np.float32(fill), dtype=np.float32)
+    u = arr.view(np.uint32) >> 16
+    return "BF16", list(shape), u.astype("<u2").tobytes()
+
+
+def _bf16_vals(values) -> tuple[str, list[int], bytes]:
+    arr = np.asarray(values, dtype=np.float32).reshape(-1)
+    u = arr.view(np.uint32) >> 16
+    return "BF16", [arr.size], u.astype("<u2").tobytes()
+
+
+def _f32(shape, fill: float = 0.0) -> tuple[str, list[int], bytes]:
+    return "F32", list(shape), np.full(int(np.prod(shape)), fill, dtype="<f4").tobytes()
+
+
+def _u8(shape, raw: bytes) -> tuple[str, list[int], bytes]:
+    return "U8", list(shape), raw
+
+
+def _tiny_params(n_experts: int = 2) -> dict:
+    return {
+        "dim": 32,
+        "n_layers": 4,
+        "head_dim": 8,
+        "hidden_dim": 32,
+        "n_heads": 4,
+        "n_kv_heads": 1,
+        "vocab_size": 8,
+        "max_position_embeddings": 4096,
+        "norm_eps": 1e-5,
+        "rope_theta": 10000.0,
+        "dsa": {"topk": 8, "n_heads": 2, "head_dim": 4, "norm_eps": 1e-6},
+        "moe": {
+            "num_experts": n_experts,
+            "num_experts_per_tok": 1,
+            "routed_scale": 3.16,
+            "expert_hidden_dim": 32,
+            "num_shared_experts": 1,
+            "expert_latent_dim": 32,
+            "renorm_strategy": "NORMALIZED_SIGMOID",
+            "router_bias_space": "score",
+        },
+        "gdp": {
+            "n_qk_heads": 2,
+            "n_v_heads": 2,
+            "qk_head_dim": 8,
+            "v_head_dim": 4,
+            "conv_kernel_size": 4,
+            "num_householder": 3,
+        },
+        "residual": {"wide_residual": {"num_residuals": 3, "retention": {"max_forget": 0.1}}},
+        "squared_relu_tanh_clamp_scale": 16.0,
+        "hybrid_layer_pattern": "M-*E",
+        "mtp": {"n_layers": 1, "is_moe": True, "norm_strategy": "megatron"},
+    }
+
+
+def _tiny_tensors(params: dict) -> dict[str, tuple[str, list[int], bytes]]:
+    N = params["dim"]
+    QW = params["gdp"]["n_qk_heads"] * params["gdp"]["qk_head_dim"]
+    KW = QW * params["gdp"]["num_householder"]
+    VW = params["gdp"]["n_v_heads"] * params["gdp"]["v_head_dim"] * params["gdp"]["num_householder"]
+    HV = params["gdp"]["n_v_heads"] * params["gdp"]["v_head_dim"]
+    H = params["gdp"]["n_qk_heads"]
+    R = params["gdp"]["num_householder"]
+    moe_f = params["moe"]["expert_hidden_dim"]
+    L = params["moe"]["expert_latent_dim"]
+    E = params["moe"]["num_experts"]
+    hid = params["hidden_dim"]
+    NH, HD = params["n_heads"], params["head_dim"]
+    IH, ID = params["dsa"]["n_heads"], params["dsa"]["head_dim"]
+    T: dict[str, tuple[str, list[int], bytes]] = {}
+
+    def sigmoid(x):
+        return 1.0 / (1.0 + np.exp(-np.float32(x)))
+
+    T["tok_embeddings.weight"] = _bf16([params["vocab_size"], N], 0.25)
+    T["output.weight"] = _bf16([params["vocab_size"], N], 0.5)
+    T["norm.weight"] = _bf16([N], 1.0)
+    T["wide_residual_readout.read_logit"] = _bf16([3], 0.0)
+    T["layers.0.attention.wq.qscale_weight"] = _f32([16, 1], 0.0)  # skipped dense FP8-metadata scale
+
+    # block 0 = "M-" (dense FFN): mixer at source position 0, FFN at position 1.
+    a = "layers.0.attention."
+    T[a + "wq.weight"] = _bf16([QW, N], 0.1)
+    T[a + "wk.weight"] = _bf16([KW, N], 0.2)
+    T[a + "wv.weight"] = _bf16([VW, N], 0.3)
+    T[a + "wo.weight"] = _bf16([N, HV], 0.4)
+    T[a + "wo_gate.weight"] = _bf16([HV, N], 0.5)
+    T[a + "w_decay.weight"] = _bf16([H, N], 0.6)
+    T[a + "w_beta.weight"] = _bf16([H * R, N], 0.7)
+    T[a + "q_conv1d.weight"] = _bf16([QW, 4], 0.8)
+    T[a + "k_conv1d.weight"] = _bf16([KW, 4], 0.9)
+    T[a + "v_conv1d.weight"] = _bf16([VW, 4], 1.0)
+    T[a + "decay.A_log"] = _bf16_vals([0.0, 1.0])
+    T[a + "decay.dt_bias"] = _bf16([H], 0.5)
+    T[a + "o_norm.weight"] = _bf16([HV], 1.1)
+    T["layers.0.attention_connection.reader.read_logit"] = _bf16_vals([0.0, 1.0, -1.0])
+    T["layers.0.attention_connection.writer.write_logit"] = _bf16_vals([0.0, 1.0, -1.0])
+    T["layers.0.attention_connection.writer.discount.retention_logit"] = _bf16_vals([0.0, 0.5, -0.5])
+    T["layers.0.attention_norm.weight"] = _bf16([N], 1.2)
+
+    f = "layers.1.ffn.ffn."
+    T[f + "w1.weight"] = _bf16([hid, N], 0.11)
+    T[f + "w2.weight"] = _bf16([N, hid], 0.12)
+    T["layers.1.ffn_connection.reader.read_logit"] = _bf16([3], 0.0)
+    T["layers.1.ffn_connection.writer.write_logit"] = _bf16([3], 1.0)
+    T["layers.1.ffn_connection.writer.discount.retention_logit"] = _bf16([3], 0.0)
+    T["layers.1.ffn_norm.weight"] = _bf16([N], 1.3)
+
+    def add_attention_moe(prefix: str, layer_index: int | None, *, indexer: bool = True,
+                          connections: bool = True):
+        if layer_index is not None:
+            p = f"layers.{layer_index}."
+        else:
+            p = prefix
+        T[p + "attention_norm.weight"] = _bf16([N], 1.4)
+        if connections:
+            T[p + "attention_connection.reader.read_logit"] = _bf16([3], 0.0)
+            T[p + "attention_connection.writer.write_logit"] = _bf16([3], 1.0)
+            T[p + "attention_connection.writer.discount.retention_logit"] = _bf16([3], 0.0)
+        T[p + "attention.wq.weight"] = _bf16([NH * HD, N], 0.13)
+        T[p + "attention.wk.weight"] = _bf16([HD, N], 0.14)
+        T[p + "attention.wv.weight"] = _bf16([HD, N], 0.15)
+        T[p + "attention.wo.weight"] = _bf16([N, NH * HD], 0.16)
+        if indexer:
+            T[p + "attention.indexer.wq_b.weight"] = _bf16([IH * ID, N], 0.17)
+            T[p + "attention.indexer.wk.weight"] = _bf16([ID, N], 0.18)
+            T[p + "attention.indexer.weights_proj.weight"] = _bf16([IH, N], 0.19)
+            T[p + "attention.indexer.q_input_norm.weight"] = _bf16([N], 1.5)
+            T[p + "attention.indexer.q_input_norm.bias"] = _bf16([N], 0.0)
+            T[p + "attention.indexer.k_norm.weight"] = _bf16([ID], 1.6)
+            T[p + "attention.indexer.k_norm.bias"] = _bf16([ID], 0.0)
+        T[p + "ffn_norm.weight"] = _bf16([N], 1.7)
+        T[p + "ffn_connection.reader.read_logit"] = _bf16([3], 0.0)
+        T[p + "ffn_connection.writer.write_logit"] = _bf16([3], 1.0)
+        T[p + "ffn_connection.writer.discount.retention_logit"] = _bf16([3], 0.0)
+        T[p + "shortcut_moe_reader.read_logit"] = _bf16([3], 0.0)
+        T[p + "shortcut_moe_pre_norm.weight"] = _bf16([N], 1.8)
+        T[p + "shared_experts.w1.weight"] = _bf16([moe_f, N], 0.21)
+        T[p + "shared_experts.w2.weight"] = _bf16([N, moe_f], 0.22)
+        T[p + "routed_expert_down_proj.weight"] = _bf16([L, N], 0.23)
+        T[p + "routed_expert_up_proj.weight"] = _bf16([N, L], 0.24)
+        T[p + "routed_expert_norm.weight"] = _bf16([L], 1.9)
+        T[p + "gate.weight"] = _bf16([E, N], 0.25)
+        T[p + "router_biases"] = _f32([E], 0.0)
+        # Source compressed-tensors MXFP4: each 32-value block is 16 even_low bytes + one scale byte.
+        ep = f"{p}experts."
+        for e in range(E):
+            wp = bytes(((e * 7 + j) & 0xFF) for j in range(moe_f * (L // 2)))
+            sp = bytes(((100 + e * 3 + j) & 0xFF) for j in range(moe_f * (L // 32)))
+            T[f"{ep}{e}.w1.weight"] = _u8([moe_f, L // 2], wp)
+            T[f"{ep}{e}.w1.weight_scale"] = _u8([moe_f, L // 32], sp)
+            wp2 = bytes(((e * 11 + j) & 0xFF) for j in range(L * (moe_f // 2)))
+            sp2 = bytes(((120 + e * 5 + j) & 0xFF) for j in range(L * (moe_f // 32)))
+            T[f"{ep}{e}.w2.weight"] = _u8([L, moe_f // 2], wp2)
+            T[f"{ep}{e}.w2.weight_scale"] = _u8([L, moe_f // 32], sp2)
+
+    # block 1 = "*E" (NoPE MQA + MoE): mixer and experts at source position 2.
+    add_attention_moe("layers.2.", 2)
+
+    # MTP block 2 = "*E": mtp_layers.0.* plus mtp_* global projections.
+    T["mtp_linear.weight"] = _bf16([N, 2 * N], 0.31)
+    T["mtp_norm_e.weight"] = _bf16([N], 1.0)
+    T["mtp_norm_h.weight"] = _bf16([N], 1.0)
+    T["mtp_norm.weight"] = _bf16([N], 1.0)
+    # MTP uses mtp_layers.0 prefix but global-name mapping only covers mtp_*; layer mapping is by rest.
+    # add_attention_moe with prefix writes mtp_layers.0.* for attention/ffn/expert part.
+    add_attention_moe("mtp_layers.0.", None, connections=False)
+
+    # Raw vision tensors stay in the separate vision store.
+    T["vision_encoder.ln_pre.weight"] = _bf16([N], 1.0)
+    T["patch_merger.merging_layer.weight"] = _bf16([N, N], 0.5)
+    T["pre_mm_projector_norm.weight"] = _bf16([N], 1.0)
+    return T
+
+
+class NemoChonkNativeTest(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmp.name)
+        self.params = _tiny_params()
+        self.model = self.tmp / "model"
+        self.model.mkdir()
+        (self.model / "params.json").write_text(json.dumps(self.params), encoding="utf-8")
+        _write_safetensors(self.model / "consolidated-00001-of-00001.safetensors", _tiny_tensors(self.params))
+        (self.model / "tekken.json").write_text("{}", encoding="utf-8")
+        (self.model / "LICENSE.md").write_text("license\n", encoding="utf-8")
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def test_geometry_pins_72_positions_to_40_blocks_and_mtp(self):
+        base = {
+            "n_layers": 72,
+            "hybrid_layer_pattern":
+                "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-",
+            "gdp": {"num_householder": 3},
+            "squared_relu_tanh_clamp_scale": 16.0,
+            "mtp": {"n_layers": 1, "is_moe": True, "norm_strategy": "megatron"},
+        }
+        geom = N.parse_geometry(base)
+        self.assertEqual(geom.trunk_blocks, 40)
+        self.assertEqual(geom.mtp_block, 40)
+        self.assertEqual(geom.block_count, 41)
+        self.assertEqual(len(geom.block_ids), 72)
+        self.assertEqual(geom.blocks[0], "M-")
+        self.assertEqual(geom.blocks[3], "*E")
+        self.assertEqual(geom.block_ids[0], 0)
+        self.assertEqual(geom.block_ids[1], 0)
+        self.assertEqual(geom.block_ids[5], 3)
+        self.assertEqual(geom.block_ids[69], 38)
+        self.assertEqual(sum(1 for b in geom.blocks if "E" in b), 28)
+        self.assertEqual(sum(1 for b in geom.blocks if "-" in b), 4)
+        with self.assertRaises(ValueError):
+            N.parse_geometry({**base, "hybrid_layer_pattern": "M-X"})
+
+    def test_tiny_geometry_and_meta(self):
+        geom = N.parse_geometry(self.params)
+        self.assertEqual(geom.blocks, ["M-", "*E"])
+        self.assertEqual(geom.mtp_block, 2)
+        self.assertEqual(geom.block_ids, [0, 0, 1, 1])
+        rows = dict((k, v) for k, _kind, v in N.build_meta_lines(self.params, geom, "tiny"))
+        self.assertEqual(rows["nemochonk.block_count"], 3)
+        self.assertEqual(rows["nemochonk.nextn_predict_layers"], 1)
+        self.assertEqual(rows["nemochonk.attention.head_count_kv"], [0, 1, 1])
+        self.assertEqual(rows["nemochonk.expert_feed_forward_length"], [0, 32, 32])
+        self.assertEqual(rows["nemochonk.feed_forward_length"], [32, 0, 0])
+        self.assertEqual(rows["nemochonk.expert_count"], 2)
+        self.assertEqual(rows["nemochonk.router_bias_space"], "score")
+
+    def test_mxfp4_repack_is_split_half_after_scale(self):
+        # one row, one 32-value block: byte i = (2i low nibble, 2i+1 high nibble)
+        packed = np.arange(16, dtype=np.uint8)[None, :]
+        scale = np.array([[127]], dtype=np.uint8)
+        out = N.mxfp4_compressed_to_ggml(packed, scale)
+        self.assertEqual(out.shape, (1, 1, 17))
+        self.assertEqual(int(out[0, 0, 0]), 127)
+        # value j = low nibble of packed[j//2] if j even else high nibble
+        vals = []
+        for j in range(32):
+            b = int(packed[0, j // 2])
+            vals.append(b & 0xF if j % 2 == 0 else b >> 4)
+        for j in range(16):
+            self.assertEqual(int(out[0, 0, 1 + j]), vals[j] | (vals[j + 16] << 4))
+        # output contains the same 32 codes, just regrouped
+        decoded = []
+        for j in range(32):
+            b = int(out[0, 0, 1 + (j % 16)])
+            decoded.append(b & 0xF if j < 16 else b >> 4)
+        self.assertEqual(decoded, vals)
+
+    def test_reorder_updates_permutes_heads_before_updates(self):
+        params = {"gdp": {"n_qk_heads": 2, "num_householder": 3}}
+        raw = np.arange(24 * 4, dtype=np.float32).astype("<f4").tobytes()
+        got = np.frombuffer(N.reorder_updates(raw, "F32", [24, 4], params), dtype="<f4").reshape(24, 4)
+        # reshape [heads=2, updates=3, inner=4, cols=4] -> transpose(0,1) -> [3,2,4,4]
+        want = np.arange(24 * 4, dtype=np.float32).reshape(2, 3, 4, 4).swapaxes(0, 1).reshape(24, 4)
+        self.assertEqual(got.shape, (24, 4))
+        self.assertTrue(np.array_equal(got, want))
+
+    def test_build_pack_writes_native_store_meta_and_transforms(self):
+        out = self.tmp / "pack"
+        manifest = N.build_native_pack(self.model, out, revision="rev-test", hash_files=False)
+        self.assertEqual(manifest["format"], N.FORMAT)
+        self.assertEqual(manifest["geometry"]["source_positions"], 4)
+        self.assertEqual(manifest["geometry"]["trunk_blocks"], 2)
+        self.assertEqual(manifest["geometry"]["pack_blocks"], 3)
+        self.assertEqual(manifest["geometry"]["source_layer_to_block"], [0, 0, 1, 1])
+        self.assertEqual(manifest["experts"]["layers"], 2)   # block 1 and MTP block 2
+        self.assertEqual(manifest["tokenizer"]["status"], "raw-source")
+        self.assertEqual(manifest["vision"]["status"], "raw-source")
+        self.assertEqual(manifest["skipped_qscale_tensors"], 1)
+        self.assertFalse(any(p.suffix == ".gguf" for p in out.iterdir()))
+
+        meta = (out / "model.meta").read_text()
+        self.assertIn("general.architecture string nemochonk", meta)
+        self.assertIn("nemochonk.block_count u32 3", meta)
+        self.assertIn("nemochonk.nextn_predict_layers u32 1", meta)
+        self.assertIn("nemochonk.attention.head_count_kv array_u32 0,1,1", meta)
+        self.assertIn("nemochonk.expert_feed_forward_length array_u32 0,32,32", meta)
+        self.assertIn("nemochonk.feed_forward_length array_u32 32,0,0", meta)
+
+        rows = {}
+        for line in (out / "tensors.txt").read_text().splitlines():
+            if not line or line.startswith("#"):
+                continue
+            name, dtype, shape, off, nbytes = line.split()
+            rows[name] = (dtype, [int(x) for x in shape.split(",")], int(off), int(nbytes))
+        for name in ("token_embd.weight", "output.weight", "blk.0.ssm_conv1d.weight",
+                     "blk.0.ffn_up.weight", "blk.1.ffn_up_exps.weight", "blk.1.ffn_down_exps.weight",
+                     "blk.2.ffn_up_exps.weight", "blk.2.nextn.eh_proj.weight"):
+            self.assertIn(name, rows)
+        self.assertEqual(rows["token_embd.weight"][0], "BF16")
+        self.assertEqual(rows["token_embd.weight"][1], [32, 8])
+        self.assertEqual(rows["blk.0.ssm_conv1d.weight"][0], "BF16")
+        self.assertEqual(rows["blk.0.ssm_conv1d.weight"][1], [4, 16 + 48 + 24])
+        self.assertEqual(rows["blk.0.ffn_up.weight"][1], [32, 32])
+        self.assertEqual(rows["blk.1.ffn_up_exps.weight"][0], "MXFP4")
+        self.assertEqual(rows["blk.1.ffn_up_exps.weight"][1], [32, 32, 2])
+        self.assertEqual(rows["blk.1.ffn_down_exps.weight"][1], [32, 32, 2])
+        # qscale tensor is not written
+        self.assertNotIn("blk.0.attn_q.qscale_weight", rows)
+        self.assertFalse(any("qscale" in k for k in rows))
+
+        blob = np.memmap(out / "tensors.bin", dtype=np.uint8, mode="r")
+
+        def tensor(name):
+            dt, shape, off, n = rows[name]
+            return blob[off:off + n]
+
+        # transformed stream logits and retention diag (F32)
+        for name in ("blk.0.hc_attn_read.weight", "blk.0.hc_attn_write.weight"):
+            self.assertEqual(rows[name][0], "F32")
+            self.assertEqual(rows[name][1], [3])
+        read = np.frombuffer(tensor("blk.0.hc_attn_read.weight"), dtype="<f4")
+        write = np.frombuffer(tensor("blk.0.hc_attn_write.weight"), dtype="<f4")
+        s = np.float32(1.0 / (1.0 + np.exp(-1.0)))
+        self.assertTrue(np.allclose(read, [0.5, s, 1 - s], atol=1e-6))
+        self.assertTrue(np.allclose(write, [1.0, 2 * s, 2 * (1 - s)], atol=1e-6))
+        mix = np.frombuffer(tensor("blk.0.hc_attn_mix.weight"), dtype="<f4").reshape(3, 3)
+        keep = [1.0 - 0.1 / (1.0 + np.exp(v)) for v in (0.0, 0.5, -0.5)]
+        self.assertTrue(np.allclose(mix, np.diag(keep), atol=1e-6))
+        a_log = np.frombuffer(tensor("blk.0.ssm_a.weight"), dtype="<f4")
+        self.assertTrue(np.allclose(a_log, [-1.0, -np.exp(1.0)], atol=1e-5))
+
+        # experts: exact split_half pack in expert-major order
+        T = _tiny_tensors(self.params)
+        up = tensor("blk.1.ffn_up_exps.weight")
+        per = 32 * (32 // 32) * 17
+        for e in range(2):
+            packed = np.frombuffer(T[f"layers.2.experts.{e}.w1.weight"][2], dtype=np.uint8).reshape(32, 16)
+            scale = np.frombuffer(T[f"layers.2.experts.{e}.w1.weight_scale"][2], dtype=np.uint8).reshape(32, 1)
+            want = N.mxfp4_compressed_to_ggml(packed, scale).reshape(-1)
+            self.assertEqual(np.frombuffer(up[e * per:(e + 1) * per], dtype=np.uint8).tobytes(), want.tobytes())
+
+        # fused conv1d is q + reordered k + reordered v (BF16 bytes)
+        conv = tensor("blk.0.ssm_conv1d.weight")
+        q = np.frombuffer(T["layers.0.attention.q_conv1d.weight"][2], dtype="<u2")
+        k = np.frombuffer(N.reorder_updates(T["layers.0.attention.k_conv1d.weight"][2], "BF16",
+                                            [48, 4], self.params), dtype="<u2")
+        v = np.frombuffer(N.reorder_updates(T["layers.0.attention.v_conv1d.weight"][2], "BF16",
+                                            [24, 4], self.params), dtype="<u2")
+        self.assertEqual(np.frombuffer(conv, dtype="<u2").tobytes(), np.concatenate([q, k, v]).tobytes())
+
+        # vision store raw bytes survive
+        vrows = [line.split() for line in (out / "vision.txt").read_text().splitlines()
+                 if line and not line.startswith("#")]
+        self.assertEqual({r[0] for r in vrows},
+                         {"vision_encoder.ln_pre.weight", "patch_merger.merging_layer.weight",
+                          "pre_mm_projector_norm.weight"})
+
+    def test_no_mtp_and_no_vision(self):
+        out = self.tmp / "pack2"
+        manifest = N.build_native_pack(self.model, out, include_mtp=False, include_vision=False,
+                                       hash_files=False)
+        self.assertEqual(manifest["geometry"]["mtp_blocks"], 0)
+        self.assertEqual(manifest["geometry"]["pack_blocks"], 2)
+        self.assertEqual(manifest["mtp"]["status"], "absent")
+        self.assertEqual(manifest["vision"]["status"], "absent")
+        meta = (out / "model.meta").read_text()
+        self.assertIn("nemochonk.block_count u32 2", meta)
+        self.assertIn("nemochonk.nextn_predict_layers u32 0", meta)
+        rows = {l.split()[0] for l in (out / "tensors.txt").read_text().splitlines()
+                if l and not l.startswith("#")}
+        self.assertFalse(any(n.startswith("blk.2.") for n in rows))
+
+
+if __name__ == "__main__":
+    unittest.main()

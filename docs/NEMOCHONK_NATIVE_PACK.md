@@ -33,49 +33,121 @@ llama.cpp path:
 So "NemoChonk in the XeWay native engine" is already true for the GGUF path.  The remaining work below is the
 same *GGUF-free Tier A native pack* path we built for Qwen4 AutoRound (`xeway-native-auto-round-v1`).
 
-## Source checkpoint audit (start of the native-pack path)
+## Source checkpoint audit and pinned geometry (2026-12-27)
 
-Upstream: `mistralai/NemoChonk-Nano-95B-A7B-Preview` (Apache/Mistral 5 Ecosystem Open-Weight License; text + image
-input).  The current public base revision is `001e8a39c5a0559a4da5683056bcc5547f0a2a18` (the documented
-qualification revision was `8b1fcd46eae2d962c3ccdab0d1dc929990ac2a07`), 4 consolidated safetensors shards,
-**58.98 GiB total**, 60,861 tensors:
+**Pinned source:** `mistralai/NemoChonk-Nano-95B-A7B-Preview` revision
+`001e8a39c5a0559a4da5683056bcc5547f0a2a18` (4 consolidated safetensors shards, **58.98 GiB total**, 60,861
+tensors, `tekken.json` 32 MiB, license `Mistral 5 Ecosystem Open-Weight License`).  The previously documented
+revision `8b1fcd46eae2d962c3ccdab0d1dc929990ac2a07` has the **identical** `params.json` SHA-256
+`71eac6d54e663684…` and `consolidated.safetensors.index.json` SHA-256 `9e0350894488e052…`; the two commits differ
+only in `README.md`.  Pinning `001e8a39…` therefore changes no weights or geometry.
 
-- `params.json`: `dim=3072`, `n_layers=72` (`hybrid_layer_pattern` length 72), `vocab_size=262144`,
-  `moe.num_experts=512`, `moe.num_experts_per_tok=10`, `moe.expert_latent_dim=768`,
-  `moe.experts_fake_quant="mxfp4"`, `quantization.qscheme_weight="BLOCK"` with `block_size_in=32` and
-  `use_ue8m0_for_qscales=true`, `dtype`/qformat notes; vision encoder 30 layers, MTP 1 layer.
-- Dense tensors are BF16 (plus F32 norms/rerank scalars and `*.qscale_weight` F32 tensors).
-- Routed experts are per-layer/per-expert MXFP4 packed:
-  `layers.N.experts.E.{\w1,\w2}.weight` U8 `[out, in/2]` + `weight_scale` U8 `[out, in/32]` (E2M1/E8M0); MTP
-  experts use the same names under `mtp_layers.0.experts.E.*`.
-- Vision tensors are 272 BF16/F32 tensors under `vision_encoder.*` plus `patch_merger`/adapter tensors; MTP has
-  2,076 tensors under `mtp_layers.*`.
+**Pinned geometry:** `params.json` has `n_layers=72` and `hybrid_layer_pattern` (72 chars)
+`M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-`.  Each NemoChonk block is one
+mixer (`M` = gated delta-product recurrent mixer, `*` = NoPE MQA attention mixer with indexer) plus an optional
+FFN (`-` = dense ReLU² FFN, `E` = latent MoE with 512 routed + 1 shared expert).  Splitting the pattern as
+`[M*][-E]?` gives exactly **40 trunk blocks**:
 
-Two items must be reconciled before writing a pack:
+- 32 `M` (recurrent GDP) mixers, 8 `*` (NoPE MQA + indexer) mixers;
+- 4 dense-FFN blocks (`-`), 28 MoE blocks (`E`, `expert_feed_forward_length=4096`,
+  `expert_latent_dim=768`);
+- source layer positions map to blocks by `block_ids = [block for block, kind in enumerate(blocks)
+  for _ in kind]`; dense-FFN positions collapse onto their mixer block, and `*E`/`ME` tensors live on the
+  mixer position (e.g. source position 5 -> block 3, position 69 -> block 38);
+- `mtp_layers.0.*` is the single MTP `*E` block appended as **block 40**, giving the combined pack
+  `block_count=41, nextn_predict_layers=1`, matching the qualified local MTP GGUF (`blk.40.*`, `head_count_kv`
+  length 41 with values `0` for M blocks and `1` for `*`/MTP blocks, `expert_feed_forward_length` 41 entries).
 
-1. The released GGUFs currently used by the catalog report `nemochonk.block_count = 40`, while the current base
-   `params.json` reports 72 layer positions (the hybrid pattern has 28 `E`/MoE positions).  Confirm which upstream
-   revision the catalog GGUFs came from and whether the current base revision changed layer geometry/packing; the
-   converter must pin the exact source revision.
-2. The base `.safetensors` expert nibble order/packing is Mistral's MXFP4 export (`weight` + `weight_scale` per
-   32 values), which must be verified to map to `kNativeMxfp4` BlockX8 as Qwen4's MXFP4 writer did, or converted
-   with a byte-exact parity check against the GGUF MXFP4 tensors.
+The base checkpoint's dense tensors are BF16 (plus F32 `router_biases` and `*.qscale_weight` F32 sidecars; the
+qscale sidecars are skipped because every dense weight is BF16).  Routed experts are compressed-tensors MXFP4:
+`layers.N.experts.E.{w1,w2}.weight` U8 `[out, in/2]` + `weight_scale` U8 `[out, in/32]` (even_low E2M1 nibbles +
+E8M0 per 32 values); MTP experts use `mtp_layers.0.experts.E.*`.  Vision is 276 raw BF16/F32 tensors (3.11 GiB)
+under `vision_encoder.*`, `patch_merger.*`, `pre_mm_projector_norm.*`, `vision_language_adapter.*`.
 
-Local disk: the reference machine has ~23 GiB free on the local NVMe while the base checkpoint is ~59 GiB and a
-pack will be of similar size.  Bring a source checkpoint to local NVMe (staging on CIFS is allowed only as
-staging) and free local space before building; qualification and benchmarks must run from local NVMe/SSD.
+**Tensor-map parity:** `tools/nemochonk_native.py` maps the base to 1,075 canonical text/MTP tensors
+(58 expert tensors = 29 MoE layers × up/down, plus dense/vector tensors) and `build_targets()` was checked
+against all tensors of the qualified local `nokeepai/Mistral-5-Nano-95B-A7B-Unbound-MXFP4_MOE` GGUF shards + MTP
+GGUF: **1,075/1,075 names and shapes match, with no extra or missing tensor**.  (The Unbound GGUF is a different
+fine-tune, so it is used for canonical name/shape/layout validation only, not weight-value equality.)  The expert
+repack is a lossless `even_low` -> ggml `block_mxfp4` split_half regrouping, covered by exact-byte host tests in
+`tests/test_nemochonk_native.py`; the source formula mirrors llama.cpp's `repack_mxfp4_blocks` /
+`_mxfp4_expert_tensor`.
 
-## Planned phases
+## Local storage plan (2026-12-27)
 
-1. **Pin geometry and tensor map** — choose the base revision matching the qualified GGUF, record every source
-   tensor name → canonical NemoChonk tensor name/shape/type, and verify one expert (BF16/MXFP4) and one dense
-   matrix against the existing GGUF path.
-2. **Define a GGUF-free pack** — a `xeway_model.json` manifest + `model.meta` + tensor index/blobs (or shards) for
-   NemoChonk dense (BF16/F32/Q8_0), routed experts (`kNativeMxfp4` BlockX8), vision, MTP and tokenizer; no GGUF
-   weight or metadata shard.  Decide whether dense BF16 is kept exact or quantized to Q8_0/FP8 after parity.
-3. **Engine loader** — let `NcStage`/`NemoChonk::load` read the native pack tensor store (reusing the existing
-   GgufModel-shaped tensor lookup or a small native-pack reader), preserving the qualified kernel paths,
-   multi-slot/checkpoint/vision behaviour and MTP.
+The reference machine runs production from local NVMe (`/`) and has `/home/webadmin/model-staging` as CIFS
+(staging/archive only, never used by qualified runs/benchmarks).  At the start of the work local NVMe had
+~23 GiB free; the source checkpoint is 58.98 GiB and the pack is ~58.8 GiB with exact BF16 dense weights and
+lossless MXFP4 experts.  Plan executed:
+
+- Freed local NVMe by archiving cold Qwen4 qualification artifacts (not the production model or production pack)
+  to `/home/webadmin/model-staging/archive/`: `unsloth-Qwen4-35B-A3B-UD-Q4_K_XL` (~35 GiB baseline) and the two
+  Qwen4 native TP halves packed as `qwen4-native-tp2-halves.tar` (23,936,358,400 B; the CIFS share does not
+  support symlinks, so the halves are tarred preserving their `ple.bin`/`vision.safetensors`/`tokenizer` links and
+  are reproducible from the frozen AR4 pack with `engine/tools/native_pack_half.py`).  Production
+  `nokeepai-Qwen4-35B-A3B-Unbound-Q4_K_M`, the AR4/MXFP4 packs and their checkpoints remain local.
+- Downloaded the pinned base revision directly to local NVMe at `/home/webadmin/nemochonk-base` (58.98 GiB; 4
+  shards + `params.json` + `tekken.json` + README/LICENSE), not from CIFS.
+- Build the native pack directly on local NVMe at `/home/webadmin/xeway-native-nemochonk-v1`; keep the source and
+  pack both local for parity checks (planned pack: 55.68 GiB text/MTP + 3.11 GiB raw vision = ~58.8 GiB);
+  qualification/benchmarks will read only local paths.  CIFS holds only cold archives and evidence, never a
+  qualified run's model/PLE/expert input.
+
+## Converter and pack (GGUF-free Tier A native pack)
+
+`tools/nemochonk_native.py` writes `xeway_model.json` (`xeway-native-nemochonk-v1`), `model.meta` (the
+`nemochonk.*` metadata keys the existing `ModelSpec` parser consumes), `tensors.bin` + `tensors.txt`
+(`xeway-tensor-index-v1`, canonical `blk.N.*` names, GGUF-order shapes and GGUF type names), `vision.bin` +
+`vision.txt` (raw source vision tensors for the later native vision wiring), `tokenizer/tekken.json` and
+`LICENSE.md`.  No GGUF shard is written.  Dense weights keep exact BF16/F32 bytes; the upstream NemoChonk
+converter's transforms are applied (stream read/write/retention logits, `ssm_a = -exp(A_log)`, M-layer
+`w_beta`/`wk`/`wv`/conv1d update ordering, M-layer q/k/v conv1d fusion); routed experts are repacked into ggml
+`block_mxfp4` (17 B per 32 values) and stacked `[in, out, experts]` exactly like the qualified GGUF.  Host-only
+tests: `tests/test_nemochonk_native.py` (geometry pin, metadata, expert pack bytes, transforms, MTP and vision
+stores).
+
+### Real pack built (2026-12-27)
+
+Output: `/home/webadmin/xeway-native-nemochonk-v1` (local NVMe), built from `/home/webadmin/nemochonk-base`
+(pinned revision `001e8a39…`) with:
+
+```bash
+python3 tools/nemochonk_native.py --model /home/webadmin/nemochonk-base \
+  --out /home/webadmin/xeway-native-nemochonk-v1 \
+  --repository mistralai/NemoChonk-Nano-95B-A7B-Preview \
+  --revision 001e8a39c5a0559a4da5683056bcc5547f0a2a18
+```
+
+- Manifest `xeway_model.json` SHA-256 `809ed1c44833f8bc26b9dc8aab99863835f271ee9c9baff3cd088ccc51f95bf0`,
+  `total_bytes` 63,154,305,205; **1,075 text/MTP tensors** in `tensors.bin` (59,781,453,120 B, SHA-256
+  `9fbb25b41c46b9184002ab861680538e56704cd00112a5655094e1f48e0263be`), including **29 MXFP4 expert layers ×
+  512 experts × up/down = 49,627,004,928 B**; `vision.bin` 276 raw source vision tensors (3,339,231,232 B,
+  SHA-256 `dfef14cf8907e0ee2758f6bf1b8a5928dc7746dbd549955ada2f695fe35ba056`); `model.meta`
+  SHA-256 `ac5f2de92c78a1ed7a04a19a929488ee8a1cbc5e11fcfe5d8cc1949977e7329b`; `tensors.txt` SHA-256
+  `d77ce3669d179f0d221992b0e5a4280505cb833651859bd07c8ebd75e447556b`; `tokenizer/tekken.json` 33,528,416 B.
+- Structural validation against the qualified local Unbound MXFP4 GGUF (text shards + MTP): **1,075/1,075
+  canonical names and shapes match, 0 missing, 0 extra, 0 shape mismatches**.
+- Value checks on the real pack: raw BF16 copy `blk.0.attn_norm.weight` byte-exact to source; transformed
+  `blk.0.hc_attn_read.weight` exact to sigmoid; `blk.0.hc_attn_mix.weight` exact to the retention diagonal;
+  `blk.0.ssm_conv1d.weight` exact to q + reordered k + reordered v; `blk.3.ffn_up_exps.weight` and
+  `blk.3.ffn_down_exps.weight` expert 0 (1,671,168 B each) byte-exact to the source compressed-tensors MXFP4
+  -> ggml `block_mxfp4` regroup.  The full host test loop (all `tests/test_*.py`, including the new NemoChonk
+  tests) passes.
+- Final local-disk state after the build: `/home/webadmin/nemochonk-base` 59 GiB and
+  `/home/webadmin/xeway-native-nemochonk-v1` 59 GiB both local; ~43 GiB free on `/`; CIFS holds the cold
+  `unsloth-Qwen4-35B-A3B-UD-Q4_K_XL` archive and `qwen4-native-tp2-halves.tar` only.  Production remained
+  ready on `xe2:32124` throughout (no GPU window used).
+
+## Planned phases / status
+
+1. **Pin geometry and tensor map** — DONE (above; source revision pinned, 1,075/1,075 name+shape parity).
+2. **Define and build a GGUF-free pack** — DONE: converter + tests + real pack at
+   `/home/webadmin/xeway-native-nemochonk-v1` with the evidence above.  Dense BF16 is exact by default; a Q8_0
+   dense option can be added after engine parity.
+3. **Engine loader** — NEXT: let `NcStage`/`NemoChonk::load` read `xeway_model.json` + `model.meta` +
+   `tensors.txt`/`tensors.bin` (a small native tensor store with the `GgufModel` lookup surface), preserving the
+   qualified kernel paths, multi-slot/checkpoint/vision behaviour and MTP; then wire `PlainModel::load` and the
+   plain tokenizer path off the GGUF file.
 4. **Catalog/TUI** — add a `native_pack` source block (public base checkpoint) to the NemoChonk catalog family so
    `xeway get`/the TUI can download and pack automatically like Qwen4; keep GGUF families selectable as fallback
    until the native pack qualifies.

@@ -568,8 +568,9 @@ native family no longer sets `no_helper`).
    local/planned until calibrated checkpoints and gates; when pushed they go in subfolders of the INTx repo.
 6. **Other models / NemoChonk Nano:** Hy4-Flash and Qwen3.6-35B families are removed from the catalog.  NemoChonk
    Nano already has a dedicated XeStrata native runner and qualified GGUF catalog families; the GGUF-free native-pack
-   migration has been started with the source-checkpoint audit and phase plan in
-   [NEMOCHONK_NATIVE_PACK.md](NEMOCHONK_NATIVE_PACK.md) (phase 1 is pinning the base revision/layer geometry before a
-   converter and loader are written; GGUF remains the working route until then).
+   migration has pinned the base revision/72->40(+MTP) geometry, resolved local storage, and built the first real
+   pack (`/home/webadmin/xeway-native-nemochonk-v1`) with `tools/nemochonk_native.py`; see
+   [NEMOCHONK_NATIVE_PACK.md](NEMOCHONK_NATIVE_PACK.md).  The engine native-pack loader (phase 3) is next; GGUF
+   remains the working catalog route until that pack passes its gates.
 
 Local-storage rule still applies to any GPU run.

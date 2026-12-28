@@ -501,9 +501,10 @@ whose BUILDINFO features list `nemochonk` (1.2.0 on) and `nemochonk-vision` for 
 
 `nemochonk-unbound` · Unbound GGUFs, Pixtral mmproj & MXFP4 MTP by nokeep labs · [huggingface.co/nokeepai/Mistral-5-Nano-95B-A7B-Unbound-GGUF](https://huggingface.co/nokeepai/Mistral-5-Nano-95B-A7B-Unbound-GGUF)
 
-GGUF-free native-pack migration has started: source audit and phase plan are in
-[`docs/NEMOCHONK_NATIVE_PACK.md`](docs/NEMOCHONK_NATIVE_PACK.md). The qualified GGUF families above remain the
-working NemoChonk route until the native pack passes its gates.
+GGUF-free native-pack migration: the source revision/geometry pin, storage plan, converter and first real pack
+(`/home/webadmin/xeway-native-nemochonk-v1`) are recorded in
+[`docs/NEMOCHONK_NATIVE_PACK.md`](docs/NEMOCHONK_NATIVE_PACK.md); the engine loader is next. The qualified GGUF
+families above remain the working NemoChonk route until the native pack passes its gates.
 
 – Vision ✓ (CPU reader and GPU Dynamic Vision Loan on all layouts, solo and concurrent) · – Video · – Image gen · ✓ MTP drafts (a 5.1 GB file by ox-ox, fetched with the model) · ✓ Batching (1–16 time-sliced slots via `--batch N`, with prefix reuse & RAM/disk conversation cache)
 

@@ -1,0 +1,887 @@
+# SPDX-FileCopyrightText: 2026 the XeWay contributors
+# SPDX-License-Identifier: MIT
+"""Build a GGUF-free XeWay native pack (v1) for NemoChonk Nano from the Mistral base safetensors.
+
+The base checkpoint (`mistralai/NemoChonk-Nano-95B-A7B-Preview`) lays its 72 hybrid layer positions out
+as 40 NemoChonk blocks (each block is ``[M*][-E]?``) plus one ``mtp_layers.0`` block.  The converter pins
+that geometry from ``params.json`` and maps every source tensor to the canonical ``blk.N.*`` names the
+XeStrata NemoChonk runner already consumes:
+
+  * dense tensors keep their exact source BF16/F32 bytes with GGUF-order shapes (no re-quantization);
+  * routed experts (compressed-tensors MXFP4: ``E.w1/w2.weight`` + ``weight_scale`` per 32 values) are
+    repacked losslessly into ggml ``block_mxfp4`` (17 B per 32 values: scale + 16 split_half code bytes)
+    and stacked as ``[in, out, experts]`` per layer;
+  * the base's BF16 stream logits, decay A_log, retention diagonals and M-layer update ordering are
+    transformed exactly as llama.cpp's NemoChonk converter does;
+  * the MTP layer is written as ``blk.40.*`` (``block_count 41, nextn_predict_layers 1``) in the same
+    tensor store; vision tensors are stored raw in a separate vision store for the later native vision
+    wiring, and ``tekken.json`` is copied as the tokenizer source.
+
+Output directory (``--out``):
+
+  xeway_model.json    manifest: format/version, source pins, geometry map, tensor-store summary, hashes
+  model.meta          text key/type/value metadata (same keys as the ``nemochonk`` GGUF metadata)
+  tensors.bin         canonical tensor payloads, aligned to 64 bytes
+  tensors.txt         tensor index: name type shape offset bytes
+  vision.bin          raw source vision tensors (BF16/F32), when the checkpoint has them
+  vision.txt          vision tensor index: name dtype shape offset bytes
+  tokenizer/tekken.json  tokenizer source copied when present
+  LICENSE.md          source license copied when present
+
+No GGUF weight or metadata shard is written.
+
+Usage:
+  python3 tools/nemochonk_native.py --model /home/webadmin/nemochonk-base --out /home/webadmin/xeway-native-nemochonk-v1 \\
+      --repository mistralai/NemoChonk-Nano-95B-A7B-Preview \\
+      --revision 001e8a39c5a0559a4da5683056bcc5547f0a2a18
+"""
+from __future__ import annotations
+
+import argparse
+import datetime
+import hashlib
+import json
+import pathlib
+import re
+import shutil
+import sys
+from dataclasses import dataclass, field
+
+import numpy as np
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tools"))
+import autoround_qwen4_pack as A  # noqa: E402
+
+FORMAT = "xeway-native-nemochonk-v1"
+TENSOR_INDEX_FORMAT = "xeway-tensor-index-v1"
+ALIGN = 64
+BLOCK_RE = re.compile(r"[M*][-E]?")
+EXPERT_RE = re.compile(r"^layers\.(\d+)\.experts\.(\d+)\.(w1|w2)\.(weight|weight_scale)$")
+MTP_EXPERT_RE = re.compile(r"^mtp_layers\.0\.experts\.(\d+)\.(w1|w2)\.(weight|weight_scale)$")
+MTP_RE = re.compile(r"^mtp_layers\.0\.(.+)$")
+LAYER_RE = re.compile(r"^layers\.(\d+)\.(.+)$")
+VISION_PREFIXES = ("vision_encoder.", "patch_merger.", "pre_mm_projector_norm.", "vision_language_adapter.")
+
+
+@dataclass
+class Geometry:
+    pattern: str
+    blocks: list[str]
+    block_ids: list[int]              # one block id per source layer position
+    mtp_block: int | None = None
+
+    @property
+    def trunk_blocks(self) -> int:
+        return len(self.blocks)
+
+    @property
+    def block_count(self) -> int:
+        return self.trunk_blocks + (1 if self.mtp_block is not None else 0)
+
+    def block(self, bid: int) -> str:
+        if bid == self.mtp_block:
+            return "*E"
+        return self.blocks[bid]
+
+    def source_positions(self) -> list[dict]:
+        return [{"position": i, "block": block_id, "kind": self.block(block_id)}
+                for i, block_id in enumerate(self.block_ids)]
+
+
+def parse_geometry(params: dict, include_mtp: bool = True) -> Geometry:
+    """Resolve the 72-position base layer pattern into NemoChonk's 40 blocks (+ optional MTP block)."""
+    if "hybrid_layer_pattern" not in params or "n_layers" not in params:
+        raise ValueError("params.json: missing hybrid_layer_pattern or n_layers")
+    pattern = str(params["hybrid_layer_pattern"])
+    n_layers = int(params["n_layers"])
+    if len(pattern) != n_layers:
+        raise ValueError(f"hybrid_layer_pattern length {len(pattern)} != n_layers {n_layers}")
+    blocks = BLOCK_RE.findall(pattern)
+    if "".join(blocks) != pattern:
+        raise ValueError(f"invalid hybrid_layer_pattern: {pattern!r}")
+    block_ids = [bid for bid, block in enumerate(blocks) for _ in block]
+    if len(block_ids) != n_layers:
+        raise ValueError("geometry mapping did not cover every source position")
+    gdp = params.get("gdp") or {}
+    if int(gdp.get("num_householder", 0)) != 3:
+        raise ValueError("NemoChonk native pack expects gdp.num_householder == 3")
+    if float(params.get("squared_relu_tanh_clamp_scale", 0.0)) != 16.0:
+        raise ValueError("NemoChonk native pack expects squared_relu_tanh_clamp_scale == 16")
+    mtp = params.get("mtp")
+    mtp_block = len(blocks) if (include_mtp and mtp) else None
+    if mtp_block is not None:
+        if mtp.get("n_layers") != 1 or not mtp.get("is_moe") or mtp.get("norm_strategy") != "megatron":
+            raise ValueError("NemoChonk native pack expects one MTP MoE layer with Megatron norms")
+    return Geometry(pattern=pattern, blocks=blocks, block_ids=block_ids, mtp_block=mtp_block)
+
+
+def normalize_source_name(name: str) -> str:
+    """llama.cpp's NemoChonk filter_tensors suffix normalization."""
+    if name.endswith((".read_logit", ".write_logit", ".retention_logit", ".A_log")):
+        return name + ".weight"
+    if name.endswith((".dt_bias", ".router_biases")):
+        return name + ".bias"
+    return name
+
+
+def layer_rest_to_gguf(rest: str, block: str) -> tuple[str, str] | None:
+    """Map a NemoChonk source layer suffix to (target tail, transform kind), or None for unmapped."""
+    table = {
+        "attention_norm.weight": ("attn_norm.weight", "copy"),
+        "ffn_norm.weight": ("ffn_norm.weight", "copy"),
+        "attention_connection.reader.read_logit.weight": ("hc_attn_read.weight", "sigmoid"),
+        "attention_connection.writer.write_logit.weight": ("hc_attn_write.weight", "write"),
+        "attention_connection.writer.discount.retention_logit.weight": ("hc_attn_mix.weight", "retention"),
+        "ffn_connection.reader.read_logit.weight": ("hc_ffn_read.weight", "sigmoid"),
+        "ffn_connection.writer.write_logit.weight": ("hc_ffn_write.weight", "write"),
+        "ffn_connection.writer.discount.retention_logit.weight": ("hc_ffn_mix.weight", "retention"),
+        "shortcut_moe_reader.read_logit.weight": ("hc_moe_read.weight", "sigmoid"),
+        "shortcut_moe_pre_norm.weight": ("ffn_pre_exp_norm.weight", "copy"),
+        "attention.wq.weight": ("attn_q.weight", "copy"),
+        "attention.wk.weight": ("attn_k.weight", "reorder" if "M" in block else "copy"),
+        "attention.wv.weight": ("attn_v.weight", "reorder" if "M" in block else "copy"),
+        "attention.wo.weight": ("attn_output.weight", "copy"),
+        "attention.wo_gate.weight": ("attn_gate.weight", "copy"),
+        "attention.w_decay.weight": ("ssm_alpha.weight", "copy"),
+        "attention.w_beta.weight": ("ssm_beta.weight", "reorder" if "M" in block else "copy"),
+        "attention.decay.A_log.weight": ("ssm_a.weight", "neg_exp"),
+        "attention.decay.dt_bias.bias": ("ssm_dt.bias", "copy"),
+        "attention.o_norm.weight": ("ssm_norm.weight", "copy"),
+        "attention.indexer.wq_b.weight": ("indexer.attn_q_b.weight", "copy"),
+        "attention.indexer.wk.weight": ("indexer.attn_k.weight", "copy"),
+        "attention.indexer.weights_proj.weight": ("indexer.proj.weight", "copy"),
+        "attention.indexer.q_input_norm.weight": ("indexer.q_norm.weight", "copy"),
+        "attention.indexer.q_input_norm.bias": ("indexer.q_norm.bias", "copy"),
+        "attention.indexer.k_norm.weight": ("indexer.k_norm.weight", "copy"),
+        "attention.indexer.k_norm.bias": ("indexer.k_norm.bias", "copy"),
+        "ffn.ffn.w1.weight": ("ffn_up.weight", "copy"),
+        "ffn.ffn.w2.weight": ("ffn_down.weight", "copy"),
+        "shared_experts.w1.weight": ("ffn_up_shexp.weight", "copy"),
+        "shared_experts.w2.weight": ("ffn_down_shexp.weight", "copy"),
+        "routed_expert_down_proj.weight": ("ffn_latent_down.weight", "copy"),
+        "routed_expert_up_proj.weight": ("ffn_latent_up.weight", "copy"),
+        "routed_expert_norm.weight": ("ffn_routed_norm.weight", "copy"),
+        "gate.weight": ("ffn_gate_inp.weight", "copy"),
+        "router_biases.bias": ("exp_probs_b.bias", "copy"),
+    }
+    return table.get(rest)
+
+
+def global_name_to_gguf(name: str, mtp_block: int | None) -> tuple[int | None, str, str] | None:
+    table = {
+        "tok_embeddings.weight": (None, "token_embd.weight", "copy"),
+        "output.weight": (None, "output.weight", "copy"),
+        "norm.weight": (None, "output_norm.weight", "copy"),
+        "wide_residual_readout.read_logit.weight": (None, "hc_head_read.weight", "sigmoid"),
+    }
+    if name in table:
+        return table[name]
+    if mtp_block is not None:
+        mtp_table = {
+            "mtp_linear.weight": ("eh_proj.weight", "copy"),
+            "mtp_norm_e.weight": ("enorm.weight", "copy"),
+            "mtp_norm_h.weight": ("hnorm.weight", "copy"),
+            "mtp_norm.weight": ("shared_head_norm.weight", "copy"),
+        }
+        if name in mtp_table:
+            tail, kind = mtp_table[name]
+            return mtp_block, f"nextn.{tail}", kind
+    return None
+
+
+@dataclass
+class Target:
+    name: str
+    dtype: str             # GGUF type name (F32, BF16, MXFP4, ...)
+    shape: list[int]       # GGUF order (dim 0 varies fastest)
+    nbytes: int
+    kind: str              # copy / sigmoid / write / retention / neg_exp / reorder / conv_fuse / experts
+    source: object = None
+    offset: int = 0
+
+    def index_shape(self) -> str:
+        return ",".join(str(x) for x in self.shape)
+
+
+def _shape_bytes(shape: list[int], item: int) -> int:
+    n = 1
+    for d in shape:
+        n *= int(d)
+    return n * item
+
+
+def _source_itemsize(dtype: str) -> int:
+    return {"BF16": 2, "F16": 2, "F32": 4}[dtype]
+
+
+def _f32(raw: np.ndarray, dtype: str) -> np.ndarray:
+    if dtype == "BF16":
+        return A.bf16_to_f32(raw)
+    if dtype == "F16":
+        return np.asarray(raw.view("<f2"), dtype=np.float32)
+    if dtype == "F32":
+        return np.asarray(raw.view("<f4"), dtype=np.float32).copy()
+    raise ValueError(f"unsupported float dtype {dtype}")
+
+
+def reorder_updates(raw: np.ndarray, dtype: str, shape: list[int], params: dict) -> bytes:
+    """llama.cpp NemoChonk _reorder_updates: head-major -> update-major over (n_qk_heads, num_householder)."""
+    gdp = params.get("gdp") or {}
+    heads = int(gdp["n_qk_heads"])
+    updates = int(gdp["num_householder"])
+    rows, cols = int(shape[0]), int(shape[1])
+    if rows % (heads * updates):
+        raise ValueError(f"reorder weight shape {shape} not divisible by {heads}x{updates}")
+    unit = _source_itemsize(dtype)
+    buf = (np.frombuffer(raw, dtype=np.uint8) if isinstance(raw, (bytes, bytearray, memoryview))
+           else np.ascontiguousarray(raw, dtype=np.uint8))
+    arr = buf.view(np.dtype(f"<u{unit}")).reshape(rows, cols)
+    arr = arr.reshape(heads, updates, rows // (heads * updates), cols).swapaxes(0, 1).reshape(rows, cols)
+    return np.ascontiguousarray(arr).view(np.uint8).tobytes()
+
+
+def mxfp4_compressed_to_ggml(packed: np.ndarray, scale: np.ndarray) -> np.ndarray:
+    """compressed-tensors even_low MXFP4 -> ggml block_mxfp4 payload (scale byte + 16 split_half bytes).
+
+    packed: [rows, cols/2] U8 (value 2j low nibble, 2j+1 high nibble).
+    scale:  [rows, cols/32] U8 E8M0 exponent per 32 values.
+    Returns uint8 [rows, cols/32, 17].
+    """
+    p = np.ascontiguousarray(packed, dtype=np.uint8)
+    s = np.ascontiguousarray(scale, dtype=np.uint8)
+    if p.ndim != 2 or s.ndim != 2:
+        raise ValueError("MXFP4 packed and scale must be 2-D")
+    rows, half = p.shape
+    cols = half * 2
+    if cols % 32:
+        raise ValueError(f"MXFP4 row width {cols} is not a multiple of 32")
+    nb = cols // 32
+    if s.shape != (rows, nb):
+        raise ValueError(f"MXFP4 scale shape {s.shape}, expected {(rows, nb)}")
+    b = p.reshape(rows, nb, 16)
+    vals = np.empty((rows, nb, 32), dtype=np.uint8)
+    vals[:, :, 0::2] = b & 0x0F
+    vals[:, :, 1::2] = b >> 4
+    split_half = (vals[:, :, :16] | (vals[:, :, 16:] << 4)).astype(np.uint8)
+    out = np.empty((rows, nb, 17), dtype=np.uint8)
+    out[:, :, 0] = s
+    out[:, :, 1:] = split_half
+    return out
+
+
+def build_targets(ckpt: A.SourceCheckpoint, geom: Geometry, params: dict,
+                  include_mtp: bool = True) -> tuple[list[Target], list[dict], list[tuple[str, str]]]:
+    """Plan canonical text tensors plus the raw vision list and skipped qscale list."""
+    targets: dict[str, Target] = {}
+    vision: list[dict] = []
+    skipped_qscale: list[tuple[str, str]] = []
+
+    def add(t: Target) -> None:
+        if t.name in targets:
+            raise ValueError(f"duplicate target tensor {t.name}")
+        targets[t.name] = t
+
+    def source(name: str):
+        if not ckpt.has(name):
+            raise KeyError(f"missing source tensor {name}")
+        return ckpt.where[name]
+
+    # Expert groups: one canonical stacked tensor per (block, role).
+    expert_groups: dict[tuple[int, str], list[tuple[int, str, str]]] = {}
+    n_experts = int((params.get("moe") or {}).get("num_experts", 0))
+    if n_experts <= 0:
+        raise ValueError("params.json: missing moe.num_experts")
+    moe_f = int((params.get("moe") or {}).get("expert_hidden_dim", 0))
+    latent = int((params.get("moe") or {}).get("expert_latent_dim", 0))
+    if moe_f <= 0 or latent <= 0:
+        raise ValueError("params.json: missing moe.expert_hidden_dim or expert_latent_dim")
+
+    conv_needed: dict[int, dict[str, str]] = {}
+    qscale_pairs: list[str] = []
+
+    for name in ckpt.where:
+        if name.endswith(".qscale_weight"):
+            weight = name[:-len(".qscale_weight")] + ".weight"
+            if ckpt.has(weight):
+                qscale_pairs.append(name)
+            continue
+        if name.startswith(VISION_PREFIXES):
+            _, dt, shape, _, _ = ckpt.where[name]
+            vision.append({"name": name, "dtype": dt, "shape": shape, "source": name})
+            continue
+        if name.startswith("mtp_layers.0.") or name.startswith("mtp_"):
+            if not include_mtp or geom.mtp_block is None:
+                continue
+        m = EXPERT_RE.match(name)
+        if m:
+            src_layer, eid, proj, field_name = int(m.group(1)), int(m.group(2)), m.group(3), m.group(4)
+            if src_layer >= len(geom.block_ids):
+                raise ValueError(f"{name}: source layer out of range")
+            bid = geom.block_ids[src_layer]
+            if "E" not in geom.blocks[bid]:
+                raise ValueError(f"{name}: expert tensor on non-MoE block {bid}")
+            group = expert_groups.setdefault((bid, proj), {})
+            entry = group.setdefault(eid, {})
+            entry[field_name] = name
+            continue
+        m = MTP_EXPERT_RE.match(name)
+        if m:
+            if geom.mtp_block is None:
+                continue
+            eid, proj, field_name = int(m.group(1)), m.group(2), m.group(3)
+            group = expert_groups.setdefault((geom.mtp_block, proj), {})
+            entry = group.setdefault(eid, {})
+            entry[field_name] = name
+            continue
+
+        norm = normalize_source_name(name)
+        if name.startswith("mtp_layers.0."):
+            if geom.mtp_block is None:
+                continue
+            rest = normalize_source_name(name)[len("mtp_layers.0."):]
+            bid = geom.mtp_block
+            block = geom.block(bid)
+            mapped = layer_rest_to_gguf(rest, block)
+            if mapped is None:
+                raise ValueError(f"unmapped NemoChonk MTP tensor {name} (rest {rest})")
+            tail, kind = mapped
+            _add_simple(add, f"blk.{bid}.{tail}", kind, source(name), name, source)
+            continue
+        if norm.startswith("mtp_"):
+            gl = global_name_to_gguf(norm, geom.mtp_block)
+            if gl is None:
+                raise ValueError(f"unmapped MTP global tensor {name}")
+            bid, tail, kind = gl
+            assert bid is not None
+            tname = f"blk.{bid}.{tail}"
+            _add_simple(add, tname, kind, source(name), name, source)
+            continue
+        lm = LAYER_RE.match(norm)
+        if lm:
+            src_layer = int(lm.group(1))
+            rest = lm.group(2)
+            if src_layer >= len(geom.block_ids):
+                raise ValueError(f"{name}: source layer index {src_layer} out of range")
+            bid = geom.block_ids[src_layer]
+            block = geom.blocks[bid]
+            if rest in ("attention.q_conv1d.weight", "attention.k_conv1d.weight", "attention.v_conv1d.weight"):
+                conv_needed.setdefault(bid, {})[rest.split(".")[1]] = name
+                continue
+            mapped = layer_rest_to_gguf(rest, block)
+            if mapped is None:
+                raise ValueError(f"unmapped NemoChonk source tensor {name} (block {bid}, rest {rest})")
+            tail, kind = mapped
+            _add_simple(add, f"blk.{bid}.{tail}", kind, source(name), name, source)
+            continue
+        gl = global_name_to_gguf(norm, geom.mtp_block)
+        if gl is not None:
+            bid, tail, kind = gl
+            tname = tail if bid is None else f"blk.{bid}.{tail}"
+            _add_simple(add, tname, kind, source(name), name, source)
+            continue
+        raise ValueError(f"unmapped NemoChonk source tensor {name}")
+
+    # Fused ssm_conv1d for every M block from q/k/v conv1d.
+    for bid, parts in sorted(conv_needed.items()):
+        if set(parts) != {"q_conv1d", "k_conv1d", "v_conv1d"}:
+            raise ValueError(f"block {bid}: incomplete conv1d trio {sorted(parts)}")
+        srcs = [parts["q_conv1d"], parts["k_conv1d"], parts["v_conv1d"]]
+        total_rows = 0
+        dtype = None
+        for s in srcs:
+            _, dt, shape, _, _ = source(s)
+            if dtype is None:
+                dtype = dt
+            elif dtype != dt:
+                raise ValueError(f"block {bid}: conv1d dtypes differ")
+            if len(shape) != 2 or shape[1] != 4:
+                raise ValueError(f"{s}: expected [rows, 4], got {shape}")
+            total_rows += int(shape[0])
+        add(Target(f"blk.{bid}.ssm_conv1d.weight", dtype, [4, total_rows],
+                   _shape_bytes([4, total_rows], _source_itemsize(dtype)), "conv_fuse",
+                   source=(srcs, [int(source(s)[2][0]) for s in srcs])))
+
+    # Stack experts into ggml block_mxfp4 tensors.
+    for (bid, proj), entries in sorted(expert_groups.items()):
+        if sorted(entries) != list(range(n_experts)):
+            raise ValueError(f"block {bid} {proj}: expected experts 0..{n_experts - 1}, got {len(entries)}")
+        in_dim, out_dim = (latent, moe_f) if proj == "w1" else (moe_f, latent)
+        role = "up" if proj == "w1" else "down"
+        tname = f"blk.{bid}.ffn_{role}_exps.weight"
+        per_expert = out_dim * (in_dim // 32) * 17
+        add(Target(tname, "MXFP4", [in_dim, out_dim, n_experts], per_expert * n_experts, "experts",
+                   source=(bid, proj, [entries[e] for e in range(n_experts)])))
+        # source order is w1=up, w2=down; validate every expert has both fields below
+
+    # Validate expert source pairs.
+    for (bid, proj), entries in sorted(expert_groups.items()):
+        for eid, entry in sorted(entries.items()):
+            if set(entry) != {"weight", "weight_scale"}:
+                raise ValueError(f"block {bid} {proj} expert {eid}: incomplete fields {sorted(entry)}")
+            _, dt, shape, _, _ = source(entry["weight"])
+            _, sdt, sshape, _, _ = source(entry["weight_scale"])
+            expect_rows = moe_f if proj == "w1" else latent
+            expect_cols = latent if proj == "w1" else moe_f
+            if dt != "U8" or sdt != "U8" or shape != [expect_rows, expect_cols // 2] or \
+                    sshape != [expect_rows, expect_cols // 32]:
+                raise ValueError(f"block {bid} {proj} expert {eid}: unexpected MXFP4 shapes "
+                                 f"{shape} {sshape} for [{expect_rows}, {expect_cols}]")
+
+    # Validate required canonical tensors from geometry.
+    required = _required_names(geom, include_mtp)
+    missing = sorted(n for n in required if n not in targets)
+    if missing:
+        raise ValueError("NemoChonk pack is missing canonical tensors: " + ", ".join(missing[:16]) +
+                         (f" (+{len(missing) - 16} more)" if len(missing) > 16 else ""))
+
+    # Validate qscale pairs are paired with non-FP8 dense weights (this converter does not dequantize FP8).
+    for qname in qscale_pairs:
+        weight = qname[:-len(".qscale_weight")] + ".weight"
+        _, wdt, _, _, _ = ckpt.where[weight]
+        if wdt not in ("BF16", "F16", "F32"):
+            raise ValueError(f"{qname}: dense weight {weight} is {wdt}; FP8 qscale dense weights are not supported yet")
+        skipped_qscale.append((qname, weight))
+
+    ordered = sorted(targets.values(), key=lambda t: (t.name != "token_embd.weight", t.name))
+    return ordered, vision, skipped_qscale
+
+
+def _add_simple(add, tname: str, kind: str, meta, src_name: str, source) -> None:
+    _, dt, shape, o0, o1 = meta
+    nbytes = o1 - o0
+    if kind == "copy":
+        add(Target(tname, dt, list(reversed(shape)), nbytes, "copy", source=src_name))
+    elif kind in ("sigmoid", "write"):
+        n = _shape_bytes(shape, 1)
+        add(Target(tname, "F32", [n], n * 4, kind, source=src_name))
+    elif kind == "retention":
+        n = _shape_bytes(shape, 1)
+        add(Target(tname, "F32", [n, n], n * n * 4, kind, source=src_name))
+    elif kind == "neg_exp":
+        n = _shape_bytes(shape, 1)
+        add(Target(tname, "F32", [n], n * 4, kind, source=src_name))
+    elif kind == "reorder":
+        add(Target(tname, dt, list(reversed(shape)), nbytes, "reorder", source=src_name))
+    else:
+        raise ValueError(f"unknown transform kind {kind}")
+
+
+def _required_names(geom: Geometry, include_mtp: bool) -> set[str]:
+    req: set[str] = {"token_embd.weight", "output.weight", "output_norm.weight", "hc_head_read.weight"}
+    for bid, block in enumerate(geom.blocks):
+        p = f"blk.{bid}."
+        req.update({p + "attn_norm.weight", p + "hc_attn_read.weight", p + "hc_attn_write.weight",
+                    p + "hc_attn_mix.weight"})
+        if "M" in block:
+            req.update({p + "attn_q.weight", p + "attn_k.weight", p + "attn_v.weight", p + "attn_output.weight",
+                        p + "attn_gate.weight", p + "ssm_alpha.weight", p + "ssm_beta.weight", p + "ssm_conv1d.weight",
+                        p + "ssm_dt.bias", p + "ssm_a.weight", p + "ssm_norm.weight"})
+        else:
+            req.update({p + "attn_q.weight", p + "attn_k.weight", p + "attn_v.weight", p + "attn_output.weight",
+                        p + "indexer.attn_q_b.weight", p + "indexer.attn_k.weight", p + "indexer.proj.weight",
+                        p + "indexer.q_norm.weight", p + "indexer.q_norm.bias", p + "indexer.k_norm.weight",
+                        p + "indexer.k_norm.bias"})
+        if "-" in block or "E" in block:
+            req.update({p + "ffn_norm.weight", p + "hc_ffn_read.weight", p + "hc_ffn_write.weight",
+                        p + "hc_ffn_mix.weight"})
+        if "-" in block:
+            req.update({p + "ffn_up.weight", p + "ffn_down.weight"})
+        if "E" in block:
+            req.update({p + "hc_moe_read.weight", p + "ffn_pre_exp_norm.weight", p + "ffn_gate_inp.weight",
+                        p + "exp_probs_b.bias", p + "ffn_routed_norm.weight", p + "ffn_latent_down.weight",
+                        p + "ffn_latent_up.weight", p + "ffn_up_shexp.weight", p + "ffn_down_shexp.weight",
+                        p + "ffn_up_exps.weight", p + "ffn_down_exps.weight"})
+    if include_mtp and geom.mtp_block is not None:
+        p = f"blk.{geom.mtp_block}."
+        req.update({p + "attn_norm.weight", p + "attn_q.weight", p + "attn_k.weight", p + "attn_v.weight",
+                    p + "attn_output.weight", p + "indexer.attn_q_b.weight", p + "indexer.attn_k.weight",
+                    p + "indexer.proj.weight", p + "indexer.q_norm.weight", p + "indexer.q_norm.bias",
+                    p + "indexer.k_norm.weight", p + "indexer.k_norm.bias", p + "ffn_norm.weight",
+                    p + "ffn_pre_exp_norm.weight", p + "ffn_gate_inp.weight", p + "exp_probs_b.bias",
+                    p + "ffn_routed_norm.weight", p + "ffn_latent_down.weight", p + "ffn_latent_up.weight",
+                    p + "ffn_up_shexp.weight", p + "ffn_down_shexp.weight", p + "ffn_up_exps.weight",
+                    p + "ffn_down_exps.weight", p + "nextn.eh_proj.weight", p + "nextn.enorm.weight",
+                    p + "nextn.hnorm.weight", p + "nextn.shared_head_norm.weight"})
+    return req
+
+
+def _write_tensor(desc: Target, out: np.memmap, ckpt: A.SourceCheckpoint, params: dict) -> None:
+    dst = out[desc.offset:desc.offset + desc.nbytes]
+    if desc.kind == "copy":
+        src = ckpt.raw_view(desc.source)
+        if src.size != desc.nbytes:
+            raise ValueError(f"{desc.name}: source bytes {src.size} != target bytes {desc.nbytes}")
+        dst[:] = src
+        return
+    if desc.kind in ("sigmoid", "write", "retention", "neg_exp"):
+        _, sdt, shape, _, _ = ckpt.where[desc.source]
+        vals = _f32(ckpt.raw_view(desc.source), sdt)
+        if desc.kind == "sigmoid":
+            vals = (1.0 / (1.0 + np.exp(-vals))).astype(np.float32)
+        elif desc.kind == "write":
+            vals = (2.0 / (1.0 + np.exp(-vals))).astype(np.float32)
+        elif desc.kind == "neg_exp":
+            vals = (-np.exp(vals)).astype(np.float32)
+        else:
+            max_forget = float(params["residual"]["wide_residual"]["retention"]["max_forget"])
+            keep = (1.0 - max_forget * (1.0 / (1.0 + np.exp(vals)))).astype(np.float32)
+            diag = np.zeros((vals.size, vals.size), dtype=np.float32)
+            np.fill_diagonal(diag, keep)
+            vals = diag
+        raw = np.ascontiguousarray(vals, dtype="<f4").tobytes()
+        if len(raw) != desc.nbytes:
+            raise ValueError(f"{desc.name}: transform produced {len(raw)} bytes, expected {desc.nbytes}")
+        dst[:] = np.frombuffer(raw, dtype=np.uint8)
+        return
+    if desc.kind == "reorder":
+        _, sdt, shape, _, _ = ckpt.where[desc.source]
+        raw = reorder_updates(ckpt.raw_view(desc.source), sdt, shape, params)
+        if len(raw) != desc.nbytes:
+            raise ValueError(f"{desc.name}: reorder produced {len(raw)} bytes, expected {desc.nbytes}")
+        dst[:] = np.frombuffer(raw, dtype=np.uint8)
+        return
+    if desc.kind == "conv_fuse":
+        srcs, rows = desc.source
+        q_name, k_name, v_name = srcs
+        q = ckpt.raw_view(q_name)
+        _, kdt, kshape, _, _ = ckpt.where[k_name]
+        _, vdt, vshape, _, _ = ckpt.where[v_name]
+        k = reorder_updates(ckpt.raw_view(k_name), kdt, kshape, params)
+        v = reorder_updates(ckpt.raw_view(v_name), vdt, vshape, params)
+        blob = q.tobytes() + k + v
+        if len(blob) != desc.nbytes:
+            raise ValueError(f"{desc.name}: fuse produced {len(blob)} bytes, expected {desc.nbytes}")
+        dst[:] = np.frombuffer(blob, dtype=np.uint8)
+        return
+    if desc.kind == "experts":
+        bid, proj, entries = desc.source
+        out_dim = int(desc.shape[1])
+        in_dim = int(desc.shape[0])
+        per_expert = desc.nbytes // int(desc.shape[2])
+        for eid, entry in enumerate(entries):
+            _, dt, wshape, _, _ = ckpt.where[entry["weight"]]
+            _, sdt, sshape, _, _ = ckpt.where[entry["weight_scale"]]
+            if dt != "U8" or sdt != "U8":
+                raise ValueError(f"block {bid} {proj} expert {eid}: MXFP4 tensors are not U8")
+            packed = ckpt.raw_view(entry["weight"]).reshape(wshape)
+            scale = ckpt.raw_view(entry["weight_scale"]).reshape(sshape)
+            ggml = mxfp4_compressed_to_ggml(packed, scale)
+            raw = np.ascontiguousarray(ggml).tobytes()
+            if len(raw) != per_expert:
+                raise ValueError(f"block {bid} {proj} expert {eid}: byte count {len(raw)} != {per_expert}")
+            dst[eid * per_expert:(eid + 1) * per_expert] = np.frombuffer(raw, dtype=np.uint8)
+        if int(desc.shape[2]) != n_experts_of(entries):
+            raise ValueError(f"block {bid} {proj}: expert count mismatch")
+        return
+    raise ValueError(f"unknown tensor writer kind {desc.kind}")
+
+
+def n_experts_of(entries) -> int:
+    return len(entries)
+
+
+def build_meta_lines(params: dict, geom: Geometry, source_name: str) -> list[tuple[str, str, object]]:
+    """Emit model.meta rows matching the nemochonk GGUF keys the ModelSpec parser reads."""
+    A = "nemochonk"
+    moe = params["moe"]
+    gdp = params["gdp"]
+    dsa = params["dsa"]
+    residual = params["residual"]["wide_residual"]
+    blocks = list(geom.blocks)
+    if geom.mtp_block is not None:
+        blocks.append("*E")
+    head_kv = [0 if "M" in b else int(params["n_kv_heads"]) for b in blocks]
+    ff_exp = [int(moe["expert_hidden_dim"]) if "E" in b else 0 for b in blocks]
+    ff_dense = [int(params["hidden_dim"]) if "-" in b else 0 for b in blocks]
+    if "M" not in "".join(blocks):
+        raise ValueError("NemoChonk pattern has no M blocks")
+    decay_min = ((gdp.get("decay") or {}).get("lower_bound"))
+    strategy = moe.get("renorm_strategy")
+    if strategy not in ("SIGMOID", "NORMALIZED_SIGMOID"):
+        raise ValueError(f"unsupported NemoChonk renorm_strategy {strategy}")
+    rows: list[tuple[str, str, object]] = [
+        ("general.architecture", "string", A),
+        ("general.name", "string", source_name),
+        ("general.license", "string", "other"),
+        ("general.quantization_version", "u32", 2),
+        (f"{A}.block_count", "u32", geom.block_count),
+        (f"{A}.nextn_predict_layers", "u32", 1 if geom.mtp_block is not None else 0),
+        (f"{A}.context_length", "u32", int(params["max_position_embeddings"])),
+        (f"{A}.embedding_length", "u32", int(params["dim"])),
+        (f"{A}.attention.head_count", "u32", int(params["n_heads"])),
+        (f"{A}.attention.head_count_kv", "array_u32", head_kv),
+        (f"{A}.attention.key_length", "u32", int(params["head_dim"])),
+        (f"{A}.attention.value_length", "u32", int(params["head_dim"])),
+        (f"{A}.attention.layer_norm_rms_epsilon", "f32", float(params["norm_eps"])),
+        (f"{A}.attention.layer_norm_epsilon", "f32", float(params["dsa"]["norm_eps"])),
+        (f"{A}.attention.indexer.head_count", "u32", int(dsa["n_heads"])),
+        (f"{A}.attention.indexer.key_length", "u32", int(dsa["head_dim"])),
+        (f"{A}.attention.indexer.top_k", "u32", int(dsa["topk"])),
+        (f"{A}.rope.freq_base", "f32", float(params.get("rope_theta", 10000.0))),
+        (f"{A}.ssm.conv_kernel", "u32", int(gdp["conv_kernel_size"])),
+        (f"{A}.ssm.group_count", "u32", int(gdp["n_qk_heads"])),
+        (f"{A}.ssm.state_size", "u32", int(gdp["qk_head_dim"])),
+        (f"{A}.ssm.time_step_rank", "u32", int(gdp["n_v_heads"])),
+        (f"{A}.ssm.inner_size", "u32", int(gdp["n_v_heads"]) * int(gdp["v_head_dim"])),
+        (f"{A}.hyper_connection.count", "u32", int(residual["num_residuals"])),
+        (f"{A}.moe_latent_size", "u32", int(moe["expert_latent_dim"])),
+        (f"{A}.expert_count", "u32", int(moe["num_experts"])),
+        (f"{A}.expert_used_count", "u32", int(moe["num_experts_per_tok"])),
+        (f"{A}.expert_shared_count", "u32", int(moe["num_shared_experts"])),
+        (f"{A}.expert_feed_forward_length", "array_u32", ff_exp),
+        (f"{A}.feed_forward_length", "array_u32", ff_dense),
+        (f"{A}.expert_weights_scale", "f32", float(moe["routed_scale"])),
+        (f"{A}.expert_weights_norm", "bool", 1 if strategy == "NORMALIZED_SIGMOID" else 0),
+        (f"{A}.expert_gating_func", "u32", 2),   # SIGMOID
+        (f"{A}.router_bias_space", "string", str(moe.get("router_bias_space", "score"))),
+    ]
+    if decay_min is not None:
+        rows.append((f"{A}.ssm.decay_min", "f32", float(decay_min)))
+    return rows
+
+
+def _write_meta(path: pathlib.Path, rows: list[tuple[str, str, object]]) -> None:
+    lines = ["# xeway native model meta v1  --  generated by tools/nemochonk_native.py; do not hand-edit"]
+    for key, kind, value in rows:
+        if kind == "string":
+            if "\n" in str(value):
+                raise ValueError(f"{key}: newline in string metadata")
+            lines.append(f"{key} string {value}")
+        elif kind.startswith("array_"):
+            vals = ",".join(str(int(x)) if kind != "array_bool" else ("1" if x else "0") for x in value)
+            lines.append(f"{key} {kind} {vals}")
+        elif kind == "f32":
+            lines.append(f"{key} f32 {float(value):.9g}")
+        else:
+            lines.append(f"{key} {kind} {int(value)}")
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def _sha256(path: pathlib.Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            b = f.read(8 << 20)
+            if not b:
+                break
+            h.update(b)
+    return h.hexdigest()
+
+
+def build_native_pack(model_dir: pathlib.Path, out_dir: pathlib.Path, *,
+                      repository: str = "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+                      revision: str = "", include_mtp: bool = True, include_vision: bool = True,
+                      hash_files: bool = True) -> dict:
+    model_dir = pathlib.Path(model_dir)
+    out_dir = pathlib.Path(out_dir)
+    if not (model_dir / "params.json").is_file():
+        raise FileNotFoundError(f"{model_dir}/params.json not found")
+    params = json.loads((model_dir / "params.json").read_text(encoding="utf-8"))
+    ckpt = A.SourceCheckpoint(model_dir)
+    geom = parse_geometry(params, include_mtp=include_mtp)
+    # If MTP tensors are absent despite params.mtp, drop the MTP block before planning.
+    has_mtp_tensors = any(n.startswith(("mtp_layers.0.", "mtp_")) for n in ckpt.where)
+    if geom.mtp_block is not None and not has_mtp_tensors:
+        geom = parse_geometry(params, include_mtp=False)
+    targets, vision_specs, skipped_qscale = build_targets(ckpt, geom, params,
+                                                          include_mtp=geom.mtp_block is not None)
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    # Layout canonical tensors with 64-byte alignment.
+    offset = 0
+    for t in targets:
+        offset = (offset + ALIGN - 1) // ALIGN * ALIGN
+        t.offset = offset
+        offset += t.nbytes
+    total_text = (offset + ALIGN - 1) // ALIGN * ALIGN
+
+    # Write canonical tensor payloads through an mmap of the preallocated output.
+    tensor_path = out_dir / "tensors.bin"
+    with open(tensor_path, "wb") as f:
+        f.truncate(total_text)
+    out_mm = np.memmap(tensor_path, dtype=np.uint8, mode="r+")
+    try:
+        if total_text:
+            out_mm[-1] = 0     # materialize the last page before writing below
+        for i, t in enumerate(targets):
+            _write_tensor(t, out_mm, ckpt, params)
+            if (i + 1) % 50 == 0 or i + 1 == len(targets):
+                print(f"nemochonk-native: wrote {i + 1}/{len(targets)} tensors ({offset / 2**30:.2f} GiB planned)", flush=True)
+    finally:
+        del out_mm
+
+    with open(out_dir / "tensors.txt", "w", encoding="utf-8", newline="\n") as f:
+        f.write("# xeway native tensor index v1 -- generated by tools/nemochonk_native.py\n")
+        f.write(f"# align {ALIGN} file tensors.bin total_bytes {total_text} tensors {len(targets)}\n")
+        f.write("# name type shape offset bytes\n")
+        for t in targets:
+            f.write(f"{t.name} {t.dtype} {t.index_shape()} {t.offset} {t.nbytes}\n")
+
+    # Vision store (raw source tensors for the later native vision wiring).
+    vision_meta = {"status": "absent", "tensors": 0, "bytes": 0}
+    vision_blob = b""
+    if include_vision and vision_specs:
+        voff = 0
+        for v in vision_specs:
+            _, dt, shape, o0, o1 = ckpt.where[v["name"]]
+            v["nbytes"] = o1 - o0
+            v["offset"] = voff
+            voff = (voff + ALIGN - 1) // ALIGN * ALIGN
+            v["offset"] = voff
+            voff += v["nbytes"]
+        vision_total = (voff + ALIGN - 1) // ALIGN * ALIGN
+        vpath = out_dir / "vision.bin"
+        with open(vpath, "wb") as f:
+            f.truncate(vision_total)
+        vmm = np.memmap(vpath, dtype=np.uint8, mode="r+")
+        try:
+            for v in vision_specs:
+                vmm[v["offset"]:v["offset"] + v["nbytes"]] = ckpt.raw_view(v["name"])
+        finally:
+            del vmm
+        with open(out_dir / "vision.txt", "w", encoding="utf-8", newline="\n") as f:
+            f.write("# xeway native vision source index v1 -- generated by tools/nemochonk_native.py\n")
+            f.write(f"# align {ALIGN} file vision.bin total_bytes {vision_total} tensors {len(vision_specs)}\n")
+            f.write("# name dtype shape offset bytes\n")
+            for v in vision_specs:
+                f.write(f"{v['name']} {v['dtype']} {','.join(str(x) for x in v['shape'])} "
+                        f"{v['offset']} {v['nbytes']}\n")
+        vision_meta = {"status": "raw-source", "file": "vision.bin", "index": "vision.txt",
+                       "tensors": len(vision_specs), "bytes": vision_total}
+
+    # Tokenizer source copy.
+    tokenizer_meta = {"status": "absent"}
+    if (model_dir / "tekken.json").is_file():
+        tok_dir = out_dir / "tokenizer"
+        tok_dir.mkdir(exist_ok=True)
+        shutil.copyfile(model_dir / "tekken.json", tok_dir / "tekken.json")
+        tokenizer_meta = {"status": "raw-source", "dir": "tokenizer", "files": ["tekken.json"]}
+    if (model_dir / "LICENSE.md").is_file():
+        shutil.copyfile(model_dir / "LICENSE.md", out_dir / "LICENSE.md")
+
+    meta_rows = build_meta_lines(params, geom, repository)
+    _write_meta(out_dir / "model.meta", meta_rows)
+
+    # Pack manifest.
+    expert_bytes = sum(t.nbytes for t in targets if t.kind == "experts")
+    expert_layers = len({t.name.split(".")[1] for t in targets if t.kind == "experts"})
+    created = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    manifest = {
+        "format": FORMAT,
+        "version": 1,
+        "created": created,
+        "source": {
+            "repository": repository,
+            "revision": revision,
+            "checkpoint": str(model_dir),
+        },
+        "architecture": "nemochonk",
+        "geometry": {
+            "source_positions": len(geom.block_ids),
+            "trunk_blocks": geom.trunk_blocks,
+            "mtp_blocks": 1 if geom.mtp_block is not None else 0,
+            "pack_blocks": geom.block_count,
+            "hybrid_layer_pattern": geom.pattern,
+            "trunk_block_kinds": list(geom.blocks),
+            "mtp_block": geom.mtp_block,
+            "source_layer_to_block": list(geom.block_ids),
+        },
+        "config": {
+            "hidden_size": int(params["dim"]),
+            "num_hidden_layers": int(params["n_layers"]),
+            "n_head": int(params["n_heads"]),
+            "n_kv_heads": int(params["n_kv_heads"]),
+            "head_dim": int(params["head_dim"]),
+            "vocab_size": int(params["vocab_size"]),
+            "num_experts": int(params["moe"]["num_experts"]),
+            "num_experts_per_tok": int(params["moe"]["num_experts_per_tok"]),
+            "expert_hidden_dim": int(params["moe"]["expert_hidden_dim"]),
+            "expert_latent_dim": int(params["moe"]["expert_latent_dim"]),
+            "max_position_embeddings": int(params["max_position_embeddings"]),
+        },
+        "quantization": {
+            "experts": "lossless repack of source compressed-tensors MXFP4 to ggml block_mxfp4 (17 B per 32 values)",
+            "dense": "source BF16/F32 bytes preserved exactly; stream logits/decay transforms as llama.cpp NemoChonk converter",
+            "mtp": "MTP layer in blk.40.* of the same tensor store; experts MXFP4",
+            "vision": "raw source vision tensors in vision.bin; native vision runtime mapping pending",
+        },
+        "metadata_file": "model.meta",
+        "tensor_store": {
+            "file": "tensors.bin",
+            "index": "tensors.txt",
+            "format": TENSOR_INDEX_FORMAT,
+            "alignment": ALIGN,
+            "tensors": len(targets),
+            "bytes": total_text,
+        },
+        "experts": {
+            "format": "MXFP4",
+            "ggml_type": 39,
+            "layers": expert_layers,
+            "experts_per_layer": int(params["moe"]["num_experts"]),
+            "bytes": expert_bytes,
+        },
+        "mtp": {
+            "status": "ready" if geom.mtp_block is not None else "absent",
+            "block": geom.mtp_block,
+            "tensors": sum(1 for t in targets if geom.mtp_block is not None and
+                           t.name.startswith(f"blk.{geom.mtp_block}.")),
+        },
+        "vision": vision_meta,
+        "tokenizer": tokenizer_meta,
+        "skipped_qscale_tensors": len(skipped_qscale),
+    }
+
+    files = []
+    file_paths = [out_dir / "model.meta", out_dir / "tensors.txt", tensor_path]
+    for extra in ("vision.bin", "vision.txt"):
+        if (out_dir / extra).is_file():
+            file_paths.append(out_dir / extra)
+    if (out_dir / "tokenizer" / "tekken.json").is_file():
+        file_paths.append(out_dir / "tokenizer" / "tekken.json")
+    if (out_dir / "LICENSE.md").is_file():
+        file_paths.append(out_dir / "LICENSE.md")
+    for p in file_paths:
+        rec = {"path": p.relative_to(out_dir).as_posix(), "bytes": p.stat().st_size}
+        if hash_files:
+            rec["sha256"] = _sha256(p)
+        files.append(rec)
+    manifest["files"] = files
+    payload_bytes = sum(f["bytes"] for f in files)
+    total = payload_bytes
+    for _ in range(4):
+        manifest["total_bytes"] = total
+        text = json.dumps(manifest, indent=2) + "\n"
+        actual = payload_bytes + len(text.encode("utf-8"))
+        if actual == total:
+            break
+        total = actual
+    manifest["total_bytes"] = total
+    text = json.dumps(manifest, indent=2) + "\n"
+    if payload_bytes + len(text.encode("utf-8")) != total:
+        raise RuntimeError("xeway_model.json total_bytes did not converge")
+    (out_dir / "xeway_model.json").write_text(text, encoding="utf-8")
+    return manifest
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--model", required=True, type=pathlib.Path, help="base safetensors checkpoint directory")
+    ap.add_argument("--out", required=True, type=pathlib.Path, help="native pack output directory")
+    ap.add_argument("--repository", default="mistralai/NemoChonk-Nano-95B-A7B-Preview")
+    ap.add_argument("--revision", default="")
+    ap.add_argument("--no-mtp", action="store_true", help="omit MTP tensors and nextn metadata")
+    ap.add_argument("--no-vision", action="store_true", help="omit the raw vision store")
+    ap.add_argument("--no-hash", action="store_true", help="skip per-file SHA-256 in the manifest")
+    args = ap.parse_args()
+    manifest = build_native_pack(args.model, args.out, repository=args.repository, revision=args.revision,
+                                 include_mtp=not args.no_mtp, include_vision=not args.no_vision,
+                                 hash_files=not args.no_hash)
+    print(f"nemochonk-native: wrote {args.out} ({manifest['format']}): "
+          f"{manifest['tensor_store']['tensors']} tensors, {manifest['tensor_store']['bytes'] / 2**30:.2f} GiB")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
