@@ -1977,6 +1977,7 @@ bool PlainModel::prompt_routed_tuned(int64_t ml, int64_t T, bool cpu_share, int3
 }
 
 bool PlainModel::prompt(const int32_t* tokens, int64_t n, int64_t pos, int32_t* out, float* logits, std::string& err) {
+    for (PlainModel* st : chain()) if (st->hdf_.active) st->hdf_.tap_pos0 = -1;   // a prompt has no DFly decode tap yet
     if (ernie_) return ernie_prompt(tokens, n, pos, out, logits, err);
     if (suzume_) return suzume_prompt(tokens, n, pos, out, logits, err);
     if (nc_) return nc_prompt(tokens, n, pos, out, logits, err);

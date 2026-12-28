@@ -11673,6 +11673,14 @@ bool PlainModel::spec_start(int32_t first, int64_t pos, std::string& err, bool n
     ext_draft_dists_.clear();
     cur_ = first;
     cur_pos_ = pos;
+    if (hy4df_enabled()) {
+        if (n_mtp_ < 1 || no_mtp || pos >= opt_.max_cells) return true;
+        const int64_t src = pos - 1 - hdf_.tap_pos0;
+        if (hdf_.tap_pos0 >= 0 && src >= 0 && src < hdf_.tap_T) {
+            if (!hy4df_draft(first, pos, (int) src, err)) return false;
+        }
+        return true;
+    }
     if (!has_mtp_ || n_mtp_ < 1 || no_mtp) return true;
     // the trunk's row before `first`: prompt() leaves it in mtp_h_, a window in hn_
     if (!mtp_h_set_ &&
@@ -11896,6 +11904,18 @@ bool PlainModel::spec_step(const std::vector<int32_t>& stop, int64_t limit, int3
                             d_steps);
     };
     if (ext_only) return true;   // the outside drafter drafts next (from the window's taps)
+    if (hy4df_enabled()) {       // Hy4.1's DFly2.1 drafter reads the window's hidden rows and target selections
+        hdf_.tap_pos0 = pos;
+        hdf_.tap_T = T;
+        drafts_.clear();
+        dprob_.clear();
+        if (cur_pos_ >= opt_.max_cells || n_mtp_ < 1) { observe(0); return true; }
+        const int64_t src = cur_pos_ - 1 - hdf_.tap_pos0;
+        if (src >= 0 && src < hdf_.tap_T && !hy4df_draft(out[n], cur_pos_, (int) src, err)) return false;
+        spec_ms_draft_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count();
+        observe((int) drafts_.size());
+        return true;
+    }
     if (cur_pos_ >= opt_.max_cells || !has_mtp_ || n_mtp_ < 1) { observe(0); return true; }   // (no MTP layer)
     if (!strata::gpu::copy_async(mtp_h_, hn_, (size_t) (n + 1) * (size_t) spec_.n_embd * 4, cs_)) {
         err = std::string("plain model: the MTP layer's input: ") + strata::gpu::last_error();

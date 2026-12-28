@@ -132,6 +132,15 @@ def _mxfp4_decode(packed: np.ndarray, scales: np.ndarray) -> np.ndarray:
     return (vals * fac[:, :, None]).reshape(rows, cols)
 
 
+def _f32_to_bf16_bytes(x: np.ndarray) -> bytes:
+    """Round-to-nearest-even float32 values to contiguous little-endian BF16 bytes."""
+    a = np.ascontiguousarray(x, dtype=np.float32)
+    u = a.view(np.uint32)
+    # preserve finite rounding; all weights are finite
+    r = ((u + np.uint32(0x7FFF) + ((u >> 16) & np.uint32(1))) >> 16).astype(np.uint16)
+    return np.ascontiguousarray(r).tobytes()
+
+
 def autoround4_rows_from_f32(w: np.ndarray) -> np.ndarray:
     """AutoRound4 group-128 blocks (64 code bytes + fp16 scale = 66 B) from float rows."""
     x = np.ascontiguousarray(w, dtype=np.float32)
@@ -335,11 +344,38 @@ class PlainPackWriter:
         scales = np.asarray(self.raw(sname), dtype=np.uint8).reshape(sshape)
         return _mxfp4_decode(packed, scales)
 
-    def _add_dfly_q8(self, suffix: str):
+    def _add_dfly_matrix(self, suffix: str, *, q8: bool = False):
         w = np.ascontiguousarray(self._read_dfly_matrix(suffix), dtype=np.float32)
-        q = A.q8_0_rows(w)
-        self.dfly_targets.append((DFLY_TENSOR_PREFIX + suffix + ".weight", "Q8_0",
-                                  [w.shape[1], w.shape[0]], lambda q=q: q.tobytes()))
+        if q8:
+            q = A.q8_0_rows(w)
+            self.dfly_targets.append((DFLY_TENSOR_PREFIX + suffix + ".weight", "Q8_0",
+                                      [w.shape[1], w.shape[0]], lambda q=q: q.tobytes()))
+        else:
+            raw = _f32_to_bf16_bytes(w)
+            self.dfly_targets.append((DFLY_TENSOR_PREFIX + suffix + ".weight", "BF16",
+                                      [w.shape[1], w.shape[0]], lambda raw=raw: raw))
+
+    def _add_dfly_kv_b(self, layer: int, cfg: dict):
+        """Split source kv_b [H*(nope+v), R] into per-head absorbed K [R, H*nope] and V [v, H*R] Q8_0 rows."""
+        w = np.ascontiguousarray(self._read_dfly_matrix(f"{layer}.self_attn.kv_b_proj"), dtype=np.float32)
+        nope = int(self.tc["qk_nope_head_dim"])
+        v_head = int(self.tc["v_head_dim"])
+        rank = int(self.tc["kv_lora_rank"])
+        lg_rows = int(self.dtype_shape(DFLY_PREFIX + "0.self_attn.linear_gate.weight")[1][0])
+        H = lg_rows // v_head
+        if w.shape != (H * (nope + v_head), rank):
+            raise ValueError(f"DFly layer {layer} kv_b_proj shape {w.shape}, expected {(H * (nope + v_head), rank)}")
+        kv = w.reshape(H, nope + v_head, rank)
+        # absorbed Q: per head, W_key is source [nope][rank]; engine heads kernel expects output rows=rank, input=nope
+        k_rows = np.ascontiguousarray(kv[:, :nope, :].transpose(0, 2, 1)).reshape(H * rank, nope)
+        kq = A.q8_0_rows(k_rows)
+        self.dfly_targets.append((DFLY_TENSOR_PREFIX + f"{layer}.self_attn.k_b.weight", "Q8_0",
+                                  [nope, rank, H], lambda kq=kq: kq.tobytes()))
+        # value expansion: per head, source value rows [v_head][rank]; engine expects output rows=v_head, input=rank
+        v_rows = np.ascontiguousarray(kv[:, nope:, :]).reshape(H * v_head, rank)
+        vq = A.q8_0_rows(v_rows)
+        self.dfly_targets.append((DFLY_TENSOR_PREFIX + f"{layer}.self_attn.v_b.weight", "Q8_0",
+                                  [rank, v_head, H], lambda vq=vq: vq.tobytes()))
 
     def plan_dfly(self):
         cfg = self._dfly_config()
@@ -357,6 +393,9 @@ class PlainPackWriter:
         fusion = str(cfg.get("dfly_mtp_fusion") or "slot0")
         block_size = int(cfg.get("dfly_block_size") or 0)
         has_own_head = bool(cfg.get("dfly_has_own_lm_head"))
+        if fusion != "fuse012" or not bool(cfg.get("dfly_enable_logit_correction")):
+            raise ValueError(f"unsupported Hy4.1 DFly drafter config: fusion={fusion}, "
+                             f"logit_correction={cfg.get('dfly_enable_logit_correction')}")
         for i in range(layers):
             p = f"{i}."
             for v in ("input_layernorm.weight", "post_attention_layernorm.weight",
@@ -364,28 +403,28 @@ class PlainPackWriter:
                       "self_attn.post_proj_norm.weight", "self_attn.learnable_sink_param"):
                 self._add_dfly_f32(p + v)
             for m in ("self_attn.q_a_proj", "self_attn.q_b_proj",
-                      "self_attn.kv_a_proj_with_mqa", "self_attn.kv_b_proj",
-                      "self_attn.o_proj", "self_attn.linear_gate",
-                      "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj"):
-                self._add_dfly_q8(p + m)
+                      "self_attn.kv_a_proj_with_mqa", "self_attn.o_proj",
+                      "self_attn.linear_gate", "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj"):
+                self._add_dfly_matrix(p + m, q8=False)
+            self._add_dfly_kv_b(i, cfg)
         for v in ("final_norm.weight", "mtp_fusion.enorm.weight", "mtp_fusion.hnorm.weight",
                   "mtp_fusion.gate", "mtp_fusion.gate1", "mtp_fusion.gate2",
                   "confidence_head.proj.weight", "confidence_head.proj.bias",
                   "logit_correction.hidden_norm.weight", "logit_correction.embed_norm.weight",
                   "logit_correction.slot_scale"):
             self._add_dfly_f32(v)
-        self._add_dfly_q8("mtp_fusion.eh_proj")
-        self._add_dfly_q8("logit_correction.gate_proj")
-        self._add_dfly_q8("logit_correction.up_proj")
-        self._add_dfly_q8("logit_correction.down_proj")
-        self._add_dfly_q8("logit_correction.out_proj")
+        self._add_dfly_matrix("mtp_fusion.eh_proj", q8=False)
+        self._add_dfly_matrix("logit_correction.gate_proj", q8=False)
+        self._add_dfly_matrix("logit_correction.up_proj", q8=False)
+        self._add_dfly_matrix("logit_correction.down_proj", q8=False)
+        self._add_dfly_matrix("logit_correction.out_proj", q8=False)
         if has_own_head:
-            self._add_dfly_q8("lm_head")
+            self._add_dfly_matrix("lm_head", q8=True)
         self.dfly_meta = {
             "kind": "dfly2.1",
             "format": DFLY_FORMAT,
             "dir": "dfly",
-            "status": "weights-only",
+            "status": "ready",
             "layers": layers,
             "block_size": block_size,
             "max_drafts": max(0, block_size - 1),
@@ -405,9 +444,10 @@ class PlainPackWriter:
             "has_own_lm_head": has_own_head,
             "lm_head": "dfly.lm_head.weight" if has_own_head else "shared",
             "rms_norm_eps": float(cfg.get("dfly_rms_norm_eps") or 1e-5),
-            "quantization": "F32 vectors; Q8_0 projections and drafter head (BF16/MXFP8/MXFP4 decoded before Q8_0)",
-            "note": "Hy4.1 DFly2.1 drafter from this checkpoint's own model.dfly_layers.* tensors; "
-                    "runtime wiring is separate from the trunk pack.",
+            "quantization": "F32 vectors; BF16 drafter projections (MXFP8/MXFP4/BF16 decoded then rounded to BF16); "
+                            "Q8_0 per-head k_b/v_b and drafter lm_head",
+            "rope_base": 10000000.0,
+            "note": "Hy4.1 DFly2.1 drafter from this checkpoint's own model.dfly_layers.* tensors.",
         }
 
     def write_dfly(self):
@@ -446,6 +486,23 @@ class PlainPackWriter:
             f.write("# name type shape offset bytes\n")
             for r in records:
                 f.write(f"{r['name']} {r['type']} {','.join(str(x) for x in r['shape'])} {r['offset']} {r['bytes']}\n")
+        m = self.dfly_meta
+        cfg_lines = [
+            f"layers {m['layers']}",
+            f"block_size {m['block_size']}",
+            f"max_drafts {m['max_drafts']}",
+            f"mask_token_id {m['mask_token_id']}",
+            f"target_kv_layers {','.join(str(x) for x in m['target_kv_layers'])}",
+            f"target_index_layers {','.join(str(x) for x in m['target_index_layers'])}",
+            f"target_index_topk {m['target_index_topk']}",
+            f"logit_correction_rank {m['logit_correction_rank']}",
+            f"logit_correction_intermediate_size {m['logit_correction_intermediate_size']}",
+            f"logit_correction_num_slots {m['logit_correction_num_slots']}",
+            f"rms_norm_eps {m['rms_norm_eps']:.9g}",
+            f"rope_base {m['rope_base']:.9g}",
+            f"has_own_lm_head {1 if m['has_own_lm_head'] else 0}",
+        ]
+        (d / "config.txt").write_text("\n".join(cfg_lines) + "\n", encoding="utf-8")
         self.dfly_written = records
         meta = dict(self.dfly_meta)
         meta["tensor_store"] = {
@@ -1010,7 +1067,8 @@ class PlainPackWriter:
                         rec["sha256"] = _sha256(p)
                     files.append(rec)
         if drafter is not None:
-            for p in (self.out / "dfly" / "tensors.txt", self.out / "dfly" / "tensors.bin"):
+            for p in (self.out / "dfly" / "tensors.txt", self.out / "dfly" / "tensors.bin",
+                      self.out / "dfly" / "config.txt"):
                 rec = {"path": p.relative_to(self.out).as_posix(), "bytes": p.stat().st_size}
                 if self.hash_files:
                     rec["sha256"] = self.dfly_sha256 if p.name == "tensors.bin" else _sha256(p)
@@ -1215,7 +1273,7 @@ def build_derived_pack(base_pack: pathlib.Path, out_dir: pathlib.Path, *, expert
         if dfly_dst.exists():
             shutil.rmtree(dfly_dst)
         dfly_dst.mkdir(parents=True, exist_ok=True)
-        for name in ("tensors.bin", "tensors.txt"):
+        for name in ("tensors.bin", "tensors.txt", "config.txt"):
             src = dfly_src / name
             if not src.is_file():
                 raise FileNotFoundError(f"--from-pack lacks {src}")
@@ -1251,7 +1309,7 @@ def build_derived_pack(base_pack: pathlib.Path, out_dir: pathlib.Path, *, expert
                 rec["sha256"] = _sha256(p)
             files.append(rec)
     if dfly_dst.is_dir():
-        for name in ("tensors.txt", "tensors.bin"):
+        for name in ("tensors.txt", "tensors.bin", "config.txt"):
             p = dfly_dst / name
             rel = f"dfly/{name}"
             rec = {"path": rel, "bytes": p.stat().st_size}
@@ -1307,7 +1365,8 @@ def attach_dfly(pack_dir: pathlib.Path, source_dir: pathlib.Path, *, hash_files:
     drafter = w.write_dfly()
     man = json.loads(manifest_path.read_text(encoding="utf-8"))
     files = [f for f in man.get("files", []) if not str(f.get("path", "")).startswith("dfly/")]
-    for p in (pack / "dfly" / "tensors.txt", pack / "dfly" / "tensors.bin"):
+    for p in (pack / "dfly" / "tensors.txt", pack / "dfly" / "tensors.bin",
+              pack / "dfly" / "config.txt"):
         rec = {"path": p.relative_to(pack).as_posix(), "bytes": p.stat().st_size}
         if hash_files:
             rec["sha256"] = w.dfly_sha256 if p.name == "tensors.bin" else _sha256(p)

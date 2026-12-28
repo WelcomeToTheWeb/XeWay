@@ -714,7 +714,7 @@ public:
     int drafts() const {
         if (ernie_) return ernie_drafts();
         if (nc_) return nc_drafts();
-        return loop_ ? loop_drafts() : (tail().has_mtp_ ? tail().n_mtp_ : 0);
+        return loop_ ? loop_drafts() : ((tail().has_mtp_ || tail().hy4df_enabled()) ? tail().n_mtp_ : 0);
     }
     /// The resolved rope scaling of the full-attention layers (the file's and the options' meet, load_qwen): the
     /// startup summary reads it.  A GLM-5.3-Flash (nope MLA) keeps the identity (its rotation is none).
@@ -778,7 +778,7 @@ public:
     }
     /// XeMaya: the drafts serve sampled requests too (Hy4-flash: a greedy draft accepted while the window's sampled
     /// token equals it is exact speculative sampling)
-    bool drafts_sampled() const { return tail().hy_ && tail().has_mtp_; }
+    bool drafts_sampled() const { return tail().hy_ && (tail().has_mtp_ || tail().hy4df_enabled()); }
     /// XeMaya, Hy4-flash: after a prompt window of T tokens at `pos` (forward), the MTP layer over the same positions
     /// (its own cells: the drafts then see the whole prompt); a no-op without drafts
     bool mtp_prompt(const int32_t* tokens, int T, int64_t pos, std::string& err);
@@ -2037,6 +2037,41 @@ private:
         W routed_down, routed_up;        ///< n_embd -> n_expert_latent and back around the routed experts
         const float *router = nullptr, *router_b = nullptr;
     };
+    /// Hy4.1's DFly2.1 drafter (MTP head of the native AutoRound pack): five dense MLA layers, fuse012 anchor fusion,
+    /// logit correction and a confidence head.  Weights are loaded from the pack's dfly/ native tensor store.
+    struct HDflyLayer {
+        W q_a, q_b, kv_a, k_b, v_b, gate, o, mlp_gate, mlp_up, mlp_down;
+        const float *in_ln = nullptr, *q_a_ln = nullptr, *kv_a_ln = nullptr, *post_proj_ln = nullptr,
+                    *post_attn_ln = nullptr, *sink = nullptr;
+    };
+    struct HDfly {
+        bool active = false;
+        int layers = 0, E = 0, q_lora = 0, heads = 0, qk = 0, nope = 0, rope = 0, vd = 0, ffn = 0, hc_ffn = 0,
+            lc_rank = 0, vocab = 0, block_size = 0, max_drafts = 0, mask_id = 0, topk = 0, sel_cap = 0, cap = 0;
+        float rms_eps = 1e-5f, rope_base = 1e7f;
+        std::vector<int> kv_layers, idx_layers;
+        std::vector<HDflyLayer> lw;
+        W eh_proj, hc_gate, hc_up, hc_down, lc_out, head;
+        const float *enorm = nullptr, *hnorm = nullptr, *fuse_gate = nullptr, *gate1 = nullptr, *gate2 = nullptr,
+                    *hc_hidden_norm = nullptr, *hc_embed_norm = nullptr, *final_norm = nullptr;
+        std::vector<float> conf_w, conf_b, slot_scale;
+        std::unique_ptr<strata::artifact::NativeTensorStore> store;
+        float *X = nullptr, *X1 = nullptr, *xn = nullptr, *o = nullptr, *o2 = nullptr, *mlp = nullptr, *z = nullptr,
+              *qa = nullptr, *qan = nullptr, *q = nullptr, *kvraw = nullptr, *qabs = nullptr, *qf = nullptr,
+              *att = nullptr, *vout = nullptr, *gateb = nullptr, *g = nullptr, *u = nullptr, *h = nullptr,
+              *ctx = nullptr, *cat = nullptr, *fused = nullptr, *emb0 = nullptr, *hg = nullptr, *hu = nullptr,
+              *hh = nullptr, *corr = nullptr, *base_logits = nullptr, *delta = nullptr, *mask = nullptr,
+              *kvtmp = nullptr, *mla_scratch = nullptr, *tap_hidden = nullptr;
+        int32_t *posdev = nullptr, *neg1 = nullptr, *ids = nullptr, *cnt = nullptr, *tap_ids = nullptr, *tap_cnt = nullptr;
+        int64_t mla_scratch_floats = 0, tap_pos0 = -1;
+        int tap_T = 0, tap_cap = 0;
+        std::vector<float> host_emb, host_z, host_corr, host_logits;
+        std::vector<int32_t> host_counts;
+    };
+    HDfly hdf_;
+    bool load_dfly(std::string& err);
+    bool hy4df_draft(int32_t anchor, int64_t pos, int src_row, std::string& err);
+    bool hy4df_enabled() const { return hy_ && hdf_.active; }
     bool hy_ = false;
     std::vector<HBlock> hblocks_;
     bool load_hy4flash(std::string& err);

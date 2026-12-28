@@ -316,11 +316,18 @@ class Hy41NativeTests(unittest.TestCase):
             if line and not line.startswith("#"):
                 n, t, sh, off, nb = line.split()
                 idx[n] = (t, [int(x) for x in sh.split(",")], int(off), int(nb))
-        self.assertEqual(idx["dfly.0.self_attn.q_b_proj.weight"][0], "Q8_0")
+        self.assertEqual(idx["dfly.0.self_attn.q_b_proj.weight"][0], "BF16")
         self.assertEqual(idx["dfly.0.self_attn.q_b_proj.weight"][1], [64, 2 * 48])
+        self.assertEqual(idx["dfly.0.self_attn.k_b.weight"][0], "Q8_0")
+        self.assertEqual(idx["dfly.0.self_attn.k_b.weight"][1], [32, 64, 2])
+        self.assertEqual(idx["dfly.0.self_attn.v_b.weight"][0], "Q8_0")
+        self.assertEqual(idx["dfly.0.self_attn.v_b.weight"][1], [64, 32, 2])
+        self.assertEqual(idx["dfly.logit_correction.gate_proj.weight"][0], "BF16")
         self.assertEqual(idx["dfly.logit_correction.gate_proj.weight"][1], [512, 128])
         self.assertEqual(idx["dfly.logit_correction.down_proj.weight"][1], [128, 32])
         self.assertEqual(idx["dfly.lm_head.weight"][0], "Q8_0")
+        self.assertTrue((out / "dfly" / "config.txt").is_file())
+        self.assertIn("target_kv_layers 1", (out / "dfly" / "config.txt").read_text())
         self.assertIn("dfly/tensors.bin", [f["path"] for f in man["files"]])
         # a derived tier inherits the base pack's drafter sidecar via symlinks
         derived = self.root / "pack-dfly-int4"
