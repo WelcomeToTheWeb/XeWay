@@ -88,6 +88,16 @@ features_of() {   # what xeway may offer for an engine folder (xeway release_has
             f="$f glimmer-dflash"
         fi
     fi
+    # DeepSeek-V4.1-Flash-1214's runner (arch deepseek41: the plain engine's compressed-KV/indexer/Engram block).  The
+    # shape refusal is compiled in only with plain_ds41.cpp, so it says the runner is there.  What it still lacks is
+    # not a feature: --vision's arch allowlist leaves it out and no --draft takes its DSpark file (docs/
+    # DEEPSEEK_V41_FLASH_1214_IMPLEMENTATION.md, E3/E4), so neither is advertised.
+    if grep -qa "a DeepSeek-V4.1-Flash shape this engine's kernels are not built for" "$d/xestrata-engine" && \
+       [ -f "$E/serve/server.py" ]; then
+        f="$f deepseek41"
+        # its Engram table in a GGUF of its own (--engram-gguf): ISTA-DASLab's GSQ-RCO part, read by row
+        grep -qa -- "--engram-gguf" "$d/xestrata-engine" && f="$f deepseek41-engram"
+    fi
     if [ -x "$d/xestrata-engine-tp2" ]; then
         f="$f tensor-parallel"
         # the conversation cache on tensor parallel (xeway's tensor layout keeps it where this is listed), and its files

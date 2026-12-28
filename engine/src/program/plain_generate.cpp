@@ -5143,6 +5143,8 @@ static void plain_usage(const std::string& arch) {
                  "                       XESTRATA_BDRAFT_SHEAD=auto|off|on selects its output head (default auto)\n"
                  "  --mtp-gguf PATH      Hy4-flash: its MTP draft block in a GGUF of its own, in the model's folder\n"
                  "  --ple-gguf PATH      Hy4-flash: optional standalone split Engram table GGUF (per_layer_token_embd.weight)\n"
+                 "  --engram-gguf PATH   DeepSeek-V4.1-Flash: its Engram table (per_layer_token_embd) in a GGUF of its\n"
+                 "                       own, as ISTA-DASLab's GSQ-RCO part ships it\n"
                  "  --qsa-indexer PATH   external QSA indexer weights (QSAW v1 or qsa-indexers.safetensors)\n"
                  "  --qsa on|off         initial runtime QSA sparse attention state (default on for qwen35/sensenova_loop)\n"
                  "  --loop-ckpt PATH     Looped-Qwen3.8-27B adapter checkpoint (.safetensors; sibling .json read beside it)\n"
@@ -5565,6 +5567,7 @@ int plain_main(int argc, char** argv) {
         else if (a == "--draft-model") opt.draft_model = next("--draft-model");
         else if (a == "--mtp-gguf") opt.mtp_gguf = next("--mtp-gguf");   // XeMaya: Hy4-flash's MTP block
         else if (a == "--ple-gguf") opt.ple_gguf = next("--ple-gguf");   // Hy4-flash: standalone split Engram table GGUF
+        else if (a == "--engram-gguf") opt.engram_gguf = next("--engram-gguf");   // DeepSeek-V4.1-Flash's Engram part
         else if (a == "--draft-conf") opt.draft_conf = std::strtod(next("--draft-conf"), nullptr);
         else if (a == "--draft-rule") opt.draft_rule = next("--draft-rule");
         else if (a == "--prompt-chunk" || a == "--chunk" || a == "--window") {
@@ -5812,6 +5815,11 @@ int plain_main(int argc, char** argv) {
         std::fprintf(stderr, "xestrata (%s): --vision is off: pictures are read for qwen35, qwen35moe, sensenova_loop, "
                      "inkling2_loop, muse-glimmer, nemochonk and hy_v4_flash\n", arch.c_str());
         opt.vision = false;
+    }
+    if (!opt.engram_gguf.empty() && arch != "deepseek41") {   // the table is DeepSeek-V4.1-Flash's alone
+        std::fprintf(stderr, "xestrata (%s): --engram-gguf reads DeepSeek-V4.1-Flash's Engram table; this model has "
+                     "none\n", arch.c_str());
+        return 2;
     }
     // the CPU: asked for, or a dense model (Qwen3.5, PLaMo 3) on a PC whose SYCL runtime lists no GPU it can use
     const bool dense_arch = arch == "qwen35" || arch == "plamo3";

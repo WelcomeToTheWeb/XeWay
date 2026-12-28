@@ -307,7 +307,10 @@ class RouterOnlyShows(unittest.TestCase):
 
 class TuiSection(unittest.TestCase):
     def test_bench_section_draws_and_starts(self):
-        from tests.test_tui import fake_backend
+        try:
+            from tests.test_tui import fake_backend
+        except ModuleNotFoundError:
+            from test_tui import fake_backend
         from xeway_tui import app as A, views as V
         from xeway_tui.canvas import Canvas
         from xeway_tui.theme import Glyphs

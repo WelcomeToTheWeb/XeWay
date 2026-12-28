@@ -80,6 +80,65 @@ Notable changes to XeWay by release. Measured numbers apply to the setup named o
   qualification remains open; text pack only (vision absent).
   Details: [`docs/HY41FLASH_NATIVE_PACK.md`](docs/HY41FLASH_NATIVE_PACK.md).
 
+### DeepSeek-V4.1-Flash-1214 XeWay Native pack (`xeway-native-plain-v1`, converter/catalog first)
+
+- **Native converter:** `tools/deepseek41_native.py` builds a GGUF-free pack from
+  `intel-ai/DeepSeek-V4.1-Flash-1214-MXFP4-AutoRound` (rev `e54d252f…`): lossless `kNativeMxfp4` regroup of the
+  checkpoint's own 40×384 MXFP4 experts, derived `AutoRound4`/`AutoRound3`/`AutoRound2` tiers from the base pack
+  (`--from-pack`, no source required), Q8_0 dense/head, BF16 embedding, Engram tables as the new `MXFP8Rows`
+  row type, `joyai-llm` tokenizer export and computed Engram token map. Streams source shards
+  (`--stream-shards --delete-shards`) so the 510 GB source and ~500 GB pack need not coexist.
+- **Native engine loading:** `WeightSource`/`XewayMetaView` route `deepseek41` packs through
+  `read_model_spec`/`read_deepseek41` and the plain loader; `MXFP8Rows` (`0x5853000B`, E8M0 scale + 32 E4M3
+  codes per 32 values) is registered in the GGUF type geometry, native tensor store and CPU row decoder.
+- **Catalog/TUI:** one XeWay Native family entry (`ds41-autoround-native`) with MXFP4/INT4/INT3/INT2 tiles,
+  `spill_experts` dense/expert split in `model_need()`, streaming local build/derived-tier fetch path, and
+  `tests/test_deepseek41_native.py` synthetic conversion/exactness/streaming tests. Real checkpoint staging and
+  GPU qualification are pending; text trunk only (vision/DSpark absent).
+  Details: [`docs/DEEPSEEK41_NATIVE_PACK.md`](docs/DEEPSEEK41_NATIVE_PACK.md).
+
+## 1.4.0 — 2026-12-23
+
+### DeepSeek-V4.1-Flash-1214 support (text, 1M context, 1..N cards)
+
+- **Three families, 19 sizes:** `ds41-unsloth` (11 sizes, 233-699 GB), `ds41-gsq` (ISTA-DASLab, 2 of its 3 GSQ-RCO
+  builds plus the 110.6 GB Engram file) and `ds41-atomic` (AtomicChat Uncensored, 6 sizes). Gated on `BUILDINFO`
+  `deepseek41`, which `tools/make_release.sh` now detects from the engine's DS4.1 runner.
+- **A fit for a model larger than VRAM and RAM by design:** the dense path (5.7-15.7 GiB) and the KV (6,400 B/token)
+  must be in VRAM; the 60-289 GiB of routed experts are counted against the VRAM tier's free room plus RAM, and what
+  neither holds is read from the file (`--mmap-experts`), which runs, slower. Every size fits one 32 GB card at 1M x 1;
+  `xeway sizes ds41` shows each size's dense/expert split and the experts that land on the SSD.
+- **Measured, not guessed:** the dense/Engram/expert split of every size comes from the GGUFs' own tensor tables
+  (`tools/ds41_gguf_split.py`, HTTP range reads, no weights), and reproduces each shard's size to the byte.
+- **Written configs** are the plain runner: `--native <first shard> --max-context 131072 --mmap-experts --expert-cache
+  auto --spec 0`, the model card's sampling (temperature 1.0, top_p 1.0), 1..N cards through the settings. The ISTA
+  builds add `--engram-gguf <the downloaded Engram file>`, and only against a release whose `BUILDINFO` lists
+  `deepseek41-engram` (`tools/make_release.sh` detects it from the engine's `--engram-gguf`); an older release writes
+  no config rather than one its engine would ignore.
+- **Engine gaps recorded, not hidden** (`docs/DEEPSEEK_V41_FLASH_1214_IMPLEMENTATION.md`): pictures are left out of the
+  `--vision` allowlist, no `--draft` value takes the DSpark file, and the block has one set of state, so one chat at a
+  time. Both engine gaps (`E1`, `E2`) are closed in the engine source — `--engram-gguf` for the separate Engram table,
+  and `Q1_0`'s geometry, host row dot, FP16 dequant route and grouped gate/up and down decode for `IQ1_S`'s experts —
+  and `E1`'s device code is now built and parity-run here (icpx 2026.2 with the CMake-fetched llama.cpp `3cf03257f`):
+  at the default 2560/640 and at DS4.1's own 5120/2304 the GPU's `Q1_0` dequantizer matches ggml's
+  `dequantize_row_q1_0` bit for bit (0 of 11,796,480 values differ at the wide shape) and the grouped kernel sits
+  inside the harness's tolerance of the float reference against `ggml_vec_dot_q1_0_q8_0`, 0 failures, with both pairs
+  registered in CTest. On ISTA's own weights it passes too: shard 2 of the `IQ1_S` backbone is the one shard of the
+  five with complete `Q1_0` expert triples, and its layers 0-3 run with 0 failures, as does `ds41_parity` (the DS4.1
+  attention and cache kernels) in both forms. `IQ1_S` is still unlisted by decision rather than for an engine reason:
+  it waited for a whole-model run here (103.83 GB backbone plus the 110.6 GB Engram file, then a GPU window), and that
+  run happened on 2026-12-24: the set loaded and generated its 24 tokens, so listing it now waits on the catalog's
+  per-tier gate (`config_needs` is one string per family) and on the owner's call. The run found three defects the
+  parity runs could not: the Engram part was validated as a whole model (`GgufModel::part()` reads a part now),
+  `dequant_f16` routed every i-quant but `IQ1_S`'s type 19 to `iq_kernels` (`iq_only` lists it now), and `load_ds41`
+  sized four of the eleven window-slot vectors `stage_forward` checks, so the first one-row window refused to run
+  (`init_exec_slots()` sizes them all now). The `IQ2_XXS` set (300.5 GB) has somewhere to land on this rig now — a
+  2.2 TB staging share at `/home/webadmin/model-staging` — so what is left there is the download and a window.
+- **Evidence:** the artifact and fit figures plus 10 catalog tests (`tests/test_catalog.py:DeepSeek41`). The one 1214
+  build run here is that `IQ1_S` set (214.4 GB): 4.06 s for a five-token prompt and 7.24 s for 24 greedy tokens on two
+  B70 with the experts read from the SSD, the text in the record; the other sizes have not been run. Host suite: 249
+  tests pass.
+
 ## 1.3.2 — 2026-12-26
 
 ### Hy4.1-Flash (220B A12B) full release support
@@ -110,6 +169,7 @@ Notable changes to XeWay by release. Measured numbers apply to the setup named o
   stages, rendering sequential stage pipelines and live `--expert-usage` 42×512 heat grids out of the box.
 - **Qualification record:** full contract, pins, parity, benchmarks, and signed-off release gate in
   [`docs/HY41FLASH_IMPLEMENTATION.md`](docs/HY41FLASH_IMPLEMENTATION.md).
+
 
 ## 1.3.0 — 2026-12-21
 

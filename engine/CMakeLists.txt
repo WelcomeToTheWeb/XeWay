@@ -2211,10 +2211,13 @@ if(STRATA_NATIVE_EXPERTS)
     # at Ornith-1.5's shape (2048/512): its official files' experts (Q6_K, Q4_K and Q5_K down, Q8_0, BF16) and its
     # GSQ-RCO files' (Q2_K and Q3_K both ways); at llm-jp-4.1's (2560/960): Q4_K with its Q8_0 and Q5_0 down; at
     # Edge0's latent widths (1792/640, 1280/640): its Q3_K packs' and its NVFP4 packs' experts (the tail's scales)
+    # q1_0/q1_0 (ggml type 41): DeepSeek-V4.1-Flash's ISTA-DASLab IQ1_S experts, at the default width and at the
+    # model's own 5120/2304 (hidden / expert width)
     foreach(pair q4_K/q5_1 q4_K/q8_0 q5_K/q8_0 q8_0/q8_0 q4_K/q5_0 iq3_xxs/iq4_nl q5_0/q8_0 q4_0/q4_0 q4_0/q4_1
                  q6_K/q8_0 q6_K/q6_K@2048x512 q4_K/q4_K@2048x512 q5_K/q5_K@2048x512 q8_0/q8_0@2048x512
                  bf16/bf16@2048x512 q2_K/q3_K@2048x512 q3_K/q2_K@2048x512 q4_K/q8_0@2560x960 q4_K/q5_0@2560x960
-                 q3_K/iq4_nl@1792x640 q3_K/iq4_nl@1280x640 nvfp4/nvfp4@1792x640 nvfp4/nvfp4@1280x640)
+                 q3_K/iq4_nl@1792x640 q3_K/iq4_nl@1280x640 nvfp4/nvfp4@1792x640 nvfp4/nvfp4@1280x640
+                 q1_0/q1_0 q1_0/q1_0@5120x2304)
       string(REPLACE "/" "_" pair_name "${pair}")
       string(REPLACE "@" "_" pair_name "${pair_name}")
       add_test(NAME native_expert_parity_${pair_name} COMMAND native_expert_parity --synthetic ${pair})

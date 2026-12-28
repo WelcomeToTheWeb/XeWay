@@ -1994,6 +1994,25 @@ HY41FLASH_UNBOUND_CAPABILITIES = {
     "Q8_0": {"status": "static", "about": "8-bit reference (154.1 GiB + 33.2 GiB Engram); vision mmproj",
              "reason": "All trunk projections Q8_0 (static gate passed); real-weight runtime UNVERIFIED"},
 }
+
+# ---- DeepSeek-V4.1-Flash-1214 (arch "deepseek41"): 40 blocks, 384 routed experts (6 a token) and one shared expert,
+#      a compressed KV with four source blocks (2, 8, 14, 20) and their lightning indexer plus candidate blocks, two
+#      Engram n-gram tables (blocks 1 and 14, rows read from the SSD one at a time), a 1M context, and a DSpark draft
+#      file beside the weights.  The engine runs it on the plain path (plain_ds41.cpp): the dense weights and the KV
+#      go to VRAM, every routed expert may stay in its file (--mmap-experts) in a VRAM tier, host RAM, or the SSD.
+#      "split_gib" below is measured from the GGUFs' own tensor tables (2026-12-23, tools/ds41_gguf_split.py: every
+#      shard's header by HTTP range read): the dense path (attention, shared experts, embeddings, head) and Engram table
+#      in the shards, so a 200 GB build's 6-10 GiB dense path fits any card and the expert tiers decide its speed.
+#      KV a token: the four source blocks' compressed caches hold (D 512 + indexer key 128) floats a row at 1/ratio
+#      (blocks 2/8/14 at 1/2, block 20 at 1/1), 6,400 B fp16 a token, the rings and window buffers bounded by the
+#      sliding window (plain_ds41.cpp:256-290); --kv int8 is not available for this architecture.
+DS41_UNSLOTH = "unsloth/DeepSeek-V4.1-Flash-1214-GGUF"
+DS41_GSQ = "ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF"
+DS41_ATOMIC = "AtomicChat/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF"
+DS41_ENGRAM = "DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL.gguf"
+DS41_ENGRAM_SIZE = 110595290720
+DS41_ENGRAM_SHA = "ddac0174e07f396ddf1933e651b6e595681cadee1bb8719179ccae79fd3c214a"
+DS41_ARGS = ["--mmap-experts", "--expert-cache", "auto", "--spec", "0"]   # drafts: the DSpark file is not wired yet
 CATALOG = [
     # ---- Qwen3.8-Flash-Next (arch "qwen"): the variants the engine's registry lists (setup.py's FAMILIES, 1309-1457)
     #      and their quant tiers with the engine's own download/RAM numbers (setup.py's MODELS, 661-779).
@@ -2220,22 +2239,6 @@ CATALOG = [
                 "RCO-IQ3_S": "3-bit RCO", "Q3_K_S": "3-bit", "Q3_K_M": "3-bit",
                 "IQ3_M": "3-bit i-quant", "IQ4_XS": "~4-bit i-quant", "Q4_K_S": "4-bit",
                 "Q4_K_M": "4-bit", "Q5_K_M": "5-bit", "Q6_K": "6-bit", "Q8_0": "8-bit"}},
-    # ---- Hy4-Flash (Project Maya): XeWay's own path (the engine's hy_v4 kernels; the Maya quants are peasantsmith's)
-    {"family": "hy4-maya", "group": "hy4", "author": "peasantsmith",
-     "title": "Hy4-Flash Maya (peasantsmith)", "arch": "hy4", "kind": "gguf",
-     "by": "peasantsmith's Maya quantizations of Hy4-Flash", "engine": "(XeWay: hy_v4 kernels)",
-     "about": "text only, MTP drafts, single chat at a time",
-     "repo": "peasantsmith/Hy4-Flash-Maya-GGUF",
-     "pattern": r"^(?P<sub>Maya-[A-Z]+)/Hy4-Flash-(?P=sub)-(?P<tier>[A-Za-z0-9_]+)-(?P<i>\d{5})-of-(?P<n>\d{5})\.gguf$",
-     "dir": "peasantsmith-Hy4-Flash-{sub}", "pack": None, "pack_args": [],
-     "id": "xeway-hy4-{sl}", "ple": "last", "kv_token": 16.9e3, "seq_gib": 0.02, "max_ctx": 1048576, "max_par": 1,
-     # its MTP draft block is the repository's mtp/ file, one for every size (saved as .gguf); the sizes' own
-     # .dfly2 files are another drafter (hy_v4_flash_dfly, a 5-layer block) the engine does not read
-     "vision": False, "match": "Hy4-Flash-Maya", "drafter": "Hy4-Flash-mtp-BF16.gguf",
-     "drafter_path": "mtp/Hy4-Flash-mtp-BF16.gguf_file",
-     # a smaller requantized copy of the block beside the model, when there is one, is what the config names
-     "drafter_local": ["Hy4-Flash-mtp-Q8e5.gguf", "Hy4-Flash-mtp-Q8_0.gguf"],
-     "quants": {"Maya-XS": "IQ2_XXS", "Maya-S": "IQ2_S", "Maya-M": "IQ3_XXS", "Maya-L": "IQ4_XS"}},
     # ---- Hy4.1-Flash (AngelSlim): the pinned 43-block/1-NextN GGUFs are a separate variant, never the legacy Hy4
     #      template's fixed split or external drafter.  All five builds are discoverable at the pinned revision and
     #      exact live-API sizes/SHA-256 values.  Only Q3_K/Q4_K_M pass the ordinary-trunk static gate; their configs
@@ -2659,12 +2662,116 @@ CATALOG = [
      "quants": {"Q4_K_M": "4-bit with QSA indexers", "Q5_K_M": "5-bit", "Q8_0": "8-bit", "BF16": "unquantized"},
      "mmproj": {"repo": "sensenova/SenseNova-Loop-9B-GGUF", "path": "mmproj-SenseNova-Loop-9B-F16.gguf",
                 "size": 918165984, "sha256": "1bb6afd085020f555b3dca73b6d2139f3a7b28455228b0f07285d0f0ebc61481"}},
-
+    # ---- DeepSeek-V4.1-Flash-1214 (arch "deepseek41", the plain path): the capability contract and every open row are
+    #      in docs/DEEPSEEK_V41_FLASH_1214_IMPLEMENTATION.md.  One chat at a time (the engine's DS4.1 block has no batch
+    #      slots), pictures not yet (plain_generate.cpp's --vision allowlist), the DSpark draft not yet (no --draft
+    #      dspark), so --spec 0: what is offered is text, up to 1M tokens, on 1..N cards with any layer split.
+    {"family": "ds41-unsloth", "group": "ds41", "author": "Unsloth", "arch": "deepseek41", "kind": "gguf",
+     "title": "DeepSeek-V4.1-Flash-1214 (Unsloth UD)", "plain": True,
+     "by": "DeepSeek; Unsloth Dynamic quants, the Engram tables in the shards", "engine": "(XeWay: deepseek41 runner)",
+     "about": "748B (16B active) MoE, up to 1M context, experts read from the SSD/RAM; one chat, text only",
+     "repo": DS41_UNSLOTH,
+     "pattern": r"^(?P<tier>UD-[A-Za-z0-9_]+|Q8_0|BF16)/DeepSeek-V4\.1-Flash-1214-(?P=tier)-(?P<i>\d{5})-of-(?P<n>\d{5})\.gguf$",
+     "dir": "unsloth-DeepSeek-V4.1-Flash-1214-{tier}", "pack": None, "pack_args": [],
+     "id": "xeway-ds41-{tl}", "kv_token": 6400, "scores_token": 16, "seq_gib": 0.0, "fixed_gib": 1.0,
+     "max_ctx": 1048576, "max_par": 1, "spill_experts": True, "needs": "deepseek41", "vision": False,
+     "tokenizer": "gguf", "license": "mit", "match": "unsloth-DeepSeek-V4.1", "args": DS41_ARGS,
+     "sampling": {"temperature": 1.0, "top_p": 1.0},
+     "split_gib": {"UD-IQ1_S": (6.66, 103.00), "UD-IQ1_M": (7.07, 103.00), "UD-IQ2_XXS": (7.84, 125.89),
+                   "UD-IQ3_XXS": (8.52, 150.21), "UD-IQ3_S": (8.37, 150.21), "UD-Q2_K_XL": (7.90, 125.89),
+                   "UD-Q3_K_XL": (9.96, 194.56), "UD-Q4_K_XL": (8.54, 194.56), "UD-Q8_K_XL": (15.68, 183.11),
+                   "Q8_0": (15.68, 194.56), "BF16": (15.68, 366.22)},
+     "quants": {"UD-IQ1_S": "1.50 bpw dynamic, the smallest", "UD-IQ1_M": "1.75 bpw dynamic",
+                "UD-IQ2_XXS": "2-bit dynamic i-quant", "UD-IQ3_XXS": "3-bit dynamic i-quant",
+                "UD-IQ3_S": "3.5-bit dynamic", "UD-Q2_K_XL": "2-bit K-quant dynamic",
+                "UD-Q3_K_XL": "3-bit K-quant dynamic", "UD-Q4_K_XL": "4-bit dynamic",
+                "UD-Q8_K_XL": "8-bit experts, FP8 Engram table", "Q8_0": "8-bit", "BF16": "unquantized"}},
+    {"family": "ds41-gsq", "group": "ds41", "author": "ISTA-DASLab (GSQ-RCO)", "arch": "deepseek41",
+     "kind": "gguf", "title": "DeepSeek-V4.1-Flash-1214 (ISTA-DASLab GSQ-RCO)", "plain": True,
+     "by": "DeepSeek; GSQ-RCO per-tensor quants by ISTA-DASLab; the Engram table a file of its own",
+     "engine": "(XeWay: deepseek41 runner)",
+     "about": "non-uniform per-tensor quants of the 764B model; its Engram table is a download of its own, read by row",
+     "repo": DS41_GSQ,
+     # IQ1_S is left out: 52 of its 120 expert tensors are Q1_0, which this engine has no block geometry or decoder
+     # for (engine/include/strata/artifact/gguf_reader.hpp:130-160), so the file would be refused at load.
+     "pattern": r"^DeepSeek-V4\.1-Flash-1214-GSQ-RCO-(?P<tier>IQ1_M|IQ2_XXS)-(?P<i>\d{5})-of-(?P<n>\d{5})\.gguf$",
+     "dir": "ista-DeepSeek-V4.1-Flash-1214-{tier}", "pack": None, "pack_args": [],
+     "id": "xeway-ds41-gsq-{tl}", "kv_token": 6400, "scores_token": 16, "seq_gib": 0.0, "fixed_gib": 1.0,
+     "max_ctx": 1048576, "max_par": 1, "spill_experts": True, "needs": "deepseek41", "vision": False,
+     "tokenizer": "gguf", "license": "mit", "match": "ista-DeepSeek-V4.1", "args": DS41_ARGS,
+     "sampling": {"temperature": 1.0, "top_p": 1.0},
+     "split_gib": {"IQ1_M": (5.74, 0.0), "IQ2_XXS": (5.97, 0.0)},
+     # the table is not in the shards: it is a part beside them, and the engine reads it by row from its own mapping
+     # (--engram-gguf, plain_ds41.cpp).  Only a release that lists "deepseek41-engram" is configured, and its config
+     # then names the downloaded part.
+     "parts": [(DS41_GSQ, DS41_ENGRAM, DS41_ENGRAM_SIZE, DS41_ENGRAM_SHA)],
+     "engram_part": True, "config_needs": "deepseek41-engram",
+     "quants": {"IQ1_M": "1.75 bpw per-tensor, the Engram file a download of its own",
+                "IQ2_XXS": "2.00 bpw per-tensor, the Engram file a download of its own"}},
+    {"family": "ds41-atomic", "group": "ds41", "author": "AtomicChat (Uncensored)", "arch": "deepseek41",
+     "kind": "gguf", "title": "DeepSeek-V4.1-Flash-1214 Uncensored (AtomicChat)", "plain": True,
+     "by": "DeepSeek; uncensored GSQ-RCO quants by AtomicChat, the Engram tables in the shards",
+     "engine": "(XeWay: deepseek41 runner)",
+     "about": "refusals reduced; up to 1M context, experts read from the SSD/RAM; one chat, text only",
+     "repo": DS41_ATOMIC,
+     "pattern": r"^DeepSeek-V4\.1-Flash-1214-GSQ-RCO-(?P<tier>[A-Za-z0-9_]+(?:-[A-Za-z0-9_]+)*)-(?P<i>\d{5})-of-(?P<n>\d{5})\.gguf$",
+     "dir": "atomicchat-DeepSeek-V4.1-Flash-1214-{tier}", "pack": None, "pack_args": [],
+     "id": "xeway-ds41-atomic-{tl}", "kv_token": 6400, "scores_token": 16, "seq_gib": 0.0, "fixed_gib": 1.0,
+     "max_ctx": 1048576, "max_par": 1, "spill_experts": True, "needs": "deepseek41", "vision": False,
+     "tokenizer": "gguf", "license": "mit", "match": "atomicchat-DeepSeek-V4.1", "args": DS41_ARGS,
+     "sampling": {"temperature": 1.0, "top_p": 1.0},
+     "split_gib": {"IQ1_M": (5.88, 103.00), "IQ2_XXS": (5.88, 103.00), "IQ2_XS": (5.88, 103.00),
+                   "Q2_K-Fast": (5.88, 103.00), "IQ2_XXS-Engram-Q3_K": (5.88, 78.68),
+                   "IQ2_XS-Engram-Q2_K": (5.88, 60.08)},
+     "quants": {"IQ1_M": "1.75 bpw, IQ4_NL Engram table in the shards",
+                "IQ2_XXS": "2-bit, IQ4_NL Engram table", "IQ2_XS": "2-bit i-quant, IQ4_NL Engram table",
+                "Q2_K-Fast": "2-bit K-quant, IQ4_NL Engram table",
+                "IQ2_XXS-Engram-Q3_K": "2-bit experts, Q3_K Engram table (84 GB smaller download)",
+                "IQ2_XS-Engram-Q2_K": "2-bit i-quant experts, Q2_K Engram table (43 GB smaller download)"}},
+    # ---- DeepSeek-V4.1-Flash-1214 MXFP4 AutoRound in XeWay's own GGUF-free native pack: the checkpoint's 40
+    #      MoE layers keep their own MXFP4 experts losslessly (kNativeMxfp4); INT4/INT3/INT2 tiers are derived from
+    #      the same checkpoint's own MXFP4 experts.  Dense projections Q8_0, head Q8_0, embedding BF16, Engram
+    #      tables as MXFP8Rows.  Text pack (vision/DSpark not in the trunk pack).
+    {"family": "ds41-autoround-native", "group": "ds41", "author": "XeWay Native",
+     "title": "DeepSeek-V4.1-Flash-1214 XeWay Native", "arch": "deepseek41", "serve_arch": "deepseek41",
+     "kind": "native", "plain": True, "local": True, "local_kind": "native-pack",
+     "by": "XeWay Native pack with MXFP4 experts and derived INT4/INT3/INT2 tiers",
+     "engine": "(XeWay: deepseek41 runner)",
+     "about": "XeWay Native pack: MXFP4/INT4/INT3/INT2 routed experts from this checkpoint's own weights, Q8_0 dense/head, MXFP8Rows Engram, native tokenizer; text pack",
+     "source": "intel-ai/DeepSeek-V4.1-Flash-1214-MXFP4-AutoRound",
+     "dir": "intel-DeepSeek-V4.1-Flash-1214-MXFP4-AutoRound-native",
+     "id": "xeway-ds41-autoround-native", "tier": "MXFP4",
+     "ple": 188.83, "resident_bytes": 9770947008, "kv_token": 6400, "scores_token": 16,
+     "seq_gib": 0.0, "fixed_gib": 1.0,
+     "max_ctx": 1048576, "max_par": 1, "spill_experts": True, "needs": "deepseek41", "vision": False,
+     "tokenizer": "pack", "license": "mit", "match": "DeepSeek-V4.1-Flash-1214-MXFP4-AutoRound-native",
+     "sampling": {"temperature": 1.0, "top_p": 1.0},
+     "quants": {
+         "MXFP4": "checkpoint MXFP4 experts (E2M1 + E8M0/32, 4.25 bpw) packed losslessly; Q8_0 dense/head, MXFP8Rows Engram",
+         "INT4": "AutoRound4 group-128 experts derived from this checkpoint's MXFP4 experts; Q8_0 dense/head, MXFP8Rows Engram",
+         "INT3": "AutoRound3 group-128 affine experts derived from this checkpoint's MXFP4 experts; Q8_0 dense/head, MXFP8Rows Engram",
+         "INT2": "AutoRound2 group-128 affine experts derived from this checkpoint's MXFP4 experts; Q8_0 dense/head, MXFP8Rows Engram"},
+     "native_pack": {
+         "repo": "intel-ai/DeepSeek-V4.1-Flash-1214-MXFP4-AutoRound",
+         "revision": "e54d252f14cb0022f0b1bf67885e1fc403309cfa",
+         "converter": "tools/deepseek41_native.py",
+         "checkpoint_bytes": 510536786185, "pack_bytes": 503000000000,
+         "tiers": {
+             "MXFP4": {"dir": "intel-DeepSeek-V4.1-Flash-1214-MXFP4-AutoRound-native", "tier": "MXFP4",
+                       "checkpoint_bytes": 510536786185, "pack_bytes": 503000000000},
+             "INT4": {"dir": "intel-DeepSeek-V4.1-Flash-1214-MXFP4-AutoRound-native-int4", "tier": "INT4",
+                      "checkpoint_bytes": 510536786185, "pack_bytes": 493000000000},
+             "INT3": {"dir": "intel-DeepSeek-V4.1-Flash-1214-MXFP4-AutoRound-native-int3", "tier": "INT3",
+                      "checkpoint_bytes": 510536786185, "pack_bytes": 433000000000},
+             "INT2": {"dir": "intel-DeepSeek-V4.1-Flash-1214-MXFP4-AutoRound-native-int2", "tier": "INT2",
+                      "checkpoint_bytes": 510536786185, "pack_bytes": 366000000000},
+         },
+     }},
 ]
 # The wizard's first screen: the families, in the order the engine's own ladder puts them (setup.py's FIRST_CHOICE,
 # 1911-1928: Inkling's step, SenseNova's, then the Qwen3.8 line; Hy4 is XeWay's).
 GROUPS = [("qwen38", "Qwen3.8-Flash-Next", "512-expert MoE, MTP drafts, vision"),
-          ("hy4", "Hy4-Flash", "large MoE, MTP drafts, text only"),
+          ("ds41", "DeepSeek-V4.1-Flash-1214", "748B (16B active) MoE, up to 1M context, experts from VRAM/RAM/SSD"),
           ("hy41flash", "Hy4.1-Flash", "512-expert MoE, pinned text-backbone builds"),
           ("nemochonk", "NemoChonk", "95B (7B active) MoE, Pixtral vision, MTP drafts, 1..N cards, up to 16 slots"),
           ("glimmer", "Glimmer 1.5", "30B multimodal, vision and video"),
@@ -3039,7 +3146,7 @@ def local_sizes(e: dict) -> list[dict]:
             tid = cfg.get("id") or (e["id"] if qtier == default_tier else f"{e['id']}-{qtier.lower()}")
             if planned:
                 return {"tier": qtier, "sub": "", "label": qtier, "dir": tdir, "pack": tdir,
-                        "files": [], "download": 0, "resident": 0,
+                        "files": [], "download": 0, "resident": 0, "experts": 0,
                         "about": quants.get(qtier, ""), "known": False, "planned": True,
                         "id": e["id"], "parts": [], "drafter": None, "drafter_pack": None,
                         "drafter_path": None,
@@ -3048,7 +3155,7 @@ def local_sizes(e: dict) -> list[dict]:
             manifest_path = tdir / "xeway_model.json"
             missing: list[str] = []
             files: list[dict] = []
-            total = dense_bytes = experts_bytes = 0
+            total = dense_bytes = experts_bytes = ple_bytes_est = 0
             resident = int(cfg.get("resident_bytes") or e.get("resident_bytes") or 0)
             try:
                 manifest = json.loads(manifest_path.read_text())
@@ -3069,21 +3176,34 @@ def local_sizes(e: dict) -> list[dict]:
                     dense = manifest.get("dense") or {}
                     experts = manifest.get("experts") or {}
                     experts_bytes = int(experts.get("bytes") or 0)
+                    ple_bytes_est = int((manifest.get("ple") or {}).get("bytes") or 0)
                     if fmt == "xeway-native-nemochonk-v1":
                         resident = int((manifest.get("tensor_store") or {}).get("bytes") or 0) or resident
                         dense_bytes = max(0, resident - experts_bytes)
                     else:
                         dense_bytes = int(dense.get("pool_bytes") or 0)
-                        resident = dense_bytes + experts_bytes or resident
+                        # A spill_experts family keeps its dense path in VRAM and streams the routed experts from the
+                        # file; the dense and expert bytes are reported apart (model_need does the same once a config
+                        # exists), so the fit sees the dense path rather than the whole pack.
+                        resident = dense_bytes if e.get("spill_experts") else (dense_bytes + experts_bytes or resident)
                     if manifest_path.is_file():
                         total += manifest_path.stat().st_size
                         files.append({"path": manifest_path.name, "name": manifest_path.name, "i": 1,
                                       "size": manifest_path.stat().st_size, "sha256": None})
+            else:
+                # Not downloaded yet: with a prebuilt repo the staged pack size is its download; estimate the dense
+                # and expert split for a spill_experts family from the catalog's own dense/PLE figures.
+                est = int(cfg.get("pack_bytes") or e.get("size_bytes") or 0)
+                ple_cat = e.get("ple", 0)
+                ple_bytes_est = int(ple_cat * GiB) if isinstance(ple_cat, (int, float)) else 0
+                dense_bytes = resident
+                if e.get("spill_experts") and est and dense_bytes:
+                    experts_bytes = max(0, est - dense_bytes - ple_bytes_est)
             est = int(cfg.get("pack_bytes") or e.get("size_bytes") or 0)
             return {"tier": qtier, "sub": "", "label": qtier, "dir": tdir, "pack": tdir,
                     "files": files,
                     "download": total or (est if (cfg.get("prebuilt_repo") or not missing) else 0),
-                    "resident": resident,
+                    "resident": resident, "experts": experts_bytes, "ple": ple_bytes_est,
                     "about": quants.get(qtier, ""), "known": True,
                     "id": tid, "parts": [], "drafter": None, "drafter_pack": None, "drafter_path": None,
                     "mmproj": tdir / Path(e["mmproj"]["path"]).name if e.get("mmproj") else None,
@@ -3195,8 +3315,17 @@ def hf_sizes(e: dict, refresh: bool = False) -> list[dict]:
         if len(t["files"]) != t["n"]:            # an incomplete upload
             continue
         t["download"] = sum(x["size"] for x in t["files"])
-        ple = ple_bytes(e, t["files"][0]["name"], t["files"][-1]["size"])
-        t["resident"] = resident_bytes(e, t["tier"], t["download"], ple)
+        split = split_of(e, t["files"][0]["name"])
+        if split is None and e.get("split_gib") is not None:
+            continue                # a size whose split the family does not give: not offered (an engine gap)
+        if split is not None:                   # the measured split: the dense path and the table, out of the download
+            t["resident"] = int(split[0] * GiB)
+            t["ple"] = int(split[1] * GiB)
+            t["experts"] = max(0, t["download"] - t["resident"] - t["ple"])
+        else:
+            ple = ple_bytes(e, t["files"][0]["name"], t["files"][-1]["size"])
+            t["resident"] = resident_bytes(e, t["tier"], t["download"], ple)
+            t["experts"] = 0
         t["label"] = f"{t['sub']} {t['tier']}".strip()
         t["about"] = (e.get("quants") or {}).get(t["tier"]) or (e.get("quants") or {}).get(t["sub"]) or ""
         capability = (e.get("capabilities") or {}).get(t["tier"])
@@ -3250,7 +3379,7 @@ def host_memory(cards: list[dict] | None = None) -> dict:
 
 def ple_bytes(e: dict, name: str, last_size: int) -> int:
     """The per-layer token table's bytes for the size whose (first) file is `name`: see "ple" above."""
-    p = e["ple"]
+    p = e.get("ple", 0)
     if p == "last":
         return last_size
     if isinstance(p, dict):
@@ -3355,6 +3484,18 @@ def resident_bytes(e: dict, tier: str, artifact: int, ple: int = 0, on_disk: lis
     return max(0, artifact - ple - streamed_bytes(e, tier, artifact))
 
 
+def split_of(e: dict, name: str) -> tuple[float, float] | None:
+    """A size's measured (dense GiB, Engram-table GiB) from the family's "split_gib": its longest tier named in `name`,
+    else "*", else None.  The dense part is what must be in VRAM or RAM; the Engram table is read from the SSD."""
+    table = e.get("split_gib")
+    if table is None:
+        return None
+    for tier in sorted((k for k in table if k != "*"), key=len, reverse=True):
+        if tier in name:
+            return table[tier]
+    return table.get("*")
+
+
 def model_need(m: dict) -> dict | None:
     """An installed model's resident bytes (its GGUF shards less the per-layer table, or a native pack's dense +
     expert files) and its family's KV figures."""
@@ -3370,10 +3511,15 @@ def model_need(m: dict) -> dict | None:
         dense = man.get("dense") or {}
         experts = man.get("experts") or {}
         ple = man.get("ple") or {}
+        dense_b = int(dense.get("pool_bytes") or 0)
+        expert_b = int(experts.get("bytes") or 0)
         if man.get("format") == "xeway-native-nemochonk-v1":
             resident = int((man.get("tensor_store") or {}).get("bytes") or 0)
+            expert_b = 0
+        elif e.get("spill_experts"):
+            resident = dense_b or int(e.get("resident_bytes") or 0)
         else:
-            resident = int(dense.get("pool_bytes") or 0) + int(experts.get("bytes") or 0)
+            resident = dense_b + expert_b
         if not resident:
             resident = int(e.get("resident_bytes") or 0)
         ple_b = int(ple.get("bytes") or 0)
@@ -3389,8 +3535,8 @@ def model_need(m: dict) -> dict | None:
             KV_INT8_SHARE if e["arch"] == "qwen35moe" and arg_of(cfg, "--kv") == "int8" else 1)
         res = arg_of(m["cfg"], "--vram-reserve-mib")
         reserve = max(0, int(res) - 512) * 2 ** 20 if res and res.isdigit() else 0
-        return {"family": e, "resident": resident, "download": total, "conv_cache": conv, "kv_token": kv,
-                "reserve": reserve, "ple": ple_b,
+        return {"family": e, "resident": resident, "experts": expert_b, "download": total, "conv_cache": conv,
+                "kv_token": kv, "reserve": reserve, "ple": ple_b,
                 "conv_one": min(conv, ONE_CONV_MIB * 2 ** 20) if gpus_of(m["cfg"]) > 1 else conv,
                 "memory_unknown": bool(e.get("memory_unknown"))}
     gguf = arg_of(m["cfg"], "--native")
@@ -3421,7 +3567,16 @@ def model_need(m: dict) -> dict | None:
             else:
                 total += ple
     tier = tier_of(e, first.name)
-    resident = resident_bytes(e, tier, total, ple, on_disk=sizes)
+    split = split_of(e, first.name)
+    if split is None and e.get("split_gib"):
+        split = (max(d for d, _t in e["split_gib"].values()), 0.0)   # a renamed file: its family's largest dense path
+    if split is None:
+        resident = resident_bytes(e, tier, total, ple, on_disk=sizes)
+        experts = 0
+    else:                       # the measured split: the dense path in memory, the experts in their tiers
+        ple = int(split[1] * GiB)
+        resident = int(split[0] * GiB)
+        experts = max(0, total - resident - ple)
     cfg = all_cards_cfg(m["cfg"])           # the conversation cache of its full layout; one card gets a smaller one
     conv = arg_of(cfg, "--conversation-cache-mib")
     conv = int(conv) * 2 ** 20 if conv and conv.isdigit() else 0
@@ -3430,8 +3585,8 @@ def model_need(m: dict) -> dict | None:
         KV_INT8_SHARE if e["arch"] == "qwen35moe" and arg_of(cfg, "--kv") == "int8" else 1)
     res = arg_of(m["cfg"], "--vram-reserve-mib")       # this layout's own (images), not the full layout's
     reserve = max(0, int(res) - 512) * 2 ** 20 if res and res.isdigit() else 0
-    return {"family": e, "resident": resident, "download": total, "conv_cache": conv, "kv_token": kv,
-            "reserve": reserve, "ple": ple if arg_of(m["cfg"], "--ple-gguf") else 0,
+    return {"family": e, "resident": resident, "experts": experts, "download": total, "conv_cache": conv,
+            "kv_token": kv, "reserve": reserve, "ple": ple if arg_of(m["cfg"], "--ple-gguf") else 0,
             "conv_one": min(conv, ONE_CONV_MIB * 2 ** 20) if gpus_of(cfg) > 1 else conv,
             "memory_unknown": bool(e.get("memory_unknown"))}
 
@@ -3745,6 +3900,14 @@ def gpu_choices(cfg: dict, need: dict | None, host: dict) -> tuple[list[int], st
             if need is None or fit(need, split_host(host, k), CONTEXTS[0], 1)["ok"]:
                 choices.append(k)
         return choices, ("" if choices else "NemoChonk does not fit this machine's VRAM or RAM")
+    if (fam or {}).get("spill_experts"):
+        n_have = host.get("cards", 0)
+        if n_have < 1:
+            return [], "no graphics card found"
+        choices = [k for k in range(1, n_have + 1)
+                   if need is None or
+                   fit(need, host_for(host, 1) if k == 1 else split_host(host, k), CONTEXTS[0], 1)["fits"]]
+        return choices, ("" if choices else f"{fam['title']} does not fit this machine's VRAM")
     if full == 1:
         return [1], "its config has no layer split, so it always runs on one card"
     multi = list(range(2, max(full, host.get("cards", full)) + 1))      # a split over any two or more of its cards
@@ -3853,6 +4016,41 @@ def fit(need: dict, host: dict, ctx: int, par: int) -> dict:
         note = "" if share <= KV_SHARE_OK else ("less expert headroom" if share <= KV_SHARE_MAX else "KV crowds VRAM")
         return {"kv": kv, "share": share, "tier": tier, "words": words, "note": note, "over": over, "fits": fits,
                 "ok": tier < 2 and share <= KV_SHARE_MAX}
+    if e.get("spill_experts"):
+        # A model larger than VRAM and RAM by design (DeepSeek-V4.1-Flash: 5.7-15.7 GiB of dense weights and 100-400
+        # GiB of routed experts): the dense path and the KV must be in VRAM; every expert lives in the VRAM tier's
+        # free room, in host RAM (--resident-budget-gib), or, what neither holds, is read from the file
+        # (--mmap-experts).  Streaming is the engine's supported mode, so a size that needs it still runs: tier 2 is
+        # "slower", not "does not fit".  tier 3: dense + KV do not fit the cards at this context.
+        kv_token = need.get("kv_token", e["kv_token"])
+        kv = kv_token * ctx * par + e.get("seq_gib", 0) * GiB * par
+        vram = max(0, host["vram_use"] - need.get("reserve", 0))
+        ram = max(0, host["ram_use"] - need["conv_cache"])
+        card = host["vram_use"]
+        share = kv / card if card else 1.0
+        dense = need["resident"] + e.get("fixed_gib", 1.0) * GiB
+        experts = need.get("experts")
+        if experts is None:                       # a size listed before it is installed (xeway sizes)
+            experts = max(0, need.get("download", 0) - need["resident"] - need.get("ple", 0))
+        over = max(0, dense + kv - vram)
+        if over:
+            tier, fits = 3, False
+            words = f"{over / GiB:.1f} GiB too big: the dense weights and {fmt_ctx(ctx)} x {par} of KV"
+        else:
+            room = vram - dense - kv                       # the VRAM the experts may take (the engine's tier)
+            held = room + ram                              # plus what host RAM can hold
+            over = max(0, experts - room)                  # the experts the page cache and RAM carry
+            if experts <= room:
+                tier, fits, words = 0, True, "dense and every expert in VRAM"
+            elif experts <= held:
+                tier, fits = 1, True
+                words = f"{(experts - room) / GiB:.0f} GiB of experts in RAM"
+            else:
+                tier, fits = 2, True
+                words = f"{(experts - held) / GiB:.0f} GiB of experts read from the SSD"
+        note = "" if share <= KV_SHARE_OK else ("less expert room" if share <= KV_SHARE_MAX else "KV crowds VRAM")
+        return {"kv": kv, "share": share, "tier": tier, "words": words, "note": note, "over": over, "fits": fits,
+                "ok": tier < 3 and share <= KV_SHARE_MAX}
     if e.get("one_card") and not host.get("one_card") and not host.get("split"):
         host = host_for(host, 1)                 # more cards are copies of it (replicas), unless its layers split
     kv_token = need.get("kv_token", e["kv_token"])         # an installed model's own KV format
@@ -3921,7 +4119,7 @@ def recommend(need: dict, host: dict, par: int | None = None, ctx: int | None = 
     ctxs = [c for c in CONTEXTS if c <= e.get("max_ctx", CONTEXTS[-1])]
     cap = par_cap(e)
     pars = [p for p in CONCURRENCY if p <= cap] or [1]
-    tiers = (0, 1) if e.get("arch") == "nemochonk" else (1,)
+    tiers = (0, 1) if e.get("arch") == "nemochonk" else ((0, 1, 2) if e.get("spill_experts") else (1,))
     if ctx:
         for max_tier in tiers:
             ok = [p for p in CONCURRENCY if p <= cap and
@@ -4754,7 +4952,7 @@ def config_capability_error(m: dict) -> str:
         if recorded_status == "blocked" and actual_e is None:
             return str(recorded.get("detail") or recorded.get("reason") or "runtime support is blocked")
 
-    identity_context = bool(declared_family or declared_tier or recorded or declared_arch in _HY_ARCHS or
+    identity_context = bool(declared_tier or recorded or declared_arch in _HY_ARCHS or
                             _hy_family(actual_e) or _hy_family(declared_e))
     if not content_matched:
         pinned = [actual_e] if actual_e and actual_e.get("capabilities") else []
@@ -5775,6 +5973,217 @@ def fetch_hy4flash_derived_tier(e: dict, t: dict, tier: str, say=print, progress
     return write_native_config(e, t2, say)
 
 
+def fetch_deepseek_native_pack(e: dict, t: dict, say=print, progress=None) -> str | None:
+    """DeepSeek-V4.1-Flash-1214 native pack fetch/build.  The source checkpoint is 510 GB and the base pack ~500 GB,
+    so they cannot coexist on the usual 826 GB drive: the source shards are streamed in file order to a converter
+    running with --stream-shards --delete-shards, which removes each shard as soon as its tensors are in the pack.
+    Derived INT4/INT3/INT2 tiers are built from an existing MXFP4 base pack with --from-pack (no source needed)."""
+    import re
+    progress = progress or (lambda *a, **k: None)
+    ap = e.get("native_pack") or {}
+    repo, rev = str(ap.get("repo") or ""), ap.get("revision")
+    tier = t.get("tier") or e.get("tier") or "MXFP4"
+    rel = release_for(e)
+    if rel is None:
+        say(f"no release built for {e.get('geometry') or 'flash_next'} under release/ (./install.sh builds it): "
+            "nothing downloaded")
+        return None
+    script = HERE / str(ap.get("converter") or "tools/deepseek41_native.py")
+    if not script.is_file():
+        say(f"the native packer is missing from this install: {script}")
+        return None
+    py = rel / ".venv/bin/python"
+    py = str(py if py.exists() else Path(sys.executable))
+    pack_dir = Path(t["dir"])
+    pack_dir.parent.mkdir(parents=True, exist_ok=True)
+    tmp_dir = pack_dir.with_name(pack_dir.name + ".new")
+    if tmp_dir.exists():
+        shutil.rmtree(tmp_dir)
+    if tier != "MXFP4":
+        base_cfg = (ap.get("tiers") or {}).get("MXFP4") or {}
+        base_dir = MODELS_DIR / str(base_cfg.get("dir") or e["dir"])
+        base_ok = False
+        try:
+            bm = json.loads((base_dir / "xeway_model.json").read_text())
+            base_ok = (bm.get("format") == "xeway-native-plain-v1" and
+                       (bm.get("experts") or {}).get("format") == "MXFP4" and
+                       all((base_dir / str(f.get("path") or "")).is_file() and
+                           (base_dir / str(f.get("path") or "")).stat().st_size == int(f.get("bytes") or 0)
+                           for f in bm.get("files") or []))
+        except (OSError, ValueError):
+            base_ok = False
+        if not base_ok:
+            say(f"{e['title']} {t['label']}: build the MXFP4 base pack under {base_dir} first; "
+                f"the {tier} tier is derived from its experts.bin")
+            return None
+        say(f"{e['title']} {t['label']}: deriving {tier} experts from the MXFP4 base pack {base_dir}")
+        cmd = [py, str(script), "--from-pack", str(base_dir), "--out", str(tmp_dir),
+               "--expert-tier", tier, "--repository", repo, "--revision", str(rev or "")]
+        env = dict(os.environ)
+        env["XEWAY_SOURCE_REPO"] = repo
+        env["XEWAY_SOURCE_REVISION"] = str(rev or "unpinned")
+        log_path = STATE / f"native-{e['family']}-{tier.lower()}.log"
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        t0 = time.monotonic()
+        with open(log_path, "w") as lf:
+            pr = subprocess.Popen(cmd, cwd=str(HERE), env=env, stdout=lf, stderr=subprocess.STDOUT, text=True)
+            while pr.poll() is None:
+                time.sleep(2)
+                progress(f"deriving {tier} experts ... {int(time.monotonic() - t0)} s")
+        if pr.returncode != 0:
+            lines = log_path.read_text(errors="replace").strip().splitlines()
+            say(f"the {tier} native pack failed: {lines[-1] if lines else 'see the Log'}")
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            return None
+        if pack_dir.exists():
+            aside = pack_dir.with_name(f"{pack_dir.name}.incomplete-{time.strftime('%Y%m%d-%H%M%S')}")
+            pack_dir.rename(aside)
+            say(f"moved incomplete pack aside: {aside}")
+        tmp_dir.rename(pack_dir)
+        t2 = next((x for x in local_sizes(e) if x["tier"] == tier and x.get("sub") == t.get("sub")), None)
+        if not t2 or not t2.get("installed"):
+            say(f"the native pack was written but is incomplete: "
+                f"{', '.join((t2 or {}).get('local_missing') or [])}")
+            return None
+        return write_native_config(e, t2, say)
+    # MXFP4 base from the source checkpoint, streamed shard-by-shard
+    try:
+        files, total = native_pack_files(e)
+    except Exception as ex:  # noqa: BLE001
+        say(f"{e['title']} {t['label']}: cannot read the checkpoint file list from huggingface.co/{repo}: {ex}")
+        return None
+    by_path = {x["path"]: x for x in files}
+    core_names = ["config.json", "model.safetensors.index.json", "tokenizer.json", "tokenizer_config.json",
+                  "chat_template.jinja", "LICENSE"]
+    ckpt_dir = MODELS_DIR / str(ap.get("dir") or repo.rsplit("/", 1)[-1])
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+    token = hf_token()
+    auth_args = ["-H", f"Authorization: Bearer {token}"] if token else []
+
+    def curl_file(x: dict, dst: Path) -> str | None:
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        part = dst.with_name(dst.name + ".part")
+        pr = subprocess.Popen(
+            ["curl", "-fL", "-sS", "-C", "-", "--retry", "20", "--retry-delay", "5", "--retry-all-errors",
+             "-A", "xeway", *auth_args, "-o", str(part), hf_url(repo, x["path"], rev)],
+            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        FETCH_PROCS[:] = [pr]
+        try:
+            while pr.poll() is None:
+                time.sleep(0.5)
+        finally:
+            FETCH_PROCS[:] = []
+        err = (pr.stderr.read() or b"").decode(errors="replace").strip()[:160] if pr.stderr else ""
+        if pr.returncode != 0:
+            return err or "curl failed"
+        if x["size"] and part.stat().st_size != x["size"]:
+            return f"{part.stat().st_size} bytes, expected {x['size']}"
+        if x["sha256"] and sha256_of(part) != x["sha256"]:
+            part.rename(part.with_suffix(".bad"))
+            return "sha256 mismatch (kept as .bad)"
+        part.rename(dst)
+        return None
+    try:
+        for name in core_names:
+            x = by_path.get(name)
+            if x is None:
+                if name == "LICENSE":
+                    continue
+                if name == "chat_template.jinja":
+                    continue
+                raise ValueError(f"{repo}: {name} is not in the file list")
+            dst = ckpt_dir / name
+            if dst.is_file() and (not x["size"] or dst.stat().st_size == x["size"]):
+                continue
+            say(f"{e['title']}: fetching checkpoint metadata {name}")
+            err = curl_file(x, dst)
+            if err:
+                raise ValueError(f"{name}: {err}")
+        index = json.loads((ckpt_dir / "model.safetensors.index.json").read_text(encoding="utf-8"))["weight_map"]
+        needed_shards = set()
+        for name, shard in index.items():
+            if name.startswith(("mtp.", "vision.", "aligner.", "image_")):
+                continue
+            m = re.match(r"^layers\.\d+\.(.+)$", name)
+            if m and m.group(1) == "ffn.gate.bias_vl":
+                continue
+            needed_shards.add(shard)
+        shard_files = []
+        for shard in sorted(needed_shards):
+            x = by_path.get(shard)
+            if x is None:
+                raise ValueError(f"{repo}: shard {shard} from the checkpoint index is not in the file list")
+            shard_files.append(x)
+        pack_bytes = int(ap.get("pack_bytes") or e.get("size_bytes") or 0)
+        max_shard = max((x["size"] for x in shard_files), default=0)
+        free = disk_free(pack_dir.parent if pack_dir.parent.exists() else MODELS_DIR)
+        if pack_bytes + max_shard + FETCH_HEADROOM > free:
+            say(f"not enough disk: {pack_bytes / 1e9:.1f} GB pack + one source shard {max_shard / 1e9:.1f} GB + "
+                f"{FETCH_HEADROOM / GiB:.0f} GiB kept free, {free / 1e9:.1f} GB free in {pack_dir.parent} - "
+                f"free {(pack_bytes + max_shard + FETCH_HEADROOM - free) / 1e9:.1f} GB more or choose another disk")
+            return None
+        cmd = [py, str(script), "--model", str(ckpt_dir), "--out", str(tmp_dir),
+               "--repository", repo, "--revision", str(rev or ""), "--stream-shards", "--delete-shards"]
+        env = dict(os.environ)
+        env["XEWAY_SOURCE_REPO"] = repo
+        env["XEWAY_SOURCE_REVISION"] = str(rev or "unpinned")
+        log_path = STATE / f"native-{e['family']}-mxfp4.log"
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        say(f"{e['title']} {t['label']}: streaming {len(shard_files)} checkpoint shards through the native packer "
+            f"({sum(x['size'] for x in shard_files) / 1e9:.1f} GB source -> {pack_bytes / 1e9:.1f} GB pack; "
+            f"each shard is deleted after its tensors are packed)")
+        t0, done = time.monotonic(), 0
+        with open(log_path, "w") as lf:
+            pr = subprocess.Popen(cmd, cwd=str(HERE), env=env, stdout=lf, stderr=subprocess.STDOUT, text=True)
+            try:
+                for x in shard_files:
+                    dst = ckpt_dir / x["path"]
+                    if dst.is_file() and dst.stat().st_size == x["size"]:
+                        done += x["size"]
+                        continue
+                    while pr.poll() is None:
+                        # wait until the converter is alive (it may still be reading metadata); download directly
+                        break
+                    err = curl_file(x, dst)
+                    if err:
+                        raise ValueError(f"{x['path']}: {err}")
+                    done += x["size"]
+                    rate = done / max(1e-3, time.monotonic() - t0)
+                    progress(f"downloading/packing shards {done / max(1, sum(y['size'] for y in shard_files)) * 100:.0f}% "
+                             f"({done / 1e9:.1f}/{sum(y['size'] for y in shard_files) / 1e9:.1f} GB, "
+                             f"{rate / 1e6:.0f} MB/s)")
+                    if pr.poll() is not None:
+                        break
+                while pr.poll() is None:
+                    time.sleep(2)
+                    progress(f"packing {t['label']} ... {int(time.monotonic() - t0)} s")
+            except Exception:
+                if pr.poll() is None:
+                    pr.kill()
+                    pr.wait()
+                raise
+        if pr.returncode != 0:
+            lines = log_path.read_text(errors="replace").strip().splitlines()
+            say(f"the native pack failed: {lines[-1] if lines else 'see the Log'}")
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            return None
+        shutil.rmtree(ckpt_dir, ignore_errors=True)
+        if pack_dir.exists():
+            aside = pack_dir.with_name(f"{pack_dir.name}.incomplete-{time.strftime('%Y%m%d-%H%M%S')}")
+            pack_dir.rename(aside)
+            say(f"moved incomplete pack aside: {aside}")
+        tmp_dir.rename(pack_dir)
+        t2 = next((x for x in local_sizes(e) if x["tier"] == tier and x.get("sub") == t.get("sub")), None)
+        if not t2 or not t2.get("installed"):
+            say(f"the native pack was written but is incomplete: "
+                f"{', '.join((t2 or {}).get('local_missing') or [])}")
+            return None
+        return write_native_config(e, t2, say)
+    except Exception as ex:  # noqa: BLE001
+        say(f"{e['title']} {t['label']}: {ex}")
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        return None
+
 def fetch_native_pack(e: dict, t: dict, say=print, progress=None) -> str | None:
     """Download the upstream safetensors checkpoint for a `native_pack` native family, run the bundled native
     packer, and write the native --pack config.  Resumable; the checkpoint is kept under MODELS_DIR for rebuilds."""
@@ -5786,6 +6195,8 @@ def fetch_native_pack(e: dict, t: dict, say=print, progress=None) -> str | None:
     tier = t.get("tier") or e.get("tier") or "MXFP4"
     if (e.get("arch") == "hy_v4_flash" or str(ap.get("converter") or "").endswith("hy41flash_native.py")) and tier != "MXFP4":
         return fetch_hy4flash_derived_tier(e, t, tier, say=say, progress=progress)
+    if e.get("arch") == "deepseek41":
+        return fetch_deepseek_native_pack(e, t, say=say, progress=progress)
     repo, rev = str(ap.get("repo") or ""), ap.get("revision")
     rel = release_for(e)
     if rel is None:
@@ -6798,10 +7209,18 @@ def write_plain_config(e: dict, t: dict, say=print) -> str | None:
     if gate:
         say(f"{t['label']}: discovery only: {gate}; no config written")
         return None
+    if e.get("config_gap"):
+        say(f"{e['title']}: {e['config_gap']}")
+        return None
     rel = release_for(e) if e.get("needs") else default_release()
     if rel is None:
         say(f"no release under release/ lists BUILDINFO feature {e['needs']} for {e['title']}: no config written"
             if e.get("needs") else "no release under release/ to run it: no config written")
+        return None
+    # A second capability the family's flags need (a part of its own read by a newer option): the release carrying
+    # the runner may predate it, and its engine would ignore the flag rather than read the part.
+    if e.get("config_needs") and not release_lists(rel, e["config_needs"]):
+        say(f"{rel.name} does not list BUILDINFO feature {e['config_needs']} for {e['title']}: no config written")
         return None
     new = t["id"]
     path = CONFIGS / f"{new}.json"
@@ -6822,6 +7241,12 @@ def write_plain_config(e: dict, t: dict, say=print) -> str | None:
             say(f"the split Engram file {ple_p.name} is missing beside the model: no config written")
             return None
         args += ["--ple-gguf", str(ple_p)]
+    if e.get("engram_part"):                  # the Engram table a part of its own: the engine reads it with a flag
+        eng = next((p[4] for p in t["parts"] if "Engram" in p[1]), None)
+        if eng is None or not eng.is_file():
+            say("the Engram table is not beside the model: the config was not written")
+            return None
+        args += ["--engram-gguf", str(eng)]
     args += e.get("args", [])
     if e.get("data"):
         import shutil
@@ -6863,6 +7288,8 @@ def write_plain_config(e: dict, t: dict, say=print) -> str | None:
                                      "STRATA_YIELD_SHORT_FIRST": "1", "STRATA_ADMIT_SHORT_FIRST": "0"},
                       "port": DEFAULT_PORT, "network": False,
                       "hf": {"repo": e["repo"], "tier": t["tier"], "sub": t["sub"]}}}
+    if e.get("sampling"):                 # the model card's own sampling (DeepSeek-V4.1: temperature 1.0, top_p 1.0)
+        cfg["sampling"] = dict(e["sampling"])
     if e.get("memory_unknown"):
         cfg["xeway"]["memory_status"] = ("unmeasured: KV, fixed overhead, production context/concurrency and "
                                          "throughput need measurement; max-context is the model metadata ceiling, "
@@ -7284,27 +7711,31 @@ def write_plain_native_config(e: dict, t: dict, say=print) -> str | None:
     drafter = manifest.get("drafter") or {}
     dfly = (isinstance(drafter, dict) and drafter.get("kind") == "dfly2.1" and
             drafter.get("format") == "xeway-dfly-native-v1" and drafter.get("status") == "ready")
-    if dfly:
-        spec = max(2, int(drafter.get("max_drafts") or 7) + 1)
-        draft_args = ["--spec", str(spec), "--max-t", str(spec), "--draft", "mtp"]
+    if e.get("arch") == "deepseek41":
+        args = ["--native", str(pack), "--max-context", str(min(131072, e.get("max_ctx", 131072))),
+                "--mmap-experts", "--expert-cache", "auto", "--spec", "0", "--draft", "off"]
     else:
-        draft_args = ["--spec", "0", "--draft", "off"]
-    args = ["--native", str(pack), "--max-context", "131072",
-            "--expert-cache", "auto", "--prefill", "4096", "--mmap-experts",
-            "--resident-budget-gib", "10", "--vram-reserve-mib", "512",
-            *draft_args,
-            "--conversation-cache-mib", "2048", "--conversation-cache-slots", "4",
-            "--conversation-cache-min-tokens", "4096",
-            "--conversation-save", str(STATE / f"conv-save-{new}"), "--conversation-save-mib", "8192"]
-    save = STATE / f"expert-profile-{new}.bin"
-    args += ["--expert-profile-save", str(save)]
-    prof = geometry_profile(rel, pack, save, new, say)
-    if prof is not None and e.get("arch") == "hy_v4_flash":
-        args += ["--expert-profile", str(prof)]
+        if dfly:
+            spec = max(2, int(drafter.get("max_drafts") or 7) + 1)
+            draft_args = ["--spec", str(spec), "--max-t", str(spec), "--draft", "mtp"]
+        else:
+            draft_args = ["--spec", "0", "--draft", "off"]
+        args = ["--native", str(pack), "--max-context", "131072",
+                "--expert-cache", "auto", "--prefill", "4096", "--mmap-experts",
+                "--resident-budget-gib", "10", "--vram-reserve-mib", "512",
+                *draft_args,
+                "--conversation-cache-mib", "2048", "--conversation-cache-slots", "4",
+                "--conversation-cache-min-tokens", "4096",
+                "--conversation-save", str(STATE / f"conv-save-{new}"), "--conversation-save-mib", "8192"]
+        save = STATE / f"expert-profile-{new}.bin"
+        args += ["--expert-profile-save", str(save)]
+        prof = geometry_profile(rel, pack, save, new, say)
+        if prof is not None and e.get("arch") == "hy_v4_flash":
+            args += ["--expert-profile", str(prof)]
     cfg = {"exe": str(engine_dir(rel, g) / "strata"), "args": args, "cwd": str(CONFIGS / new),
            "tokenizer": str(CONFIGS / new / "tokenizer"), "model_name": new,
            "log": str(STATE / f"{new}.engine.log"),
-           "sampling": {"temperature": 1.0, "top_p": 1.0}, "parallel": 1,
+           "sampling": dict(e.get("sampling") or {"temperature": 1.0, "top_p": 1.0}), "parallel": 1,
            "xeway": {"description": f"{e['title']} {t['label']} (local native pack)",
                      "family": e["family"], "port": 32124, "network": False,
                      "server_env": {"STRATA_ADMIT_SHORT_FIRST": "0", "STRATA_YIELD_SHORT_FIRST": "1",
@@ -10891,6 +11322,8 @@ def main(argv: list[str]) -> int:
         failed = False
         for e in fams:
             print(f"\n{e['family']} ({e.get('group')}): {e['title']}  ({e.get('repo') or e.get('source') or 'local'})")
+            if e.get("config_gap"):
+                print(f"  no config yet: {e['config_gap']}")
             try:
                 sizes = hf_sizes(e, refresh=True)
             except (OSError, ValueError) as ex:
@@ -10898,24 +11331,33 @@ def main(argv: list[str]) -> int:
                 failed = True
                 continue
             for t in sizes:
-                if t.get("planned"):
-                    print(f"  {t['label']:<17} {'':>6}       {t.get('about') or 'planned'}  planned")
-                    continue
-                need = {"family": e, "resident": t["resident"], "download": t["download"], "conv_cache": 0}
-                state = f"config {t['config']}" if t["config"] else ("downloaded" if t["installed"] else
-                                                                     f"{t['download'] / 1e9:.0f} GB to get")
-                if e.get("local"):
-                    state = f"config {t['config']}" if t["config"] else (
-                        "local files ready" if t["installed"] else "local files missing")
-                if e.get("memory_unknown"):
-                    what = "checkpoint bytes" if e.get("backend") == SIDECAR_BACKEND else "GGUF bytes"
-                    print(f"  {t['label']:<17} {t['download'] / 1e9:6.1f} GB  {what}; runtime memory and "
-                          f"production limits unmeasured  {state}")
-                    continue
-                c, par = recommend(need, host)
-                f = fit_mem(need, host, c, par)
-                print(f"  {t['label']:<17} {t['download'] / 1e9:6.1f} GB  needs {t['resident'] / GiB:5.1f} GiB  "
-                      f"{f['words']:<21} {fmt_ctx(c)} x{par}  {state}")
+                try:
+                    if t.get("planned"):
+                        print(f"  {t['label']:<17} {'':>6}       {t.get('about') or 'planned'}  planned")
+                        continue
+                    need = {"family": e, "resident": t["resident"], "experts": t.get("experts", 0),
+                            "download": t["download"], "ple": t.get("ple", 0), "conv_cache": 0}
+                    want = t["download"] + sum(x[2] for x in t.get("parts") or [])   # its files beside the shards
+                    state = f"config {t['config']}" if t["config"] else ("downloaded" if t["installed"] else
+                                                                         f"{want / 1e9:.0f} GB to get")
+                    if e.get("local"):
+                        state = f"config {t['config']}" if t["config"] else (
+                            "local files ready" if t["installed"] else "local files missing")
+                    if e.get("memory_unknown"):
+                        what = "checkpoint bytes" if e.get("backend") == SIDECAR_BACKEND else "GGUF bytes"
+                        print(f"  {t['label']:<17} {t['download'] / 1e9:6.1f} GB  {what}; runtime memory and "
+                              f"production limits unmeasured  {state}")
+                        continue
+                    c, par = recommend(need, host)
+                    f = fit_mem(need, host, c, par)
+                    needs = (f"{t['resident'] / GiB:5.1f} GiB dense + {t['experts'] / 1e9:5.0f} GB experts"
+                             if e.get("spill_experts") else f"{t['resident'] / GiB:5.1f} GiB")
+                    print(f"  {t['label']:<23} {want / 1e9:6.1f} GB  {needs:<31} "
+                          f"{gpus_words(host['cards']) + ': ' + f['words']:<38} {fmt_ctx(c)} x{par}  {state}")
+                except (OSError, ValueError, KeyError, TypeError) as ex:
+                    label = (t.get("label") or "?") if isinstance(t, dict) else "?"
+                    print(f"  {label}: cannot inspect this size or its installed state: {ex}")
+                    failed = True
         print("\nxeway get FAMILY SIZE downloads one (e.g. xeway get swift IQ3_S); the terminal UI's setup does the "
               "same and ends with the preset/start menu")
         return 1 if failed else 0
@@ -10933,6 +11375,8 @@ def main(argv: list[str]) -> int:
                           f"context at most {fmt_ctx(e.get('max_ctx', 1048576))}, concurrency at most {par_cap(e)}")
                 print(f"  {'':16} vision {'yes' if e.get('vision') else 'no'}, {limits}"
                       + (f", {e['license']}" if e.get("license") else ""))
+                if e.get("config_gap"):
+                    print(f"  {'':16} no config yet: {e['config_gap']}")
         print("\nxeway sizes FAMILY lists the sizes it offers here; the terminal UI's setup fetches, packs and "
               "configures one")
         return 0
@@ -11056,6 +11500,8 @@ def main(argv: list[str]) -> int:
         if e.get("needs") and release_for(e) is None:
             print(f"no release lists BUILDINFO feature {e['needs']} for {e['title']}: nothing downloaded")
             return 1
+        if e.get("config_gap"):
+            print(f"{e['title']}: {e['config_gap']}")
         gate = capability_error(e, t)
         if gate:
             print(f"{t['label']}: discovery only: {gate}; nothing downloaded")

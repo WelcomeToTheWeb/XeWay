@@ -40,6 +40,11 @@
 
 namespace strata {
 
+/// XeWay/XeMaya native row type for DeepSeek-V4.1-Flash's Engram tables: 32 values = one E8M0 scale byte followed
+/// by 32 OCP E4M3 codes (33 bytes).  Outside ggml's table; the CPU row reader in kernels/cpu/native_expert.cpp
+/// decodes it.
+inline constexpr uint32_t kNativeMxfp8Rows = 0x5853000Bu;
+
 // ---- ggml type ids we care about. 42 = Q2_0, the PrismML ternary 2-bit encoding this engine targets.
 inline const char* ggml_type_name(uint32_t t) {
     switch (t) {
@@ -113,6 +118,8 @@ inline const char* ggml_type_name(uint32_t t) {
         return "AutoRound3";
     case 0x58530009:
         return "AutoRound2";
+    case kNativeMxfp8Rows:   // XeWay: DeepSeek-V4.1-Flash's Engram table (E8M0 scale + 32 E4M3 codes per 32 values)
+        return "MXFP8Rows";
     case 0x5853000A:   // XeWay: NemoChonk AutoRound W4A16 g64 pre-rotated dense (kernels/autoround_g64.hpp)
         return "AutoRoundG64Rot128";
     // PrismML group-128 Q2_0 (Bonsai ternary checkpoints) and Agention's APR trellis expert types (docs/GYRO.md)
@@ -263,9 +270,18 @@ inline bool block_geometry(uint32_t t, int& elems, int& bytes) {
         elems = 64;
         bytes = 36;
         return true;
+    case 41:   // Q1_0: 128 values = an FP16 scale + 16 bytes of sign bits, +d or -d (ggml's block_q1_0; ISTA's IQ1_S
+               // experts).  ggml-cpu's traits take the dot with Q8_0 activations
+        elems = 128;
+        bytes = 18;
+        return true;
     case 42:
         elems = 64;
         bytes = 18;
+        return true;
+    case kNativeMxfp8Rows:
+        elems = 32;
+        bytes = 33;
         return true;
     // PrismML PQ2_0 (group-128 Q2_0): fp16 scale + 32 B of 2-bit codes = 34 B per 128 values
     case 142:
@@ -787,17 +803,20 @@ public:
         if (paths.empty()) throw std::runtime_error("GGUF: a model needs at least one shard");
         for (const auto& p : paths) shards_.push_back(std::make_unique<GgufFile>(p));
         validate_split();
-        for (size_t i = 0; i < shards_.size(); ++i)
-            for (const auto& t : shards_[i]->tensors()) {
-                const auto ins = index_.emplace(t.name, std::make_pair(i, &t));
-                if (!ins.second)
-                    throw std::runtime_error("GGUF: tensor " + t.name + " is in two shards (" +
-                                             shards_[ins.first->second.first]->path() + " and " +
-                                             shards_[i]->path() + ")");
-            }
+        index_tensors();
     }
     /// Opens every shard of the model that `any_shard` belongs to (throws when one is missing).
     static GgufModel open(const std::string& any_shard) { return GgufModel(gguf_split_paths(any_shard)); }
+    /// A file that is a part of a split, read on its own: DeepSeek-V4.1-Flash's Engram table is published as one more
+    /// file whose keys name a six-file set (split.count 6, split.no 5, split.tensors.count 1,043) that the published
+    /// backbone does not form (five files, split.count 5, 1,042 tensors), so those keys cannot be checked against the
+    /// model's shards.  Its own tensors are indexed without them; `in_bounds` still holds every byte read to its file.
+    static GgufModel part(const std::string& path) {
+        GgufModel m;
+        m.shards_.push_back(std::make_unique<GgufFile>(path));
+        m.index_tensors();
+        return m;
+    }
 
     size_t size() const { return shards_.size(); }
     const GgufFile& shard(size_t i) const { return *shards_[i]; }
@@ -819,6 +838,17 @@ public:
     }
 
 private:
+    GgufModel() = default;
+    void index_tensors() {
+        for (size_t i = 0; i < shards_.size(); ++i)
+            for (const auto& t : shards_[i]->tensors()) {
+                const auto ins = index_.emplace(t.name, std::make_pair(i, &t));
+                if (!ins.second)
+                    throw std::runtime_error("GGUF: tensor " + t.name + " is in two shards (" +
+                                             shards_[ins.first->second.first]->path() + " and " +
+                                             shards_[i]->path() + ")");
+            }
+    }
     void validate_split() const {
         const size_t n = shards_.size();
         const MetaValue* count0 = shards_[0]->get("split.count");

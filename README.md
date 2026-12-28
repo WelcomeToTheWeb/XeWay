@@ -85,8 +85,8 @@ terminal UI.
 | --- | --- |
 | **GPU** | An Intel Arc GPU only: Alchemist (Arc A-series, such as A770 / A750 / A380) or Battlemage (Arc B-series, such as Arc Pro B70 / B60, Arc B580 / B570). 32 GB cards run everything in [MODELS.md](MODELS.md); smaller cards run the smaller models, using RAM for experts that do not fit. |
 | **CPU** | x86-64 with AVX2 |
-| **RAM** | 32 GB for the one-card models (Qwen4-35B-A3B); 48–64 GB for Qwen3.8 Flash-Next; 96 GB to run two models at once |
-| **Disk** | About 10 GB for XeWay and its compiler, plus the models (6–94 GB each; local SSD/NVMe required for qualification and strongly recommended for serving) |
+| **RAM** | 32 GB for the one-card models (Qwen4-35B-A3B); 48–64 GB for Qwen3.8 Flash-Next; 96 GB for DeepSeek-V4.1-Flash-1214's experts and to run two models at once |
+| **Disk** | About 10 GB for XeWay and its compiler, plus the models (6–699 GB each; NVMe recommended) |
 | **System** | Linux with glibc 2.38+ (Ubuntu 24.04+, Fedora 40+), the `xe` or `i915` driver, Intel's compute runtime (Level Zero), Python 3.10+ |
 | **Optional** | `ffmpeg` (video input); Docker for the vLLM-XPU sidecar and the [monitoring stack](#monitoring) |
 
@@ -134,7 +134,7 @@ xeway
 
 Press **n** for a new setup. It walks you through each choice, one step at a time:
 
-1. **Family**: the architecture (Qwen4-35B-A3B, Qwen 3.8 Flash-Next, Hy4-Flash, Hy4.1-Flash, NemoChonk, Muse Glimmer 1.5 (experimental), Inkling, SenseNova, GLM-5.3-Flash).
+1. **Family**: the architecture (Qwen4-35B-A3B, Qwen 3.8 Flash-Next, DeepSeek-V4.1-Flash-1214, Hy4.1-Flash, NemoChonk, Muse Glimmer 1.5 (experimental), Inkling, SenseNova, GLM-5.3-Flash).
 2. **Model**: whose build of it (Unsloth, Swift 1.5, AtomicChat, huihui-ai, ISTA-DASLab, ...). Names drop the family prefix, leaving the maker or fine-tune.
 3. **Quant**: every size on Hugging Face, each marked **✓ fits**, **~ RAM** (runs, partly from RAM), **✗ too big**,
    or **? artifact bytes only / runtime unmeasured** for your machine.
@@ -152,6 +152,13 @@ Press **n** for a new setup. It walks you through each choice, one step at a tim
 Steps that don't apply to a model are skipped. Nothing is written until **Finish**: then XeWay downloads the files
 (resumable, checked against Hugging Face's SHA-256), prepares them for the engine, writes the config and starts the
 server. The first download takes a while; later starts take seconds to a few minutes.
+
+**DeepSeek-V4.1-Flash-1214 is gated behind `BUILDINFO` `deepseek41`** (auto-detected by `tools/make_release.sh`) and
+advertises text at up to 1M tokens on one chat; its projector, DSpark draft and multi-chat slots are engine gaps
+with tickets, listed in [MODELS.md](MODELS.md#deepseek-v41-flash-1214) and
+[docs/DEEPSEEK_V41_FLASH_1214_IMPLEMENTATION.md](docs/DEEPSEEK_V41_FLASH_1214_IMPLEMENTATION.md). ISTA-DASLab's builds
+keep the Engram table in a file beside the shards and their configs need a release that also lists `deepseek41-engram`
+(`--engram-gguf`); that engine change is written but not yet compiled here.
 
 **Muse Glimmer 1.5 is gated behind `BUILDINFO` `glimmer` (and `glimmer-dflash` for DFlash2), emitted automatically by
 `tools/make_release.sh`.** On the reference Arc Pro B70 32 GB machine, the frozen release is fully qualified end to end

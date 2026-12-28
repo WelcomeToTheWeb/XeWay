@@ -274,7 +274,8 @@ def card_counts(X, e: dict, n_cards: int) -> list[int]:
 
 def need_of(e: dict, t: dict) -> dict:
     """What quant `t` of model `e` needs on this host: its bytes and the family's KV figures."""
-    return {"family": e, "resident": t.get("resident", 0), "download": t.get("download", 0), "conv_cache": 0}
+    return {"family": e, "resident": t.get("resident", 0), "experts": t.get("experts"),
+            "download": t.get("download", 0), "ple": t.get("ple", 0), "conv_cache": 0}
 
 
 def quant_counts(X, e: dict, t: dict, host: dict) -> tuple[list[int], str]:
