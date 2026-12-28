@@ -566,5 +566,10 @@ native family no longer sets `no_helper`).
    card; the AutoRound safetensors checkpoint is mirrored privately at `XeWay/Qwen4-35B-A3B-W4A16-AutoRound` (same
    upstream revision, 39 files, 65.9 GB, model card + preserved upstream README).  INT8/INT3/INT2 tier packs stay
    local/planned until calibrated checkpoints and gates; when pushed they go in subfolders of the INTx repo.
+6. **Other models / NemoChonk Nano:** Hy4-Flash and Qwen3.6-35B families are removed from the catalog.  NemoChonk
+   Nano already has a dedicated XeStrata native runner and qualified GGUF catalog families; the GGUF-free native-pack
+   migration has been started with the source-checkpoint audit and phase plan in
+   [NEMOCHONK_NATIVE_PACK.md](NEMOCHONK_NATIVE_PACK.md) (phase 1 is pinning the base revision/layer geometry before a
+   converter and loader are written; GGUF remains the working route until then).
 
 Local-storage rule still applies to any GPU run.
