@@ -30,6 +30,23 @@ Notable changes to XeWay by release. Measured numbers apply to the setup named o
 - **Baseline MTP helper:** `engine/tools/mtp_rt_gguf.py` now accepts Unsloth MTP GGUF separate `hc_<g>_down.weight` /
   `hc_<g>_inject.weight` tensors.
 
+### DeepSeek-V4.1-Flash-1214 XeWay Native pack (`xeway-native-plain-v1`, converter/catalog first)
+
+- **Native converter:** `tools/deepseek41_native.py` builds a GGUF-free pack from
+  `intel-ai/DeepSeek-V4.1-Flash-1214-MXFP4-AutoRound` (rev `e54d252f…`): lossless `kNativeMxfp4` regroup of the
+  checkpoint's own 40×384 MXFP4 experts, derived `AutoRound4`/`AutoRound3`/`AutoRound2` tiers from the base pack
+  (`--from-pack`, no source required), Q8_0 dense/head, BF16 embedding, Engram tables as the new `MXFP8Rows`
+  row type, `joyai-llm` tokenizer export and computed Engram token map. Streams source shards
+  (`--stream-shards --delete-shards`) so the 510 GB source and ~500 GB pack need not coexist.
+- **Native engine loading:** `WeightSource`/`XewayMetaView` route `deepseek41` packs through
+  `read_model_spec`/`read_deepseek41` and the plain loader; `MXFP8Rows` (`0x5853000B`, E8M0 scale + 32 E4M3
+  codes per 32 values) is registered in the GGUF type geometry, native tensor store and CPU row decoder.
+- **Catalog/TUI:** one XeWay Native family entry (`ds41-autoround-native`) with MXFP4/INT4/INT3/INT2 tiles,
+  `spill_experts` dense/expert split in `model_need()`, streaming local build/derived-tier fetch path, and
+  `tests/test_deepseek41_native.py` synthetic conversion/exactness/streaming tests. Real checkpoint staging and
+  GPU qualification are pending; text trunk only (vision/DSpark absent).
+  Details: [`docs/DEEPSEEK41_NATIVE_PACK.md`](docs/DEEPSEEK41_NATIVE_PACK.md).
+
 ## 1.4.0 — 2026-12-23
 
 ### DeepSeek-V4.1-Flash-1214 support (text, 1M context, 1..N cards)

@@ -16,6 +16,7 @@
 #include "strata/kernels/cpu/nvfp4_avx512.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/nvfp4.hpp"
+#include "strata/kernels/fp8_block.hpp"
 #include "strata/kernels/autoround4.hpp"
 #include "strata/kernels/autoround_g64.hpp"
 #include "strata/kernels/mxfp4.hpp"
@@ -325,6 +326,7 @@ bool iq256_supported(int type) noexcept {
 bool kq256_supported(int type) noexcept { return type == 10 || type == 11 || type == 12 || type == 13 || type == 14; }
 
 size_t native_row_bytes(int type, int64_t n) {
+    if (type == (int) kNativeMxfp8Rows) return (n > 0 && n % 32 == 0) ? (size_t) (n / 32) * 33 : 0;
     if (type == autoround4::kType) return autoround4::row_bytes(n);
     if (is_ar64_native(type)) return autoround_g64::row_bytes(n);
     if (is_mxfp4_native(type)) return (n > 0 && n % 256 == 0) ? (size_t) (n / 256) * sizeof(mxfp4::BlockX8) : 0;
@@ -380,6 +382,18 @@ void native_vec_rows(int type, const uint8_t* rows, size_t row_bytes, int64_t n,
 
 bool native_row_to_float(int type, const void* src, float* dst, int64_t n) {
     if (native_row_bytes(type, n) == 0) return false;
+    if (type == (int) kNativeMxfp8Rows) {
+        const auto* p = static_cast<const uint8_t*>(src);
+        for (int64_t b = 0; b < n / 32; ++b) {
+            const uint8_t sc = p[(size_t) b * 33];
+            const float d = sc == 255 ? 0.0f : std::ldexp(1.0f, (int) sc - 127);
+            for (int i = 0; i < 32; ++i) {
+                const float v = fp8_block::e4m3(p[(size_t) b * 33 + 1 + (size_t) i]);
+                dst[b * 32 + i] = std::isfinite(v) ? v * d : 0.0f;
+            }
+        }
+        return true;
+    }
     if (type == autoround4::kType || is_ar64_native(type) || is_autoround_tier(type) || is_mxfp4_native(type)) {
         if (type == autoround4::kType) ar4_row_to_float(static_cast<const uint8_t*>(src), dst, n);
         else if (is_ar64_native(type)) ar64_row_to_float(static_cast<const uint8_t*>(src), dst, n);

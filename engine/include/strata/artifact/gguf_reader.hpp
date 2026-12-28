@@ -40,6 +40,11 @@
 
 namespace strata {
 
+/// XeWay/XeMaya native row type for DeepSeek-V4.1-Flash's Engram tables: 32 values = one E8M0 scale byte followed
+/// by 32 OCP E4M3 codes (33 bytes).  Outside ggml's table; the CPU row reader in kernels/cpu/native_expert.cpp
+/// decodes it.
+inline constexpr uint32_t kNativeMxfp8Rows = 0x5853000Bu;
+
 // ---- ggml type ids we care about. 42 = Q2_0, the PrismML ternary 2-bit encoding this engine targets.
 inline const char* ggml_type_name(uint32_t t) {
     switch (t) {
@@ -105,6 +110,8 @@ inline const char* ggml_type_name(uint32_t t) {
         return "Q2_0";
     case 43:   // XeMaya: Hy4-flash's Engram table
         return "F8_E4M3";
+    case kNativeMxfp8Rows:   // XeWay: DeepSeek-V4.1-Flash's Engram table (E8M0 scale + 32 E4M3 codes per 32 values)
+        return "MXFP8Rows";
     case 0x5853000A:   // XeWay: NemoChonk AutoRound W4A16 g64 pre-rotated dense (kernels/autoround_g64.hpp)
         return "AutoRoundG64Rot128";
     // PrismML group-128 Q2_0 (Bonsai ternary checkpoints) and Agention's APR trellis expert types (docs/GYRO.md)
@@ -247,6 +254,10 @@ inline bool block_geometry(uint32_t t, int& elems, int& bytes) {
     case 42:
         elems = 64;
         bytes = 18;
+        return true;
+    case kNativeMxfp8Rows:
+        elems = 32;
+        bytes = 33;
         return true;
     // PrismML PQ2_0 (group-128 Q2_0): fp16 scale + 32 B of 2-bit codes = 34 B per 128 values
     case 142:

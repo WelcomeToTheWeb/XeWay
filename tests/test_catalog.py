@@ -620,7 +620,8 @@ class DeepSeek41(unittest.TestCase):
         self.assertEqual(e["family"], "ds41-unsloth")
         self.assertIn("ds41", [g[0] for g in X.GROUPS])
         self.assertEqual((e["arch"], e["needs"], e["max_par"], e["max_ctx"]), ("deepseek41", "deepseek41", 1, 1048576))
-        self.assertEqual(len(X.variants("ds41")), 3)
+        self.assertEqual(len(X.variants("ds41")), 4)
+        self.assertIn("ds41-autoround-native", [v["family"] for v in X.variants("ds41")])
 
     def test_a_sizes_dense_table_and_experts_come_from_the_measured_split(self):
         t = self.size("ds41-unsloth", "UD-IQ1_S")

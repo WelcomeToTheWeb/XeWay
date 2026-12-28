@@ -262,7 +262,8 @@ def card_counts(X, e: dict, n_cards: int) -> list[int]:
         return [] if e.get("arch") == "hy4" else ([1] if n_cards == 1 else [])
     if e.get("arch") == "hy4":
         return list(range(2, n_cards + 1))
-    if e.get("arch") in ("qwen", "nemochonk") or (e.get("plain") and e.get("kind") == "gguf"):
+    if (e.get("arch") in ("qwen", "nemochonk", "deepseek41", "hy_v4_flash") or
+            (e.get("plain") and e.get("kind") in ("gguf", "native"))):
         return list(range(1, n_cards + 1))
     return [1]
 

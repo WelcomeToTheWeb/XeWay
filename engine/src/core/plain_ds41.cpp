@@ -76,7 +76,7 @@ void f32_rows(const float* x, int64_t n_in, const float* w, float* y, int64_t n_
 
 }  // namespace
 
-bool PlainModel::load_dblock(const GgufModel& m, int64_t l, DBlock& b, std::string& err) {
+bool PlainModel::load_dblock(const WeightSource& m, int64_t l, DBlock& b, std::string& err) {
     const ModelSpec& s = spec_;
     const uint64_t N = (uint64_t) s.n_embd, E = (uint64_t) s.n_expert;
     const int64_t H = s.n_head, D = s.key_length, QL = s.q_lora_rank, G = s.o_group_count, OL = s.o_lora_rank;
@@ -204,11 +204,11 @@ bool PlainModel::load_ds41(std::string& err) {
         k::expert_swiglu_set_limit(lim);
     }
 
-    const GgufModel& m = *model_;
+    WeightSource ws = native_store_ != nullptr ? WeightSource(*native_store_) : WeightSource(*model_);
     {   // the embedding stays in the mapping: a token's row is dequantized on the host
         size_t at = 0;
-        const TensorInfo* t = m.find("token_embd.weight", &at);
-        if (t == nullptr || t->shape.size() != 2 || t->shape[0] != (uint64_t) N || !m.in_bounds(*t, at)) {
+        const TensorInfo* t = ws.find("token_embd.weight", &at);
+        if (t == nullptr || t->shape.size() != 2 || t->shape[0] != (uint64_t) N || !ws.in_bounds(*t, at)) {
             err = "plain model: token_embd.weight is missing or of another width";
             return false;
         }
@@ -216,10 +216,10 @@ bool PlainModel::load_ds41(std::string& err) {
         n_vocab_ = (int64_t) t->shape[1];
         emb_row_ = k::cpu::native_row_bytes(emb_type_, N);
         if (emb_row_ == 0) { err = "plain model: token_embd.weight's type has no host dequantizer"; return false; }
-        emb_ = m.shard(at).tensor_data(*t);
+        emb_ = ws.data(*t, at);
     }
     if (last()) {   // the head: the last stage's
-        if (!upload(m, "output.weight", head_, err) || !upload_f32(m, "output_norm.weight", (uint64_t) N, out_norm_, err))
+        if (!upload(ws, "output.weight", head_, err) || !upload_f32(ws, "output_norm.weight", (uint64_t) N, out_norm_, err))
             return false;
         if (head_.n_in != N || head_.n_out != n_vocab_ || head_.type == kBF16) {
             err = "plain model: output.weight's shape or type";
@@ -235,11 +235,14 @@ bool PlainModel::load_ds41(std::string& err) {
         b.topk_src = b.ratio ? s.topk_src[(size_t) l] : -1;
         b.eng = s.engram_index(l);
         if (l < lb_ || l >= le_) continue;
-        if (!load_dblock(m, l, b, err)) return false;
+        if (!load_dblock(ws, l, b, err)) return false;
         if (b.eng >= 0) d_eng_local_.push_back(l);
     }
     if (!d_eng_local_.empty()) {   // the Engram tables: one tensor, read by row from the mapping
-        const GgufModel* em = &m;
+        size_t at = 0;
+        const TensorInfo* t = nullptr;
+        const uint8_t* tab = nullptr;
+        bool from_gguf = false;
         if (!opt_.engram_gguf.empty()) {   // the table in a GGUF of its own (--engram-gguf, ISTA-DASLab's part)
             try {
                 // ISTA-DASLab publish the table as a sixth file whose split keys (split.count 6, split.no 5, 1,043
@@ -250,21 +253,23 @@ bool PlainModel::load_ds41(std::string& err) {
                 err = std::string("plain model: --engram-gguf: ") + e.what();
                 return false;
             }
-            em = engram_model_.get();
+            t = engram_model_->find("per_layer_token_embd.weight", &at);
+            if (t != nullptr && engram_model_->in_bounds(*t, at)) tab = engram_model_->shard(at).tensor_data(*t);
+            from_gguf = true;
+        } else {
+            t = ws.find("per_layer_token_embd.weight", &at);
+            if (t != nullptr && ws.in_bounds(*t, at)) tab = ws.data(*t, at);
         }
-        size_t at = 0;
-        const TensorInfo* t = em->find("per_layer_token_embd.weight", &at);
-        if (t == nullptr || t->shape.size() != 2 || t->shape[0] != (uint64_t) s.engram_head_dim ||
-            !em->in_bounds(*t, at)) {
-            err = opt_.engram_gguf.empty()
-                      ? "plain model: per_layer_token_embd.weight is missing or of another width"
-                      : "plain model: --engram-gguf holds no per_layer_token_embd.weight of the model's width";
+        if (t == nullptr || t->shape.size() != 2 || t->shape[0] != (uint64_t) s.engram_head_dim || tab == nullptr) {
+            err = from_gguf
+                      ? "plain model: --engram-gguf holds no per_layer_token_embd.weight of the model's width"
+                      : "plain model: per_layer_token_embd.weight is missing or of another width";
             return false;
         }
         d_eng_type_ = (int) t->type;
         d_eng_row_ = k::cpu::native_row_bytes(d_eng_type_, s.engram_head_dim);
         if (d_eng_row_ == 0) { err = "plain model: the Engram table's type has no host dequantizer"; return false; }
-        d_eng_tab_ = em->shard(at).tensor_data(*t);
+        d_eng_tab_ = tab;
         d_eng_rows_n_ = t->shape[1];
     }
 

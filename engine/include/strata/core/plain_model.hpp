@@ -114,6 +114,19 @@ inline constexpr int64_t kYsknPromptRows = 1024;
 
 class RemoteExperts;
 class PlainCpu;
+/// The tensor lookups `upload` and the plain loaders do: either the GGUF shards of a model, or a native pack's
+/// tensors.bin/tensors.txt (canonical names and GGUF types, no metadata).  Constructed implicitly from either.
+struct WeightSource {
+    const GgufModel* gguf = nullptr;
+    const strata::artifact::NativeTensorStore* native = nullptr;
+    WeightSource(const GgufModel& g) : gguf(&g) {}
+    explicit WeightSource(const strata::artifact::NativeTensorStore& n) : native(&n) {}
+    const TensorInfo* find(const std::string& name, size_t* shard = nullptr) const;
+    bool in_bounds(const TensorInfo& t, size_t shard) const;
+    const uint8_t* data(const TensorInfo& t, size_t shard) const;
+    size_t size() const;
+};
+
 
 struct PlainOptions {
     std::string gguf;               ///< any shard of the model
@@ -1404,7 +1417,7 @@ private:
     /// (Qwen3.6's GDN alpha and beta: llama.cpp's float product), and an F16 one widened to F32 (exact; Unsloth's
     /// Qwen3.5 UD files keep alpha and beta in F16, which no product kernel reads).  `widen`: any type but BF16 and F32
     /// widened to F32 (exact; the GDN's alpha_f and beta_f)
-    bool upload(const GgufModel& m, const std::string& name, W& w, std::string& err, bool f32 = false, bool widen = false);
+    bool upload(const WeightSource& m, const std::string& name, W& w, std::string& err, bool f32 = false, bool widen = false);
     /// The decode layouts of the matrices upload put on the GPU since the last call (native_mmvq_tune), timed over
     /// all of them: the model's weights, read as the decode reads them, rather than a span allocated for the timing.
     bool tune_uploaded(std::string& err);
@@ -1414,7 +1427,7 @@ private:
     bool load_block(const GgufModel& m, int64_t l, Block& b, std::string& err);
     /// An F32 vector or matrix, or a BF16 one widened to F32 at load (exact: Qwen3.6's MTP layer keeps its two routers
     /// in BF16).
-    bool upload_f32(const GgufModel& m, const std::string& name, uint64_t elements, const float*& out, std::string& err);
+    bool upload_f32(const WeightSource& m, const std::string& name, uint64_t elements, const float*& out, std::string& err);
     /// A .yskn model (YASAKANI's trellis-coded Qwen3.8-27B): the GGUF is a skeleton (tools/yskn_skeleton.py: the
     /// metadata, the tokenizer, the norms and the GDN's small tensors) whose `xestrata.yskn.file` names the .yskn
     /// beside it, and the matrices the skeleton lacks are read from that file (upload_yskn), the embedding's rows
@@ -1924,7 +1937,7 @@ private:
     bool ds_ = false;
     std::vector<DBlock> dblocks_;
     bool load_ds41(std::string& err);
-    bool load_dblock(const GgufModel& m, int64_t l, DBlock& b, std::string& err);
+    bool load_dblock(const WeightSource& m, int64_t l, DBlock& b, std::string& err);
     bool reset_ds41(std::string& err);
     /// stage() for DeepSeek-V4.1: the embeddings, the positions' records (d_meta_'s layout), the Engram rows
     bool stage_ds41(const int32_t* tokens, int T, int64_t pos, std::string& err, bool emb);
@@ -2026,7 +2039,7 @@ private:
     bool hy_ = false;
     std::vector<HBlock> hblocks_;
     bool load_hy4flash(std::string& err);
-    bool load_hblock(const GgufModel& m, int64_t l, HBlock& b, std::string& err, bool mtp = false);
+    bool load_hblock(const WeightSource& m, int64_t l, HBlock& b, std::string& err, bool mtp = false);
     bool reset_hy4flash(std::string& err);
     bool stage_hy4flash(const int32_t* tokens, int T, int64_t pos, std::string& err, bool emb);
     bool record_window_hy4flash(int T, strata::gpu::Stream cs, std::string& err);
@@ -2078,6 +2091,7 @@ private:
     ModelSpec spec_;
     std::unique_ptr<GgufModel> model_;
     std::unique_ptr<strata::artifact::NativeTensorStore> nc_store_;   ///< NemoChonk GGUF-free native pack
+    std::unique_ptr<strata::artifact::NativeTensorStore> native_store_; ///< plain-model GGUF-free native pack
     std::unique_ptr<strata::artifact::SafeTensorsDir> st_dir_;   ///< safetensors directory (DeepSeek-V2 non-MLA)
     bool load_block_st(int64_t l, Block& b, std::string& err);
     bool upload_st_bf16(const std::string& name, int64_t expect_out, int64_t expect_in, W& out, std::string& err);

@@ -115,6 +115,7 @@ private:
             {"Q2_K", 10}, {"Q3_K", 11}, {"Q4_K", 12}, {"Q5_K", 13}, {"Q6_K", 14}, {"IQ4_NL", 20},
             {"IQ4_XS", 23}, {"BF16", 30}, {"MXFP4", 39}, {"Q2_0", 42},
             {"AutoRoundG64Rot128", 0x5853000A},
+            {"MXFP8Rows", (int) kNativeMxfp8Rows},
         };
         const auto it = ids.find(s);
         if (it == ids.end())

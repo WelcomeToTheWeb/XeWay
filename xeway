@@ -2283,51 +2283,6 @@ CATALOG = [
      "quants": {"Q4_K_M": "4-bit with QSA indexers", "Q5_K_M": "5-bit", "Q8_0": "8-bit", "BF16": "unquantized"},
      "mmproj": {"repo": "sensenova/SenseNova-Loop-9B-GGUF", "path": "mmproj-SenseNova-Loop-9B-F16.gguf",
                 "size": 918165984, "sha256": "1bb6afd085020f555b3dca73b6d2139f3a7b28455228b0f07285d0f0ebc61481"}},
-    # ---- Qwen3.6-35B-A3B (arch qwen35moe, the engine's plain path; setup.py 1685-1733): one GGUF, no pack, its MTP
-    #      layer drafts.  One card that holds every expert ("one_card"); experts are never copied into page-locked RAM.
-    #      With --vision this path takes one request at a time (plain_model.cpp: no batch slots), so a new config
-    #      keeps its picture reader aside ("vision_aside"): xeway set ID vision images turns it on.
-    {"family": "qwen36-heretic", "author": "llmfan46 (heretic)",
-     "title": "Qwen3.6-35B-A3B heretic (llmfan46)", "by": "llmfan46, MTP layer kept",
-     "engine": "qwen36-uncensored", "group": "qwen36", "arch": "qwen35moe", "kind": "gguf", "plain": True,
-     "one_card": True, "data": True, "solo": True, "ple": 0, "kv_token": 23244, "seq_gib": 0.06, "max_ctx": 262144,
-     "max_par": 4, "vision": True, "vision_aside": True, "pack": None, "pack_args": [], "tokenizer": "gguf",
-     "license": "Apache-2.0", "args": QWEN36_ARGS,
-     "about": "uncensored fine-tune with MTP drafts; vision",
-     "repo": "llmfan46/Qwen3.6-35B-A3B-uncensored-heretic-Native-MTP-Preserved-GGUF",
-     "pattern": r"^Qwen3\.6-35B-A3B-uncensored-heretic-Native-MTP-Preserved-(?P<tier>Q\d[A-Z0-9_]*|BF16)\.gguf$",
-     "dir": "llmfan46-Qwen3.6-35B-A3B-heretic-MTP-{tier}", "id": "xeway-qwen36-heretic-{tl}",
-     "match": "llmfan46-Qwen3.6-35B-A3B",
-     "mmproj": {"repo": "llmfan46/Qwen3.6-35B-A3B-uncensored-heretic-Native-MTP-Preserved-GGUF",
-                "path": "Qwen3.6-35B-A3B-uncensored-heretic-Native-MTP-Preserved-mmproj-BF16.gguf"},
-     "quants": {"Q4_K_M": "4-bit", "Q5_K_M": "5-bit", "Q6_K": "6-bit"}},
-    {"family": "qwen36", "author": "Unsloth",
-     "title": "Qwen3.6-35B-A3B (Unsloth)", "by": "Qwen; GGUFs with the MTP layer by Unsloth",
-     "engine": "qwen36", "group": "qwen36", "arch": "qwen35moe", "kind": "gguf", "plain": True,
-     "one_card": True, "data": True, "solo": True, "ple": 0, "kv_token": 23244, "seq_gib": 0.06, "max_ctx": 262144,
-     "max_par": 4, "vision": True, "vision_aside": True, "pack": None, "pack_args": [], "tokenizer": "gguf",
-     "license": "Apache-2.0", "args": QWEN36_ARGS,
-     "about": "base model with MTP drafts; vision",
-     "repo": "unsloth/Qwen3.6-35B-A3B-MTP-GGUF",
-     "pattern": r"^Qwen3\.6-35B-A3B-(?P<tier>UD-Q4_K_XL|UD-Q6_K_XL|Q8_0)\.gguf$",
-     "dir": "unsloth-Qwen3.6-35B-A3B-MTP-{tier}", "id": "xeway-qwen36-{tl}", "match": "unsloth-Qwen3.6-35B-A3B",
-     "mmproj": {"repo": "unsloth/Qwen3.6-35B-A3B-MTP-GGUF", "path": "mmproj-BF16.gguf"},
-     "quants": {"UD-Q4_K_XL": "4-bit dynamic quant", "UD-Q6_K_XL": "6-bit", "Q8_0": "8-bit"}},
-    {"family": "qwen36-apex", "author": "SC117 (APEX)",
-     "title": "Qwen3.6-35B-A3B heretic (APEX by SC117)", "by": "llmfan46; APEX GGUFs by SC117",
-     "engine": "qwen36-uncensored", "group": "qwen36", "arch": "qwen35moe", "kind": "gguf", "plain": True,
-     "one_card": True, "data": True, "solo": True, "ple": 0, "kv_token": 23244, "seq_gib": 0.06, "max_ctx": 262144,
-     "max_par": 4, "vision": True, "vision_aside": True, "pack": None, "pack_args": [], "tokenizer": "gguf",
-     "license": "Apache-2.0", "args": QWEN36_ARGS,
-     "about": "heretic fine-tune in APEX mixed precision with MTP drafts; vision",
-     "repo": "SC117/Qwen3.6-35B-A3B-uncensored-heretic-Native-MTP-Preserved-APEX-GGUF",
-     "pattern": r"^Qwen3\.6-35B-A3B-uncensored-heretic-Native-MTP-Preserved-APEX-I-(?P<tier>[A-Za-z]+)\.gguf$",
-     "dir": "SC117-Qwen3.6-35B-A3B-heretic-APEX-I-{tier}", "id": "xeway-qwen36-apex-{tl}",
-     "match": "SC117-Qwen3.6-35B-A3B",
-     "mmproj": {"repo": "SC117/Qwen3.6-35B-A3B-uncensored-heretic-Native-MTP-Preserved-APEX-GGUF",
-                "path": "mmproj-Qwen3.6-35B-A3B-uncensored-heretic-Native-MTP-Preserved-APEX-F16.gguf"},
-     "quants": {"MINI": "2- and 3-bit", "Compact": "3- and 4-bit",
-                "Quality": "mixed 4- to 6-bit", "Balanced": "5- and 6-bit"}},
     # ---- DeepSeek-V4.1-Flash-1214 (arch "deepseek41", the plain path): the capability contract and every open row are
     #      in docs/DEEPSEEK_V41_FLASH_1214_IMPLEMENTATION.md.  One chat at a time (the engine's DS4.1 block has no batch
     #      slots), pictures not yet (plain_generate.cpp's --vision allowlist), the DSpark draft not yet (no --draft
@@ -2394,6 +2349,44 @@ CATALOG = [
                 "Q2_K-Fast": "2-bit K-quant, IQ4_NL Engram table",
                 "IQ2_XXS-Engram-Q3_K": "2-bit experts, Q3_K Engram table (84 GB smaller download)",
                 "IQ2_XS-Engram-Q2_K": "2-bit i-quant experts, Q2_K Engram table (43 GB smaller download)"}},
+    # ---- DeepSeek-V4.1-Flash-1214 MXFP4 AutoRound in XeWay's own GGUF-free native pack: the checkpoint's 40
+    #      MoE layers keep their own MXFP4 experts losslessly (kNativeMxfp4); INT4/INT3/INT2 tiers are derived from
+    #      the same checkpoint's own MXFP4 experts.  Dense projections Q8_0, head Q8_0, embedding BF16, Engram
+    #      tables as MXFP8Rows.  Text pack (vision/DSpark not in the trunk pack).
+    {"family": "ds41-autoround-native", "group": "ds41", "author": "XeWay Native",
+     "title": "DeepSeek-V4.1-Flash-1214 XeWay Native", "arch": "deepseek41", "serve_arch": "deepseek41",
+     "kind": "native", "plain": True, "local": True, "local_kind": "native-pack",
+     "by": "XeWay Native pack with MXFP4 experts and derived INT4/INT3/INT2 tiers",
+     "engine": "(XeWay: deepseek41 runner)",
+     "about": "XeWay Native pack: MXFP4/INT4/INT3/INT2 routed experts from this checkpoint's own weights, Q8_0 dense/head, MXFP8Rows Engram, native tokenizer; text pack",
+     "source": "intel-ai/DeepSeek-V4.1-Flash-1214-MXFP4-AutoRound",
+     "dir": "intel-DeepSeek-V4.1-Flash-1214-MXFP4-AutoRound-native",
+     "id": "xeway-ds41-autoround-native", "tier": "MXFP4",
+     "ple": 202.76, "kv_token": 6400, "scores_token": 16, "seq_gib": 0.0, "fixed_gib": 1.0,
+     "max_ctx": 1048576, "max_par": 1, "spill_experts": True, "needs": "deepseek41", "vision": False,
+     "tokenizer": "pack", "license": "mit", "match": "DeepSeek-V4.1-Flash-1214-MXFP4-AutoRound-native",
+     "sampling": {"temperature": 1.0, "top_p": 1.0},
+     "quants": {
+         "MXFP4": "checkpoint MXFP4 experts (E2M1 + E8M0/32, 4.25 bpw) packed losslessly; Q8_0 dense/head, MXFP8Rows Engram",
+         "INT4": "AutoRound4 group-128 experts derived from this checkpoint's MXFP4 experts; Q8_0 dense/head, MXFP8Rows Engram",
+         "INT3": "AutoRound3 group-128 affine experts derived from this checkpoint's MXFP4 experts; Q8_0 dense/head, MXFP8Rows Engram",
+         "INT2": "AutoRound2 group-128 affine experts derived from this checkpoint's MXFP4 experts; Q8_0 dense/head, MXFP8Rows Engram"},
+     "native_pack": {
+         "repo": "intel-ai/DeepSeek-V4.1-Flash-1214-MXFP4-AutoRound",
+         "revision": "e54d252f14cb0022f0b1bf67885e1fc403309cfa",
+         "converter": "tools/deepseek41_native.py",
+         "checkpoint_bytes": 510536786185, "pack_bytes": 503000000000,
+         "tiers": {
+             "MXFP4": {"dir": "intel-DeepSeek-V4.1-Flash-1214-MXFP4-AutoRound-native", "tier": "MXFP4",
+                       "checkpoint_bytes": 510536786185, "pack_bytes": 503000000000},
+             "INT4": {"dir": "intel-DeepSeek-V4.1-Flash-1214-MXFP4-AutoRound-native-int4", "tier": "INT4",
+                      "checkpoint_bytes": 510536786185, "pack_bytes": 493000000000},
+             "INT3": {"dir": "intel-DeepSeek-V4.1-Flash-1214-MXFP4-AutoRound-native-int3", "tier": "INT3",
+                      "checkpoint_bytes": 510536786185, "pack_bytes": 433000000000},
+             "INT2": {"dir": "intel-DeepSeek-V4.1-Flash-1214-MXFP4-AutoRound-native-int2", "tier": "INT2",
+                      "checkpoint_bytes": 510536786185, "pack_bytes": 366000000000},
+         },
+     }},
 ]
 # The wizard's first screen: the families, in the order the engine's own ladder puts them (setup.py's FIRST_CHOICE,
 # 1911-1928: Inkling's step, SenseNova's, then the Qwen3.8 line; Hy4 is XeWay's).
@@ -2648,7 +2641,7 @@ def local_sizes(e: dict) -> list[dict]:
             tid = cfg.get("id") or (e["id"] if qtier == default_tier else f"{e['id']}-{qtier.lower()}")
             if planned:
                 return {"tier": qtier, "sub": "", "label": qtier, "dir": tdir, "pack": tdir,
-                        "files": [], "download": 0, "resident": 0,
+                        "files": [], "download": 0, "resident": 0, "experts": 0,
                         "about": quants.get(qtier, ""), "known": False, "planned": True,
                         "id": e["id"], "parts": [], "drafter": None, "drafter_pack": None,
                         "drafter_path": None,
@@ -2666,7 +2659,7 @@ def local_sizes(e: dict) -> list[dict]:
                 missing.append("xeway_model.json")
             if manifest is not None:
                 fmt = manifest.get("format")
-                if fmt not in ("xeway-native-auto-round-v1", "xeway-native-nemochonk-v1"):
+                if fmt not in ("xeway-native-auto-round-v1", "xeway-native-nemochonk-v1", "xeway-native-plain-v1"):
                     missing.append("xeway_model.json (not a supported native pack manifest)")
                 else:
                     for f in manifest.get("files") or []:
@@ -2692,7 +2685,7 @@ def local_sizes(e: dict) -> list[dict]:
             return {"tier": qtier, "sub": "", "label": qtier, "dir": tdir, "pack": tdir,
                     "files": files,
                     "download": total or (est if (cfg.get("prebuilt_repo") or not missing) else 0),
-                    "resident": resident,
+                    "resident": resident, "experts": experts_bytes,
                     "about": quants.get(qtier, ""), "known": True,
                     "id": tid, "parts": [], "drafter": None, "drafter_pack": None, "drafter_path": None,
                     "mmproj": tdir / Path(e["mmproj"]["path"]).name if e.get("mmproj") else None,
@@ -2883,10 +2876,15 @@ def model_need(m: dict) -> dict | None:
         dense = man.get("dense") or {}
         experts = man.get("experts") or {}
         ple = man.get("ple") or {}
+        dense_b = int(dense.get("pool_bytes") or 0)
+        expert_b = int(experts.get("bytes") or 0)
         if man.get("format") == "xeway-native-nemochonk-v1":
             resident = int((man.get("tensor_store") or {}).get("bytes") or 0)
+            expert_b = 0
+        elif e.get("spill_experts"):
+            resident = dense_b or int(e.get("resident_bytes") or 0)
         else:
-            resident = int(dense.get("pool_bytes") or 0) + int(experts.get("bytes") or 0)
+            resident = dense_b + expert_b
         if not resident:
             resident = int(e.get("resident_bytes") or 0)
         ple_b = int(ple.get("bytes") or 0)
@@ -2902,8 +2900,8 @@ def model_need(m: dict) -> dict | None:
             KV_INT8_SHARE if e["arch"] == "qwen35moe" and arg_of(cfg, "--kv") == "int8" else 1)
         res = arg_of(m["cfg"], "--vram-reserve-mib")
         reserve = max(0, int(res) - 512) * 2 ** 20 if res and res.isdigit() else 0
-        return {"family": e, "resident": resident, "download": total, "conv_cache": conv, "kv_token": kv,
-                "reserve": reserve, "ple": ple_b,
+        return {"family": e, "resident": resident, "experts": expert_b, "download": total, "conv_cache": conv,
+                "kv_token": kv, "reserve": reserve, "ple": ple_b,
                 "conv_one": min(conv, ONE_CONV_MIB * 2 ** 20) if gpus_of(m["cfg"]) > 1 else conv,
                 "memory_unknown": bool(e.get("memory_unknown"))}
     gguf = arg_of(m["cfg"], "--native")
@@ -4181,6 +4179,218 @@ def fetch_prebuilt_native_pack(e: dict, t: dict, say=print, progress=None) -> st
     return write_native_config(e, t2, say)
 
 
+def fetch_deepseek_native_pack(e: dict, t: dict, say=print, progress=None) -> str | None:
+    """DeepSeek-V4.1-Flash-1214 native pack fetch/build.  The source checkpoint is 510 GB and the base pack ~500 GB,
+    so they cannot coexist on the usual 826 GB drive: the source shards are streamed in file order to a converter
+    running with --stream-shards --delete-shards, which removes each shard as soon as its tensors are in the pack.
+    Derived INT4/INT3/INT2 tiers are built from an existing MXFP4 base pack with --from-pack (no source needed)."""
+    import re
+    progress = progress or (lambda *a, **k: None)
+    ap = e.get("native_pack") or {}
+    repo, rev = str(ap.get("repo") or ""), ap.get("revision")
+    tier = t.get("tier") or e.get("tier") or "MXFP4"
+    rel = release_for(e)
+    if rel is None:
+        say(f"no release built for {e.get('geometry') or 'flash_next'} under release/ (./install.sh builds it): "
+            "nothing downloaded")
+        return None
+    script = HERE / str(ap.get("converter") or "tools/deepseek41_native.py")
+    if not script.is_file():
+        say(f"the native packer is missing from this install: {script}")
+        return None
+    py = rel / ".venv/bin/python"
+    py = str(py if py.exists() else Path(sys.executable))
+    pack_dir = Path(t["dir"])
+    pack_dir.parent.mkdir(parents=True, exist_ok=True)
+    tmp_dir = pack_dir.with_name(pack_dir.name + ".new")
+    if tmp_dir.exists():
+        shutil.rmtree(tmp_dir)
+    if tier != "MXFP4":
+        base_cfg = (ap.get("tiers") or {}).get("MXFP4") or {}
+        base_dir = MODELS_DIR / str(base_cfg.get("dir") or e["dir"])
+        base_ok = False
+        try:
+            bm = json.loads((base_dir / "xeway_model.json").read_text())
+            base_ok = (bm.get("format") == "xeway-native-plain-v1" and
+                       (bm.get("experts") or {}).get("format") == "MXFP4" and
+                       all((base_dir / str(f.get("path") or "")).is_file() and
+                           (base_dir / str(f.get("path") or "")).stat().st_size == int(f.get("bytes") or 0)
+                           for f in bm.get("files") or []))
+        except (OSError, ValueError):
+            base_ok = False
+        if not base_ok:
+            say(f"{e['title']} {t['label']}: build the MXFP4 base pack under {base_dir} first; "
+                f"the {tier} tier is derived from its experts.bin")
+            return None
+        say(f"{e['title']} {t['label']}: deriving {tier} experts from the MXFP4 base pack {base_dir}")
+        cmd = [py, str(script), "--from-pack", str(base_dir), "--out", str(tmp_dir),
+               "--expert-tier", tier, "--repository", repo, "--revision", str(rev or "")]
+        env = dict(os.environ)
+        env["XEWAY_SOURCE_REPO"] = repo
+        env["XEWAY_SOURCE_REVISION"] = str(rev or "unpinned")
+        log_path = STATE / f"native-{e['family']}-{tier.lower()}.log"
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        t0 = time.monotonic()
+        with open(log_path, "w") as lf:
+            pr = subprocess.Popen(cmd, cwd=str(HERE), env=env, stdout=lf, stderr=subprocess.STDOUT, text=True)
+            while pr.poll() is None:
+                time.sleep(2)
+                progress(f"deriving {tier} experts ... {int(time.monotonic() - t0)} s")
+        if pr.returncode != 0:
+            lines = log_path.read_text(errors="replace").strip().splitlines()
+            say(f"the {tier} native pack failed: {lines[-1] if lines else 'see the Log'}")
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            return None
+        if pack_dir.exists():
+            aside = pack_dir.with_name(f"{pack_dir.name}.incomplete-{time.strftime('%Y%m%d-%H%M%S')}")
+            pack_dir.rename(aside)
+            say(f"moved incomplete pack aside: {aside}")
+        tmp_dir.rename(pack_dir)
+        t2 = next((x for x in local_sizes(e) if x["tier"] == tier and x.get("sub") == t.get("sub")), None)
+        if not t2 or not t2.get("installed"):
+            say(f"the native pack was written but is incomplete: "
+                f"{', '.join((t2 or {}).get('local_missing') or [])}")
+            return None
+        return write_native_config(e, t2, say)
+    # MXFP4 base from the source checkpoint, streamed shard-by-shard
+    try:
+        files, total = native_pack_files(e)
+    except Exception as ex:  # noqa: BLE001
+        say(f"{e['title']} {t['label']}: cannot read the checkpoint file list from huggingface.co/{repo}: {ex}")
+        return None
+    by_path = {x["path"]: x for x in files}
+    core_names = ["config.json", "model.safetensors.index.json", "tokenizer.json", "tokenizer_config.json",
+                  "chat_template.jinja", "LICENSE"]
+    ckpt_dir = MODELS_DIR / str(ap.get("dir") or repo.rsplit("/", 1)[-1])
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+    token = hf_token()
+    auth_args = ["-H", f"Authorization: Bearer {token}"] if token else []
+
+    def curl_file(x: dict, dst: Path) -> str | None:
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        part = dst.with_name(dst.name + ".part")
+        pr = subprocess.Popen(
+            ["curl", "-fL", "-sS", "-C", "-", "--retry", "20", "--retry-delay", "5", "--retry-all-errors",
+             "-A", "xeway", *auth_args, "-o", str(part), hf_url(repo, x["path"], rev)],
+            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        FETCH_PROCS[:] = [pr]
+        try:
+            while pr.poll() is None:
+                time.sleep(0.5)
+        finally:
+            FETCH_PROCS[:] = []
+        err = (pr.stderr.read() or b"").decode(errors="replace").strip()[:160] if pr.stderr else ""
+        if pr.returncode != 0:
+            return err or "curl failed"
+        if x["size"] and part.stat().st_size != x["size"]:
+            return f"{part.stat().st_size} bytes, expected {x['size']}"
+        if x["sha256"] and sha256_of(part) != x["sha256"]:
+            part.rename(part.with_suffix(".bad"))
+            return "sha256 mismatch (kept as .bad)"
+        part.rename(dst)
+        return None
+    try:
+        for name in core_names:
+            x = by_path.get(name)
+            if x is None:
+                if name == "LICENSE":
+                    continue
+                if name == "chat_template.jinja":
+                    continue
+                raise ValueError(f"{repo}: {name} is not in the file list")
+            dst = ckpt_dir / name
+            if dst.is_file() and (not x["size"] or dst.stat().st_size == x["size"]):
+                continue
+            say(f"{e['title']}: fetching checkpoint metadata {name}")
+            err = curl_file(x, dst)
+            if err:
+                raise ValueError(f"{name}: {err}")
+        index = json.loads((ckpt_dir / "model.safetensors.index.json").read_text(encoding="utf-8"))["weight_map"]
+        needed_shards = set()
+        for name, shard in index.items():
+            if name.startswith(("mtp.", "vision.", "aligner.", "image_")):
+                continue
+            m = re.match(r"^layers\.\d+\.(.+)$", name)
+            if m and m.group(1) == "ffn.gate.bias_vl":
+                continue
+            needed_shards.add(shard)
+        shard_files = []
+        for shard in sorted(needed_shards):
+            x = by_path.get(shard)
+            if x is None:
+                raise ValueError(f"{repo}: shard {shard} from the checkpoint index is not in the file list")
+            shard_files.append(x)
+        pack_bytes = int(ap.get("pack_bytes") or e.get("size_bytes") or 0)
+        max_shard = max((x["size"] for x in shard_files), default=0)
+        free = disk_free(pack_dir.parent if pack_dir.parent.exists() else MODELS_DIR)
+        if pack_bytes + max_shard + FETCH_HEADROOM > free:
+            say(f"not enough disk: {pack_bytes / 1e9:.1f} GB pack + one source shard {max_shard / 1e9:.1f} GB + "
+                f"{FETCH_HEADROOM / GiB:.0f} GiB kept free, {free / 1e9:.1f} GB free in {pack_dir.parent} - "
+                f"free {(pack_bytes + max_shard + FETCH_HEADROOM - free) / 1e9:.1f} GB more or choose another disk")
+            return None
+        cmd = [py, str(script), "--model", str(ckpt_dir), "--out", str(tmp_dir),
+               "--repository", repo, "--revision", str(rev or ""), "--stream-shards", "--delete-shards"]
+        env = dict(os.environ)
+        env["XEWAY_SOURCE_REPO"] = repo
+        env["XEWAY_SOURCE_REVISION"] = str(rev or "unpinned")
+        log_path = STATE / f"native-{e['family']}-mxfp4.log"
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        say(f"{e['title']} {t['label']}: streaming {len(shard_files)} checkpoint shards through the native packer "
+            f"({sum(x['size'] for x in shard_files) / 1e9:.1f} GB source -> {pack_bytes / 1e9:.1f} GB pack; "
+            f"each shard is deleted after its tensors are packed)")
+        t0, done = time.monotonic(), 0
+        with open(log_path, "w") as lf:
+            pr = subprocess.Popen(cmd, cwd=str(HERE), env=env, stdout=lf, stderr=subprocess.STDOUT, text=True)
+            try:
+                for x in shard_files:
+                    dst = ckpt_dir / x["path"]
+                    if dst.is_file() and dst.stat().st_size == x["size"]:
+                        done += x["size"]
+                        continue
+                    while pr.poll() is None:
+                        # wait until the converter is alive (it may still be reading metadata); download directly
+                        break
+                    err = curl_file(x, dst)
+                    if err:
+                        raise ValueError(f"{x['path']}: {err}")
+                    done += x["size"]
+                    rate = done / max(1e-3, time.monotonic() - t0)
+                    progress(f"downloading/packing shards {done / max(1, sum(y['size'] for y in shard_files)) * 100:.0f}% "
+                             f"({done / 1e9:.1f}/{sum(y['size'] for y in shard_files) / 1e9:.1f} GB, "
+                             f"{rate / 1e6:.0f} MB/s)")
+                    if pr.poll() is not None:
+                        break
+                while pr.poll() is None:
+                    time.sleep(2)
+                    progress(f"packing {t['label']} ... {int(time.monotonic() - t0)} s")
+            except Exception:
+                if pr.poll() is None:
+                    pr.kill()
+                    pr.wait()
+                raise
+        if pr.returncode != 0:
+            lines = log_path.read_text(errors="replace").strip().splitlines()
+            say(f"the native pack failed: {lines[-1] if lines else 'see the Log'}")
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            return None
+        shutil.rmtree(ckpt_dir, ignore_errors=True)
+        if pack_dir.exists():
+            aside = pack_dir.with_name(f"{pack_dir.name}.incomplete-{time.strftime('%Y%m%d-%H%M%S')}")
+            pack_dir.rename(aside)
+            say(f"moved incomplete pack aside: {aside}")
+        tmp_dir.rename(pack_dir)
+        t2 = next((x for x in local_sizes(e) if x["tier"] == tier and x.get("sub") == t.get("sub")), None)
+        if not t2 or not t2.get("installed"):
+            say(f"the native pack was written but is incomplete: "
+                f"{', '.join((t2 or {}).get('local_missing') or [])}")
+            return None
+        return write_native_config(e, t2, say)
+    except Exception as ex:  # noqa: BLE001
+        say(f"{e['title']} {t['label']}: {ex}")
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        return None
+
+
 def fetch_native_pack(e: dict, t: dict, say=print, progress=None) -> str | None:
     """Download the upstream safetensors checkpoint for a `native_pack` native family, run the bundled native
     packer, and write the native --pack config.  Resumable; the checkpoint is kept under MODELS_DIR for rebuilds."""
@@ -4189,6 +4399,8 @@ def fetch_native_pack(e: dict, t: dict, say=print, progress=None) -> str | None:
     tier_cfg = native_tier_config(e, t.get("tier") or e.get("tier"))
     if t.get("prebuilt_repo") or tier_cfg.get("prebuilt_repo") or ap.get("prebuilt_repo"):
         return fetch_prebuilt_native_pack(e, t, say=say, progress=progress)
+    if e.get("arch") == "deepseek41":
+        return fetch_deepseek_native_pack(e, t, say=say, progress=progress)
     repo, rev = str(ap.get("repo") or ""), ap.get("revision")
     rel = release_for(e)
     if rel is None:
@@ -4993,6 +5205,76 @@ def write_nemochonk_native_config(e: dict, t: dict, say=print) -> str | None:
     return new
 
 
+def write_plain_native_config(e: dict, t: dict, say=print) -> str | None:
+    """configs/<id>.json for a plain-model architecture's self-contained native pack (hy_v4_flash, deepseek41):
+    the plain-path engine reads the pack directory as --native, the tokenizer is copied beside the config."""
+    import shutil
+    rel = release_for(e)
+    g = e.get("geometry") or "flash_next"
+    if rel is None:
+        say(f"no release built for {g} under release/ (./install.sh builds it): no config written")
+        return None
+    pack = Path(t["dir"])
+    tok_src = pack / "tokenizer"
+    need_tok = [n for n in ("vocab.json", "merges.txt", "token_type.json", "tokenizer.json") if not (tok_src / n).is_file()]
+    if need_tok:
+        say(f"the native pack's tokenizer is incomplete ({', '.join(need_tok)} in {tok_src}): no config written")
+        return None
+    try:
+        manifest = json.loads((pack / "xeway_model.json").read_text())
+    except (OSError, ValueError) as ex:
+        say(f"the native pack manifest cannot be read ({ex}): no config written")
+        return None
+    if manifest.get("format") not in ("xeway-native-plain-v1", "xeway-native-auto-round-v1"):
+        say(f"the native pack manifest is {manifest.get('format')!r}, not a plain native pack: no config written")
+        return None
+    new = t["id"]
+    if running(new) is not None:
+        say(f"warning: {new} is a running server's config id here (shared state folder) - "
+            f"rename the new config before starting it")
+    if e.get("arch") == "deepseek41":
+        args = ["--native", str(pack), "--max-context", str(min(131072, e.get("max_ctx", 131072))),
+                "--mmap-experts", "--expert-cache", "auto", "--spec", "0", "--draft", "off"]
+    else:
+        args = ["--native", str(pack), "--max-context", "131072",
+                "--expert-cache", "auto", "--prefill", "4096", "--mmap-experts",
+                "--resident-budget-gib", "10", "--vram-reserve-mib", "512",
+                "--spec", "0", "--draft", "off",
+                "--conversation-cache-mib", "2048", "--conversation-cache-slots", "4",
+                "--conversation-cache-min-tokens", "4096",
+                "--conversation-save", str(STATE / f"conv-save-{new}"), "--conversation-save-mib", "8192"]
+        save = STATE / f"expert-profile-{new}.bin"
+        args += ["--expert-profile-save", str(save)]
+        prof = geometry_profile(rel, pack, save, new, say)
+        if prof is not None:
+            args += ["--expert-profile", str(prof)]
+    cfg = {"exe": str(engine_dir(rel, g) / "strata"), "args": args, "cwd": str(CONFIGS / new),
+           "tokenizer": str(CONFIGS / new / "tokenizer"), "model_name": new,
+           "log": str(STATE / f"{new}.engine.log"),
+           "sampling": dict(e.get("sampling") or {"temperature": 1.0, "top_p": 1.0}), "parallel": 1,
+           "xeway": {"description": f"{e['title']} {t['label']} (local native pack)",
+                     "family": e["family"], "port": 32124, "network": False,
+                     "server_env": {"STRATA_ADMIT_SHORT_FIRST": "0", "STRATA_YIELD_SHORT_FIRST": "1",
+                                    "STRATA_YIELDS_MAX": "2", "STRATA_YIELD_AFTER_S": "0",
+                                    "STRATA_ADMIT_FRESH": "1", "XESTRATA_YIELD_DRAIN": "1"},
+                     "hf": {"local": True, "tier": t["tier"], "sub": t["sub"], "path": str(pack)}}}
+    have = [p for p, _ in _intel_cards()]
+    if have:
+        cfg["gpu_pci"] = have[-1]
+    for w in storage_warnings(cfg):
+        say(w)
+    (CONFIGS / new).mkdir(parents=True, exist_ok=True)
+    if tok_src.is_dir() and not (CONFIGS / new / "tokenizer").exists():
+        shutil.copytree(tok_src, CONFIGS / new / "tokenizer")
+    path = CONFIGS / f"{new}.json"
+    if path.exists():
+        say(f"{path.name} exists: not overwritten")
+        return new
+    path.write_text(json.dumps(cfg, indent=2))
+    say(f"config: {path.name} - xeway start {new}")
+    return new
+
+
 def write_native_config(e: dict, t: dict, say=print) -> str | None:
     """configs/<id>.json for a self-contained native pack: the engine reads only --pack, with the pack's own native
     mtp-rt and vision.safetensors, its tokenizer copied beside the config.  Same defaults as the Qwen4 GGUF
@@ -5000,6 +5282,8 @@ def write_native_config(e: dict, t: dict, say=print) -> str | None:
     import shutil
     if e.get("arch") == "nemochonk":
         return write_nemochonk_native_config(e, t, say)
+    if e.get("arch") in ("hy_v4_flash", "deepseek41"):
+        return write_plain_native_config(e, t, say)
     rel = release_for(e)
     g = e.get("geometry") or "flash_next"
     if rel is None:
