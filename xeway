@@ -7264,10 +7264,21 @@ def write_plain_native_config(e: dict, t: dict, say=print) -> str | None:
     if running(new) is not None:
         say(f"warning: {new} is a running server's config id here (shared state folder) - "
             f"rename the new config before starting it")
+    # Hy4.1's native pack carries its own DFly2.1 drafter sidecar under <pack>/dfly; use it when the manifest
+    # marks it ready.  The drafter reads target KV/index layers 25..41, so a multi-card split must keep them
+    # on the last card (the generated one-card config always does).
+    drafter = manifest.get("drafter") or {}
+    dfly = (isinstance(drafter, dict) and drafter.get("kind") == "dfly2.1" and
+            drafter.get("format") == "xeway-dfly-native-v1" and drafter.get("status") == "ready")
+    if dfly:
+        spec = max(2, int(drafter.get("max_drafts") or 7) + 1)
+        draft_args = ["--spec", str(spec), "--max-t", str(spec), "--draft", "mtp"]
+    else:
+        draft_args = ["--spec", "0", "--draft", "off"]
     args = ["--native", str(pack), "--max-context", "131072",
             "--expert-cache", "auto", "--prefill", "4096", "--mmap-experts",
             "--resident-budget-gib", "10", "--vram-reserve-mib", "512",
-            "--spec", "0", "--draft", "off",
+            *draft_args,
             "--conversation-cache-mib", "2048", "--conversation-cache-slots", "4",
             "--conversation-cache-min-tokens", "4096",
             "--conversation-save", str(STATE / f"conv-save-{new}"), "--conversation-save-mib", "8192"]
@@ -7286,6 +7297,11 @@ def write_plain_native_config(e: dict, t: dict, say=print) -> str | None:
                                     "STRATA_YIELDS_MAX": "2", "STRATA_YIELD_AFTER_S": "0",
                                     "STRATA_ADMIT_FRESH": "1", "XESTRATA_YIELD_DRAIN": "1"},
                      "hf": {"local": True, "tier": t["tier"], "sub": t["sub"], "path": str(pack)}}}
+    if dfly:
+        cfg["xeway"]["drafter"] = {
+            "kind": "dfly2.1", "status": "experimental: native pack sidecar; target layers 25..41 must stay on the "
+                                                "last card in a multi-card split",
+            "dir": str(pack / "dfly"), "max_drafts": int(drafter.get("max_drafts") or 7)}
     have = [p for p, _ in _intel_cards()]
     if have:
         cfg["gpu_pci"] = have[-1]
