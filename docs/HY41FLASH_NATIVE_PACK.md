@@ -99,13 +99,20 @@ Built from the pinned `intel-ai/Hy4.1-flash-MXFP4-AutoRound` checkpoint (217,889
   3 greedy tokens in 5.06 s (0.59 tok/s with experts streamed from the SSD; not a performance
   result). The pack ran end to end through the native loader and prompt/decode paths; full
   capability/quality/throughput qualification is still pending.
+- **Derived tier smoke:** the INT4 derived pack loaded and generated a token on the same B70
+  (`load 358 s` while sharing the local SSD with a concurrent upload, prompt 5 tokens 47.0 s,
+  1 token 2.13 s; experts from RAM/files with `--mmap-experts --resident-budget-gib 8`), so the
+  derived layout and distribution are exercised by the native loader too.
 - **Private staging:** the MXFP4 pack is staged at `XeWay/Hy4.1-Flash-AutoRound-Native-MXFP4`
   (revision `1999b68a21c8f13f26a7a74deefb995041fd56a6`), wired as the prebuilt repo for its catalog
   tile. Derived tiers are packaged locally from the base pack's MXFP4 experts with the same layout
   and exact quantization; their packs are 211,428,388,530 B (INT4), 195,177,557,681 B (INT3) and
   176,605,179,566 B (INT2), each reusing the base dense/PLE/meta files through symlinks. Their
-  staging revs are added when uploaded. The local source checkpoint was removed after the base pack
-  and tiers were built.
+  staging repos: `XeWay/Hy4.1-Flash-AutoRound-Native-INT4` rev
+  `2511330d5954d87835a91e648099896a93c7b26b`, `…-INT3` rev
+  `4648613a721852309d33860e4b47253bbc334046`, `…-INT2` rev
+  `22b41acd6c5a85c132e2c6ce4d52d5c239f015fb`. The local source checkpoint and local pack copies were
+  removed after the base pack and tiers were built and staged.
 
 ## Tests
 

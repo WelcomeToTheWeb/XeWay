@@ -45,8 +45,10 @@ Notable changes to XeWay by release. Measured numbers apply to the setup named o
   **Real pack built (2026-12-28):** 213,749,935,739 B MXFP4 pack from the pinned checkpoint, loaded and
   ran a prompt/decode smoke on one B70 (44.2 s load), staged privately at
   `XeWay/Hy4.1-Flash-AutoRound-Native-MXFP4` rev `1999b68a…`; derived INT4/INT3/INT2 packs built
-  from the base pack's own MXFP4 experts. Full qualification and derived staging revs follow; text
-  pack only (vision/DFly draft absent).
+  from the base pack's own MXFP4 experts and staged at `XeWay/Hy4.1-Flash-AutoRound-Native-INT4`
+  rev `2511330d…`, `…-INT3` rev `4648613a…`, `…-INT2` rev `22b41acd…`; the derived INT4 pack
+  also passed a one-B70 load/generate smoke. Full qualification remains open; text pack only
+  (vision/DFly draft absent).
   Details: [`docs/HY41FLASH_NATIVE_PACK.md`](docs/HY41FLASH_NATIVE_PACK.md).
 
 ## 1.3.2 — 2026-12-26
