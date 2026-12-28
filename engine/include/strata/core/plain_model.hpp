@@ -2013,8 +2013,8 @@ private:
                                                       ///< --engram-gguf)
     size_t d_eng_row_ = 0;
     uint64_t d_eng_rows_n_ = 0;
-    std::unique_ptr<GgufModel> engram_model_;         ///< --engram-gguf: the model the table maps from (null: the
-                                                      ///< model's own shards)
+    std::unique_ptr<GgufModel> engram_model_;         ///< --engram-gguf / --ple-gguf: the model the table maps
+                                                      ///< from (null: the model's own shards)
     // the window's buffers (device)
     float *d_pre_[3] = {nullptr, nullptr, nullptr};
     float *d_qa_ = nullptr, *d_qr_ = nullptr, *d_q_ = nullptr, *d_kvr_ = nullptr, *d_kv_ = nullptr, *d_cv_ = nullptr,
@@ -2121,7 +2121,6 @@ private:
     // the MTP block (has_mtp_): its file when not the model's, its block (hblocks_[n_layer]), its state at index
     // n_layer of h_kv_ / h_icache_ / h_pooled_, the trunk row before a prompt window (and its position)
     std::unique_ptr<GgufModel> mtp_model_;
-    std::unique_ptr<GgufModel> engram_model_;
     float* mtp_hprev_ = nullptr;
     int64_t mtp_hprev_pos_ = -1;
     bool record_mtp_hy4flash(int T, strata::gpu::Stream cs, std::string& err);
