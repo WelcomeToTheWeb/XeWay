@@ -2431,7 +2431,7 @@ CATALOG = [
      "source": "intel-ai/Hy4.1-flash-MXFP4-AutoRound",
      "dir": "intel-Hy4.1-flash-MXFP4-AutoRound-native",
      "id": "xeway-hy41flash-autoround-native", "tier": "MXFP4",
-     "ple": 0, "kv_token": 41500, "seq_gib": 0.02, "max_ctx": 1048576, "max_par": 1,
+     "ple": 0, "kv_token": 41500, "seq_gib": 0.02, "max_ctx": 1048576, "max_par": 1, "needs": "hy4flash",
      "vision": False, "match": "Hy4.1-flash-MXFP4-AutoRound-native", "license": "Tencent Hy License 1.0",
      "quants": {
          "MXFP4": "checkpoint MXFP4 experts (E2M1 + E8M0/32, 4.25 bpw) packed losslessly; Q8_0 dense/head, BF16 Engram",
@@ -2872,12 +2872,7 @@ def quant_of(m: dict) -> str:
             if tier:
                 return tier
         return str(fam["tier"])
-    if _QUANT_RE is None:
-        _QUANT_RE = re.compile(r"(?<![A-Za-z0-9])((?:UD-|AD-|(?<!GSQ-)RCO-)?(?:I?Q\d+(?:_[A-Z0-9]+)*|W\d+A\d+|BF16|F16)|SQ-\d+)"
-                               r"(?=-\d{5}-of-|\.gguf$|\.strata$)")
-    name = Path((arg_of(m.get("cfg") or {}, "--native") or "").replace("\\", "/")).name
-    mt = _QUANT_RE.search(name)
-    return mt.group(1) if mt else ""
+    return _quant_from_artifact_name(m.get("cfg") or {})
 
 
 _LAYOUT_WORDS = {"1gpu": "1 card", "2gpu": "2 cards", "split": "split", "helper": "helper card"}
@@ -4476,9 +4471,25 @@ def _config_structure_error(m: dict) -> str:
     return ""
 
 
+def _quant_from_artifact_name(cfg: dict) -> str:
+    """The quant named by an artifact path/filename, without consulting the catalog or installed families."""
+    global _QUANT_RE
+    if _QUANT_RE is None:
+        _QUANT_RE = re.compile(r"(?<![A-Za-z0-9])((?:UD-|AD-|(?<!GSQ-)RCO-)?(?:I?Q\d+(?:_[A-Z0-9]+)*|W\d+A\d+|BF16|F16)|SQ-\d+)"
+                               r"(?=-\d{5}-of-|\.gguf$|\.strata$)")
+    name = Path((arg_of(cfg or {}, "--native") or "").replace("\\", "/")).name
+    mt = _QUANT_RE.search(name)
+    return mt.group(1) if mt else ""
+
+
 def _artifact_tier(e: dict, cfg: dict, native: str) -> str:
     """The tier named by the native artifact itself, never by the config's supplied metadata."""
-    quant = quant_of({"cfg": cfg})
+    pack = native_pack_dir(cfg)
+    if pack is not None:
+        tier = _native_pack_tier(pack)
+        if tier:
+            return tier
+    quant = _quant_from_artifact_name(cfg)
     if quant:
         return quant
     low = native.lower()

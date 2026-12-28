@@ -94,9 +94,10 @@ verifies:
 
 `python3 -m unittest tests/test_hy41flash_native.py` passes. A host C++ smoke test compiled from
 the branch headers parses the synthetic `model.meta` into `ModelSpec` and validates the tensor
-store; a GPU smoke of the synthetic pack on one B70 loaded the pack and reached the prompt kernel
-(the toy config's `v_head_dim`/`kv_lora_rank` shape is outside that kernel's production contract;
-real-weight qualification is still pending).
+store; a GPU smoke of the synthetic pack on one B70 loaded the pack (including native experts)
+and reached the prompt kernel. The toy config's `kv_lora_rank`/head count is outside that kernel's
+production contract; the shared prompt FP16 fallback now routes custom native expert formats
+through the iq dequant kernels. Real-weight qualification is still pending.
 
 ## Open items
 
