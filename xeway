@@ -2442,16 +2442,16 @@ CATALOG = [
          "repo": "intel-ai/Hy4.1-flash-MXFP4-AutoRound",
          "revision": "ef8237b5816e966177ce025a6420dca28d3944fc",
          "converter": "tools/hy41flash_native.py",
-         "checkpoint_bytes": 217870000000, "pack_bytes": 211000000000,
+         "checkpoint_bytes": 217889697906, "pack_bytes": 213749935739,
          "tiers": {
              "MXFP4": {"dir": "intel-Hy4.1-flash-MXFP4-AutoRound-native", "tier": "MXFP4",
-                       "checkpoint_bytes": 217870000000, "pack_bytes": 211000000000},
+                       "checkpoint_bytes": 217889697906, "pack_bytes": 213749935739},
              "INT4": {"dir": "intel-Hy4.1-flash-MXFP4-AutoRound-native-int4", "tier": "INT4",
-                      "checkpoint_bytes": 217870000000, "pack_bytes": 208000000000},
+                      "checkpoint_bytes": 217889697906, "pack_bytes": 132495781499},
              "INT3": {"dir": "intel-Hy4.1-flash-MXFP4-AutoRound-native-int3", "tier": "INT3",
-                      "checkpoint_bytes": 217870000000, "pack_bytes": 193000000000},
+                      "checkpoint_bytes": 217889697906, "pack_bytes": 116244950651},
              "INT2": {"dir": "intel-Hy4.1-flash-MXFP4-AutoRound-native-int2", "tier": "INT2",
-                      "checkpoint_bytes": 217870000000, "pack_bytes": 178000000000},
+                      "checkpoint_bytes": 217889697906, "pack_bytes": 97672572539},
          },
      }},
     # ---- Hy4.1-Flash Unbound v1.0 (nokeep labs): uncensored Nokeep-Q / imatrix ladder (6 builds, all Q8_0 trunk
@@ -5699,6 +5699,62 @@ def fetch_prebuilt_native_pack(e: dict, t: dict, say=print, progress=None) -> st
     return write_native_config(e, t2, say)
 
 
+def fetch_hy4flash_derived_tier(e: dict, t: dict, tier: str, say=print, progress=None) -> str | None:
+    """Build an INT4/INT3/INT2 Hy4.1 native tier from the local MXFP4 base pack (no source checkpoint download)."""
+    progress = progress or (lambda *a, **k: None)
+    ap = e.get("native_pack") or {}
+    rel = release_for(e)
+    if rel is None:
+        say(f"no release built for {e.get('geometry') or 'flash_next'} under release/ (./install.sh builds it): "
+            "nothing done")
+        return None
+    script = HERE / str(ap.get("converter") or "tools/hy41flash_native.py")
+    if not script.is_file():
+        say(f"the native packer is missing from this install: {script}")
+        return None
+    base = MODELS_DIR / str(e["dir"])
+    if not (base / "xeway_model.json").is_file():
+        say(f"{e['title']} {t['label']}: build the MXFP4 base pack under {base} first; "
+            f"the {tier} tier is derived from its experts.bin")
+        return None
+    py = rel / ".venv/bin/python"
+    py = str(py if py.exists() else Path(sys.executable))
+    pack_dir = Path(t["dir"])
+    pack_dir.parent.mkdir(parents=True, exist_ok=True)
+    tmp_dir = pack_dir.with_name(pack_dir.name + ".new")
+    if tmp_dir.exists():
+        shutil.rmtree(tmp_dir)
+    cmd = [py, str(script), "--from-pack", str(base), "--out", str(tmp_dir), "--expert-tier", tier]
+    env = dict(os.environ)
+    env["XEWAY_SOURCE_REPO"] = str(ap.get("repo") or "")
+    env["XEWAY_SOURCE_REVISION"] = str(ap.get("revision") or "unpinned")
+    log_path = STATE / f"native-{e['family']}-{tier.lower()}.log"
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    t0 = time.monotonic()
+    say(f"{e['title']} {t['label']}: deriving {tier} experts from the MXFP4 base pack {base}")
+    with open(log_path, "w") as lf:
+        pr = subprocess.Popen(cmd, cwd=str(HERE), env=env, stdout=lf, stderr=subprocess.STDOUT, text=True)
+        while pr.poll() is None:
+            time.sleep(2)
+            progress(f"deriving {tier} experts ... {int(time.monotonic() - t0)} s")
+    if pr.returncode != 0:
+        lines = log_path.read_text(errors="replace").strip().splitlines()
+        say(f"the {tier} native pack failed: {lines[-1] if lines else 'see the Log'}")
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        return None
+    if pack_dir.exists():
+        aside = pack_dir.with_name(f"{pack_dir.name}.incomplete-{time.strftime('%Y%m%d-%H%M%S')}")
+        pack_dir.rename(aside)
+        say(f"moved incomplete pack aside: {aside}")
+    tmp_dir.rename(pack_dir)
+    t2 = next((x for x in local_sizes(e) if x["tier"] == tier and x.get("sub") == t.get("sub")), None)
+    if not t2 or not t2.get("installed"):
+        say(f"the native pack was written but is incomplete: "
+            f"{', '.join((t2 or {}).get('local_missing') or [])}")
+        return None
+    return write_native_config(e, t2, say)
+
+
 def fetch_native_pack(e: dict, t: dict, say=print, progress=None) -> str | None:
     """Download the upstream safetensors checkpoint for a `native_pack` native family, run the bundled native
     packer, and write the native --pack config.  Resumable; the checkpoint is kept under MODELS_DIR for rebuilds."""
@@ -5707,6 +5763,9 @@ def fetch_native_pack(e: dict, t: dict, say=print, progress=None) -> str | None:
     tier_cfg = native_tier_config(e, t.get("tier") or e.get("tier"))
     if t.get("prebuilt_repo") or tier_cfg.get("prebuilt_repo") or ap.get("prebuilt_repo"):
         return fetch_prebuilt_native_pack(e, t, say=say, progress=progress)
+    tier = t.get("tier") or e.get("tier") or "MXFP4"
+    if (e.get("arch") == "hy_v4_flash" or str(ap.get("converter") or "").endswith("hy41flash_native.py")) and tier != "MXFP4":
+        return fetch_hy4flash_derived_tier(e, t, tier, say=say, progress=progress)
     repo, rev = str(ap.get("repo") or ""), ap.get("revision")
     rel = release_for(e)
     if rel is None:
@@ -5807,14 +5866,17 @@ def fetch_native_pack(e: dict, t: dict, say=print, progress=None) -> str | None:
             cmd += ["--base-repository", str(ap["base_repo"]),
                     "--base-revision", str(ap.get("base_revision") or "")]
     elif str(ap.get("converter") or "").endswith("hy41flash_native.py") or e.get("arch") == "hy_v4_flash":
-        cmd = [py, str(script), "--model", str(ckpt_dir), "--out", str(tmp_dir),
-               "--repository", repo, "--revision", str(rev or "")]
         tier = t.get("tier") or e.get("tier") or "MXFP4"
         if tier != "MXFP4":
-            cmd += ["--expert-tier", tier]
             base = MODELS_DIR / str(e["dir"])
-            if base.is_dir() and (base / "xeway_model.json").is_file():
-                cmd += ["--reuse-pack", str(base)]
+            if not (base / "xeway_model.json").is_file():
+                say(f"{e['title']} {t['label']}: build the MXFP4 base pack under {base} first; "
+                    f"the {tier} tier is derived from its experts.bin")
+                return None
+            cmd = [py, str(script), "--from-pack", str(base), "--out", str(tmp_dir), "--expert-tier", tier]
+        else:
+            cmd = [py, str(script), "--model", str(ckpt_dir), "--out", str(tmp_dir),
+                   "--repository", repo, "--revision", str(rev or "")]
     else:
         cmd = [py, str(script), "--model", str(ckpt_dir), "--out", str(tmp_dir),
                "--q8-dense", "--mtp-experts", "q8_0", "--ple-format", "q8_0"]

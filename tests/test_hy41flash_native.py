@@ -245,6 +245,16 @@ class Hy41NativeTests(unittest.TestCase):
         self.assertEqual(cfg["vocab_size"], 16)
         self.assertEqual(cfg["special_ids"].get("tokenizer.ggml.eos_token_id"), 5)
 
+    def test_derived_tier_from_base_pack(self):
+        out = self.root / "pack"
+        H.build_pack(self.ckpt, out, hash_files=False)
+        dout = self.root / "from-pack-int4"
+        dm = H.build_derived_pack(out, dout, expert_tier="INT4", hash_files=False)
+        self.assertEqual(dm["experts"]["format"], "INT4")
+        self.assertTrue((dout / "experts.bin").is_file())
+        self.assertTrue((dout / "tensors.bin").is_symlink())
+        self.assertEqual((dout / "experts.bin").stat().st_size, dm["experts"]["bytes"])
+
 
 if __name__ == "__main__":
     unittest.main()

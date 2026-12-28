@@ -81,6 +81,25 @@ writes a plain-engine config for the pack directory (`--native <pack>`, `--spec 
 `--mmap-experts`). The TUI card-count logic includes `hy_v4_flash`/plain native families for
 multi-card layouts.
 
+## Built artifact (2026-12-28, local storage)
+
+Built from the pinned `intel-ai/Hy4.1-flash-MXFP4-AutoRound` checkpoint (217,889,697,906 bytes) with
+`tools/hy41flash_native.py` on the local `/media/webadmin/Models` disk:
+
+- pack total **213,749,935,739 B** (`~213.7 GB`): `tensors.bin` 134,812,209,792 B (dense pool
+  8,090,970,420 B + BF16 Engram table 126,721,231,872 B / 660,006,416 rows × 96), `experts.bin`
+  78,932,606,976 B (41 × 512 blobs of 3,760,128 B, lossless MXFP4 regroup), 1,257 tensor records.
+- tokenizer exported as `hy_v4` with 120,832 tokens, 119,744 merges and the 24 `:opensource`
+  specials renamed to the bare names (same IDs; BOS 120000, EOS 120025, PAD 120002).
+- `xeway_model.json` hashes all pack files; the catalog's Hy4 native byte estimates were updated
+  from this build.
+- **Real-weight GPU smoke (one B70 xe0, local NVMe, dev engine built from this branch, `--spec 0
+  --mmap-experts --resident-budget-gib 8`):** loaded in 44.2 s (41 MoE layers × 512 experts, 4
+  Engram layers, 2,102 VRAM slots), prompt `The capital of France is` (5 tokens) in 18.76 s,
+  3 greedy tokens in 5.06 s (0.59 tok/s with experts streamed from the SSD; not a performance
+  result). The pack ran end to end through the native loader and prompt/decode paths; full
+  capability/quality/throughput qualification is still pending.
+
 ## Tests
 
 `tests/test_hy41flash_native.py` builds a small synthetic checkpoint in a temporary directory and
@@ -101,8 +120,8 @@ through the iq dequant kernels. Real-weight qualification is still pending.
 
 ## Open items
 
-- Real checkpoint download/build (`217.9 GB` source + `~211 GB` pack) and staging to private HF
-  repos; the catalog scale numbers are estimates until the real pack is built.
-- Real-weight 1/2/3+ card qualification and any speed figures on Intel Arc.
+- Staging the built pack and its derived tiers to private HF repos and removing the local source
+  artifacts after verification (catalog prebuilt repos not yet pinned).
+- Real-weight GPU qualification on 1/2/3+ Arc cards and any speed figures on Intel Arc.
 - Native Hy4.1 vision adapter and DFly draft in the native pack.
 - The source checkpoint's tokenizer/template parity test against the reference prompt protocol.
