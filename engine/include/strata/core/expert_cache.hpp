@@ -208,6 +208,9 @@ public:
     /// full - **it never evicts**, because eviction policy is a measured question (`R4.1`'s LFU-decay vs LRU
     /// sweep) and a placeholder policy would set the hit rate that everything downstream is then sized against.
     int32_t admit(int64_t layer, int64_t expert);
+    /// Whether `admit` would find a slot for `layer`: the fill paths ask this before they read a blob, so an expert
+    /// is not read for a slot the cache cannot take (fill_gate.hpp sizes the read to what will be filled).
+    bool has_room(int64_t layer) const;
     /// Update the bootstrap table used by single-token decode after a synchronous refill.
     void replace_resident(int32_t out, int32_t in, int32_t slot);
 

@@ -38,6 +38,7 @@
 #include "strata/core/expert_cache.hpp"
 #include "strata/core/expert_source.hpp"
 #include "strata/core/expert_tier.hpp"
+#include "strata/core/fill_gate.hpp"
 #include "strata/core/gpu.hpp"
 #include "strata/core/state_freeze.hpp"
 #include "strata/core/graph.hpp"
@@ -114,6 +115,19 @@ inline constexpr int64_t kYsknPromptRows = 1024;
 
 class RemoteExperts;
 class PlainCpu;
+/// The tensor lookups `upload` and the plain loaders do: either the GGUF shards of a model, or a native pack's
+/// tensors.bin/tensors.txt (canonical names and GGUF types, no metadata).  Constructed implicitly from either.
+struct WeightSource {
+    const GgufModel* gguf = nullptr;
+    const strata::artifact::NativeTensorStore* native = nullptr;
+    WeightSource(const GgufModel& g) : gguf(&g) {}
+    explicit WeightSource(const strata::artifact::NativeTensorStore& n) : native(&n) {}
+    const TensorInfo* find(const std::string& name, size_t* shard = nullptr) const;
+    bool in_bounds(const TensorInfo& t, size_t shard) const;
+    const uint8_t* data(const TensorInfo& t, size_t shard) const;
+    size_t size() const;
+};
+
 
 struct PlainOptions {
     std::string gguf;               ///< any shard of the model
@@ -270,6 +284,8 @@ struct PlainOptions {
     /// XeMaya, Hy4-flash: the MTP draft block in a GGUF of its own, in the model's folder (--mtp-gguf; empty: the
     /// model's own block when it has one)
     std::string mtp_gguf;
+    /// Hy4-flash: optional standalone split Engram / per-layer embedding GGUF (--ple-gguf; empty: look in main shards)
+    std::string ple_gguf;
     /// The rope scaling, as llama.cpp's options: "yarn" / "linear" / "none" (empty: the file's), the factor (0: the
     /// file's), the trained context (0: the file's, else its context length).  llm-jp-4.1 at 256K: yarn, 4, 65536.
     std::string rope_scaling;
@@ -698,7 +714,7 @@ public:
     int drafts() const {
         if (ernie_) return ernie_drafts();
         if (nc_) return nc_drafts();
-        return loop_ ? loop_drafts() : (tail().has_mtp_ ? tail().n_mtp_ : 0);
+        return loop_ ? loop_drafts() : ((tail().has_mtp_ || tail().hy4df_enabled()) ? tail().n_mtp_ : 0);
     }
     /// The resolved rope scaling of the full-attention layers (the file's and the options' meet, load_qwen): the
     /// startup summary reads it.  A GLM-5.3-Flash (nope MLA) keeps the identity (its rotation is none).
@@ -762,7 +778,7 @@ public:
     }
     /// XeMaya: the drafts serve sampled requests too (Hy4-flash: a greedy draft accepted while the window's sampled
     /// token equals it is exact speculative sampling)
-    bool drafts_sampled() const { return tail().hy_ && tail().has_mtp_; }
+    bool drafts_sampled() const { return tail().hy_ && (tail().has_mtp_ || tail().hy4df_enabled()); }
     /// XeMaya, Hy4-flash: after a prompt window of T tokens at `pos` (forward), the MTP layer over the same positions
     /// (its own cells: the drafts then see the whole prompt); a no-op without drafts
     bool mtp_prompt(const int32_t* tokens, int T, int64_t pos, std::string& err);
@@ -878,6 +894,10 @@ public:
     /// (ExpertDispatch::kLayerStats entries each)
     void layer_stats(int64_t* hit, int64_t* miss) const;
     int64_t swaps() const;
+    /// The round's own pace, reported beside its swaps (fill_gate.hpp): the swaps a round left to a fill already in
+    /// flight, and the times a round's copies were drained because the window was full.
+    int64_t fills_deduped() const;
+    int64_t fills_chunks() const;
     /// The tiers below VRAM, for the report: the routed entries the GPUs read over PCIe (not in hits or misses), the
     /// experts taken from the RAM copy and from the model's files, and the bytes read from the files.
     int64_t offloaded() const;
@@ -1401,7 +1421,7 @@ private:
     /// (Qwen3.6's GDN alpha and beta: llama.cpp's float product), and an F16 one widened to F32 (exact; Unsloth's
     /// Qwen3.5 UD files keep alpha and beta in F16, which no product kernel reads).  `widen`: any type but BF16 and F32
     /// widened to F32 (exact; the GDN's alpha_f and beta_f)
-    bool upload(const GgufModel& m, const std::string& name, W& w, std::string& err, bool f32 = false, bool widen = false);
+    bool upload(const WeightSource& m, const std::string& name, W& w, std::string& err, bool f32 = false, bool widen = false);
     /// The decode layouts of the matrices upload put on the GPU since the last call (native_mmvq_tune), timed over
     /// all of them: the model's weights, read as the decode reads them, rather than a span allocated for the timing.
     bool tune_uploaded(std::string& err);
@@ -1411,7 +1431,7 @@ private:
     bool load_block(const GgufModel& m, int64_t l, Block& b, std::string& err);
     /// An F32 vector or matrix, or a BF16 one widened to F32 at load (exact: Qwen3.6's MTP layer keeps its two routers
     /// in BF16).
-    bool upload_f32(const GgufModel& m, const std::string& name, uint64_t elements, const float*& out, std::string& err);
+    bool upload_f32(const WeightSource& m, const std::string& name, uint64_t elements, const float*& out, std::string& err);
     /// A .yskn model (YASAKANI's trellis-coded Qwen3.8-27B): the GGUF is a skeleton (tools/yskn_skeleton.py: the
     /// metadata, the tokenizer, the norms and the GDN's small tensors) whose `xestrata.yskn.file` names the .yskn
     /// beside it, and the matrices the skeleton lacks are read from that file (upload_yskn), the embedding's rows
@@ -1921,7 +1941,7 @@ private:
     bool ds_ = false;
     std::vector<DBlock> dblocks_;
     bool load_ds41(std::string& err);
-    bool load_dblock(const GgufModel& m, int64_t l, DBlock& b, std::string& err);
+    bool load_dblock(const WeightSource& m, int64_t l, DBlock& b, std::string& err);
     bool reset_ds41(std::string& err);
     /// stage() for DeepSeek-V4.1: the embeddings, the positions' records (d_meta_'s layout), the Engram rows
     bool stage_ds41(const int32_t* tokens, int T, int64_t pos, std::string& err, bool emb);
@@ -2017,10 +2037,45 @@ private:
         W routed_down, routed_up;        ///< n_embd -> n_expert_latent and back around the routed experts
         const float *router = nullptr, *router_b = nullptr;
     };
+    /// Hy4.1's DFly2.1 drafter (MTP head of the native AutoRound pack): five dense MLA layers, fuse012 anchor fusion,
+    /// logit correction and a confidence head.  Weights are loaded from the pack's dfly/ native tensor store.
+    struct HDflyLayer {
+        W q_a, q_b, kv_a, k_b, v_b, gate, o, mlp_gate, mlp_up, mlp_down;
+        const float *in_ln = nullptr, *q_a_ln = nullptr, *kv_a_ln = nullptr, *post_proj_ln = nullptr,
+                    *post_attn_ln = nullptr, *sink = nullptr;
+    };
+    struct HDfly {
+        bool active = false;
+        int layers = 0, E = 0, q_lora = 0, heads = 0, qk = 0, nope = 0, rope = 0, vd = 0, ffn = 0, hc_ffn = 0,
+            lc_rank = 0, vocab = 0, block_size = 0, max_drafts = 0, mask_id = 0, topk = 0, sel_cap = 0, cap = 0;
+        float rms_eps = 1e-5f, rope_base = 1e7f;
+        std::vector<int> kv_layers, idx_layers;
+        std::vector<HDflyLayer> lw;
+        W eh_proj, hc_gate, hc_up, hc_down, lc_out, head;
+        const float *enorm = nullptr, *hnorm = nullptr, *fuse_gate = nullptr, *gate1 = nullptr, *gate2 = nullptr,
+                    *hc_hidden_norm = nullptr, *hc_embed_norm = nullptr, *final_norm = nullptr;
+        std::vector<float> conf_w, conf_b, slot_scale;
+        std::unique_ptr<strata::artifact::NativeTensorStore> store;
+        float *X = nullptr, *X1 = nullptr, *xn = nullptr, *o = nullptr, *o2 = nullptr, *mlp = nullptr, *z = nullptr,
+              *qa = nullptr, *qan = nullptr, *q = nullptr, *kvraw = nullptr, *qabs = nullptr, *qf = nullptr,
+              *att = nullptr, *vout = nullptr, *gateb = nullptr, *g = nullptr, *u = nullptr, *h = nullptr,
+              *ctx = nullptr, *cat = nullptr, *fused = nullptr, *emb0 = nullptr, *hg = nullptr, *hu = nullptr,
+              *hh = nullptr, *corr = nullptr, *base_logits = nullptr, *delta = nullptr, *mask = nullptr,
+              *kvtmp = nullptr, *mla_scratch = nullptr, *tap_hidden = nullptr;
+        int32_t *posdev = nullptr, *neg1 = nullptr, *ids = nullptr, *cnt = nullptr, *tap_ids = nullptr, *tap_cnt = nullptr;
+        int64_t mla_scratch_floats = 0, tap_pos0 = -1;
+        int tap_T = 0, tap_cap = 0;
+        std::vector<float> host_emb, host_z, host_corr, host_logits;
+        std::vector<int32_t> host_counts;
+    };
+    HDfly hdf_;
+    bool load_dfly(std::string& err);
+    bool hy4df_draft(int32_t anchor, int64_t pos, int src_row, std::string& err);
+    bool hy4df_enabled() const { return hy_ && hdf_.active; }
     bool hy_ = false;
     std::vector<HBlock> hblocks_;
     bool load_hy4flash(std::string& err);
-    bool load_hblock(const GgufModel& m, int64_t l, HBlock& b, std::string& err, bool mtp = false);
+    bool load_hblock(const WeightSource& m, int64_t l, HBlock& b, std::string& err, bool mtp = false);
     bool reset_hy4flash(std::string& err);
     bool stage_hy4flash(const int32_t* tokens, int T, int64_t pos, std::string& err, bool emb);
     bool record_window_hy4flash(int T, strata::gpu::Stream cs, std::string& err);
@@ -2060,6 +2115,7 @@ private:
     // the MTP block (has_mtp_): its file when not the model's, its block (hblocks_[n_layer]), its state at index
     // n_layer of h_kv_ / h_icache_ / h_pooled_, the trunk row before a prompt window (and its position)
     std::unique_ptr<GgufModel> mtp_model_;
+    std::unique_ptr<GgufModel> engram_model_;
     float* mtp_hprev_ = nullptr;
     int64_t mtp_hprev_pos_ = -1;
     bool record_mtp_hy4flash(int T, strata::gpu::Stream cs, std::string& err);
@@ -2072,6 +2128,7 @@ private:
     ModelSpec spec_;
     std::unique_ptr<GgufModel> model_;
     std::unique_ptr<strata::artifact::NativeTensorStore> nc_store_;   ///< NemoChonk GGUF-free native pack
+    std::unique_ptr<strata::artifact::NativeTensorStore> native_store_; ///< plain-model GGUF-free native pack
     std::unique_ptr<strata::artifact::SafeTensorsDir> st_dir_;   ///< safetensors directory (DeepSeek-V2 non-MLA)
     bool load_block_st(int64_t l, Block& b, std::string& err);
     bool upload_st_bf16(const std::string& name, int64_t expect_out, int64_t expect_in, W& out, std::string& err);
@@ -2495,6 +2552,11 @@ private:
     strata::gpu::Event* swap_ev_ = nullptr;
     struct PendingSwap { int32_t layer, expert, slot; };
     std::vector<PendingSwap> pending_;
+    /// The round's fill window (fill_gate.hpp): what `pending_` holds, in bytes, keyed by expert - one expert once, a
+    /// bounded number of bytes in flight, and only sources whose residency is confirmed.  Settled with `pending_`.
+    FillGate fills_;
+    int64_t fills_deduped_ = 0;   ///< swaps a round left to a fill already in flight
+    int64_t fills_chunks_ = 0;    ///< times a round's copies were drained because the window was full
     std::vector<strata::gpu::Graph*> exec_;                      ///< per T: the whole window
     std::vector<std::vector<strata::gpu::Graph*>> segs_;         ///< per T: the segments (MoeWindow::segmented)
     std::vector<strata::gpu::Graph*> sexec_;                     ///< per T: the whole window, qsa_short_'s form

@@ -9,6 +9,8 @@
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/nvfp4.hpp"
+#include "strata/kernels/autoround4.hpp"
+#include "strata/kernels/autoround_tiers.hpp"
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/core/runtime.hpp"
 #define STRATA_DEVICE_ARCH_TAG_TU xe_dequant_bf16
@@ -334,7 +336,11 @@ bool dequant_bf16_supported(int ggml_type) noexcept {
 
 namespace {
 // plan v0.3 P6: the i-quant formats (llama.cpp's dequantizers, iq_kernels.cu)
-bool iq_only(int t) { return t == 16 || t == 17 || t == 18 || t == 21 || t == 22 || t == 29; }
+bool iq_only(int t) {
+    return t == 16 || t == 17 || t == 18 || t == 21 || t == 22 || t == 29 ||
+           t == kNativeMxfp4 || t == autoround4::kType || t == autoround8::kType || t == autoround3::kType ||
+           t == autoround2::kType;
+}
 }  // namespace
 
 void dequant_bf16(int ggml_type, const void* blocks, int64_t row0, int64_t rows, int64_t cols, uint16_t* out,

@@ -1,0 +1,70 @@
+{
+  "exe": "@RELEASE@/engine/strata",
+  "args": [
+    "--native",
+    "@MODELS@/MODEL.gguf",
+    "--max-context",
+    "131072",
+    "--layer-split",
+    "auto",
+    "--split-device",
+    "@CARD1+@",
+    "--draft",
+    "off",
+    "--spec",
+    "0",
+    "--mmap-experts",
+    "--conversation-cache-mib",
+    "4096",
+    "--conversation-cache-slots",
+    "4",
+    "--conversation-cache-min-tokens",
+    "256",
+    "--conversation-save",
+    "@STATE@/conv-save-template-hy41flash",
+    "--conversation-save-mib",
+    "16384",
+    "--expert-profile-save",
+    "@STATE@/expert-profile-template-hy41flash.bin",
+    "--expert-usage",
+    "@STATE@/template-hy41flash.usage"
+  ],
+  "cwd": "@XEWAY@/configs/template-hy41flash",
+  "tokenizer": "@XEWAY@/configs/template-hy41flash/tokenizer",
+  "model_name": "template-hy41flash",
+  "log": "@STATE@/template-hy41flash.engine.log",
+  "env": {
+    "ONEAPI_DEVICE_SELECTOR": "@SELECTOR@"
+  },
+  "layer_split": "auto",
+  "xeway": {
+    "description": "built-in template: Hy4.1-Flash text backbone, dynamic 1..N cards, up to 128K ctx, Q8e5 MTP sidecar (hy4flash-mtp), --mmap-experts (Q4_K_M qualified on xeway-1.3.2-hy41)",
+    "server_env": {
+      "STRATA_ADMIT_SHORT_FIRST": "0",
+      "STRATA_YIELD_SHORT_FIRST": "1",
+      "STRATA_YIELDS_MAX": "2",
+      "STRATA_YIELD_AFTER_S": "0"
+    },
+    "port": 32123,
+    "network": false
+  },
+  "template": {
+    "families": [
+      "hy41flash-angelslim",
+      "hy41flash-unbound"
+    ],
+    "arch": "hy_v4_flash",
+    "one_card": {
+      "drop": [
+        "--layer-split",
+        "--split-device"
+      ],
+      "args": {
+        "--max-context": "32768",
+        "--conversation-cache-mib": "1024",
+        "--conversation-cache-slots": "2",
+        "--conversation-save-mib": "4096"
+      }
+    }
+  }
+}

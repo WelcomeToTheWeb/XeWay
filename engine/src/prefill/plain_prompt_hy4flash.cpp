@@ -16,6 +16,7 @@
 #include "strata/core/plain_model.hpp"
 
 #include "strata/core/gpu.hpp"
+#include "strata/core/progress.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
 #include "strata/kernels/cpu/native_expert.hpp"
 #include "strata/kernels/ds41.hpp"
@@ -394,9 +395,15 @@ bool PlainModel::prompt_chunks_hy4flash(const int32_t* tokens, int64_t n, int64_
             std::memcpy(hand_host_, hand_in, (size_t) ((c_last - c_begin) * hand_w_) * 4);
         // Engram's table is read in place from the files and is larger than RAM: every row the call's tokens will
         // read is asked of the kernel at once, on a thread beside the chunks (the reads below then wait on fewer)
+        auto img_at = [&](int64_t p) -> const float* {
+            return (emb_rows_ != nullptr && p >= 0 && p < (int64_t) emb_rows_->size()) ? (*emb_rows_)[(size_t) p] : nullptr;
+        };
         for (int64_t c = c_begin; c < c_last; ++c) {
             const int32_t tok = tokens[c];
-            if (tok >= 0 && tok < n_vocab_ && pos + c < opt_.max_cells) h_dtok_[pos + c] = tok;
+            if (pos + c < opt_.max_cells) {
+                if (img_at(pos + c) != nullptr) h_dtok_[pos + c] = -1;
+                else if (tok >= 0 && tok < n_vocab_) h_dtok_[pos + c] = tok;
+            }
         }
         // (XeMaya: the whole prompt's rows at the stage's first call, on a thread that outlives the call: a layer
         //  split calls once a chunk, and asking a chunk's rows only at its call left them to be read as it ran - stage
@@ -409,8 +416,10 @@ bool PlainModel::prompt_chunks_hy4flash(const int32_t* tokens, int64_t n, int64_
         static std::mutex ahead_mu;
         static std::map<const PlainModel*, Ahead> ahead_all;
         if (!h_eng_local_.empty() && c_begin == 0) {
-            for (int64_t c = c_last; c < n && pos + c < opt_.max_cells; ++c)
-                if (tokens[c] >= 0 && tokens[c] < n_vocab_) h_dtok_[pos + c] = tokens[c];
+            for (int64_t c = c_last; c < n && pos + c < opt_.max_cells; ++c) {
+                if (img_at(pos + c) != nullptr) h_dtok_[pos + c] = -1;
+                else if (tokens[c] >= 0 && tokens[c] < n_vocab_) h_dtok_[pos + c] = tokens[c];
+            }
             std::lock_guard<std::mutex> lock(ahead_mu);
             Ahead& a = ahead_all[this];
             if (a.t.joinable()) a.t.join();
@@ -436,13 +445,21 @@ bool PlainModel::prompt_chunks_hy4flash(const int32_t* tokens, int64_t n, int64_
             // the chunk's staging on the host: the tokens, the embeddings, the records, Engram's rows
             for (int64_t t = 0; t < T; ++t) {
                 const int32_t tok = tokens[c0 + t];
-                if (tok < 0 || tok >= n_vocab_ ||
-                    (need_emb && !k::cpu::native_row_to_float(emb_type_, emb_ + (size_t) tok * emb_row_, P.emb + t * N, N))) {
+                const float* irow = img_at(p0 + t);
+                if (tok < 0 || tok >= n_vocab_) {
                     err = "plain prompt: a token is out of the vocabulary";
                     return false;
                 }
+                if (need_emb) {
+                    if (irow != nullptr) {
+                        std::memcpy(P.emb + t * N, irow, (size_t) N * 4);
+                    } else if (!k::cpu::native_row_to_float(emb_type_, emb_ + (size_t) tok * emb_row_, P.emb + t * N, N)) {
+                        err = "plain prompt: a token is out of the vocabulary";
+                        return false;
+                    }
+                }
                 if (p0 + t >= opt_.max_cells) { err = "plain prompt: the context is full"; return false; }
-                h_dtok_[p0 + t] = tok;
+                h_dtok_[p0 + t] = irow != nullptr ? -1 : tok;
                 P.h_meta[t] = (int32_t) (p0 + t);
                 P.h_meta[U + t] = (int32_t) ((p0 + t) / KP);   // the pools that end before the token's own group
             }
@@ -507,6 +524,7 @@ bool PlainModel::prompt_chunks_hy4flash(const int32_t* tokens, int64_t n, int64_
                          routes.empty() || ml < 0 ? nullptr : routes.data() + ml * P.T * K))
                     return false;
                 k::glm5_hc_post(P.moe_out, P.g_hs, P.g_post, P.g_comb, P.g_hs, N, T, cs);
+                progress_tick();   // the serve watchdog: cold file-tier expert reads across 42 layers are slow, not stuck
             }
             if (!last() && !strata::gpu::copy_async(hand, P.g_hs, (size_t) (T * kHC * N) * 4, cs)) {
                 err = std::string("plain prompt: the rows to the next GPU: ") + strata::gpu::last_error();
@@ -571,6 +589,7 @@ bool PlainModel::prompt_chunks_hy4flash(const int32_t* tokens, int64_t n, int64_
                 err = std::string("plain prompt: ") + strata::gpu::last_error();
                 return false;
             }
+            progress_beat();
             mark(13);
             if (!routes.empty()) {   // the prompt's routings, as plain_prompt.cpp counts them (the trunk's layers)
                 for (int64_t ml : moe_local_) {

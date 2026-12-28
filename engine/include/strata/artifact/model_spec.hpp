@@ -345,20 +345,24 @@ struct ModelSpec {
 
 namespace detail {
 
-inline const MetaValue* spec_get(const GgufFile& g, const std::string& arch, const char* key) {
+template <class G>
+inline const MetaValue* spec_get(const G& g, const std::string& arch, const char* key) {
     return g.get(arch + "." + key);
 }
-inline int64_t spec_int(const GgufFile& g, const std::string& arch, const char* key, int64_t dflt = 0) {
+template <class G>
+inline int64_t spec_int(const G& g, const std::string& arch, const char* key, int64_t dflt = 0) {
     const MetaValue* v = spec_get(g, arch, key);
     if (!v || !v->is_num()) return dflt;
     return (int64_t) v->u;
 }
-inline double spec_num(const GgufFile& g, const std::string& arch, const char* key, double dflt = 0) {
+template <class G>
+inline double spec_num(const G& g, const std::string& arch, const char* key, double dflt = 0) {
     const MetaValue* v = spec_get(g, arch, key);
     return v && v->is_num() ? v->num() : dflt;
 }
 /// A key written either as one number or as one number per layer (llama.cpp's get_key_or_arr).
-inline bool spec_per_layer(const GgufFile& g, const std::string& arch, const char* key, int64_t n,
+template <class G>
+inline bool spec_per_layer(const G& g, const std::string& arch, const char* key, int64_t n,
                            std::vector<double>& out) {
     out.clear();
     const MetaValue* v = spec_get(g, arch, key);
@@ -384,7 +388,8 @@ inline bool spec_per_layer(const GgufFile& g, const std::string& arch, const cha
 
 namespace detail {
 
-inline bool spec_uarr(const GgufFile& g, const std::string& arch, const char* key, std::vector<uint64_t>& out) {
+template <class G>
+inline bool spec_uarr(const G& g, const std::string& arch, const char* key, std::vector<uint64_t>& out) {
     out.clear();
     const MetaValue* v = spec_get(g, arch, key);
     if (!v || v->type != MetaType::ARRAY) return false;
@@ -394,11 +399,12 @@ inline bool spec_uarr(const GgufFile& g, const std::string& arch, const char* ke
 
 }  // namespace detail
 
-inline bool read_engram(const GgufFile& g, ModelSpec& s, std::string& err);
+template <class G> inline bool read_engram(const G& g, ModelSpec& s, std::string& err);
 
 /// DeepSeek-V4.1-Flash's own keys and their consistency, as llama.cpp's deepseek4.cpp and deepseek41.cpp check them
 /// (load_arch_hparams).  Called by read_model_spec after the common keys.
-inline bool read_deepseek41(const GgufFile& g, ModelSpec& s, std::string& err) {
+template <class G>
+inline bool read_deepseek41(const G& g, ModelSpec& s, std::string& err) {
     using namespace detail;
     const std::string& A = s.arch_name;
     const char* required[] = {"attention.q_lora_rank", "attention.sliding_window", "attention.output_group_count",
@@ -491,7 +497,8 @@ inline bool read_deepseek41(const GgufFile& g, ModelSpec& s, std::string& err) {
 
 /// XeMaya: Engram's keys (the PLE n-gram hash with one set of constants per Engram layer), shared by DeepSeek-V4.1-
 /// Flash and Hy4-flash; nothing when the file has no `ple.layers`.
-inline bool read_engram(const GgufFile& g, ModelSpec& s, std::string& err) {
+template <class G>
+inline bool read_engram(const G& g, ModelSpec& s, std::string& err) {
     using namespace detail;
     const std::string& A = s.arch_name;
     const int64_t n = s.n_layer;
@@ -651,7 +658,8 @@ inline bool read_ernie55_config_json(const std::string& cfg, ModelSpec& s, std::
 
 /// XeMaya: Hy4-flash's own keys and their consistency, as llama.cpp's hy-v4-flash.cpp (PR #32517) checks them
 /// (load_arch_hparams).  Called by read_model_spec after the common keys.
-inline bool read_hy4flash(const GgufFile& g, ModelSpec& s, std::string& err) {
+template <class G>
+inline bool read_hy4flash(const G& g, ModelSpec& s, std::string& err) {
     using namespace detail;
     const std::string& A = s.arch_name;
     const char* required[] = {"attention.q_lora_rank", "attention.kv_lora_rank", "attention.key_length_mla",
@@ -716,9 +724,86 @@ inline bool read_hy4flash(const GgufFile& g, ModelSpec& s, std::string& err) {
     return read_engram(g, s, err);
 }
 
+/// Hy4-flash's ordinary-projection type gate, separate from the shape read above.  A correct header does not make
+/// its quant types executable.  The loader calls this before creating a GPU stream; upload() remains the authority
+/// for every other type and for the final safety check.
+//
+// Only the W projections in load_hblock are listed here.  Norms, router/indexer matrices widened by upload_f32,
+// output.weight (the BF16 head path), token_embd.weight (host row decoding), and ffn_*_exps.weight (the native
+// expert path) are deliberately not ordinary projections.  Thus type 40 in an expert tensor is not treated as
+// evidence for an ordinary MMVQ kernel, and this gate does not claim that the expert path is runtime-qualified.
+inline bool hy4flash_block_tensor(const std::string& name, int64_t& block, std::string& suffix) {
+    block = -1;
+    suffix.clear();
+    if (name.compare(0, 4, "blk.") != 0) return false;
+    const size_t dot = name.find('.', 4);
+    if (dot == std::string::npos || dot == 4) return false;
+    int64_t n = 0;
+    for (size_t i = 4; i < dot; ++i) {
+        const char c = name[i];
+        if (c < '0' || c > '9') return false;
+        const int digit = c - '0';
+        if (n > (INT64_MAX - digit) / 10) return false;
+        n = n * 10 + digit;
+    }
+    block = n;
+    suffix = name.substr(dot + 1);
+    return !suffix.empty();
+}
+
+inline bool hy4flash_ordinary_projection(const std::string& suffix) {
+    static const char* const names[] = {
+        "attn_q_a.weight", "attn_q_b.weight", "attn_kv_a_mqa.weight", "attn_k_b.weight", "attn_v_b.weight",
+        "attn_output.weight", "attn_gate.weight", "engram_kv.weight", "ffn_gate.weight", "ffn_up.weight",
+        "ffn_down.weight", "ffn_gate_shexp.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight",
+        "ffn_routed_down.weight", "ffn_routed_up.weight", "nextn.eh_proj.weight"};
+    for (const char* name : names)
+        if (suffix == name) return true;
+    return false;
+}
+
+/// The known ordinary-projection refusals, or nullptr when upload() must decide the type.
+inline const char* hy4flash_projection_type_refusal(uint32_t type) {
+    switch (type) {
+    case 0:
+        return "F32 ordinary projections are refused by the Hy4-flash native block";
+    case 30:
+        return "BF16 ordinary projections are refused by the Hy4-flash native block";
+    case 40:
+        return "NVFP4/type 40 is outside the ordinary MMVQ list; no Hy4-flash projection kernel is qualified";
+    default:
+        return nullptr;
+    }
+}
+
+/// Check the ordinary projections in [first_layer, last_layer) in one shard.  This is a static type gate, not a
+/// runtime-support claim; missing tensors and all numerical/kernel behavior remain for the loader and qualification.
+inline bool check_hy4flash_projection_types(const GgufFile& g, int64_t first_layer, int64_t last_layer,
+                                            std::string& err) {
+    err.clear();
+    if (first_layer < 0 || last_layer < first_layer) {
+        err = "Hy4-flash projection check has an invalid layer range";
+        return false;
+    }
+    for (const TensorInfo& t : g.tensors()) {
+        int64_t block = -1;
+        std::string suffix;
+        if (!hy4flash_block_tensor(t.name, block, suffix) || block < first_layer || block >= last_layer ||
+            !hy4flash_ordinary_projection(suffix))
+            continue;
+        const char* why = hy4flash_projection_type_refusal(t.type);
+        if (why == nullptr) continue;
+        err = "Hy4-flash tensor " + t.name + " (block " + std::to_string(block) + ") is " + t.type_name() +
+              " (type " + std::to_string(t.type) + "): " + why;
+        return false;
+    }
+    return true;
+}
+
 /// XeWay: NemoChonk (Mistral 5 Nano).  llama_model_nemochonk::load_arch_hparams's keys and checks (llama.cpp
 /// 80ca635e13fe), after read_model_spec's common part has read the layers, heads, SSM sizes and n_head_kv.
-inline bool read_nemochonk(const GgufFile& g, ModelSpec& s, int64_t n_all, std::string& err) {
+template <class G>
+inline bool read_nemochonk(const G& g, ModelSpec& s, int64_t n_all, std::string& err) {
     using namespace detail;
     const std::string& A = s.arch_name;
     const char* required[] = {"attention.layer_norm_epsilon", "attention.indexer.head_count",
@@ -809,7 +894,8 @@ inline bool read_nemochonk(const GgufFile& g, ModelSpec& s, int64_t n_all, std::
 
 /// Reads the shape of the model `g` holds (its first shard, which carries the metadata).  Returns false with a
 /// reason naming the key or value at fault.
-inline bool read_model_spec(const GgufFile& g, ModelSpec& s, std::string& err) {
+template <class G>
+inline bool read_model_spec(const G& g, ModelSpec& s, std::string& err) {
     using namespace detail;
     s = ModelSpec{};
     const MetaValue* a = g.get("general.architecture");

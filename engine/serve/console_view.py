@@ -29,6 +29,9 @@ SPLIT = re.compile(r"layer split: \w+? ?runs layers (\d+)-(\d+), expert cache (\
 IN_RAM = re.compile(r"resident CPU experts: [\d.]+ GiB, (\d+) experts")
 OTHER_HALF = re.compile(r"tensor parallel: \w+ holds all (\d+) experts of its half")
 WHOLE = re.compile(r"layer (\d+) loaded on GPU (\d+) \(([\d.]+) GiB[^)]*\)(?:, (\d+) experts \(moe (\d+)\))?")
+PLAIN_TIER = re.compile(r"xestrata plain: (\d+) MoE layers x (\d+) experts, (\d+) VRAM slots")
+PLAIN_RAM = re.compile(r"xestrata plain: the experts outside the VRAM tier in RAM: [\d.]+ GiB \((\d+) experts")
+PLAIN_DONE = re.compile(r"(?:xestrata plain: a layer split:|xestrata aux cpus:|xestrata \([^)]+\): )")
 PAIRS = re.compile(r"profile .*: (\d+) ranked pairs")
 BAD = re.compile(r"\b(fatal|error|failed|failure|device_lost|non-finite|out of memory|refused)\b", re.I)
 WARN = re.compile(r"\b(warning|warn|falls? back|stalled|retry|retrying|does not fit)\b", re.I)
@@ -124,11 +127,29 @@ def read_live_usage(path: str | None, layers: int, experts: int):
     return [v[0] for v in struct.iter_unpack("<I", counts)]
 
 
+def plain_start_counts(text: str) -> dict | None:
+    """Placement counts from `xestrata plain:` tiered MoE startup lines (Hy4.1-Flash, Hy4-Flash, GLM-5.3, Qwen3.6)."""
+    stages = [(int(la), int(ex), int(sl)) for la, ex, sl in PLAIN_TIER.findall(text)]
+    if not stages:
+        return None
+    experts = stages[0][1]
+    later = []
+    offset = stages[0][0]
+    for la, _ex, sl in stages[1:]:
+        later.append({"first": offset, "last": offset + la - 1, "slots": sl})
+        offset += la
+    ram = PLAIN_RAM.search(text)
+    done = PLAIN_DONE.search(text) is not None
+    return {"slots": stages[0][2], "later": later, "ram": int(ram.group(1)) if ram else 0,
+            "tensor": False, "other_half": None, "pairs": offset * experts,
+            "layers": offset, "experts": experts, "done": done}
+
+
 def start_counts(text: str) -> dict | None:
     """The counts of a start's lines, or None before the engine has sized its cache (or when it has none)."""
     m = CACHE.search(text)
     if not m:
-        return None
+        return plain_start_counts(text)
     later = [{"first": int(a), "last": int(b), "slots": int(n)} for a, b, n in SPLIT.findall(text)]
     ram, half, pairs = IN_RAM.search(text), OTHER_HALF.search(text), PAIRS.search(text)
     return {"slots": int(m.group(1)), "later": later, "ram": int(ram.group(1)) if ram else 0,
@@ -213,7 +234,7 @@ def place(counts: dict, ranking) -> dict:
     profile has no FREQ histogram.  Tensor rows count a mirrored pair on each card, but its RAM or disk copy once.
     """
     later = sorted(counts["later"], key=lambda c: c["first"])
-    layers, experts, ranked = ranking[:3] if ranking else (None, None, [])
+    layers, experts, ranked = ranking[:3] if ranking else (counts.get("layers"), counts.get("experts"), [])
     heat = ranking[3] if ranking and len(ranking) > 3 else None
     if heat is not None and len(heat) != layers * experts:
         heat = None
@@ -357,6 +378,12 @@ class Experts:
                     live_heat = read_live_usage(live, ranking[0], ranking[1])
                     if live_heat is not None:
                         ranking = (ranking[0], ranking[1], ranking[2], live_heat)
+                elif not ranking and live and live_at is not None and self.counts.get("layers") and self.counts.get("experts"):
+                    nl, ne = int(self.counts["layers"]), int(self.counts["experts"])
+                    live_heat = read_live_usage(live, nl, ne)
+                    if live_heat is not None:
+                        synth = [(la, e) for e in range(ne) for la in range(nl)]
+                        ranking = (nl, ne, synth, live_heat)
                 view = {"known": True, "ranked_at": at, "live_at": live_at if live_heat is not None else None,
                         **place(self.counts, ranking)}
                 self.key, self.view = full, view

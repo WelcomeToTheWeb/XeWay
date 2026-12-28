@@ -8,6 +8,7 @@
 // The ggml authors, see third_party/main/ggml/LICENSE.  Written for correctness first: each kernel is checked by
 // ds41_parity against a host reference; the decode path's speed work comes after the block runs end to end.
 #include "strata/kernels/ds41.hpp"
+#include "strata/kernels/mrope.hpp"
 #include "strata/core/runtime.hpp"
 #define STRATA_DEVICE_ARCH_TAG_TU xe_ds41
 #include "strata/kernels/device_arch_tag.hpp"
@@ -343,6 +344,7 @@ void ds41_rope(float* x, const int32_t* pos, const Ds41Rope& r, bool inverse, in
         corr[1] = std::fmin((float) (r.n_rot - 1), std::ceil(corr_dim(r.beta_slow)));
     }
     const float theta_scale = std::pow(r.freq_base, -2.0f / (float) r.n_rot);
+    const MRope mtab = mrope_for(r.n_rot);
     const float c0 = corr[0], c1 = corr[1], fs = r.freq_scale, ef = r.ext_factor, af = r.attn_factor;
     const int half = r.n_rot / 2, off = r.offset;
     const float sin_sign = inverse ? -1.0f : 1.0f;
@@ -353,7 +355,7 @@ void ds41_rope(float* x, const int32_t* pos, const Ds41Rope& r, bool inverse, in
             const int64_t row = i / half;              // token t's head row
             const int64_t t = row / rows;
             // ggml_rope_cache_init: theta = p theta_scale^i, by repeated products in float as ggml
-            float theta_extrap = (float) pos[t];
+            float theta_extrap = (float) mrope_pos(mtab, pos[t], p2);
             for (int k = 0; k < p2; ++k) theta_extrap *= theta_scale;
             const int i0 = 2 * p2;
             const float theta_interp = fs * theta_extrap;

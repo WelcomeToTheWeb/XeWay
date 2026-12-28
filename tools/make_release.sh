@@ -51,6 +51,18 @@ FEATURES_ALL=""
 features_of() {   # what xeway may offer for an engine folder (xeway release_has): the engines' own strings tell
     local d=$1 f=""
     grep -q STRATA_SHARE_PIECE "$d/xestrata-engine" && f="$f shared-pass"
+    # Hy4.1-Flash's native ordinary-projection refusal; generic hy_v4_flash also occurs in older engines.
+    if grep -qa "F32 ordinary projections are refused by the Hy4-flash native block" "$d/xestrata-engine"; then
+        f="$f hy4flash"
+        if [ -f "$E/tools/hy4flash_mtp_q8.py" ] && grep -qa "Hy4-flash's MTP block drafts" "$d/xestrata-engine"; then
+            f="$f hy4flash-mtp"
+        fi
+        if grep -qa "nemochonk and hy_v4_flash" "$d/xestrata-engine" && \
+           grep -qa "plain model: --ple-gguf:" "$d/xestrata-engine" && \
+           [ -x "$d/xestrata-vision" ] && grep -qa "hy_v4_flash projector tensors" "$d/xestrata-vision"; then
+            f="$f hy4flash-vision"
+        fi
+    fi
     # layers whose gate and up experts differ in type: the engine reads their packs (xs3) and the packer writes them
     grep -qa "XeStrata's xs1-xs3" "$d/xestrata-engine" && grep -q '"xs3[:"]' "$E/tools/iq_pack.py" && f="$f mixed-experts"
     # NemoChonk's runner with MXFP4 experts (the catalog's "needs"), plus Pixtral vision when built in
@@ -59,7 +71,7 @@ features_of() {   # what xeway may offer for an engine folder (xeway release_has
         # the runtime gate too: plain_generate.cpp's --vision arch allowlist must name nemochonk, or the engine
         # silently turns --vision off at startup and every image request 400s (found in Phase 4 window 3)
         if grep -qa "the model has no \[IMG\] token" "$d/xestrata-engine" && \
-           grep -qa "muse-glimmer and nemochonk" "$d/xestrata-engine" && \
+           grep -qaE "muse-glimmer(,| and) nemochonk" "$d/xestrata-engine" && \
            [ -x "$d/xestrata-vision" ] && grep -qa "Pixtral image sides" "$d/xestrata-vision" && \
            [ -f "$E/serve/mistral5.py" ] && grep -q "def expand_image_ids" "$E/serve/mistral5.py"; then
             f="$f nemochonk-vision"

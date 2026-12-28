@@ -7472,13 +7472,23 @@ class Service:
             rec["tool_calls"] = list(rec["tool_calls"].values())
             self.debug_log.request({k: v for k, v in rec.items() if not k.startswith("_")})
 
+    def _image_markers(self) -> tuple[str, str]:
+        """Return (image_pad_token, vision_start_token) for the active template/tokenizer."""
+        if getattr(self.template, "think_end_glued", False):
+            for sfx in ("", ":opensource", ":6124c78e"):
+                pad_s = f"<｜hy_image▁pad{sfx}｜>"
+                start_s = f"<｜hy_image▁start{sfx}｜>"
+                if len(self.tok.encode(pad_s, parse_special=True)) == 1 and len(self.tok.encode(start_s, parse_special=True)) == 1:
+                    return pad_s, start_s
+        return IMAGE_PAD, VISION_START
+
     def debug_prompt(self, ids, keys) -> None:
         """The prompt the engine reads, for the debug chat log: each picture's image tokens as one marker."""
         rec = getattr(self.request_trace, "debug", None)
         if rec is None:
             return
         try:
-            pad_tok = "[IMG]" if getattr(self, "mistral5", False) else IMAGE_PAD
+            pad_tok = "[IMG]" if getattr(self, "mistral5", False) else self._image_markers()[0]
             pad = self.tok.encode(pad_tok, parse_special=True)[0]
             parts: list[str] = []
             run: list[int] = []
@@ -8209,8 +8219,9 @@ class Service:
                     raise ValueError("this tokenizer is missing Mistral 5's [IMG] / [IMG_END] control tokens")
                 pad, img_end = img_ids[0], end_ids[0]
             elif not getattr(self, "glimmer", False):
-                pad = self.tok.encode(IMAGE_PAD, parse_special=True)[0]
-                start = self.tok.encode(VISION_START, parse_special=True)[0]
+                pad_tok_str, start_tok_str = self._image_markers()
+                pad = self.tok.encode(pad_tok_str, parse_special=True)[0]
+                start = self.tok.encode(start_tok_str, parse_special=True)[0]
 
             # Extract video frames and download image URLs outside the FIFO so slow ffmpeg/network I/O never stalls
             # other requests waiting on the GPU.
@@ -8326,7 +8337,7 @@ class Service:
             # one <|image_pad|> per image -> one per image token.  Only the markers the template writes for an image
             # (right after <|vision_start|>) are images: the same text inside a message (an agent reading these docs,
             # #150) is kept as plain text, or it took an image's place and the counts no longer matched.
-            literal = self.tok.encode(IMAGE_PAD, parse_special=False)
+            literal = self.tok.encode(pad_tok_str, parse_special=False)
             out, k = [], 0
             for j, t in enumerate(ids):
                 if t == pad and j > 0 and ids[j - 1] == start:
@@ -8500,7 +8511,8 @@ class Service:
         tmpl_thinking = getattr(self.template, "thinking", None)
         if isinstance(tmpl_thinking, dict) and not tmpl_thinking.get("levels"):
             return ids, False, max_new
-        return ids, kwargs.get("enable_thinking", True) is not False, max_new
+        no_think = kwargs.get("enable_thinking", True) is False or kwargs.get("reasoning_effort") == "no_think"
+        return ids, not no_think, max_new
 
     PREFIX_END = "\u0001strata-prefix-end\u0001"   # where a message's shared part ends in the rendered prompt
 
@@ -8540,7 +8552,8 @@ class Service:
             marked, marked_tools, changed = mark_think_literals(msgs, tools, literals)
             effort = kwargs.get("reasoning_effort")
             qwen4 = getattr(self.template, "qwen4_efforts", False)
-            off = kwargs.get("enable_thinking") is False or (qwen4 and effort == "off")
+            off = (kwargs.get("enable_thinking") is False or effort == "no_think"
+                   or (qwen4 and effort == "off"))
             default_efforts = (None, "", "high") if qwen4 else (None, "", "xhigh", "high")
             kw = ({k: v for k, v in kwargs.items() if k not in ("reasoning_effort", "enable_thinking", "reasoning")}
                   if self.effort_end and (getattr(self, "inkling", False) or off
@@ -17274,6 +17287,13 @@ def _run_main(state: dict[str, Any], stop_requested: threading.Event) -> int:
             print("[xestrata] this pack has no Muse Glimmer ATEM chat template; using the owned Glimmer template",
                   flush=True)
         template = ChatTemplate(tpl)
+    elif frontend_api.is_hy41flash(cfg):
+        try:
+            hy_tpl = frontend_api.hy41flash_template_path(cfg, tpath)
+        except ValueError as ex:
+            ap.error(str(ex))
+        assert hy_tpl is not None
+        template = ChatTemplate(hy_tpl)
     elif has_rad:
         import strata_tokenizer as ST
         rad_tpl = ST.rad_chat_template(tpath)
@@ -17565,8 +17585,11 @@ def _run_main(state: dict[str, Any], stop_requested: threading.Event) -> int:
         raise SystemExit(f"[xestrata] config \"env_to_user\" must be true or false, not {etu!r}")
     import serve.frontend as _frontend
     _frontend.ENV_TO_USER = etu
-    _frontend.set_family(("glimmer" if getattr(svc.template, "glimmer_pinned", True) else "glimmer_upstream")
-                         if svc.glimmer else "inkling2" if svc.inkling else None)
+    family = (("glimmer" if getattr(svc.template, "glimmer_pinned", True) else "glimmer_upstream")
+              if svc.glimmer else "inkling2" if svc.inkling else None)
+    if getattr(svc.template, "hy4_four_efforts", False):
+        family = frontend_api.HY41FLASH_FAMILY
+    _frontend.set_family(family)
     rs = cfg.get("repeat_stop_tokens", REPEAT_STOP_TOKENS)   # #606: opt-out with 0
     if isinstance(rs, bool) or not isinstance(rs, int) or rs < 0:
         raise SystemExit(f"[xestrata] config \"repeat_stop_tokens\" must be a whole number >= 0 (0 = off), not {rs!r}")

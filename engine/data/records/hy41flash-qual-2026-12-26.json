@@ -1,0 +1,235 @@
+{
+  "passed": 14,
+  "total": 14,
+  "all_ok": true,
+  "saved_conv_files": [
+    "2b41c836c68844b8.xsp",
+    "585acdf10de883e7.xsp"
+  ],
+  "results": [
+    {
+      "name": "cli_refuse_batch",
+      "ok": true,
+      "rc": 1,
+      "elapsed_s": 0.47,
+      "expected": "--batch is not supported for Hy4-flash",
+      "output_tail": "xestrata (hy_v4_flash): plain model: --batch is not supported for Hy4-flash"
+    },
+    {
+      "name": "cli_refuse_kv_int8",
+      "ok": true,
+      "rc": 1,
+      "elapsed_s": 0.3,
+      "expected": "--kv int8 is not available for Hy4-flash",
+      "output_tail": "xestrata (hy_v4_flash): plain model: --kv int8 is not available for Hy4-flash"
+    },
+    {
+      "name": "cli_refuse_bf16_nextn",
+      "ok": true,
+      "rc": 1,
+      "elapsed_s": 0.31,
+      "expected": "BF16 ordinary projections are refused",
+      "output_tail": "xestrata (hy_v4_flash): plain model: Hy4-flash tensor blk.42.attn_gate.weight (block 42) is BF16 (type 30): BF16 ordinary projections are refused by the Hy4-flash native block (embedded NextN); load only the text trunk with --draft off (--spec 0), or use a separately qualified --mtp-gguf"
+    },
+    {
+      "name": "serve_ready",
+      "ok": true,
+      "ready_s": 426.09,
+      "last_health": [
+        200,
+        {
+          "status": "ok",
+          "max_context": 32768,
+          "model": "xeway-hy41flash-angelslim-q4-k-m",
+          "model_label": null,
+          "images": false,
+          "api_key": false,
+          "image_generation": false,
+          "image_only": false,
+          "llm": true,
+          "web_search": false,
+          "image_note": null,
+          "image_defaults": null,
+          "image_models": null,
+          "image_text_gpu": null,
+          "image_gpus": [],
+          "video": null,
+          "thinking": {
+            "levels": [
+              "none",
+              "low",
+              "high",
+              "max"
+            ],
+            "default": "high"
+          },
+          "kept_replies": true,
+          "disk_warning": null,
+          "debug_chat_log": false,
+          "translation": null,
+          "loaded": true,
+          "service": "strata"
+        }
+      ],
+      "proc_rc": null
+    },
+    {
+      "name": "v1_models",
+      "ok": true,
+      "code": 200,
+      "models": [
+        "xeway-hy41flash-angelslim-q4-k-m"
+      ]
+    },
+    {
+      "name": "greedy_repeatability",
+      "ok": true,
+      "c1": 200,
+      "c2": 200,
+      "dt1_s": 81.46,
+      "dt2_s": 4.68,
+      "text1": "The capital of France is Paris.",
+      "text2": "The capital of France is Paris.",
+      "rc1": null,
+      "usage1": {
+        "prompt_tokens": 37,
+        "completion_tokens": 8,
+        "total_tokens": 45,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "completion_tokens_details": {
+          "reasoning_tokens": 0
+        }
+      }
+    },
+    {
+      "name": "sampled_sanity",
+      "ok": true,
+      "code": 200,
+      "dt_s": 39.76,
+      "finish": "length",
+      "text": "Two primary colors are **red** and **blue**.\n\n*(Note: In the traditional RYB color model used in"
+    },
+    {
+      "name": "streaming_and_stop",
+      "ok": true,
+      "code": 200,
+      "done": true,
+      "chunks": 6,
+      "dt_s": 17.82,
+      "text": "1,2,3,"
+    },
+    {
+      "name": "reasoning_efforts",
+      "ok": true,
+      "none": {
+        "code": 200,
+        "ok": true,
+        "dt_s": 6.95,
+        "rc_len": 0,
+        "c_len": 2,
+        "rc_head": "",
+        "c_head": "42"
+      },
+      "low": {
+        "code": 200,
+        "ok": true,
+        "dt_s": 25.69,
+        "rc_len": 140,
+        "c_len": 2,
+        "rc_head": "We need answer simple arithmetic. Need compute 17+25 = 42. Need final just numbe",
+        "c_head": "42"
+      },
+      "high": {
+        "code": 200,
+        "ok": true,
+        "dt_s": 10.5,
+        "rc_len": 178,
+        "c_len": 0,
+        "rc_head": "We need answer simple arithmetic. Need compute 17+25 = 42. Need final just numbe",
+        "c_head": ""
+      },
+      "max": {
+        "code": 200,
+        "ok": true,
+        "dt_s": 11.78,
+        "rc_len": 159,
+        "c_len": 0,
+        "rc_head": "We need answer simple arithmetic. Need compute 17+25 = 42. Need final just numbe",
+        "c_head": ""
+      },
+      "invalid_400": {
+        "code": 400,
+        "ok": true,
+        "body": "{'error': {'type': 'invalid_request_error', 'message': \"unknown reasoning effort 'bogus_effort': use none, low, medium, high or max\", 'param': None, 'code': Non"
+      }
+    },
+    {
+      "name": "tool_calls_and_results",
+      "ok": true,
+      "ct1": 200,
+      "tc_ok": true,
+      "tool_calls": [
+        {
+          "id": "call_730e5d3be8dc41bbbdaae51d",
+          "type": "function",
+          "function": {
+            "name": "get_weather",
+            "arguments": "{\"city\":\"Tokyo\"}"
+          }
+        }
+      ],
+      "ct2": 200,
+      "t_res_ok": true,
+      "turn2_text": "The current weather in Tokyo is 22\u00b0C and sunny.",
+      "dt_s": 73.64
+    },
+    {
+      "name": "structured_json_and_schema",
+      "ok": true,
+      "j1_ok": true,
+      "j1": {
+        "city": "Rome",
+        "country": "Italy"
+      },
+      "j2_ok": true,
+      "j2": {
+        "name": "blue",
+        "hex": "#0000FF"
+      },
+      "dt_s": 50.77
+    },
+    {
+      "name": "context_needle_cache_overlimit",
+      "ok": true,
+      "n1_ok": true,
+      "dt_n1_s": 110.88,
+      "prompt_tokens": 2543,
+      "n1_text": "COBALT-FALCON-9472",
+      "n2_ok": true,
+      "dt_n2_s": 3.29,
+      "n2_text": "9472",
+      "over_ok": true,
+      "c_over": 400,
+      "r_over": "{'error': {'type': 'invalid_request_error', 'message': 'request exceeds the context window: prompt (36025 tokens) leaves no room to answer in the context (32768"
+    },
+    {
+      "name": "concurrency_queue_and_cancel",
+      "ok": true,
+      "q_ok": true,
+      "alpha": "ALPHA",
+      "omega": "OMEGA",
+      "cancel_ok": true,
+      "post_cancel": "ZEBRA",
+      "dt_s": 11.56
+    },
+    {
+      "name": "anthropic_v1_messages",
+      "ok": true,
+      "code": 200,
+      "dt_s": 1.23,
+      "resp": "{'id': 'msg_877c3afe89f342479545f96d', 'type': 'message', 'role': 'assistant', 'model': 'xeway-hy41flash-angelslim-q4-k-m', 'content': [{'type': 'text', 'text': 'OK'}], 'stop_reaso"
+    }
+  ]
+}

@@ -1,0 +1,170 @@
+{
+  "date": "2026-12-26T16:41:17-0500",
+  "release": "release/xeway-1.3.2-hy41",
+  "checks": {
+    "failure_injection": {
+      "ok": true,
+      "missing_shard_refused": {
+        "ok": true,
+        "rc": 2,
+        "stderr_tail": [
+          "xestrata: cannot open /tmp/opencode/nonexistent-hy41-shard1.gguf"
+        ]
+      },
+      "corrupt_mtp_refused": {
+        "ok": true,
+        "rc": 2,
+        "stderr_tail": [
+          "xestrata (hy_v4_flash): needs --tokens and --max-new >= 1"
+        ]
+      },
+      "nonfeature_release_refused": {
+        "ok": true,
+        "err": "release release/xeway-1.3.1 does not list BUILDINFO feature hy4flash required by Hy4.1-Flash (AngelSlim)",
+        "refused": true
+      }
+    },
+    "xeway_start": {
+      "ok": true,
+      "start_s": 311.75,
+      "out": "starting xeway-hy41flash-angelslim-q4-k-m on xe0 + xe1 + xe2, 127.0.0.1:33123 (behind the router on 32123) ...\nthe router answers on port 32123\nxeway-hy41flash-angelslim-q4-k-m is ready on port 33123 (110 s)"
+    },
+    "xeway_status": {
+      "ok": true,
+      "server_port": 33123,
+      "status": "router on :32123 (network): 1 model behind it\nserver pid 481249, config xeway-hy41flash-angelslim-q4-k-m\nup 1m50s, ready on port 33123, this machine only, xe0 + xe1 + xe2\nrequests 0, in flight 0\nram: 14.5/91.7 GiB\nxe0 Arc Pro B70 03:00.0, busy 3%, VRAM 30.5/31.9 GiB, 56 C (mem 56 C), 97 W, 2800/2800 MHz, layers 0-22, PCIe Gen4 x16 of Gen5 x16\nxe1 Arc Pro B70 07:00.0, busy 0%, VRAM 23.2/31.9 GiB, 63 C (mem 64 C), 89 W, 2560/2800 MHz, layers 23-32, PCIe Gen4 x4 of Gen5 x16\nxe2 Arc Pro B70 0d:00.0, busy 0%, VRAM 26.1/31.9 GiB, 56 C (mem 60 C), 70 W, 2320/2800 MHz, layers 33-41, PCIe Gen4 x4 of Gen5 x16\n(XPUs from xpumd)"
+    },
+    "router_surface": {
+      "ok": true,
+      "models": [
+        "xeway-hy41flash-angelslim-q4-k-m"
+      ],
+      "reply": "ROUTER_OK",
+      "dt_s": 8.9
+    },
+    "web_console": {
+      "ok": true,
+      "xpu_stage_cards": [
+        {
+          "pci": "0000:03:00.0",
+          "layers": "auto",
+          "stage": 0
+        },
+        {
+          "pci": "0000:07:00.0",
+          "layers": "auto",
+          "stage": 1
+        },
+        {
+          "pci": "0000:0d:00.0",
+          "layers": "auto",
+          "stage": 2
+        }
+      ],
+      "experts_summary": {
+        "known": true,
+        "layers": 42,
+        "experts": 512,
+        "cards": [
+          {
+            "first": 0,
+            "last": 21,
+            "slots": 5943,
+            "held": 5943
+          },
+          {
+            "first": 22,
+            "last": 31,
+            "slots": 5120,
+            "held": 5120
+          },
+          {
+            "first": 32,
+            "last": 41,
+            "slots": 5120,
+            "held": 5120
+          }
+        ],
+        "ram": 0,
+        "disk": 5321,
+        "usage": "counts",
+        "units_len": 21504,
+        "usage_sum": 246128
+      },
+      "log_lines": 46
+    },
+    "restart_and_restore": {
+      "ok": true,
+      "restart_s": 233.7,
+      "cold_s": 23.52,
+      "after_restart_s": 8.04,
+      "cached_tokens": 2365,
+      "seed": "COBALT-PRISM-7742",
+      "followup": "7742"
+    },
+    "soak_24_mixed": {
+      "ok": true,
+      "passed": 24,
+      "total": 24,
+      "failed": [],
+      "elapsed_s": 62.54,
+      "mem_before_gib": {
+        "MemTotal": 91.72,
+        "MemAvailable": 77.15,
+        "SwapTotal": 8.0,
+        "SwapFree": 7.06,
+        "SwapUsed": 0.94
+      },
+      "mem_after_gib": {
+        "MemTotal": 91.72,
+        "MemAvailable": 76.36,
+        "SwapTotal": 8.0,
+        "SwapFree": 7.06,
+        "SwapUsed": 0.94
+      },
+      "swap_delta_gib": 0.0,
+      "service_swap_bytes": 0
+    }
+  },
+  "generated_config": {
+    "exe": "release/xeway-1.3.2-hy41/engine/xestrata-engine",
+    "args": [
+      "--native",
+      "~/.local/share/xestrata/models/angelslim-hy41flash-Q4_K_M/Hy4.1-flash-Q4_K_M-00001-of-00002.gguf",
+      "--max-context",
+      "131072",
+      "--layer-split",
+      "auto",
+      "--split-device",
+      "0000:07:00.0,0000:0d:00.0",
+      "--draft",
+      "auto",
+      "--spec",
+      "3",
+      "--mmap-experts",
+      "--conversation-cache-mib",
+      "4096",
+      "--conversation-cache-slots",
+      "4",
+      "--conversation-cache-min-tokens",
+      "256",
+      "--conversation-save",
+      "~/.local/state/xeway/conv-save-xeway-hy41flash-angelslim-q4-k-m",
+      "--conversation-save-mib",
+      "16384",
+      "--expert-profile-save",
+      "~/.local/state/xeway/expert-profile-xeway-hy41flash-angelslim-q4-k-m.bin",
+      "--expert-usage",
+      "~/.local/state/xeway/xeway-hy41flash-angelslim-q4-k-m.usage",
+      "--mtp-gguf",
+      "~/.local/share/xestrata/models/angelslim-hy41flash-Q4_K_M/Hy4.1-flash-Q4_K_M-mtp-Q8e5.gguf"
+    ],
+    "env": {
+      "ONEAPI_DEVICE_SELECTOR": "level_zero:0,1,2"
+    }
+  },
+  "status_before_stop": "router on :32123 (network): 1 model behind it\nserver pid 506278, config xeway-hy41flash-angelslim-q4-k-m\nup 3m00s, ready on port 33123, this machine only, xe0 + xe1 + xe2\nrequests 31, in flight 0, last 0m01s ago\nlast request: prompt 35 tok at 73 tok/s, 2 generated at 37.6 tok/s\nram: 15.4/91.7 GiB\nxe0 Arc Pro B70 03:00.0, busy 13%, VRAM 30.7/31.9 GiB, 60 C (mem 60 C), 131 W, 2800/2800 MHz, layers 0-22, PCIe Gen4 x16 of Gen5 x16\nxe1 Arc Pro B70 07:00.0, busy 2%, VRAM 23.2/31.9 GiB, 69 C (mem 66 C), 105 W, 2630/2800 MHz, layers 23-32, PCIe Gen4 x4 of Gen5 x16\nxe2 Arc Pro B70 0d:00.0, busy 2%, VRAM 26.2/31.9 GiB, 59 C (mem 64 C), 102 W, 2710/2800 MHz, layers 33-41, PCIe Gen4 x4 of Gen5 x16\n(XPUs from xpumd)",
+  "final_stop_rc": 0,
+  "final_status": "stopped\nrouter on :32123 (network): 0 models behind it\nxe0 Arc Pro B70 03:00.0, busy 8%, VRAM 0.0/31.9 GiB, 58 C (mem 60 C), 101 W, 2300/2800 MHz, PCIe Gen4 x16 of Gen5 x16\nxe1 Arc Pro B70 07:00.0, busy 2%, VRAM 0.0/31.9 GiB, 63 C (mem 64 C), 80 W, 1950/2800 MHz, PCIe Gen4 x4 of Gen5 x16\nxe2 Arc Pro B70 0d:00.0, busy 2%, VRAM 0.2/31.9 GiB, 57 C (mem 60 C), 85 W, 2110/2800 MHz, PCIe Gen4 x4 of Gen5 x16\n(XPUs from xpumd)",
+  "all_ok": true
+}

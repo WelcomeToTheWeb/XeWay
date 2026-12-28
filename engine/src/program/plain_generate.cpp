@@ -1413,6 +1413,11 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
         } else if (arch == "nemochonk") {
             image_pad = token_id(opt.gguf, "[IMG]");
             if (image_pad < 0) image_pad = 10;
+        } else if (arch == "hy_v4_flash") {
+            image_pad = token_id(opt.gguf, "<｜hy_image▁pad｜>");
+            if (image_pad < 0) image_pad = token_id(opt.gguf, "<｜hy_image▁pad:opensource｜>");
+            if (image_pad < 0) image_pad = token_id(opt.gguf, "<｜hy_image▁pad:6124c78e｜>");
+            if (image_pad < 0) image_pad = 120120;
         } else {
             image_pad = token_id(opt.gguf, "<|image_pad|>");
             if (image_pad < 0 && arch == "qwen35") image_pad = 248056;
@@ -5137,6 +5142,7 @@ static void plain_usage(const std::string& arch) {
                  "  --draft-model FILE   the model's DFlash2 pack, or its YASAKANI block drafter .yskn\n"
                  "                       XESTRATA_BDRAFT_SHEAD=auto|off|on selects its output head (default auto)\n"
                  "  --mtp-gguf PATH      Hy4-flash: its MTP draft block in a GGUF of its own, in the model's folder\n"
+                 "  --ple-gguf PATH      Hy4-flash: optional standalone split Engram table GGUF (per_layer_token_embd.weight)\n"
                  "  --qsa-indexer PATH   external QSA indexer weights (QSAW v1 or qsa-indexers.safetensors)\n"
                  "  --qsa on|off         initial runtime QSA sparse attention state (default on for qwen35/sensenova_loop)\n"
                  "  --loop-ckpt PATH     Looped-Qwen3.8-27B adapter checkpoint (.safetensors; sibling .json read beside it)\n"
@@ -5558,6 +5564,7 @@ int plain_main(int argc, char** argv) {
         else if (a == "--draft") opt.draft = next("--draft");
         else if (a == "--draft-model") opt.draft_model = next("--draft-model");
         else if (a == "--mtp-gguf") opt.mtp_gguf = next("--mtp-gguf");   // XeMaya: Hy4-flash's MTP block
+        else if (a == "--ple-gguf") opt.ple_gguf = next("--ple-gguf");   // Hy4-flash: standalone split Engram table GGUF
         else if (a == "--draft-conf") opt.draft_conf = std::strtod(next("--draft-conf"), nullptr);
         else if (a == "--draft-rule") opt.draft_rule = next("--draft-rule");
         else if (a == "--prompt-chunk" || a == "--chunk" || a == "--window") {
@@ -5801,9 +5808,9 @@ int plain_main(int argc, char** argv) {
     if (eos.empty() && arch == "suzume") eos = eos_tokens(gguf, arch);
     }
     if (opt.vision && arch != "qwen35" && arch != "qwen35moe" && arch != "sensenova_loop" &&
-        arch != "inkling2_loop" && arch != "muse-glimmer" && arch != "nemochonk") {
+        arch != "inkling2_loop" && arch != "muse-glimmer" && arch != "nemochonk" && arch != "hy_v4_flash") {
         std::fprintf(stderr, "xestrata (%s): --vision is off: pictures are read for qwen35, qwen35moe, sensenova_loop, "
-                     "inkling2_loop, muse-glimmer and nemochonk\n", arch.c_str());
+                     "inkling2_loop, muse-glimmer, nemochonk and hy_v4_flash\n", arch.c_str());
         opt.vision = false;
     }
     // the CPU: asked for, or a dense model (Qwen3.5, PLaMo 3) on a PC whose SYCL runtime lists no GPU it can use
@@ -6582,11 +6589,12 @@ int plain_main(int argc, char** argv) {
     const double pp = std::chrono::duration<double>(t2 - t1).count(), tg = std::chrono::duration<double>(t3 - t2).count();
     const int64_t routed = model.hits() + model.misses();
     std::fprintf(stderr, "xestrata (%s): load %.1f s, prompt %zu tokens %.2f s (%.1f tok/s), %zu generated %.2f s (%.2f tok/s); "
-                         "VRAM tier %lld of %lld slots filled, %.1f%% of routed experts hit, %lld swaps\n",
+                         "VRAM tier %lld of %lld slots filled, %.1f%% of routed experts hit, %lld swaps (%lld fills "
+                         "deduped, %lld rounds drained)\n",
                  arch.c_str(), load_s, prompt.size(), pp, (double) prompt.size() / pp, produced.size() - 1, tg,
                  (double) (produced.size() - 1) / (tg > 0 ? tg : 1), (long long) model.resident(),
                  (long long) model.slots(), routed > 0 ? 100.0 * (double) model.hits() / (double) routed : 0.0,
-                 (long long) model.swaps());
+                 (long long) model.swaps(), (long long) model.fills_deduped(), (long long) model.fills_chunks());
     if (!model.on_cpu())
         std::fprintf(stderr, "xestrata (%s): below the VRAM tier: %lld routed entries read over PCIe; experts taken "
                              "from RAM %lld, from the files %lld (%.1f MB)\n", arch.c_str(), (long long) model.offloaded(),

@@ -52,6 +52,65 @@ Notable changes to XeWay by release. Measured numbers apply to the setup named o
   decode 77.8/80.2 tok/s c=1/c=2.  Full per-tier and frozen-release matrix remains open; details in
   [`docs/NEMOCHONK_NATIVE_PACK.md`](docs/NEMOCHONK_NATIVE_PACK.md).
 
+### Hy4.1-Flash XeWay Native pack (`xeway-native-plain-v1`, converter/catalog first)
+
+- **Native converter:** `tools/hy41flash_native.py` builds a GGUF-free pack from
+  `intel-ai/Hy4.1-flash-MXFP4-AutoRound` (rev `ef8237b5…`): lossless `kNativeMxfp4` regroup of the
+  checkpoint's own MXFP4 experts, derived `AutoRound4`/`AutoRound3`/`AutoRound2` expert tiers from the same
+  experts, Q8_0 dense/head, BF16 embedding and BF16 Engram table, and the checkpoint's `hy_v4` tokenizer.
+- **Native engine loading:** `WeightSource`/`XewayMetaView` route `hy_v4_flash` packs through
+  `read_model_spec` and the plain loader (`--native <pack>`, `--spec 0`), including native expert layout and
+  Engram table; `load_stage` supports the same native pack.
+- **Catalog/TUI:** one XeWay Native family entry (`hy41flash-autoround-native`) with MXFP4/INT4/INT3/INT2 tiles;
+  `xeway` accepts `xeway-native-plain-v1`, sizes resident memory from dense pool + experts, and writes plain
+  native configs; `tests/test_hy41flash_native.py` covers the synthetic conversion and exact MXFP4 regroup.
+  **Real pack built (2026-12-28):** 213,749,935,739 B MXFP4 pack from the pinned checkpoint, loaded and
+  ran a prompt/decode smoke on one B70 (44.2 s load), staged publicly at
+  `XeWay/Hy4.1-Flash-AutoRound-Native-MXFP4` rev `404d24db…`; derived INT4/INT3/INT2 packs built
+  from the base pack's own MXFP4 experts and staged publicly at `XeWay/Hy4.1-Flash-AutoRound-Native-INT4`
+  rev `6503d977…`, `…-INT3` rev `4232cf49…`, `…-INT2` rev `92b68aa1…` (with the DFly2.1 sidecar
+  and model cards); the derived INT4 pack also passed a one-B70 load/generate smoke. **DFly2.1 drafter wired:** converter exports the
+  checkpoint's own `model.dfly_layers.*` tensors into `dfly/` (97 tensors, 2,064,383,232 B:
+  F32 vectors, BF16 projections, Q8_0 per-head split `k_b`/`v_b` and private `lm_head`) and the
+  engine loads/drafts with it on the last split stage (`--layer-split 12,25 --split-device 1,2`
+  keeps target layers 25..41 there), with tap capture guarded against calibration widths. On the
+  INT2 pack the DFly drafter loads and drafts (single B70 9.8–14.3% acceptance; 3× B70 benchmark
+  `1700 drafts offered / 302 accepted`, 17.8%, decode `15.49–43.33 tok/s` vs ~38 tok/s non-DFly
+  baseline on this derived 2-bit pack; full acceptance tuning/qualification remains open). Full
+  qualification remains open; text pack only (vision absent).
+  Details: [`docs/HY41FLASH_NATIVE_PACK.md`](docs/HY41FLASH_NATIVE_PACK.md).
+
+## 1.3.2 — 2026-12-26
+
+### Hy4.1-Flash (220B A12B) full release support
+
+- **Full-matrix qualification (`hy41flash-angelslim`, pinned `AngelSlim/Hy4.1-flash-GGUF` rev `68a67da7`):** gated on
+  `BUILDINFO` features `hy4flash` and `hy4flash-mtp` (emitted automatically by `tools/make_release.sh`). Qualified end
+  to end for **Q4_K_M** on frozen release `xeway-1.3.2-hy41` (`engine` SHA-256 `249a4479…17d8`, 555/555
+  `MANIFEST.sha256` OK) across **1×, 2×, and 3× Intel Arc Pro B70** with dynamic 1..N card scaling and streamed 59.01 GiB
+  Engram accounting (97.78 GiB resident remainder).
+- **MTP / NextN `Q8e5` sidecar drafting:** `engine/tools/hy4flash_mtp_q8.py` streams and requantizes embedded BF16
+  `blk.42` into a 2.44 GiB `Q8e5` sidecar (Q8_0 projections + Q5_0 experts, byte-identical to ggml Q5_0);
+  `expert_layout_from_gguf()` prefers `--mtp-gguf` over embedded same-index blocks (keeping INT8 XMX SG16 prompt
+  kernels active and saving 4.43 GiB VRAM on `xe2`). Auto-built and wired by `xeway` (`--draft auto --spec 3`) with
+  clean `--draft off --spec 0` fallback. Delivers **22.6–25.7 tok/s** 128-token decode (up to **42.9 tok/s** warm QA/tool
+  turns, 60–62.5% acceptance) and **321–397 tok/s** prefill on 3× Arc Pro B70 with `--resident-experts`.
+- **128K context ladder & cold-restart `.xsp` disk restore:** exact needle recall past the 512-token SWA window at
+  2.7K, 32K, 69.5K, and **129.7K** tokens (98.97% of 128K boundary), 770× follow-up prefix-cache hit (`0.69 s`), >128K
+  HTTP 400 refusal, and cold-restart `.xsp` disk restore with MTP (`16,357` cached tokens in `2.11 s` vs `51.70 s` cold,
+  24.5× speedup).
+- **APIs, layouts, image generation & soak:** verified full OpenAI (`/v1/chat/completions`, `/v1/completions`,
+  `/v1/responses`) and Anthropic (`/v1/messages` sync + SSE) APIs, all 4 reasoning efforts (`none`/`low`/`high`/`max` +
+  400, fixing `no_think` parser state), sync/streamed/forced tool calls + results, `json_object` + strict `json_schema`
+  (with and without thinking), 1×/2×/3× B70 layouts + restarts, `Qwen-Image-2.1-Turbo` Q8_0 image generation beside
+  Hy4.1-Flash (`21.5 s` inference on `xe1` without unloading, `0.73 s` follow-up chat), failure injection, and a 24/24
+  mixed soak through the router (`:32123`, `0 B` service swap).
+- **Web Console plain-tiered multi-card expert heat:** `console_view.py`, `xpu_stats.py`, and `console.js` now parse
+  `xestrata plain:` tiered MoE startup lines and multi-card `--layer-split auto --split-device 1,2,...` ordinal/PCI
+  stages, rendering sequential stage pipelines and live `--expert-usage` 42×512 heat grids out of the box.
+- **Qualification record:** full contract, pins, parity, benchmarks, and signed-off release gate in
+  [`docs/HY41FLASH_IMPLEMENTATION.md`](docs/HY41FLASH_IMPLEMENTATION.md).
+
 ## 1.3.0 — 2026-12-21
 
 ### Muse Glimmer 1.5 (30B) multimodal support

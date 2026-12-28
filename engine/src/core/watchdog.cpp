@@ -379,20 +379,6 @@ void stall_report(std::FILE* f, uint64_t layers_during) {
 
 namespace {
 
-constexpr size_t kLaunchRingSize = 64;
-struct LaunchRingSlot {
-    std::atomic<uint64_t> seq{0};
-    int64_t ts_ms = 0;
-    const char* name = nullptr;
-    uint32_t g0 = 0, g1 = 0, g2 = 0;
-    uint32_t l0 = 0, l1 = 0, l2 = 0;
-    int32_t layer = -1;
-    int32_t rows = -1;
-    int32_t device = 0;
-};
-std::array<LaunchRingSlot, kLaunchRingSize> g_launch_ring;
-std::atomic<uint64_t> g_launch_seq{0};
-
 struct RegisteredDevice {
     bool valid = false;
     bool integrated = false;
@@ -465,85 +451,6 @@ std::string trim_copy(const std::string& s) {
 }
 
 }  // namespace
-
-void record_gpu_launch(const char* name, int32_t layer, int32_t rows,
-                       uint32_t g0, uint32_t g1, uint32_t g2,
-                       uint32_t l0, uint32_t l1, uint32_t l2,
-                       int32_t device) noexcept {
-    const uint64_t seq = g_launch_seq.fetch_add(1, std::memory_order_relaxed) + 1;
-    LaunchRingSlot& slot = g_launch_ring[static_cast<size_t>((seq - 1) % kLaunchRingSize)];
-    // Odd sequence number marks an in-progress write; even (2 * seq) marks a committed snapshot.
-    slot.seq.store(seq * 2 - 1, std::memory_order_release);
-    slot.ts_ms = progress_now_ms();
-    slot.name = name != nullptr ? name : "<unnamed>";
-    slot.g0 = g0;
-    slot.g1 = g1;
-    slot.g2 = g2;
-    slot.l0 = l0;
-    slot.l1 = l1;
-    slot.l2 = l2;
-    slot.layer = layer;
-    slot.rows = rows;
-    slot.device = device;
-    slot.seq.store(seq * 2, std::memory_order_release);
-}
-
-LaunchRingEntry last_gpu_launch() noexcept {
-    const uint64_t head = g_launch_seq.load(std::memory_order_acquire);
-    if (head == 0) return {};
-    const LaunchRingSlot& slot = g_launch_ring[static_cast<size_t>((head - 1) % kLaunchRingSize)];
-    for (int tries = 0; tries < 4; ++tries) {
-        const uint64_t s1 = slot.seq.load(std::memory_order_acquire);
-        if (s1 == 0 || (s1 & 1u) != 0) continue;
-        LaunchRingEntry e;
-        e.seq = s1 / 2;
-        e.ts_ms = slot.ts_ms;
-        e.name = slot.name;
-        e.g0 = slot.g0;
-        e.g1 = slot.g1;
-        e.g2 = slot.g2;
-        e.l0 = slot.l0;
-        e.l1 = slot.l1;
-        e.l2 = slot.l2;
-        e.layer = slot.layer;
-        e.rows = slot.rows;
-        e.device = slot.device;
-        const uint64_t s2 = slot.seq.load(std::memory_order_acquire);
-        if (s1 == s2) return e;
-    }
-    return {};
-}
-
-void dump_launch_ring(std::FILE* f, size_t max_entries) noexcept {
-    if (f == nullptr) f = stderr;
-    const uint64_t head = g_launch_seq.load(std::memory_order_acquire);
-    if (head == 0) return;
-    const size_t cap = std::min<size_t>(std::min<size_t>(max_entries, kLaunchRingSize), static_cast<size_t>(head));
-    if (cap == 0) return;
-    const uint64_t first = head - static_cast<uint64_t>(cap) + 1;
-    const int64_t now_ms = progress_now_ms();
-    std::fprintf(f, "  recent GPU launches (last %zu of %llu total, oldest first):\n",
-                 cap, static_cast<unsigned long long>(head));
-    for (uint64_t s = first; s <= head; ++s) {
-        const LaunchRingSlot& slot = g_launch_ring[static_cast<size_t>((s - 1) % kLaunchRingSize)];
-        const uint64_t v1 = slot.seq.load(std::memory_order_acquire);
-        if (v1 != s * 2) continue;
-        const char* nm = slot.name != nullptr ? slot.name : "<unnamed>";
-        const int64_t age = now_ms >= slot.ts_ms ? (now_ms - slot.ts_ms) : 0;
-        const int32_t layer = slot.layer;
-        const int32_t rows = slot.rows;
-        const int32_t dev = slot.device;
-        const uint32_t g0 = slot.g0, g1 = slot.g1, g2 = slot.g2;
-        const uint32_t l0 = slot.l0, l1 = slot.l1, l2 = slot.l2;
-        if (slot.seq.load(std::memory_order_acquire) != v1) continue;
-        std::fprintf(f, "    #%llu [-%lld ms] dev=%d %s layer=%d rows=%d",
-                     static_cast<unsigned long long>(s), static_cast<long long>(age),
-                     dev, nm, layer, rows);
-        if (g0 != 0 || l0 != 0)
-            std::fprintf(f, " grid=(%u,%u,%u) local=(%u,%u,%u)", g0, g1, g2, l0, l1, l2);
-        std::fprintf(f, "\n");
-    }
-}
 
 void watchdog_register_device(int ordinal, const std::string& name, const std::string& pci, bool integrated) {
     if (ordinal < 0 || static_cast<size_t>(ordinal) >= kMaxRegDevices) return;
@@ -728,7 +635,8 @@ bool ignore_hang_marker_env() {
                  dev.valid ? dev.pci.c_str() : "?",
                  dev.integrated ? 1 : 0,
                  detail != nullptr ? detail : "");
-    dump_launch_ring(stderr, kLaunchRingSize);
+    launch_ring_summary(stderr, true);
+    dump_launch_ring(stderr, detail::kLaunchRingSize);
 
     GpuHangMarker m;
     m.time_utc = utc_now_iso8601();

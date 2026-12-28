@@ -20,8 +20,9 @@ and VRAM sizes. NVIDIA and AMD are out of scope. See the
   the suggested start: context × chats at once. **✓** everything in VRAM; **~** it runs, with part of the experts in
   RAM (slower); **✗** it does not fit, and why. The suggestion is conservative (the KV cache kept to a small share of
   VRAM); the setup's Parameters step shows what more context or more chats would cost.
-- A dash means the model does not run that way (Hy4 always splits across two cards; the plain-engine families run on
-  one).
+- A dash means no supported or measured layout is listed. Card counts are fit decisions, not fixed architecture
+  rules; a newly offered count is a host-fit candidate until that runtime layout is qualified. Benchmark rows name
+  only the setups actually measured.
 
 **The benchmark tables:**
 
@@ -45,6 +46,8 @@ and VRAM sizes. NVIDIA and AMD are out of scope. See the
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | [Qwen4-35B-A3B](#qwen4-35b-a3b) | `engine-qwen4_35b_a3b/` | 1 | 32 GB+ | 118–128 tok/s (MTP) | 3,273 tok/s | images + video | 1M |
 | [Qwen3.8 Flash-Next](#qwen38-flash-next) | `engine/` | 1–2 | 48–64 GB | 71–94 tok/s (MTP) | 1,567–1,700 tok/s | images + video* | 256K |
+| [Hy4-Flash (Maya)](#hy4-flash-maya) | `engine/` | 2 (measured) | 64 GB+ | 41–44 tok/s | 644–669 tok/s | — | 1M |
+| [Hy4.1-Flash (AngelSlim)](#hy41-flash-angelslim) | `engine/` (`xeway-1.3.2-hy41`, BUILDINFO `hy4flash`, `hy4flash-mtp`) | 1–3+ (dynamic 1..N fit) | 64–96 GB+ | 23–26 tok/s (3× B70 MTP; up to 43 tok/s warm); 20–22 tok/s base | 321–397 tok/s (3× B70); 40–98 tok/s (2× B70) | blocked: no pinned projector (image gen ✓) | 128K verified (1M metadata) |
 | [NemoChonk Nano](#nemochonk-nano) | `engine/` (1.2.0+) | 2 | 16 GB+ | 79–93 tok/s (MTP; +5–13% in 1.3.0) | 2,146–2,929 tok/s | — | 128K |
 | [Muse Glimmer 1.5](#muse-glimmer-15-experimental) (experimental) | `engine/` (1.3.0, BUILDINFO `glimmer`) | 1–2 | 32 GB+ | 31–35 tok/s base, 36–48 tok/s (DFlash2) | 1,370–1,510 tok/s (19K–125K) | images + video (GPU/dynamic) | 128K verified (1M metadata) |
 | [Inkling-2-Mini](#inkling-2-mini) | `engine/` | 1 | 16 GB+ | 26–29 tok/s | 150–171 tok/s | — | 32K |
@@ -518,6 +521,76 @@ default for new configs since 1.1.4): it measures each card's speed, free memory
 B70 on a PCIe x4 link, UD-Q3_K_XL at 256K ran fastest at 28 (the engine's choice) against the old fixed 24: decode
 about 12% faster, long prompts 36% faster, short turns 25% faster. The best split moves with the quant, the context
 and the link, so a number measured on another machine is not a default.
+
+## Hy4-Flash (Maya)
+
+A large MoE on XeStrata's plain path, quantized by peasantsmith (Project Maya). It answers one chat at a time: its
+weights do not fit in VRAM, so the engine runs it with no parallel slots.
+
+### Hy4-Flash Maya (peasantsmith)
+
+`hy4-maya` · by peasantsmith's Maya quantizations of Hy4-Flash · [huggingface.co/peasantsmith/Hy4-Flash-Maya-GGUF](https://huggingface.co/peasantsmith/Hy4-Flash-Maya-GGUF)
+
+Text only (no vision tower); its MTP drafter is the sub-variant's file; Strata offers no batch slots for it, so concurrency above 1 is untested.
+
+– Vision · – Video · – Image gen · ✓ MTP drafts · – Batching
+
+| Quant | Download | In memory | 2 cards | Notes |
+| --- | ---: | ---: | --- | --- |
+| Maya-XS IQ2_XXS | 108.1 GB | 41.7 GiB | ✓ 512K × 1 | IQ2_XXS, 44.8 + 63.4 GB |
+| Maya-S IQ2_S | 116.3 GB | 49.3 GiB | ✓ 512K × 1 | IQ2_S, 53.0 + 63.4 GB |
+| Maya-M IQ3_XXS | 131.8 GB | 63.7 GiB | ~ 512K × 1 | IQ3_XXS, 68.4 + 63.4 GB |
+| Maya-L IQ4_XS | 152.9 GB | 83.4 GiB | ~ 512K × 1 | IQ4_XS, 89.5 + 63.4 GB |
+
+**Measured setup:** two 32 GB cards and 64 GB or more of RAM. The catalog no longer imposes an architecture-wide
+two-card minimum; other counts are dynamic host-fit candidates until their runtime layout is measured.
+
+**Measured** (Maya-M, 2 cards, MTP drafter Q8, `--spec 3`): layer split 23 gave prefill 652–669 tok/s and decode
+41 tok/s; split 24 gave 644 tok/s and 44 tok/s. A 2-hour soak test served 384 requests with no failures.
+
+## Hy4.1-Flash (AngelSlim)
+
+`hy41flash-angelslim` · text-backbone GGUFs by AngelSlim · [huggingface.co/AngelSlim/Hy4.1-flash-GGUF](https://huggingface.co/AngelSlim/Hy4.1-flash-GGUF) · Tencent Hy License 1.0
+
+Pinned revision: `68a67da720ac2fe79f950a713855cbf538ee4915`. Requires a release whose `BUILDINFO` lists `hy4flash`
+(plus `hy4flash-mtp` for quantized `Q8e5` MTP sidecar drafting, both emitted automatically by `tools/make_release.sh`).
+Installed release `xeway-1.3.2-hy41` (`engine` SHA-256 `249a4479a692c02080ccc4489754c57680517f17796a524d66760e9b715817d8`,
+555/555 `MANIFEST.sha256` verified) qualifies **Q4_K_M** across the full capability matrix (1×, 2×, and 3× Intel Arc Pro B70,
+32K–128K serving context, `Q8e5` MTP drafting, cold-restart `.xsp` disk cache restore, separate image generation, router,
+Web Console live expert heat grid, failure injection, and 24-request mixed soak).
+
+| Build | Exact pinned files (bytes each) | Total bytes | Resident (excl. streamed Engram) | Current status |
+| --- | --- | ---: | ---: | --- |
+| IQ2_AH | `Hy4.1-flash-IQ2_AH-00001-of-00002.gguf` (71,635,656,736); `Hy4.1-flash-IQ2_AH-00002-of-00002.gguf` (63,360,616,128) | 134,996,272,864 | — | **BLOCKED:** BF16 ordinary trunk projections refused |
+| IQ2_CH | `Hy4.1-flash-IQ2_CH-00001-of-00002.gguf` (62,736,392,224); `Hy4.1-flash-IQ2_CH-00002-of-00002.gguf` (63,360,616,128) | 126,097,008,352 | — | **BLOCKED:** BF16 ordinary trunk projections refused |
+| Q3_K | `Hy4.1-flash-Q3_K-00001-of-00002.gguf` (92,010,389,536); `Hy4.1-flash-Q3_K-00002-of-00002.gguf` (63,360,616,128) | 155,371,005,664 | unpromoted (full bytes) | Static trunk gate passed only; real-weight runtime **UNVERIFIED** |
+| Q4_K_M | `Hy4.1-flash-Q4_K_M-00001-of-00002.gguf` (104,986,517,536); `Hy4.1-flash-Q4_K_M-00002-of-00002.gguf` (63,360,616,128) | 168,347,133,664 | 104,986,517,728 (97.78 GiB) | **QUALIFIED** full release (`xeway-1.3.2-hy41`, 1–3+ cards, up to 128K ctx, `Q8e5` MTP, `max_par=1`, image gen ✓) |
+| SPARK | `Hy4.1-flash-SPARK-4Bit.gguf` (162,509,777,344) | 162,509,777,344 | — | **BLOCKED:** Nvidia DGX Spark only (not an Intel Arc/XPU candidate) |
+
+**Full-release qualification (2026-12-26, `xeway-1.3.2-hy41`, Q4_K_M on local NVMe + `Hy4.1-flash-Q4_K_M-mtp-Q8e5.gguf`, 91.7 GiB RAM):**
+- **128K context ladder & cold-restart `.xsp` disk restore (3× Arc Pro B70, `--max-context 131072`, `--resident-experts`, MTP `--spec 3`, 0 B swap):** exact needle recall past the 512-token SWA window at `2,741` tok (`10.05 s`), `31,957` tok (`111.79 s`), `69,538` tok (`262.94 s`), and **`129,717` tok** (98.97% of 128K boundary, `531.68 s`), with a `129,727`-tok follow-up prefix-cache hit in **`0.69 s`** (**770× speedup**) and >128K HTTP 400 refusal (`0.10 s`). Cold-restart disk `.xsp` restore with MTP reloaded `16,357` cached tokens (`768 MiB`) in **`2.11 s` vs `51.70 s` cold (24.5× speedup)** with exact recall. Evidence: `engine/data/records/hy41flash-128k-matrix-2026-12-26.json`.
+- **Multi-GPU & single-GPU scale-down layouts (32K ctx, `--mmap-experts`, MTP `--spec 3`, 0 B swap):**
+  - **2× Arc Pro B70** (`--layer-split auto --split-device 1`, load `88.04 s`; `xe0` 6,080 slots / 23.94 GiB, `xe1` 5,120/5,120 slots / 21.15 GiB): passed greedy repeatability, sampled thinking, 2,965-tok needle recall, and cold-restart `.xsp` restore (`40.68 s → 9.97 s`).
+  - **1× Arc Pro B70** (single 32 GB card, no layer split, load `108.05 s`, restart `76.04 s`; all 42 MoE layers: 5,365 VRAM slots / 21.37 GiB): passed greedy repeatability, sampled thinking, 2,965-tok needle recall, and clean restart. Evidence: `engine/data/records/hy41flash-layouts-matrix-2026-12-26.json`.
+- **Image generation beside Hy4.1-Flash (`POST /v1/images/generations`):** `qwen-image-2.1-turbo-uncensored` Q8_0 (`xestrata-image`, `gpu_policy=auto`) generated a verified `1024×1024` PNG (`1.62 MB`, `21.5 s` inference / `56.14 s` cold on `xe1` with `8,492 MiB` free) without unloading Hy4.1-Flash, followed by a `0.73 s` Hy4.1-Flash chat reply (`0 B` swap). Evidence: `engine/data/records/hy41flash-imagegen-2026-12-26.json`.
+- **Normal `xeway` lifecycle, router, Web Console, failure injection & soak:** generated config via `write_config()`, ran normal `xeway start` / `status` / `stop` / `restart` (with `.xsp` restore), verified router (`:32123`), verified Web Console (`/api/xpu` 3 stages, `/api/experts` `known=true`, 42×512 live `usage="counts"` heat grid with `21,504` units), passed failure injection (missing shard, corrupt MTP sidecar, non-feature `xeway-1.3.1` refusal), and passed a **24/24 mixed soak** (`62.54 s`, `0 B` service swap) covering greedy/sampled, all 4 reasoning efforts + 400, sync/streamed/forced tool calls + results, `json_object` + strict `json_schema` (with and without thinking), SSE + stops, `/v1/completions`, `/v1/responses`, Anthropic `/v1/messages` (sync + SSE), mid-stream cancel recovery, needle + cache reuse, and concurrent queueing (`max_par=1`). Evidence: `engine/data/records/hy41flash-lifecycle-soak-2026-12-26.json` and `hy41flash-qual-2026-12-26.json`.
+- **Memory & scaling:** The 59.01 GiB Engram table (`per_layer_token_embd.weight`, 63,360,615,936 B) streams on demand from mmap; resident remainder for Q4_K_M is 97.78 GiB. Measured KV+indexer cost is `~41.1 KB/tok` (matching the exact 12-sparse-layer engine allocation of `41,476 B/tok` plus `70.8 MiB` fixed 30-layer SWA rings; 2,577-token snapshot = 177.68 MB). Peak VRAM at 32K context on 2× B70 was ~31.02 GiB on `xe0` (blocks 0..31, 6,125 expert slots = 197/layer) and ~24.05 GiB on `xe1` (blocks 32..41, 5,120 slots = 100% resident); minimum `MemAvailable` was 29.16 GiB. Card choices scale dynamically across 1..N cards (4+ 32 GB cards hold all resident weights in VRAM).
+- **Local NVMe benchmarks (2026-12-26, `xeway-1.3.2-hy41`, Q4_K_M on SAMSUNG MZVL41T0HBLB-00BTW NVMe, 91.7 GiB RAM, `--max-context 32768 --layer-split auto --draft off --spec 0`, 1 chat, unprofiled):**
+
+| Setup & mode | Load | Decode 128 tok (greedy) | Decode 128 tok (sampled / thinking) | Warm short decode | Prefill 741 tok | Prefill 5,756 tok | Prefill 23,082 tok |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **3× B70**, `--resident-experts` + **MTP Q8e5** (`--spec 3`, 60–62.5% acc) | 158.1 s | **22.6–24.8 tok/s** | **23.0 / 24.2 tok/s** | **39–43 tok/s** | **320.7 tok/s** | **378.9 tok/s** | **365.7 tok/s** |
+| **3× B70**, `--resident-experts` (17.13 GiB pinned RAM, 0 file reads) | 148.1 s | 20.8–22.0 tok/s | 21.7 / 19.9 tok/s | 30.3 tok/s | 333.0 tok/s | 397.4 tok/s | 382.4 tok/s |
+| **3× B70**, `--mmap-experts` (local NVMe) | 106.0 s | 10.0–16.9 tok/s | 21.7 / 21.1 tok/s | 27.3 tok/s | 128.1 tok/s | 204.3 tok/s | 212.7 tok/s |
+| **2× B70**, `--resident-experts` (14.00 GiB pageable RAM) | 208.1 s | 8.4–12.9 tok/s | 13.4 / 12.4 tok/s | 17.5 tok/s | 43.7 tok/s | 59.3 tok/s | 75.7 tok/s |
+| **2× B70**, `--mmap-experts` (local NVMe) | 84.0 s | 4.2–6.9 tok/s | 8.0 / 5.9 tok/s | 18.0 tok/s | 40.1 tok/s | 89.8 tok/s | 97.5 tok/s |
+
+  On **3× Arc Pro B70** (`xe0` blocks 0..21 with 313/512 experts/layer = 25.97 GiB; `xe1` blocks 22..31 and `xe2` blocks 32..41 both 100% in VRAM at 20.14 + 20.72 GiB), `--resident-experts --resident-budget-gib 42` page-locks all remaining 17.13 GiB (4,336 experts, including 157 lent prompt slots) in host RAM with exchange-buffer rotation on and **0.00 GiB** of experts left on disk (66.9 GiB RAM free, 0 B swap). Evidence: `engine/data/records/hy41flash-nvme-3gpu-bench-2026-12-26.json` and `hy41flash-nvme-bench-2026-12-26.json`.
+- **MTP / NextN drafting (`BUILDINFO` `hy4flash-mtp`):** `engine/tools/hy4flash_mtp_q8.py` extracts and requantizes the embedded BF16 `blk.42` from shard 1 into a 2.44 GiB `Q8e5` sidecar (`Hy4.1-flash-Q4_K_M-mtp-Q8e5.gguf`: Q8_0 projections + Q5_0 experts, 100% byte-identical to ggml Q5_0) beside shard 1; `xeway` builds and configures it automatically (`--mtp-gguf <sidecar> --draft auto --spec 3`) when `hy4flash-mtp` is present and falls back to `--draft off --spec 0` otherwise. Qualified on 3× B70 (`engine` `249a4479…17d8`): 56–62.5% draft acceptance (2.12–2.23 tok/window), 22.6–25.7 tok/s 128-token decode (up to 42.9 tok/s on warm QA/tool turns), full INT8 prompt kernels preserved (321–379 tok/s prefill), and passing greedy prefix parity, sampled/thinking decode, tool calls + results, strict JSON Schema, and 2.5K needle + prefix cache reuse (`6.69 s → 0.48 s`). Evidence: `engine/data/records/hy41flash-mtp-3gpu-bench-2026-12-26.json`.
+- **Explicit limitations:** Raw embedded BF16 `blk.42` without a requantized sidecar stays refused (`--draft off --spec 0`); `--batch` and `--kv int8` are explicitly refused (`max_par=1`); vision is blocked because the pinned GGUF repository ships no `mmproj` projector; Q3_K is unmeasured at runtime; IQ2_AH, IQ2_CH, and SPARK (Nvidia DGX Spark only) remain blocked. The pinned `:6124c78e` tokenizer/template is normalized in place to bare control tokens (24/24 mappings, 100% token-ID parity with `llama.cpp`) with a hash-verified sidecar, and a missing template refuses rather than falling back to Qwen.
+
+Full contract, live pins, parity results, high-water marks, and release-gate checklist:
+[docs/HY41FLASH_IMPLEMENTATION.md](docs/HY41FLASH_IMPLEMENTATION.md).
 
 ## NemoChonk Nano
 

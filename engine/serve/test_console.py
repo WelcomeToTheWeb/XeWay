@@ -220,6 +220,55 @@ class Placement(unittest.TestCase):
             roles = xpu_stats.layer_roles(str(cfg), None, cards)
         self.assertEqual({p: r["layers"] for p, r in roles.items()}, {cards[0]: "half", cards[1]: "half"})
 
+    def test_auto_layer_split_maps_multi_card_ordinal_stages(self):
+        from serve import xpu_stats
+        cards = ["0000:03:00.0", "0000:07:00.0", "0000:0d:00.0"]
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(xpu_stats, "integrated", lambda p: False):
+            cfg = Path(d) / "c.json"
+            cfg.write_text(json.dumps({
+                "exe": "/r/engine/strata",
+                "args": ["--layer-split", "auto", "--split-device", "1,2"],
+                "env": {"ONEAPI_DEVICE_SELECTOR": "level_zero:0,1,2"},
+            }), encoding="utf-8")
+            roles = xpu_stats.layer_roles(str(cfg), None, cards)
+        self.assertEqual({p: (r["layers"], r["stage"]) for p, r in roles.items()},
+                         {cards[0]: ("auto", 0), cards[1]: ("auto", 1), cards[2]: ("auto", 2)})
+
+    def test_plain_tiered_moe_multi_card_and_live_usage(self):
+        start = (
+            "xestrata plain: the experts outside the VRAM tier in RAM: 19.50 GiB (6 experts, pinned)\n"
+            "xestrata plain: 2 MoE layers x 4 experts, 4 VRAM slots (2 a layer, 1.00 GiB), 8 CPU workers, 2000 MiB free before the tier\n"
+            "xestrata plain: 1 MoE layers x 4 experts, 4 VRAM slots (4 a layer, 1.00 GiB), 8 CPU workers, 2000 MiB free before the tier\n"
+            "xestrata plain: 1 MoE layers x 4 experts, 4 VRAM slots (4 a layer, 1.00 GiB), 8 CPU workers, 2000 MiB free before the tier\n"
+            "xestrata plain: a layer split: Arc Pro B70 blocks 0..2, Arc Pro B70 blocks 3..3, Arc Pro B70 blocks 4..4\n"
+        )
+        with tempfile.TemporaryDirectory() as d:
+            log = Path(d) / "e.log"
+            live = Path(d) / "u.freq"
+            log.write_text(start, encoding="utf-8")
+            live.write_bytes(b"FREQ" + struct.pack("<16I", *range(10, 26)))
+            v = C.Experts().get(str(log), 0, ["--expert-usage", str(live)])
+        self.assertTrue(v["known"])
+        self.assertEqual((v["layers"], v["experts"], v["total"]), (4, 4, 16))
+        self.assertEqual([c["held"] for c in v["cards"]], [4, 4, 4])
+        self.assertEqual((v["ram"], v["disk"], v["usage"]), (4, 0, "counts"))
+        self.assertEqual(len(v["units"]), 16)
+        self.assertEqual(v["units"][0][4], 10)
+
+    def test_plain_tiered_moe_single_card_without_usage_file(self):
+        start = (
+            "xestrata plain: 4 MoE layers x 4 experts, 8 VRAM slots (2 a layer, 2.00 GiB), 8 CPU workers, 4000 MiB free before the tier\n"
+            "xestrata aux cpus: threads\n"
+        )
+        with tempfile.TemporaryDirectory() as d:
+            log = Path(d) / "e.log"
+            log.write_text(start, encoding="utf-8")
+            v = C.Experts().get(str(log), 0, [])
+        self.assertTrue(v["known"])
+        self.assertEqual((v["layers"], v["experts"], v["total"]), (4, 4, 16))
+        self.assertEqual([c["held"] for c in v["cards"]], [8])
+        self.assertEqual((v["ram"], v["disk"], v["usage"]), (0, 8, "none"))
+
     def test_a_damaged_ranking_is_refused(self):
         with tempfile.TemporaryDirectory() as d:
             p = Path(d) / "p.bin"

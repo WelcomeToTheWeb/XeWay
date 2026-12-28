@@ -7185,7 +7185,7 @@ void Prefill::lm_release() {
                     const uint8_t* hb = tr ? nullptr : m.src->blob(d.layer, d.expert);
                     const bool direct = hb != nullptr && !tr && m.src->pinned(d.layer, d.expert);
                     if (direct) {
-                        strata::gpu::copy_async(dst, hb, nb, m.copy);
+                        strata::gpu::copy_async(dst, hb, nb, m.copy, "slot restore");
                     } else {
                         if (bounce == nullptr) (void) strata::gpu::alloc_host(&bounce, std::max<size_t>((size_t) lay.max_blob, 256));
                         if (bounce != nullptr) {
@@ -7193,7 +7193,7 @@ void Prefill::lm_release() {
                             if (ok_rd) std::memcpy(bounce, hb, nb);
                             else ok_rd = m.src->copy_blob(d.layer, d.expert, bounce);
                             if (ok_rd) {
-                                strata::gpu::copy_async(dst, bounce, nb, m.copy);
+                                strata::gpu::copy_async(dst, bounce, nb, m.copy, "slot restore");
                                 strata::gpu::stream_sync(m.copy);
                             }
                         } else if (hb != nullptr) {

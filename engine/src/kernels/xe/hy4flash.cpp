@@ -7,6 +7,7 @@
 // Copyright (c) 2023-2026 The ggml authors, see third_party/main/ggml/LICENSE.  Written for correctness first; the
 // block is checked against llama.cpp's own run of the model.
 #include "strata/kernels/hy4flash.hpp"
+#include "strata/kernels/mrope.hpp"
 #include "strata/core/runtime.hpp"
 #define STRATA_DEVICE_ARCH_TAG_TU xe_hy4flash
 #include "strata/kernels/device_arch_tag.hpp"
@@ -202,6 +203,40 @@ void hy4flash_sigmoid_mul(float* a, const float* g, int64_t n, void* stream) {
     sync_if_needed(stream, event, "hy4flash_sigmoid_mul");
 }
 
+void hy4flash_copy_f32(const float* src, float* dst, int64_t n, void* stream) {
+    if (n <= 0) return;
+    const auto event = queue_for(stream).parallel_for(sycl::range<1>((size_t) n),
+                                                        [=](sycl::id<1> id) { dst[id[0]] = src[id[0]]; });
+    sync_if_needed(stream, event, "hy4flash_copy_f32");
+}
+
+void hy4flash_copy_i32(const int32_t* src, int32_t* dst, int64_t n, void* stream) {
+    if (n <= 0) return;
+    const auto event = queue_for(stream).parallel_for(sycl::range<1>((size_t) n),
+                                                        [=](sycl::id<1> id) { dst[id[0]] = src[id[0]]; });
+    sync_if_needed(stream, event, "hy4flash_copy_i32");
+}
+
+void hy4flash_gate_add(const float* base, const float* fused, const float* gate, int64_t n, float* out, void* stream) {
+    if (n <= 0) return;
+    const auto event = queue_for(stream).parallel_for(sycl::range<1>((size_t) n), [=](sycl::id<1> id) {
+        const size_t i = id[0];
+        out[i] = base[i] + gate[i] * fused[i];
+    });
+    sync_if_needed(stream, event, "hy4flash_gate_add");
+}
+
+void hy4flash_gather_rows(const float* rows, const int32_t* ids, int64_t n, int64_t stride, int64_t width, float* out,
+                          void* stream) {
+    if (n <= 0 || width <= 0) return;
+    const int64_t N = n * width;
+    const auto event = queue_for(stream).parallel_for(sycl::range<1>((size_t) N), [=](sycl::id<1> id) {
+        const int64_t i = (int64_t) id[0], j = i / width, c = i % width;
+        out[j * width + c] = rows[(size_t) ids[j] * (size_t) stride + c];
+    });
+    sync_if_needed(stream, event, "hy4flash_gather_rows");
+}
+
 void hy4flash_rows_store2(const float* a, const float* b, const int32_t* pos, float* dst, int64_t wa, int64_t wb,
                           int64_t cells, int64_t n_tokens, void* stream) {
     if (n_tokens <= 0) return;
@@ -227,6 +262,7 @@ void hy4flash_idx_pool(const float* cache, const float* ape, const float* norm_w
     const int64_t D = dim;
     // ggml_rope_cache_init's scale, on the host in float as ds41_rope's
     const float theta_scale = std::pow(freq_base, -2.0f / (float) n_rot);
+    const MRope mtab = mrope_for(n_rot);
     const auto event = queue_for(stream).submit([&](sycl::handler& h) {
         sycl::local_accessor<float, 1> row(sycl::range<1>((size_t) D), h);
         h.parallel_for(sycl::nd_range<1>((size_t) n_tokens * WG, WG), [=](sycl::nd_item<1> it) {
@@ -264,7 +300,7 @@ void hy4flash_idx_pool(const float* cache, const float* ape, const float* norm_w
                     continue;
                 }
                 const int i0 = (int) (d - off) & ~1;
-                float theta = (float) c0;
+                float theta = (float) mrope_pos(mtab, (int) c0, i0 / 2);
                 for (int k = 0; k < i0 / 2; ++k) theta *= theta_scale;
                 const float ct = sycl::cos(theta), st = sycl::sin(theta);
                 const float x0 = row[off + i0], x1 = row[off + i0 + 1];
@@ -658,6 +694,7 @@ void hy4flash_kv_store(const float* raw, const float* w, float eps, const int32_
     constexpr int WG = 256;
     const int64_t R = rank, Wd = rank + rope;
     const float theta_scale = std::pow(freq_base, -2.0f / (float) rope);
+    const MRope mtab = mrope_for((int) rope);
     const auto event = queue_for(stream).parallel_for(
         sycl::nd_range<1>((size_t) n_tokens * WG, WG), [=](sycl::nd_item<1> it) {
             const int64_t t = (int64_t) it.get_group(0);
@@ -672,7 +709,7 @@ void hy4flash_kv_store(const float* raw, const float* w, float eps, const int32_
             for (int64_t i = lid; i < R; i += WG) o[i] = r[i] * inv * w[i];
             for (int64_t i = lid; i < rope / 2; i += WG) {
                 float ct, st;
-                rope_cs((float) p, (int) (2 * i), theta_scale, ct, st);
+                rope_cs((float) mrope_pos(mtab, (int) p, (int) i), (int) (2 * i), theta_scale, ct, st);
                 const float x0 = r[R + 2 * i], x1 = r[R + 2 * i + 1];
                 o[R + 2 * i] = x0 * ct - x1 * st;
                 o[R + 2 * i + 1] = x0 * st + x1 * ct;
@@ -687,11 +724,12 @@ void hy4flash_q_tail(const float* q, const int32_t* pos, float freq_base, float*
     if (rope <= 0 || (rope & 1)) throw core::DeviceError("hy4flash_q_tail: rope " + std::to_string(rope));
     const int64_t H = heads, QK = nope + rope, F = rank + rope, half = rope / 2;
     const float theta_scale = std::pow(freq_base, -2.0f / (float) rope);
+    const MRope mtab = mrope_for((int) rope);
     const auto event = queue_for(stream).parallel_for(sycl::range<1>((size_t) (n_tokens * H * half)), [=](sycl::id<1> id) {
         const int64_t i = (int64_t) id[0];
         const int64_t k = i % half, th = i / half, t = th / H;
         float ct, st;
-        rope_cs((float) pos[t], (int) (2 * k), theta_scale, ct, st);
+        rope_cs((float) mrope_pos(mtab, pos[t], (int) k), (int) (2 * k), theta_scale, ct, st);
         const float* v = q + th * QK + nope + 2 * k;
         float* o = qf + th * F + rank + 2 * k;
         o[0] = v[0] * ct - v[1] * st;

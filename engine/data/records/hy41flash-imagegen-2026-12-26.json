@@ -1,0 +1,47 @@
+{
+  "date": "2026-12-26T16:34:07-0500",
+  "release": "release/xeway-1.3.2-hy41",
+  "checks": {
+    "chat_before_image": {
+      "ok": true,
+      "code": 200,
+      "dt_s": 1.05,
+      "content": "Ag"
+    },
+    "image_generation": {
+      "ok": true,
+      "code": 200,
+      "dt_s": 56.14,
+      "png": {
+        "bytes": 1616353,
+        "width": 1024,
+        "height": 1024,
+        "path": "/tmp/opencode/hy41-matrix-w3/gen.png"
+      },
+      "error": null
+    },
+    "chat_after_image": {
+      "ok": true,
+      "code": 200,
+      "dt_s": 0.73,
+      "content": "Au"
+    }
+  },
+  "load_s": 162.06,
+  "health_image_gen": true,
+  "mem_before": {
+    "MemTotal": 98482044928,
+    "MemAvailable": 59883945984,
+    "SwapTotal": 8589930496,
+    "SwapFree": 8589799424,
+    "SwapUsed": 131072
+  },
+  "mem_after": {
+    "MemTotal": 98482044928,
+    "MemAvailable": 48337219584,
+    "SwapTotal": 8589930496,
+    "SwapFree": 8589795328,
+    "SwapUsed": 135168
+  },
+  "all_ok": true
+}

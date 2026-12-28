@@ -26,7 +26,9 @@
 // The prompt runs in chunks of batched products (src/prefill/plain_prompt_hy4flash.cpp), or through the decode windows.
 #include "strata/core/plain_model.hpp"
 
+#include "strata/artifact/dequant.hpp"
 #include "strata/artifact/gguf_reader.hpp"
+#include "strata/artifact/xeway_tensor_store.hpp"
 #include "strata/core/runtime.hpp"
 #include "strata/core/on_device.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
@@ -36,6 +38,7 @@
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/glm5.hpp"
 #include "strata/kernels/hy4flash.hpp"
+#include "strata/kernels/mrope.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/native_moe.hpp"
 #include "strata/kernels/native_qsa.hpp"
@@ -46,8 +49,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <map>
 #include <mutex>
+#include <sstream>
 #include <string>
 #include <type_traits>
 #include <utility>
@@ -114,26 +120,11 @@ void engram_hash(const ModelSpec& s, int64_t e, const int32_t* tok, int64_t p, i
     }
 }
 
-/// ggml's F8_E4M3 (OCP FP8 rev. 1.1, ggml_f8_e4m3_to_fp32): 0x7F / 0xFF NaN, subnormal M 2^-9, normal
-/// (1 + M / 8) 2^(E - 7)
 constexpr int kF8E4M3 = 43;
-float f8_e4m3(uint8_t x) {
-    const uint8_t ax = x & 0x7F;
-    if (ax == 0x7F) return NAN;
-    const uint32_t e = (ax >> 3) & 0xF, mant = ax & 0x7;
-    float v;
-    if (e == 0) {
-        v = (float) mant * (1.0f / 512.0f);
-    } else {
-        const uint32_t bits = ((e + 120) << 23) | (mant << 20);
-        std::memcpy(&v, &bits, 4);
-    }
-    return (x & 0x80) ? -v : v;
-}
 
 }  // namespace
 
-bool PlainModel::load_hblock(const GgufModel& m, int64_t l, HBlock& b, std::string& err, bool mtp) {
+bool PlainModel::load_hblock(const WeightSource& m, int64_t l, HBlock& b, std::string& err, bool mtp) {
     const ModelSpec& s = spec_;
     const uint64_t N = (uint64_t) s.n_embd, E = (uint64_t) s.n_expert;
     const int64_t H = b.heads, QL = s.q_lora_rank, R = s.kv_lora_rank, P = s.rope_dims, QK = s.key_length_mla,
@@ -207,7 +198,7 @@ bool PlainModel::load_hblock(const GgufModel& m, int64_t l, HBlock& b, std::stri
             return false;
         }
         b.eng_lookup.resize(RW);
-        std::memcpy(b.eng_lookup.data(), m.shard(at).tensor_data(*t), RW * 4);
+        std::memcpy(b.eng_lookup.data(), m.data(*t, at), RW * 4);
     }
     if (l < s.n_dense_lead) {
         if (!upload(m, p + "ffn_gate.weight", b.ffn_gate, err) || !upload(m, p + "ffn_up.weight", b.ffn_up, err) ||
@@ -247,10 +238,412 @@ bool PlainModel::load_hblock(const GgufModel& m, int64_t l, HBlock& b, std::stri
     return true;
 }
 
+bool PlainModel::load_dfly(std::string& err) {
+    if (hdf_.active) return true;
+    const std::string dir = opt_.gguf + "/dfly";
+    if (!std::filesystem::is_regular_file(dir + "/config.txt") ||
+        !std::filesystem::is_regular_file(dir + "/tensors.txt") ||
+        !std::filesystem::is_regular_file(dir + "/tensors.bin"))
+        return true;   // no DFly sidecar in this pack
+    if (!last()) return true;
+    std::map<std::string, std::string> cfg;
+    {
+        std::ifstream in(dir + "/config.txt");
+        if (!in) { err = "plain model: cannot open " + dir + "/config.txt"; return false; }
+        std::string line;
+        while (std::getline(in, line)) {
+            if (line.empty() || line[0] == '#') continue;
+            const size_t sp = line.find_first_of(" \t");
+            if (sp == std::string::npos) { cfg[line] = ""; continue; }
+            cfg[line.substr(0, sp)] = line.substr(line.find_first_not_of(" \t", sp));
+        }
+    }
+    auto get_i = [&](const char* k, long long dflt = 0) -> long long {
+        const auto it = cfg.find(k);
+        if (it == cfg.end() || it->second.empty()) return dflt;
+        return std::strtoll(it->second.c_str(), nullptr, 10);
+    };
+    auto get_f = [&](const char* k, float dflt = 0.0f) -> float {
+        const auto it = cfg.find(k);
+        if (it == cfg.end() || it->second.empty()) return dflt;
+        return std::strtof(it->second.c_str(), nullptr);
+    };
+    auto get_list = [&](const char* k, std::vector<int>& out) -> bool {
+        const auto it = cfg.find(k);
+        if (it == cfg.end()) return false;
+        out.clear();
+        std::istringstream ss(it->second);
+        std::string item;
+        while (std::getline(ss, item, ',')) {
+            if (item.empty()) continue;
+            char* end = nullptr;
+            const long v = std::strtol(item.c_str(), &end, 10);
+            if (end == item.c_str() || *end != '\0') return false;
+            out.push_back((int) v);
+        }
+        return !out.empty();
+    };
+    HDfly& d = hdf_;
+    d.layers = (int) get_i("layers");
+    d.block_size = (int) get_i("block_size");
+    d.max_drafts = (int) get_i("max_drafts");
+    d.mask_id = (int) get_i("mask_token_id");
+    d.topk = (int) get_i("target_index_topk", 2048);
+    d.lc_rank = (int) get_i("logit_correction_rank");
+    d.hc_ffn = (int) get_i("logit_correction_intermediate_size");
+    d.rms_eps = get_f("rms_norm_eps", 1e-5f);
+    d.rope_base = get_f("rope_base", 1e7f);
+    const bool has_own_head = get_i("has_own_lm_head", 0) != 0;
+    if (!get_list("target_kv_layers", d.kv_layers) || !get_list("target_index_layers", d.idx_layers)) {
+        err = "plain model: dfly/config.txt lacks target layer lists";
+        return false;
+    }
+    if (d.layers < 1 || d.layers > 8 || (int) d.kv_layers.size() != d.layers ||
+        (int) d.idx_layers.size() != d.layers || d.max_drafts < 1 || d.max_drafts > 7 ||
+        d.lc_rank != 128 || d.hc_ffn <= 0 || d.block_size != d.max_drafts + 1) {
+        err = "plain model: unsupported dfly/config.txt geometry";
+        return false;
+    }
+    const int64_t E = spec_.n_embd, QL = spec_.q_lora_rank, RL = spec_.kv_lora_rank, P = spec_.rope_dims,
+                  QK = spec_.key_length_mla, VD = spec_.value_length_mla, KW = RL + P, L = spec_.n_layer;
+    d.E = (int) E;
+    d.q_lora = (int) QL;
+    d.qk = (int) QK;
+    d.nope = (int) (QK - P);
+    d.rope = (int) P;
+    d.vd = (int) VD;
+    d.vocab = (int) n_vocab_;
+    if (d.nope != 192 || d.rope != 64 || RL != 512 || VD != 256 || QK != 256 || E != 3072 || QL != 1024 ||
+        d.vocab != 120832) {
+        err = "plain model: DFly2.1 drafter needs Hy4.1 geometry (E 3072, QL 1024, kv 512+64, v 256, vocab 120832)";
+        return false;
+    }
+    for (int i = 0; i < d.layers; ++i) {
+        const int l = d.kv_layers[(size_t) i], ix = d.idx_layers[(size_t) i];
+        if (l < 0 || l >= L || ix < 0 || ix >= L || l < lb_ || l >= le_ || ix < lb_ || ix >= le_ ||
+            spec_.swa[(size_t) l] || !hblocks_[(size_t) l].idx) {
+            err = "plain model: DFly target layer " + std::to_string(l) + "/" + std::to_string(ix) +
+                  " must be a sparse layer on the last stage (use --layer-split keeping layers 25..41 on it)";
+            return false;
+        }
+    }
+    if (d.mask_id < 0 || d.mask_id >= d.vocab) { err = "plain model: dfly mask token is out of range"; return false; }
+    try {
+        d.store = std::make_unique<strata::artifact::NativeTensorStore>(dir);
+    } catch (const std::exception& e) {
+        err = std::string("plain model: dfly store: ") + e.what();
+        return false;
+    }
+    WeightSource dw(*d.store);
+    auto upw = [&](const std::string& suffix, W& w, int n_in, int n_out) -> bool {
+        if (!upload(dw, "dfly." + suffix + ".weight", w, err)) return false;
+        if ((n_in > 0 && w.n_in != n_in) || (n_out > 0 && w.n_out != n_out)) {
+            err = "plain model: dfly." + suffix + ".weight shape " + std::to_string(w.n_in) + "x" +
+                  std::to_string(w.n_out) + ", expected " + std::to_string(n_in) + "x" + std::to_string(n_out);
+            return false;
+        }
+        return true;
+    };
+    auto upf = [&](const std::string& name, uint64_t n, const float*& out) -> bool {
+        return upload_f32(dw, "dfly." + name, n, out, err);
+    };
+    auto hostf = [&](const std::string& name, uint64_t n, std::vector<float>& out) -> bool {
+        size_t at = 0;
+        const TensorInfo* t = dw.find("dfly." + name, &at);
+        if (t == nullptr || t->type != kF32 || t->elements() != n || !dw.in_bounds(*t, at)) {
+            err = "plain model: dfly." + name + " is missing or not " + std::to_string(n) + " F32 values";
+            return false;
+        }
+        out.resize((size_t) n);
+        std::memcpy(out.data(), dw.data(*t, at), (size_t) n * 4);
+        return true;
+    };
+    // Load one layer first to get the head count.
+    d.lw.assign((size_t) d.layers, {});
+    for (int i = 0; i < d.layers; ++i) {
+        HDflyLayer& lw = d.lw[(size_t) i];
+        const std::string p = std::to_string(i) + ".";
+        if (!upw(p + "self_attn.q_a_proj", lw.q_a, (int) E, (int) QL) ||
+            !upw(p + "self_attn.q_b_proj", lw.q_b, (int) QL, 0)) return false;
+        if (d.heads == 0) {
+            if (lw.q_b.n_out % (int) QK != 0) { err = "plain model: DFly q_b_proj width"; return false; }
+            d.heads = lw.q_b.n_out / (int) QK;
+            if (d.heads != 32) { err = "plain model: DFly2.1 drafter needs 32 heads"; return false; }
+            for (int j = 0; j < d.layers; ++j)
+                if (hblocks_[(size_t) d.kv_layers[(size_t) j]].heads != d.heads) {
+                    err = "plain model: DFly head count does not match its target layer";
+                    return false;
+                }
+        }
+        if (lw.q_b.n_out != d.heads * (int) QK) { err = "plain model: DFly q_b_proj shape"; return false; }
+        if (!upw(p + "self_attn.kv_a_proj_with_mqa", lw.kv_a, (int) E, (int) KW) ||
+            !upw(p + "self_attn.k_b", lw.k_b, d.nope, d.heads * (int) RL) ||
+            !upw(p + "self_attn.v_b", lw.v_b, (int) RL, d.heads * (int) VD) ||
+            !upw(p + "self_attn.o_proj", lw.o, d.heads * (int) VD, (int) E) ||
+            !upw(p + "self_attn.linear_gate", lw.gate, (int) E, d.heads * (int) VD) ||
+            !upw(p + "mlp.gate_proj", lw.mlp_gate, (int) E, 0) ||
+            !upw(p + "mlp.up_proj", lw.mlp_up, (int) E, 0) ||
+            !upw(p + "mlp.down_proj", lw.mlp_down, 0, (int) E)) return false;
+        if (lw.mlp_gate.n_out != lw.mlp_up.n_out || lw.mlp_down.n_in != lw.mlp_gate.n_out) {
+            err = "plain model: DFly MLP widths disagree"; return false;
+        }
+        if (i == 0) d.ffn = lw.mlp_gate.n_out;
+        if (lw.mlp_gate.n_out != d.ffn) { err = "plain model: DFly MLP widths differ"; return false; }
+        if (!upf(p + "input_layernorm.weight", (uint64_t) E, lw.in_ln) ||
+            !upf(p + "post_attention_layernorm.weight", (uint64_t) E, lw.post_attn_ln) ||
+            !upf(p + "self_attn.q_a_layernorm.weight", (uint64_t) QL, lw.q_a_ln) ||
+            !upf(p + "self_attn.kv_a_layernorm.weight", (uint64_t) RL, lw.kv_a_ln) ||
+            !upf(p + "self_attn.post_proj_norm.weight", (uint64_t) E, lw.post_proj_ln) ||
+            !upf(p + "self_attn.learnable_sink_param", (uint64_t) d.heads, lw.sink)) return false;
+    }
+    if (!upw("mtp_fusion.eh_proj", d.eh_proj, (int) (2 * E), (int) E) ||
+        !upf("mtp_fusion.enorm.weight", (uint64_t) E, d.enorm) ||
+        !upf("mtp_fusion.hnorm.weight", (uint64_t) E, d.hnorm) ||
+        !upf("mtp_fusion.gate", (uint64_t) E, d.fuse_gate) ||
+        !upf("mtp_fusion.gate1", (uint64_t) E, d.gate1) ||
+        !upf("mtp_fusion.gate2", (uint64_t) E, d.gate2) ||
+        !upw("logit_correction.gate_proj", d.hc_gate, (int) (2 * E), d.hc_ffn) ||
+        !upw("logit_correction.up_proj", d.hc_up, (int) (2 * E), d.hc_ffn) ||
+        !upw("logit_correction.down_proj", d.hc_down, d.hc_ffn, d.lc_rank) ||
+        !upw("logit_correction.out_proj", d.lc_out, d.lc_rank, d.vocab) ||
+        !upf("logit_correction.hidden_norm.weight", (uint64_t) E, d.hc_hidden_norm) ||
+        !upf("logit_correction.embed_norm.weight", (uint64_t) E, d.hc_embed_norm) ||
+        !upf("final_norm.weight", (uint64_t) E, d.final_norm)) return false;
+    if (!hostf("logit_correction.slot_scale", (uint64_t) d.max_drafts, d.slot_scale) ||
+        !hostf("confidence_head.proj.weight", (uint64_t) (E + d.lc_rank), d.conf_w) ||
+        !hostf("confidence_head.proj.bias", 1, d.conf_b)) return false;
+    if (has_own_head) {
+        if (!upw("lm_head", d.head, (int) E, d.vocab)) return false;
+    } else if (head_.data == nullptr) {
+        err = "plain model: DFly has no own head and the target head is not loaded";
+        return false;
+    }
+    // Host copies of the mask embedding and block-dim buffers.
+    d.host_emb.assign((size_t) E, 0.0f);
+    if (!embed(d.mask_id, -1, d.host_emb.data())) { err = "plain model: DFly mask embedding lookup failed"; return false; }
+    d.sel_cap = (int) h_sel_cap_;
+    d.cap = d.sel_cap + d.max_drafts + 1;
+    const int max_rows = std::max(d.max_drafts + 1, opt_.max_t);
+    if (opt_.max_t < d.max_drafts + 1) opt_.max_t = d.max_drafts + 1;
+    d.tap_cap = max_rows;
+    auto alloc_f = [&](float*& p, size_t n, const char* what) -> bool {
+        void* mem = nullptr;
+        if (n == 0 || !strata::gpu::alloc_device(&mem, n * 4)) {
+            err = std::string("plain model: no VRAM for DFly ") + what;
+            return false;
+        }
+        allocs_.push_back(mem);
+        p = (float*) mem;
+        return true;
+    };
+    auto alloc_i = [&](int32_t*& p, size_t n, const char* what) -> bool {
+        void* mem = nullptr;
+        if (n == 0 || !strata::gpu::alloc_device(&mem, n * 4)) {
+            err = std::string("plain model: no VRAM for DFly ") + what;
+            return false;
+        }
+        allocs_.push_back(mem);
+        p = (int32_t*) mem;
+        return true;
+    };
+    const size_t R = (size_t) d.max_drafts, Ee = (size_t) E, Qe = (size_t) QL, He = (size_t) d.heads;
+    const size_t KWe = (size_t) KW, FFe = (size_t) d.ffn, HC = (size_t) d.hc_ffn, V = (size_t) d.vocab;
+    const size_t CtxRows = (size_t) d.sel_cap + R + 1;
+    d.mla_scratch_floats = k::hy4flash_mla_attn_scratch((int64_t) R, d.heads, (int) RL, 1 + d.cap);
+    if (!alloc_f(d.X, R * Ee, "X") || !alloc_f(d.X1, R * Ee, "X1") || !alloc_f(d.xn, R * Ee, "xn") ||
+        !alloc_f(d.o, R * Ee, "o") || !alloc_f(d.o2, R * Ee, "o2") || !alloc_f(d.mlp, R * Ee, "mlp") ||
+        !alloc_f(d.z, R * Ee, "z") || !alloc_f(d.qa, R * Qe, "qa") || !alloc_f(d.qan, R * Qe, "qan") ||
+        !alloc_f(d.q, R * He * (size_t) QK, "q") || !alloc_f(d.kvraw, R * KWe, "kvraw") ||
+        !alloc_f(d.qabs, He * R * (size_t) RL, "qabs") || !alloc_f(d.qf, R * He * KWe, "qf") ||
+        !alloc_f(d.att, R * He * KWe, "att") || !alloc_f(d.vout, R * He * (size_t) VD, "vout") ||
+        !alloc_f(d.gateb, R * He * (size_t) VD, "gateb") || !alloc_f(d.g, R * FFe, "mlp_gate") ||
+        !alloc_f(d.u, R * FFe, "mlp_up") || !alloc_f(d.h, R * FFe, "mlp_h") ||
+        !alloc_f(d.ctx, CtxRows * KWe, "ctx") || !alloc_f(d.cat, 2 * Ee, "cat") ||
+        !alloc_f(d.fused, Ee, "fused") || !alloc_f(d.emb0, Ee, "emb0") ||
+        !alloc_f(d.hg, HC, "lc_gate") || !alloc_f(d.hu, HC, "lc_up") || !alloc_f(d.hh, HC, "lc_h") ||
+        !alloc_f(d.corr, (size_t) d.lc_rank, "lc_corr") ||
+        !alloc_f(d.base_logits, R * V, "base_logits") || !alloc_f(d.delta, V, "delta") ||
+        !alloc_f(d.mask, Ee, "mask") || !alloc_f(d.kvtmp, R * KWe, "kvtmp") ||
+        !alloc_f(d.mla_scratch, (size_t) d.mla_scratch_floats, "mla_scratch") ||
+        !alloc_f(d.tap_hidden, (size_t) max_rows * Ee, "tap_hidden") ||
+        !alloc_i(d.posdev, R, "pos") || !alloc_i(d.neg1, R, "neg1") ||
+        !alloc_i(d.ids, R * (size_t) d.cap, "ids") || !alloc_i(d.cnt, R, "cnt") ||
+        !alloc_i(d.tap_ids, (size_t) d.layers * (size_t) max_rows * (size_t) d.sel_cap, "tap_ids") ||
+        !alloc_i(d.tap_cnt, (size_t) d.layers * (size_t) max_rows, "tap_cnt")) return false;
+    // constant buffers
+    std::vector<int32_t> host_ids((size_t) R * (size_t) d.cap);
+    for (size_t r = 0; r < R; ++r)
+        for (int j = 0; j < d.cap; ++j) host_ids[r * (size_t) d.cap + (size_t) j] = j;
+    std::vector<int32_t> neg((size_t) R, -1);
+    if (!strata::gpu::copy(d.ids, host_ids.data(), host_ids.size() * 4) ||
+        !strata::gpu::copy(d.neg1, neg.data(), neg.size() * 4) ||
+        !strata::gpu::copy(d.mask, d.host_emb.data(), Ee * 4)) {
+        err = "plain model: DFly constant upload failed";
+        return false;
+    }
+    d.host_z.assign(R * Ee, 0.0f);
+    d.host_corr.assign((size_t) d.lc_rank, 0.0f);
+    d.host_logits.assign(V, 0.0f);
+    d.host_counts.assign((size_t) d.layers * (size_t) max_rows, 0);
+    if (!strata::gpu::stream_sync(cs_)) { err = "plain model: DFly uploads failed"; return false; }
+    d.active = true;
+    std::fprintf(stderr, "strata plain: Hy4-flash's DFly2.1 drafter loaded: %d layers, %d drafts a block, target layers",
+                 d.layers, d.max_drafts);
+    for (int l : d.kv_layers) std::fprintf(stderr, " %d", l);
+    std::fprintf(stderr, ", BF16 projections, Q8_0 k_b/v_b/head\n");
+    return true;
+}
+
+bool PlainModel::hy4df_draft(int32_t anchor, int64_t pos, int src_row, std::string& err) {
+    if (!hdf_.active) return true;
+    const ModelSpec& s = spec_;
+    HDfly& d = hdf_;
+    const int E = d.E, QL = d.q_lora, RL = (int) s.kv_lora_rank, P = d.rope, QK = d.qk, VD = d.vd, KW = RL + P;
+    const int H = d.heads, nope = d.nope, ffn = d.ffn, hc_ffn = d.hc_ffn, rank = d.lc_rank, V = d.vocab;
+    const float eps = d.rms_eps;
+    const int64_t room = opt_.max_cells - pos - 1;
+    const int want = (int) std::min<int64_t>({(int64_t) n_mtp_, (int64_t) d.max_drafts, std::max<int64_t>(0, room)});
+    if (want <= 0 || src_row < 0 || src_row >= d.tap_T) return true;
+    const int R = want;
+    if (!strata::gpu::stream_sync(cs_)) { err = "plain model: DFly sync failed"; return false; }
+    std::vector<int32_t> hc((size_t) d.layers * (size_t) opt_.max_t, 0);
+    if (!strata::gpu::copy(hc.data(), d.tap_cnt, hc.size() * 4)) {
+        err = "plain model: DFly tap counts copy failed"; return false;
+    }
+    std::vector<int32_t> pos_h((size_t) R);
+    for (int r = 0; r < R; ++r) pos_h[(size_t) r] = (int32_t) (pos + r);
+    if (!strata::gpu::copy(d.posdev, pos_h.data(), pos_h.size() * 4)) {
+        err = "plain model: DFly positions upload failed"; return false;
+    }
+    if (!embed(anchor, -1, d.host_emb.data())) { err = "plain model: DFly anchor embedding failed"; return false; }
+    if (!strata::gpu::copy(d.emb0, d.host_emb.data(), (size_t) E * 4)) {
+        err = "plain model: DFly anchor embedding upload failed"; return false;
+    }
+    auto rms = [&](const float* in, const float* w, float* out, int64_t width, int rows) {
+        k::native_qsa_rms_norm_weighted(in, w, out, (int) width, rows, eps, cs_);
+    };
+    rms(d.emb0, d.enorm, d.cat, E, 1);
+    const float* hid = d.tap_hidden + (size_t) src_row * (size_t) E;
+    rms(hid, d.hnorm, d.cat + E, E, 1);
+    gproj(d.eh_proj, d.cat, d.fused, 1, true, cs_);
+    k::hy4flash_gate_add(d.emb0, d.fused, d.fuse_gate, E, d.X, cs_);
+    if (R > 1) k::hy4flash_gate_add(d.mask, d.fused, d.gate1, E, d.X + E, cs_);
+    if (R > 2) k::hy4flash_gate_add(d.mask, d.fused, d.gate2, E, d.X + 2 * E, cs_);
+    for (int r = 3; r < R; ++r) k::hy4flash_copy_f32(d.mask, d.X + (size_t) r * (size_t) E, E, cs_);
+    float* X = d.X;
+    float* X1 = d.X1;
+    const int64_t src_pos = pos - 1;
+    for (int i = 0; i < d.layers; ++i) {
+        const HDflyLayer& L = d.lw[(size_t) i];
+        rms(X, L.in_ln, d.xn, E, R);
+        gproj(L.q_a, d.xn, d.qa, R, true, cs_);
+        gproj(L.kv_a, d.xn, d.kvraw, R, true, cs_);
+        rms(d.qa, L.q_a_ln, d.qan, QL, R);
+        gproj(L.q_b, d.qan, d.q, R, true, cs_);
+        k::hy4flash_q_tail(d.q, d.posdev, d.rope_base, d.qf, H, nope, P, RL, R, cs_);
+        k::hy4flash_heads_gemv_q8_0(L.k_b.data, L.k_b.type == k::kNativeQ8Rows, nope, RL, H, d.q,
+                                    (int64_t) H * QK, QK, d.qabs, RL, (int64_t) R * RL, R, cs_);
+        k::hy4flash_q_join(d.qabs, d.qf, H, RL, P, R, cs_);
+        k::hy4flash_kv_finish(d.kvraw, L.kv_a_ln, eps, d.kvtmp, RL, P, R, cs_);
+        k::Ds41Rope rq;
+        rq.n_rot = P;
+        rq.offset = RL;
+        rq.n_ctx_orig = (int) s.context_length;
+        rq.freq_base = d.rope_base;
+        k::ds41_rope(d.kvtmp, d.posdev, rq, false, 1, KW, R, cs_);
+        const int nctx_d = hc[(size_t) i * (size_t) opt_.max_t + (size_t) src_row];
+        if (nctx_d < 0 || nctx_d > d.sel_cap) { err = "plain model: DFly bad target selection count"; return false; }
+        // The engine's target selection excludes the row's own cell (the target attention adds it
+        // as a one-row window); the drafter's reference selection includes it, so add it here after
+        // the selected cells, then the block's own rows.
+        const int nctx = nctx_d + 1;
+        const float* kv_cells = h_kv_[(size_t) d.kv_layers[(size_t) i]];
+        if (kv_cells == nullptr) { err = "plain model: DFly target KV cache missing"; return false; }
+        if (nctx_d > 0) {
+            const int32_t* ids = d.tap_ids + ((size_t) i * (size_t) opt_.max_t + (size_t) src_row) * (size_t) d.sel_cap;
+            k::hy4flash_gather_rows(kv_cells, ids, nctx_d, KW, KW, d.ctx, cs_);
+        }
+        if (src_pos < 0 || src_pos >= opt_.max_cells) { err = "plain model: DFly source position out of range"; return false; }
+        k::hy4flash_copy_f32(kv_cells + (size_t) src_pos * (size_t) KW, d.ctx + (size_t) nctx_d * (size_t) KW, KW, cs_);
+        k::hy4flash_copy_f32(d.kvtmp, d.ctx + (size_t) nctx * (size_t) KW, (int64_t) R * (int64_t) KW, cs_);
+        std::vector<int32_t> cnt_h((size_t) R);
+        for (int r = 0; r < R; ++r) cnt_h[(size_t) r] = nctx + r + 1;
+        if (!strata::gpu::copy(d.cnt, cnt_h.data(), cnt_h.size() * 4)) {
+            err = "plain model: DFly attention counts upload failed"; return false;
+        }
+        const float scale = 1.0f / std::sqrt(256.0f);
+        k::hy4flash_mla_attn(d.qf, d.ctx, 1, d.neg1, 1, d.ctx, KW, d.ids, d.cnt, d.cap, L.sink, scale, H, KW, RL, R,
+                             d.att, d.mla_scratch, cs_);
+        k::hy4flash_heads_gemv_q8_0(L.v_b.data, L.v_b.type == k::kNativeQ8Rows, RL, VD, H, d.att,
+                                    (int64_t) H * KW, KW, d.vout, (int64_t) H * VD, VD, R, cs_);
+        gproj(L.gate, d.xn, d.gateb, R, true, cs_);
+        k::hy4flash_sigmoid_mul(d.vout, d.gateb, (int64_t) R * (int64_t) H * VD, cs_);
+        gproj(L.o, d.vout, d.o, R, true, cs_);
+        rms(d.o, L.post_proj_ln, d.o2, E, R);
+        k::hy4flash_copy_f32(X, X1, (int64_t) R * (int64_t) E, cs_);
+        k::add_inplace(X1, d.o2, (int64_t) R * (int64_t) E, cs_);
+        rms(X1, L.post_attn_ln, d.xn, E, R);
+        gproj(L.mlp_gate, d.xn, d.g, R, true, cs_);
+        gproj(L.mlp_up, d.xn, d.u, R, true, cs_);
+        k::glm5_swiglu_clamp(d.g, d.u, d.h, (int64_t) R * (int64_t) ffn, INFINITY, cs_);
+        gproj(L.mlp_down, d.h, d.mlp, R, true, cs_);
+        k::add_inplace(X1, d.mlp, (int64_t) R * (int64_t) E, cs_);
+        std::swap(X, X1);
+    }
+    rms(X, d.final_norm, d.z, E, R);
+    const W& hw = d.head.data != nullptr ? d.head : head_;
+    gproj(hw, d.z, d.base_logits, R, false, cs_);   // the private head is Q8_0: gproj quantizes z into g_xq_
+    if (!strata::gpu::stream_sync(cs_) ||
+        !strata::gpu::copy(d.host_z.data(), d.z, (size_t) R * (size_t) E * 4)) {
+        err = "plain model: DFly final hidden copy failed"; return false;
+    }
+    drafts_.clear();
+    dprob_.clear();
+    drafts_.reserve((size_t) R);
+    dprob_.reserve((size_t) R);
+    for (int j = 0; j < R; ++j) {
+        if (j > 0) {
+            if (!embed(drafts_[(size_t) j - 1], -1, d.host_emb.data()) ||
+                !strata::gpu::copy(d.emb0, d.host_emb.data(), (size_t) E * 4)) {
+                err = "plain model: DFly draft embedding failed"; return false;
+            }
+        }
+        const float* zrow = d.z + (size_t) j * (size_t) E;
+        rms(zrow, d.hc_hidden_norm, d.cat, E, 1);
+        rms(d.emb0, d.hc_embed_norm, d.cat + E, E, 1);
+        gproj(d.hc_gate, d.cat, d.hg, 1, true, cs_);
+        gproj(d.hc_up, d.cat, d.hu, 1, true, cs_);
+        k::glm5_swiglu_clamp(d.hg, d.hu, d.hh, hc_ffn, INFINITY, cs_);
+        gproj(d.hc_down, d.hh, d.corr, 1, true, cs_);
+        k::scale_inplace(d.corr, rank, d.slot_scale[(size_t) j], cs_);
+        gproj(d.lc_out, d.corr, d.delta, 1, true, cs_);
+        float* row = d.base_logits + (size_t) j * (size_t) V;
+        k::add_inplace(row, d.delta, V, cs_);
+        if (!strata::gpu::stream_sync(cs_) ||
+            !strata::gpu::copy(d.host_corr.data(), d.corr, (size_t) rank * 4) ||
+            !strata::gpu::copy(d.host_logits.data(), row, (size_t) V * 4)) {
+            err = "plain model: DFly head copy failed"; return false;
+        }
+        int32_t pick = 0;
+        float best = d.host_logits[0];
+        for (int t = 1; t < V; ++t)
+            if (d.host_logits[(size_t) t] > best) { best = d.host_logits[(size_t) t]; pick = t; }
+        drafts_.push_back(pick);
+        double dot = d.conf_b[0];
+        for (int e = 0; e < E; ++e)
+            dot += (double) d.conf_w[(size_t) e] * (double) d.host_z[(size_t) j * (size_t) E + (size_t) e];
+        for (int e = 0; e < rank; ++e)
+            dot += (double) d.conf_w[(size_t) (E + e)] * (double) d.host_corr[(size_t) e];
+        dprob_.push_back((float) (1.0 / (1.0 + std::exp(-dot))));
+    }
+    return true;
+}
+
 bool PlainModel::load_hy4flash(std::string& err) {
     const ModelSpec& s = spec_;
     hy_ = true;
     if (opt_.kv_int8) { err = "plain model: --kv int8 is not available for Hy4-flash"; return false; }
+    if (opt_.batch_slots > 0) { err = "plain model: --batch is not supported for Hy4-flash"; return false; }
     const int64_t N = s.n_embd, QL = s.q_lora_rank, R = s.kv_lora_rank, P = s.rope_dims, QK = s.key_length_mla,
                   VD = s.value_length_mla, ID = s.idx_key_length, IH = s.idx_n_head, E = s.n_expert,
                   K = s.n_expert_used, L = s.n_layer, WIN = s.sliding_window, HM = s.n_head, LAT = exp_embd(),
@@ -267,6 +660,33 @@ bool PlainModel::load_hy4flash(std::string& err) {
                   "every cell is not built)";
             return false;
         }
+    // Refuse unsupported ordinary projection types before any GPU allocation.  The trunk and the embedded NextN
+    // block are separate decisions: a Q3_K/Q4_K_M trunk can be loaded with drafts off even when its blk.42 NextN
+    // projections are BF16, but requesting that embedded block must fail explicitly rather than silently downgrade.
+    WeightSource ws = native_store_ != nullptr ? WeightSource(*native_store_) : WeightSource(*model_);
+    const GgufModel* gm = model_.get();
+    if (gm != nullptr) {
+        for (size_t shard = 0; shard < gm->size(); ++shard) {
+            std::string type_err;
+            if (!check_hy4flash_projection_types(gm->shard(shard), 0, L, type_err)) {
+                err = "plain model: " + type_err;
+                return false;
+            }
+        }
+    }
+    const std::string eh = "blk." + std::to_string(L) + ".nextn.eh_proj.weight";
+    const bool embedded_mtp = opt_.spec >= 2 && opt_.mtp_gguf.empty() && gm != nullptr && gm->find(eh) != nullptr;
+    if (embedded_mtp) {
+        for (size_t shard = 0; shard < gm->size(); ++shard) {
+            std::string type_err;
+            if (!check_hy4flash_projection_types(gm->shard(shard), L, L + 1, type_err)) {
+                err = "plain model: " + type_err +
+                      " (embedded NextN); load only the text trunk with --draft off (--spec 0), or use a separately "
+                      "qualified --mtp-gguf";
+                return false;
+            }
+        }
+    }
     // the prompt in chunks (plain_prompt_hy4flash.cpp) of at most kHyChunk tokens (a sliding-window layer's ring grows
     // with the chunk); XEMAYA_HY4FLASH_PROMPT=windows: through the decode windows; XEMAYA_HY4FLASH_CHUNK=N: the most
     {
@@ -295,11 +715,10 @@ bool PlainModel::load_hy4flash(std::string& err) {
         k::expert_swiglu_set_limit(lim);
     }
 
-    const GgufModel& m = *model_;
     {   // the embedding stays in the mapping: a token's row is dequantized on the host
         size_t at = 0;
-        const TensorInfo* t = m.find("token_embd.weight", &at);
-        if (t == nullptr || t->shape.size() != 2 || t->shape[0] != (uint64_t) N || !m.in_bounds(*t, at)) {
+        const TensorInfo* t = ws.find("token_embd.weight", &at);
+        if (t == nullptr || t->shape.size() != 2 || t->shape[0] != (uint64_t) N || !ws.in_bounds(*t, at)) {
             err = "plain model: token_embd.weight is missing or of another width";
             return false;
         }
@@ -307,7 +726,7 @@ bool PlainModel::load_hy4flash(std::string& err) {
         n_vocab_ = (int64_t) t->shape[1];
         emb_row_ = k::cpu::native_row_bytes(emb_type_, N);
         if (emb_row_ == 0) { err = "plain model: token_embd.weight's type has no host dequantizer"; return false; }
-        emb_ = m.shard(at).tensor_data(*t);
+        emb_ = ws.data(*t, at);
         // XeMaya: a copy in RAM (371 MB at Q8_0), one for every stage that reads it: in the mapping its pages went
         // out of the page cache beside the experts' and Engram's reads, and a prompt's rows came back one NVMe read a
         // token (stage 0's 3.9K-token prompt: 730 ms).  XEMAYA_HY4FLASH_EMB_RAM=0: the mapping, as before
@@ -329,10 +748,10 @@ bool PlainModel::load_hy4flash(std::string& err) {
         }
     }
     if (last()) {   // the head: the last stage's
-        if (!upload(m, "output.weight", head_, err) || !upload_f32(m, "output_norm.weight", (uint64_t) N, out_norm_, err) ||
-            !upload_f32(m, "output_hc_fn.weight", (uint64_t) (kHC * N * kHC), h_head_fn_, err) ||
-            !upload_f32(m, "output_hc_base.weight", kHC, h_head_base_, err) ||
-            !upload_f32(m, "output_hc_scale.weight", 1, h_head_scale_, err))
+        if (!upload(ws, "output.weight", head_, err) || !upload_f32(ws, "output_norm.weight", (uint64_t) N, out_norm_, err) ||
+            !upload_f32(ws, "output_hc_fn.weight", (uint64_t) (kHC * N * kHC), h_head_fn_, err) ||
+            !upload_f32(ws, "output_hc_base.weight", kHC, h_head_base_, err) ||
+            !upload_f32(ws, "output_hc_scale.weight", 1, h_head_scale_, err))
             return false;
         if (head_.n_in != N || head_.n_out != n_vocab_) {   // BF16 too (head_logits' bf16 path)
             err = "plain model: output.weight's shape or type";
@@ -348,13 +767,32 @@ bool PlainModel::load_hy4flash(std::string& err) {
         b.heads = s.heads[(size_t) l];
         b.eng = s.engram_index(l);
         if (l < lb_ || l >= le_) continue;
-        if (!load_hblock(m, l, b, err)) return false;
+        if (!load_hblock(ws, l, b, err)) return false;
         if (b.eng >= 0) h_eng_local_.push_back(l);
     }
-    if (!h_eng_local_.empty()) {   // the Engram tables: one tensor, read by row from the mapping
+    if (!h_eng_local_.empty()) {   // the Engram tables: one tensor, read by row from the mapping (main shards, native pack or --ple-gguf)
         size_t at = 0;
-        const TensorInfo* t = m.find("per_layer_token_embd.weight", &at);
-        if (t == nullptr || t->shape.size() != 2 || t->shape[0] != (uint64_t) s.engram_head_dim || !m.in_bounds(*t, at)) {
+        const TensorInfo* t = nullptr;
+        const uint8_t* tab = nullptr;
+        if (!opt_.ple_gguf.empty()) {
+            try {
+                engram_model_ = std::make_unique<GgufModel>(GgufModel::open(opt_.ple_gguf));
+            } catch (const std::exception& e) {
+                err = std::string("plain model: --ple-gguf: ") + e.what();
+                return false;
+            }
+            t = engram_model_->find("per_layer_token_embd.weight", &at);
+            if (t != nullptr && engram_model_->in_bounds(*t, at)) tab = engram_model_->shard(at).tensor_data(*t);
+        } else {
+            t = ws.find("per_layer_token_embd.weight", &at);
+            if (t != nullptr && ws.in_bounds(*t, at)) tab = ws.data(*t, at);
+        }
+        bool shape_ok = t != nullptr && t->shape.size() >= 2 && t->shape[0] == (uint64_t) s.engram_head_dim;
+        if (shape_ok) {
+            for (size_t d = 2; d < t->shape.size(); ++d)
+                if (t->shape[d] != 1) shape_ok = false;
+        }
+        if (!shape_ok || tab == nullptr) {
             err = "plain model: per_layer_token_embd.weight is missing or of another width";
             return false;
         }
@@ -362,7 +800,7 @@ bool PlainModel::load_hy4flash(std::string& err) {
         d_eng_row_ = d_eng_type_ == kF8E4M3 ? (size_t) s.engram_head_dim
                                             : k::cpu::native_row_bytes(d_eng_type_, s.engram_head_dim);
         if (d_eng_row_ == 0) { err = "plain model: the Engram table's type has no host dequantizer"; return false; }
-        d_eng_tab_ = m.shard(at).tensor_data(*t);
+        d_eng_tab_ = tab;
         d_eng_rows_n_ = t->shape[1];
 #if !defined(_WIN32)
         {   // XeMaya: the table (60 GB on Maya-M, more than the RAM) is read a 96-byte row at a time at random: a
@@ -382,7 +820,6 @@ bool PlainModel::load_hy4flash(std::string& err) {
     // n_layer; the last stage runs it, every stage counts its experts as the tiers' last MoE layer
     const GgufModel* mm = nullptr;
     if (opt_.spec >= 2) {
-        const std::string eh = "blk." + std::to_string(L) + ".nextn.eh_proj.weight";
         if (!opt_.mtp_gguf.empty()) {
             auto dir = [](const std::string& path) {
                 const size_t cut = path.find_last_of("/\\");
@@ -400,13 +837,12 @@ bool PlainModel::load_hy4flash(std::string& err) {
             }
             if (mtp_model_->find(eh) == nullptr) { err = "plain model: --mtp-gguf holds no " + eh; return false; }
             mm = mtp_model_.get();
-        } else if (m.find(eh) != nullptr) {
-            mm = &m;
+        } else if (gm != nullptr && gm->find(eh) != nullptr) {
+            mm = gm;
         }
     }
     model_mtp_ = mm != nullptr;
     has_mtp_ = model_mtp_ && last();
-    if (!model_mtp_) opt_.spec = 0;
     if (has_mtp_) {
         hblocks_.resize((size_t) L + 1);
         HBlock& b = hblocks_[(size_t) L];
@@ -416,7 +852,7 @@ bool PlainModel::load_hy4flash(std::string& err) {
         const TensorInfo* qb = mm->find("blk." + std::to_string(L) + ".attn_q_b.weight");
         b.heads = qb != nullptr && qb->shape.size() == 2 ? (int64_t) qb->shape[1] / QK : 0;
         if (b.heads <= 0 || b.heads > HM) { err = "plain model: the MTP block's heads"; return false; }
-        if (!load_hblock(*mm, L, b, err, true)) return false;
+        if (!load_hblock(WeightSource(*mm), L, b, err, true)) return false;
         n_snap_ = opt_.spec - 1;
         n_mtp_ = n_snap_;   // (XeWay: upstream's drafts() reads n_mtp_, XeMaya's read n_snap_)
     }
@@ -427,6 +863,15 @@ bool PlainModel::load_hy4flash(std::string& err) {
     h_pools_ = cells / KP + 1;
     h_pool_cap_ = s.idx_top_k > 0 ? s.idx_top_k / KP - 1 : 1;   // select tail: one group less, the tail besides
     h_sel_cap_ = h_pool_cap_ * KP + KP;
+    if (last() && opt_.spec >= 2 && native_store_ != nullptr) {
+        if (!load_dfly(err)) return false;
+        if (hdf_.active) {
+            n_mtp_ = std::min(opt_.spec - 1, hdf_.max_drafts);
+            if (n_mtp_ < 1) hdf_.active = false;
+            else opt_.spec = n_mtp_ + 1;
+        }
+    }
+    if (!model_mtp_ && !hdf_.active && last()) opt_.spec = 0;
     h_kv_.assign((size_t) L + 1, nullptr);   // index L: the MTP block's
     h_icache_.assign((size_t) L + 1, nullptr);
     h_pooled_.assign((size_t) L + 1, nullptr);
@@ -447,6 +892,21 @@ bool PlainModel::load_hy4flash(std::string& err) {
         if (b.idx && (!dalloc(h_icache_[(size_t) l], (uint64_t) (cells * 2 * ID), "the indexer's rows") ||
                       !dalloc(h_pooled_[(size_t) l], (uint64_t) (h_pools_ * ID), "the indexer's pools")))
             return false;
+    }
+
+    if (opt_.vision) {
+        std::vector<int32_t> pos3((size_t) opt_.max_cells * 3);
+        for (int64_t c = 0; c < opt_.max_cells; ++c)
+            for (int i = 0; i < 3; ++i) pos3[(size_t) (c * 3 + i)] = (int32_t) c;
+        if (!strata::gpu::alloc_device(&mrope_, pos3.size() * 4) ||
+            !strata::gpu::copy(mrope_, pos3.data(), pos3.size() * 4)) {
+            err = "plain model: the rotary positions' table";
+            return false;
+        }
+        allocs_.push_back(mrope_);
+        const auto& sec = s.rope_sections;
+        k::mrope_table_set(mrope_, (int) s.rope_dims, sec.size() >= 3 ? (int) sec[1] : 10,
+                           sec.size() >= 3 ? (int) sec[2] : 10);
     }
 
     // the window's buffers
@@ -539,10 +999,7 @@ bool PlainModel::load_hy4flash(std::string& err) {
     }
     if (!strata::gpu::stream_sync(cs_)) { err = "plain model: the uploads failed"; return false; }
     if (!open_experts(err)) return false;
-    exec_.assign((size_t) opt_.max_t + 1, nullptr);
-    segs_.assign((size_t) opt_.max_t + 1, {});
-    mexec_.assign((size_t) opt_.max_t + 1, nullptr);
-    msegs_.assign((size_t) opt_.max_t + 1, {});
+    init_exec_slots();
     if (root_ == this) {
         int64_t n_swa = 0, n_idx = 0;
         for (int64_t l = 0; l < L; ++l) {
@@ -616,6 +1073,8 @@ bool PlainModel::reset_hy4flash(std::string& err) {
                  strata::gpu::memset(h_pooled_[(size_t) L], 0, (size_t) (h_pools_ * ID) * 4);
     }
     mtp_hprev_pos_ = -1;
+    hdf_.tap_pos0 = -1;
+    hdf_.tap_T = 0;
     std::memset(h_dtok_, 0, (size_t) opt_.max_cells * 4);
     cur_ = -1;
     drafts_.clear();
@@ -636,7 +1095,7 @@ bool PlainModel::hy4flash_engram_rows(const HBlock& b, int64_t p, float* dst, bo
         if (rows[c] < 0 || (uint64_t) rows[c] >= d_eng_rows_n_) return false;
         const uint8_t* src = d_eng_tab_ + (size_t) rows[c] * d_eng_row_;
         if (d_eng_type_ == kF8E4M3) {
-            for (int64_t i = 0; i < HD; ++i) r[i] = f8_e4m3(src[i]);
+            for (int64_t i = 0; i < HD; ++i) r[i] = strata::f8_e4m3_to_fp32(src[i]);
         } else if (!k::cpu::native_row_to_float(d_eng_type_, src, r, HD)) {
             return false;
         }
@@ -675,8 +1134,10 @@ void PlainModel::hy4flash_engram_prefetch(const HBlock& b, int64_t p) const {
 void PlainModel::hy4flash_engram_ahead(const int32_t* tokens, int T, int64_t pos) {
     if (h_eng_local_.empty() || d_eng_tab_ == nullptr) return;
     for (int t = 0; t < T; ++t) {
-        if (tokens[t] < 0 || tokens[t] >= n_vocab_ || pos + t >= opt_.max_cells) return;
-        h_dtok_[pos + t] = tokens[t];   // (stage_hy4flash writes the same)
+        const int64_t p = pos + t;
+        if (tokens[t] < 0 || tokens[t] >= n_vocab_ || p >= opt_.max_cells) return;
+        const bool is_img = emb_rows_ != nullptr && p >= 0 && p < (int64_t) emb_rows_->size() && (*emb_rows_)[(size_t) p] != nullptr;
+        h_dtok_[p] = is_img ? -1 : tokens[t];   // (stage_hy4flash writes the same)
     }
     for (int64_t l : h_eng_local_)
         for (int t = 0; t < T; ++t) hy4flash_engram_prefetch(hblocks_[(size_t) l], pos + t);
@@ -693,7 +1154,8 @@ bool PlainModel::stage_hy4flash(const int32_t* tokens, int T, int64_t pos, std::
             err = "plain model: the embedding row could not be dequantized";
             return false;
         }
-        h_dtok_[p] = tokens[t];
+        const bool is_img = emb_rows_ != nullptr && p >= 0 && p < (int64_t) emb_rows_->size() && (*emb_rows_)[(size_t) p] != nullptr;
+        h_dtok_[p] = is_img ? -1 : tokens[t];
         h_dmeta_[t] = (int32_t) p;
         h_dmeta_[MT + t] = (int32_t) (p / KP);   // the pools that end before the token's own group
     }
@@ -819,6 +1281,15 @@ void PlainModel::record_hattn(const HBlock& b, int64_t l, int T, strata::gpu::St
                                    d_scores_, cs);
         k::ds41_topk(d_scores_, nvis, (int) h_pool_cap_, T, h_pools_, h_pids_, h_pcnt_, cs);
         k::hy4flash_expand_sel(h_pids_, h_pcnt_, pos, (int) KP, h_pool_cap_, d_ids_, d_cnt_, h_sel_cap_, T, cs);
+        if (hdf_.active && T <= hdf_.tap_cap) {
+            for (int di = 0; di < hdf_.layers; ++di) {
+                if (hdf_.idx_layers[(size_t) di] != l) continue;
+                const size_t cap = (size_t) hdf_.sel_cap;
+                const size_t stride = (size_t) opt_.max_t;
+                k::hy4flash_copy_i32(d_ids_, hdf_.tap_ids + ((size_t) di * stride) * cap, (int64_t) T * (int64_t) cap, cs);
+                k::hy4flash_copy_i32(d_cnt_, hdf_.tap_cnt + (size_t) di * stride, T, cs);
+            }
+        }
         dprof(2, cs);
         // the token's own cell (a window of one) and the selected cells, with the sink
         if (h_ref_)
@@ -1044,6 +1515,7 @@ bool PlainModel::record_window_hy4flash(int T, strata::gpu::Stream cs, std::stri
         k::ds41_hc_collapse(g_hs_, pre, x_, N, T, cs);
     }
     k::native_qsa_rms_norm_weighted(x_, out_norm_, hn_, (int) N, T, eps, cs);
+    if (hdf_.active && T <= hdf_.tap_cap) k::hy4flash_copy_f32(hn_, hdf_.tap_hidden, (int64_t) T * (int64_t) N, cs);
     head_logits(hn_, T, cs);   // the tokens are picked after the graph (forward), with the run's sampler
     report();
     return true;

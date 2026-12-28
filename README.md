@@ -134,12 +134,13 @@ xeway
 
 Press **n** for a new setup. It walks you through each choice, one step at a time:
 
-1. **Family**: the architecture (Qwen4-35B-A3B, Qwen 3.8 Flash-Next, NemoChonk, Muse Glimmer 1.5 (experimental), Inkling, SenseNova, GLM-5.3-Flash).
+1. **Family**: the architecture (Qwen4-35B-A3B, Qwen 3.8 Flash-Next, Hy4-Flash, Hy4.1-Flash, NemoChonk, Muse Glimmer 1.5 (experimental), Inkling, SenseNova, GLM-5.3-Flash).
 2. **Model**: whose build of it (Unsloth, Swift 1.5, AtomicChat, huihui-ai, ISTA-DASLab, ...). Names drop the family prefix, leaving the maker or fine-tune.
-3. **Quant**: every size on Hugging Face, each marked **✓ fits**, **~ RAM** (runs, partly from RAM) or
-   **✗ too big** for your machine.
-4. **Cards**: one card, or two in a *layout*: a layer split (one engine, its layers split at a point you choose),
-   a copy of the model on each card (replicas), a helper card that holds more of its experts, or tensor parallel.
+3. **Quant**: every size on Hugging Face, each marked **✓ fits**, **~ RAM** (runs, partly from RAM), **✗ too big**,
+   or **? artifact bytes only / runtime unmeasured** for your machine.
+4. **Cards**: one card, or any fit-supported multi-card count in a *layout*: a layer split (one engine, its layers
+   split at a point you choose), a copy of the model on each card (replicas), a helper card that holds more of its
+   experts, or tensor parallel.
 5. **Parameters**: context length, chats at once, KV cache type, custom engine flags, with a live memory gauge.
 6. **Engine options**: the engine's own switches, each labeled with what it costs (same answers, same quality, or less accurate).
 7. **Vision**: pictures and video, when the model reads them.
@@ -158,6 +159,27 @@ across text, 19.6K–125.5K needle recall (1,370–1,510 tok/s prefill), cold-re
 image and paired-frame video, interleaved media, ATEM tool calls, JSON/schema output, DFlash2 speculative decoding
 (36–48 tok/s), `parallel=2` batching, and 2-card `--layer-split 26`.
 [MODELS.md](MODELS.md#muse-glimmer-15-experimental) lists the exact pinned artifacts, measured numbers, and generated-pack size.
+
+**Hy4.1-Flash (`AngelSlim/Hy4.1-flash-GGUF`, pinned revision `68a67da720ac2fe79f950a713855cbf538ee4915`) is gated
+behind `BUILDINFO` `hy4flash` and `hy4flash-mtp`, emitted automatically by `tools/make_release.sh`.** **Q4_K_M** is
+fully qualified across the complete capability matrix on frozen release `xeway-1.3.2-hy41` (`engine` SHA-256
+`249a4479…17d8`, 555/555 `MANIFEST.sha256` OK) across **1×, 2×, and 3× Intel Arc Pro B70** (dynamic 1..N card scaling,
+`Q4_K_M` resident 97.78 GiB excluding the 59.01 GiB streamed Engram table): up to **128K serving context** (exact
+needle recall at 2.7K, 32K, 69.5K, and **129.7K** tokens, 770× prefix-cache hit in 0.69 s, >128K HTTP 400 refusal),
+**cold-restart `.xsp` disk restore** with MTP (16.4K tokens in 2.11 s vs 51.70 s cold, 24.5× speedup), quantized
+**`Q8e5` MTP sidecar drafting** (**22.6–25.7 tok/s** 128-tok decode, up to **42.9 tok/s** warm, 60–62.5% acceptance,
+**321–397 tok/s** prefill on 3× B70 with `--resident-experts`; 20–22 tok/s base; 12.4–13.4 tok/s on 2× B70), full
+OpenAI (`/v1/chat/completions`, `/v1/completions`, `/v1/responses`) and Anthropic (`/v1/messages` sync + SSE) APIs,
+all four reasoning efforts (`none`/`low`/`high`/`max` + 400), sync/streamed/forced tool calls + results,
+`json_object` and strict `json_schema` (with and without thinking), separate **image generation**
+(`Qwen-Image-2.1-Turbo` Q8_0 via `xestrata-image`, 21.5 s inference beside Hy4.1-Flash without unloading), normal
+`xeway` config/start/status/stop/restart + router (`:32123`) + Web Console (3-card stage board & live 42×512 expert
+heat grid), failure injection, and a **24/24 mixed soak** (0 B service swap). Explicit limitations: **Q3_K** passes
+the static trunk gate only (unmeasured at runtime); **IQ2_AH** and **IQ2_CH** remain blocked (BF16 ordinary trunk
+projections); **SPARK** is blocked as Nvidia DGX Spark-only; raw embedded BF16 NextN stays refused unless converted via
+`hy4flash_mtp_q8.py`; vision/video remain blocked (the pinned GGUF repository ships no `mmproj` projector); audio/other
+modalities are `N/A`; and `max_par=1`. See [MODELS.md](MODELS.md#hy41-flash-angelslim) and
+[docs/HY41FLASH_IMPLEMENTATION.md](docs/HY41FLASH_IMPLEMENTATION.md).
 
 ### The terminal UI
 

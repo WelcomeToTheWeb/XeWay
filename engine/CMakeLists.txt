@@ -331,6 +331,12 @@ if(STRATA_BUILD_TESTS)
   target_include_directories(mapped_pages_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(mapped_pages_test PRIVATE strata_warnings)
   add_test(NAME mapped_pages_test COMMAND mapped_pages_test)
+  # the expert fill window (fill_gate.hpp): one expert once, a bounded number in flight, a round paced in chunks, and a
+  # source whose residency is unconfirmed staged rather than handed to the copy engine; header-only, no GPU
+  add_executable(fill_gate_test tests/core/fill_gate_test.cpp)
+  target_include_directories(fill_gate_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(fill_gate_test PRIVATE strata_warnings)
+  add_test(NAME fill_gate_test COMMAND fill_gate_test)
 endif()
 
 add_executable(platform_memory_test src/platform/memory_test.cpp)
@@ -933,6 +939,9 @@ if(STRATA_ENABLE_XE)
     add_executable(file_expert_source_test tests/core/file_expert_source_test.cpp)
     target_link_libraries(file_expert_source_test PRIVATE strata_engine)
     add_test(NAME file_expert_source_test COMMAND file_expert_source_test)
+    add_test(NAME plain_prompt_fill_source_test
+             COMMAND file_expert_source_test --prompt-source-lint
+                     ${CMAKE_CURRENT_SOURCE_DIR}/src/prefill/plain_prompt.cpp)
     # STRATA_EXCHANGE_ROTATE's ownership table (CPU) and its integration with the source (a GPU)
     add_executable(exchange_storage_test tests/core/exchange_storage_test.cpp)
     target_include_directories(exchange_storage_test PRIVATE include)
@@ -1864,7 +1873,9 @@ if(STRATA_BUILD_TESTS)
   add_test(NAME conversation_cache_test COMMAND conversation_cache_test)
   add_executable(watchdog_limits_test src/core/watchdog_limits_test.cpp)
   target_include_directories(watchdog_limits_test PRIVATE include)
-  add_test(NAME watchdog_limits_test COMMAND watchdog_limits_test)
+  target_link_libraries(watchdog_limits_test PRIVATE Threads::Threads)
+  add_test(NAME watchdog_limits_test COMMAND watchdog_limits_test
+           ${CMAKE_CURRENT_SOURCE_DIR}/include/strata/core/watchdog.hpp)
   if(STRATA_ZSTD_LIB)
     add_executable(strata_reader_layout_test tests/quant/strata_reader_layout_test.cpp src/artifact/strata_reader.cpp)
     target_include_directories(strata_reader_layout_test PRIVATE include tests/quant)

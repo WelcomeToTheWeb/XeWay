@@ -57,6 +57,14 @@ void hy4flash_heads_out(const float* att, float* lat, int64_t heads, int64_t ran
 /// a[i] *= sigmoid(g[i]), n values (the attention's elementwise output gate).
 void hy4flash_sigmoid_mul(float* a, const float* g, int64_t n, void* stream);
 
+/// Plain elementwise and gather helpers for the Hy4 DFly2.1 drafter (kernels/xe/hy4flash.cpp).
+void hy4flash_copy_f32(const float* src, float* dst, int64_t n, void* stream);
+void hy4flash_copy_i32(const int32_t* src, int32_t* dst, int64_t n, void* stream);
+void hy4flash_gate_add(const float* base, const float* fused, const float* gate, int64_t n, float* out, void* stream);
+/// out[j][0..width) = rows[ids[j]][0..width), j < n.
+void hy4flash_gather_rows(const float* rows, const int32_t* ids, int64_t n, int64_t stride, int64_t width, float* out,
+                          void* stream);
+
 /// The indexer's cache rows: dst[pos[t]] = [a[t] | b[t]] (wa + wb values).  pos [T] below `cells`.
 void hy4flash_rows_store2(const float* a, const float* b, const int32_t* pos, float* dst, int64_t wa, int64_t wb,
                           int64_t cells, int64_t n_tokens, void* stream);

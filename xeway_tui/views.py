@@ -700,6 +700,18 @@ def model_detail(app, cv, y, bottom, x0, cw, grp, e, t) -> None:
         cv.put(y + 5, x0, f"configs/{t['config']}.json", "mute", cw)
 
 
+def update_row_error(X, u) -> str | None:
+    """Validate an update row even when an alternate backend did not use xeway's strict reader."""
+    try:
+        validator = getattr(X, "update_row_error", None)
+        if validator is not None:
+            return validator(u)
+        X.update_words(u)                    # alternate fixtures use the real formatter as their validator
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as ex:
+        return str(ex)
+    return None
+
+
 # ------------------------------------------------------------------------------------------------------ Installed
 def installed(app, cv, top, bottom, x0, cw) -> None:
     """One row a downloaded model (and quant); its other layouts are run through Presets."""
@@ -713,6 +725,27 @@ def installed(app, cv, top, bottom, x0, cw) -> None:
             [("n", "key"), ("  the setup walks through it and starts it", "mute")]])
         return
     running_ids = {sn["running"]["id"] for sn in lv["snaps"]}
+    ku, update_rows, record_errors = {}, [], []
+    record_loaded = False
+    if hasattr(X, "known_updates"):
+        try:
+            if hasattr(X, "_known_updates_partial"):
+                ku, record_errors = X._known_updates_partial()
+            else:
+                ku = X.known_updates()
+            candidates = ku.get("sizes") or []
+            if not isinstance(candidates, list):
+                raise ValueError("sizes must be an array")
+            record_loaded = True
+            for candidate in candidates:
+                error = update_row_error(X, candidate)
+                if error:
+                    record_errors.append(error)
+                else:
+                    update_rows.append(candidate)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as ex:
+            record_errors.append(str(ex))
+    record_errors = list(dict.fromkeys(record_errors))
     rows = []
     for gr in groups:
         m = gr["base"]
@@ -720,9 +753,31 @@ def installed(app, cv, top, bottom, x0, cw) -> None:
             rows.append([(f"{g.no} ", "bad"), (m["id"], "text"), ("  cannot be read", "bad")])
             continue
         on = bool(gr["ids"] & running_ids)
-        upd = hasattr(X, "update_of") and any(X.update_of(i) for i in gr["ids"] | {m["id"]})
+        update_error = ""
+        try:
+            upd = False
+            ids = gr["ids"] | {m["id"]}
+            if record_loaded:
+                upd = any(found.get("config") in ids and found.get("state") == "update"
+                          for found in update_rows)
+                update_error = record_errors[0] if record_errors else ""
+            elif record_errors:
+                update_error = record_errors[0]
+            elif hasattr(X, "update_of"):
+                for ident in sorted(ids):
+                    found = X.update_of(ident)
+                    if not found:
+                        continue
+                    error = update_row_error(X, found)
+                    if error:
+                        raise ValueError(error)
+                    upd = True
+                    break
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as ex:
+            upd, update_error = False, str(ex)
         rows.append([(f"{g.on if on else g.off} ", "ok" if on else "mute"), (label_of(app, m)[0], "text")] +
-                    ([("  update", "warn")] if upd else []))
+                    ([("  update", "warn")] if upd else []) +
+                    ([("  update record error", "bad")] if update_error else []))
     app.installed_i = max(0, min(app.installed_i, len(rows) - 1))
     heading(cv, top, x0, cw, "Installed", f"{len(groups)}")
     split = top + 1 + max(3, min(len(rows), (bottom - top) // 2))
@@ -759,19 +814,45 @@ def installed(app, cv, top, bottom, x0, cw) -> None:
     kv(cv, y + 4, x0, cw, "Presets", [(", ".join(names), "text")] if names else
        [("none yet  ", "mute"), ("p", "key"), (" saves these settings as one", "mute")])
     if hasattr(X, "known_updates"):             # the last check of the Hub (xeway updates; c checks again)
-        ku = X.known_updates()
-        u = next((X.update_of(i) for i in sorted(gr["ids"] | {m["id"]}) if X.update_of(i)), None)
-        mine = next((s for s in ku.get("sizes") or [] if s.get("config") in gr["ids"] | {m["id"]}), None)
-        ago = f" {X.fmt_dur(time.time() - ku['checked'])} ago" if ku.get("checked") else ""
+        ids = gr["ids"] | {m["id"]}
+        u = next((found for ident in sorted(ids) for found in update_rows
+                  if found.get("config") == ident and found.get("state") == "update"), None)
+        update_text = ""
+        if u is not None:
+            try:
+                update_text = X.update_words(u).split(": ", 1)[-1]
+            except (OSError, ValueError, KeyError, TypeError, AttributeError) as ex:
+                record_errors.append(str(ex))
+                u = None
+        mine = next((s for s in update_rows if s.get("config") in ids), None)
+        checked = ku.get("checked")
+        ago = (f" {X.fmt_dur(time.time() - checked)} ago"
+               if isinstance(checked, (int, float)) and not isinstance(checked, bool) else "")
+        path = getattr(X, "UPDATES_FILE", "updates.json")
+        record_errors = list(dict.fromkeys(record_errors))
         if u:
-            line = [(f"{g.warn} update available: ", "warn"), (X.update_words(u).split(": ", 1)[-1], "text"),
+            line = [(f"{g.warn} update available: ", "warn"), (update_text, "text"),
                     ("  ", "mute"), ("u", "key"), (" update", "mute")]
         elif mine and mine.get("state") == "current":
             line = [(f"{g.ok} up to date (checked{ago})  ", "ok"), ("c", "key"), (" check", "mute")]
-        else:
+        elif not record_errors:
             line = [("not checked" if not ku else "unknown", "mute"), ("  ", "mute"), ("c", "key"),
                     (" check Hub", "mute")]
+        else:
+            line = []
+        if record_errors:
+            if line:
+                line.append((" | ", "mute"))
+            line += [("update record error; state unknown", "bad")]
         kv(cv, y + 5, x0, cw, "Hub", line)
+        if record_errors:
+            detail = "; ".join(record_errors)
+            if str(path) not in detail:
+                detail = f"{path}: {detail}"
+            for i, text in enumerate(wrap(f"{detail}; state unknown", cw)):
+                if y + 6 + i > bottom:
+                    break
+                cv.put(y + 6 + i, x0, text, "bad", cw)
 
 
 # ------------------------------------------------------------------------------------------------------ Log
