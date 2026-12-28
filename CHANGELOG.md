@@ -47,11 +47,15 @@ Notable changes to XeWay by release. Measured numbers apply to the setup named o
   `XeWay/Hy4.1-Flash-AutoRound-Native-MXFP4` rev `1999b68a…`; derived INT4/INT3/INT2 packs built
   from the base pack's own MXFP4 experts and staged at `XeWay/Hy4.1-Flash-AutoRound-Native-INT4`
   rev `2511330d…`, `…-INT3` rev `4648613a…`, `…-INT2` rev `22b41acd…`; the derived INT4 pack
-  also passed a one-B70 load/generate smoke. **DFly2.1 drafter sidecar started:** converter now
-  exports the checkpoint's own `model.dfly_layers.*` tensors into `dfly/` (weights-only; 92 tensors,
-  1,300,008,192 B real sidecar verified from pinned shards) and records the full `dfly_*` config;
-  engine DFly drafting runtime is still pending. Full qualification remains open; text pack only
-  (vision absent).
+  also passed a one-B70 load/generate smoke. **DFly2.1 drafter wired:** converter exports the
+  checkpoint's own `model.dfly_layers.*` tensors into `dfly/` (97 tensors, 2,064,383,232 B:
+  F32 vectors, BF16 projections, Q8_0 per-head split `k_b`/`v_b` and private `lm_head`) and the
+  engine loads/drafts with it on the last split stage (`--layer-split 12,25 --split-device 1,2`
+  keeps target layers 25..41 there), with tap capture guarded against calibration widths. On the
+  INT2 pack the DFly drafter loads and drafts (single B70 9.8–14.3% acceptance; 3× B70 benchmark
+  `1700 drafts offered / 302 accepted`, 17.8%, decode `15.49–43.33 tok/s` vs ~38 tok/s non-DFly
+  baseline on this derived 2-bit pack; full acceptance tuning/qualification remains open). Full
+  qualification remains open; text pack only (vision absent).
   Details: [`docs/HY41FLASH_NATIVE_PACK.md`](docs/HY41FLASH_NATIVE_PACK.md).
 
 ## 1.3.2 — 2026-12-26

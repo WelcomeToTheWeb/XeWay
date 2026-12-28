@@ -2458,8 +2458,8 @@ CATALOG = [
                       "checkpoint_bytes": 217889697906, "pack_bytes": 195177557681},
              "INT2": {"dir": "intel-Hy4.1-flash-MXFP4-AutoRound-native-int2", "tier": "INT2",
                       "prebuilt_repo": "XeWay/Hy4.1-Flash-AutoRound-Native-INT2",
-                      "prebuilt_revision": "22b41acd6c5a85c132e2c6ce4d52d5c239f015fb",
-                      "checkpoint_bytes": 217889697906, "pack_bytes": 176605179566},
+                      "prebuilt_revision": "8fbb59335cb1ea7cda44f967961524ab7338f11b",
+                      "checkpoint_bytes": 217889697906, "pack_bytes": 178669571129},
          },
      }},
     # ---- Hy4.1-Flash Unbound v1.0 (nokeep labs): uncensored Nokeep-Q / imatrix ladder (6 builds, all Q8_0 trunk
