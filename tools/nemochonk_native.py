@@ -8,6 +8,9 @@ that geometry from ``params.json`` and maps every source tensor to the canonical
 XeStrata NemoChonk runner already consumes:
 
   * dense tensors keep their exact source BF16/F32 bytes with GGUF-order shapes (no re-quantization);
+  * an AutoRound W4A16 g64 checkpoint's quantized GDP linears (``.qweight``/``.scales``/``.qzeros`` with
+    symmetric 0x77777777 zeros) are repacked row-major into ``AutoRoundG64Rot128`` (34 B per 64 values:
+    32 code bytes + fp16 scale, value=(code-8)*scale) and marked as pre-rotated by block-Hadamard H128;
   * routed experts (compressed-tensors MXFP4: ``E.w1/w2.weight`` + ``weight_scale`` per 32 values) are
     repacked losslessly into ggml ``block_mxfp4`` (17 B per 32 values: scale + 16 split_half code bytes)
     and stacked as ``[in, out, experts]`` per layer;
@@ -31,9 +34,17 @@ Output directory (``--out``):
 No GGUF weight or metadata shard is written.
 
 Usage:
+  # base checkpoint (MXFP4 experts, BF16 dense)
   python3 tools/nemochonk_native.py --model /home/webadmin/nemochonk-base --out /home/webadmin/xeway-native-nemochonk-v1 \\
       --repository mistralai/NemoChonk-Nano-95B-A7B-Preview \\
       --revision 001e8a39c5a0559a4da5683056bcc5547f0a2a18
+  # AutoRound W4A16 g64 checkpoint (gated-delta linears AutoRound, experts MXFP4)
+  python3 tools/nemochonk_native.py --model /home/webadmin/nemochonk-autoround-base \\
+      --out /home/webadmin/xeway-native-nemochonk-ar-g64-v1 \\
+      --repository urakozz/NemoChonk-Nano-95B-A7B-Preview-W4A16-g64-AutoRound \\
+      --revision 0014ce4321ab80f8347e16149e6bddeae0a8c6de \\
+      --base-repository mistralai/NemoChonk-Nano-95B-A7B-Preview \\
+      --base-revision 8b1fcd46eae2d962c3ccdab0d1dc929990ac2a07
 """
 from __future__ import annotations
 
@@ -59,9 +70,24 @@ ALIGN = 64
 BLOCK_RE = re.compile(r"[M*][-E]?")
 EXPERT_RE = re.compile(r"^layers\.(\d+)\.experts\.(\d+)\.(w1|w2)\.(weight|weight_scale)$")
 MTP_EXPERT_RE = re.compile(r"^mtp_layers\.0\.experts\.(\d+)\.(w1|w2)\.(weight|weight_scale)$")
+AR_GDP_RE = re.compile(r"^layers\.(\d+)\.attention\.(wq|wk|wv|wo|wo_gate|w_decay|w_beta)\."
+                       r"(qweight|scales|qzeros)$")
 MTP_RE = re.compile(r"^mtp_layers\.0\.(.+)$")
 LAYER_RE = re.compile(r"^layers\.(\d+)\.(.+)$")
 VISION_PREFIXES = ("vision_encoder.", "patch_merger.", "pre_mm_projector_norm.", "vision_language_adapter.")
+AUTOROUND_G64_TYPE = "AutoRoundG64Rot128"
+AR_GDP_TAILS = {
+    "wq": "attn_q.weight",
+    "wk": "attn_k.weight",
+    "wv": "attn_v.weight",
+    "wo": "attn_output.weight",
+    "wo_gate": "attn_gate.weight",
+    "w_decay": "ssm_alpha.weight",
+    "w_beta": "ssm_beta.weight",
+}
+AR_G64_GROUP = 64
+AR_G64_BLOCK_BYTES = 34          # 32 code bytes + 2 fp16 scale bytes
+AR_QZEROS_CONSTANT = 0x77777777  # auto_round symmetric zero code (value = (q - 8) * scale)
 
 
 @dataclass
@@ -241,6 +267,64 @@ def reorder_updates(raw: np.ndarray, dtype: str, shape: list[int], params: dict)
     return np.ascontiguousarray(arr).view(np.uint8).tobytes()
 
 
+def reorder_row_perm(rows: int, cols: int, params: dict) -> np.ndarray:
+    """Permutation of output rows for NemoChonk's M-layer wk/wv/w_beta update ordering."""
+    gdp = params.get("gdp") or {}
+    heads = int(gdp["n_qk_heads"])
+    updates = int(gdp["num_householder"])
+    if rows <= 0 or rows % (heads * updates):
+        raise ValueError(f"reorder rows {rows} not divisible by {heads}x{updates}")
+    inner = rows // (heads * updates)
+    return np.arange(rows, dtype=np.int64).reshape(heads, updates, inner).swapaxes(0, 1).reshape(rows)
+
+
+def autoround_g64_rot_rows(qweight: np.ndarray, scales: np.ndarray, qzeros: np.ndarray,
+                           row_perm: np.ndarray | None = None) -> np.ndarray:
+    """AutoRound auto_gptq g64 symmetric int4 weights -> row-major AutoRoundG64Rot128 payload.
+
+    The AutoRound export stores ``qweight`` int32 ``[in/8, out]`` (8 codes per word along the input,
+    lowest code first), ``scales`` fp16 ``[in/64, out]``, and symmetric ``qzeros`` int32 ``[in/64, out/8]``
+    all ``0x77777777``.  The row layout written here is ``[out, in/64, 34]``: each 64-value group is the
+    32 code bytes of its 8 little-endian words (code 2j low nibble, code 2j+1 high nibble) followed by its
+    2-byte fp16 scale.  Value = (code - 8) * scale.  The weights in this checkpoint are pre-rotated
+    ``W' = W R`` with R block-diagonal normalized Sylvester Hadamard H128 along the input; the runtime
+    must rotate activations by R (H128) before the product.  ``row_perm`` applies NemoChonk's M-layer
+    output-row update reordering to wk/wv/w_beta, matching the base converter's ``reorder_updates``.
+    """
+    qw = np.ascontiguousarray(qweight, dtype="<i4")
+    sc = np.ascontiguousarray(scales, dtype="<f2")
+    qz = np.ascontiguousarray(qzeros, dtype="<i4")
+    if qw.ndim != 2 or sc.ndim != 2 or qz.ndim != 2:
+        raise ValueError("AutoRound g64 qweight/scales/qzeros must be 2-D")
+    words, out_dim = qw.shape
+    in_dim = words * 8
+    if in_dim <= 0 or in_dim % AR_G64_GROUP:
+        raise ValueError(f"AutoRound g64 input width {in_dim} is not a positive multiple of {AR_G64_GROUP}")
+    groups = in_dim // AR_G64_GROUP
+    if sc.shape != (groups, out_dim):
+        raise ValueError(f"AutoRound g64 scales shape {sc.shape}, expected {(groups, out_dim)}")
+    if out_dim % 8:
+        raise ValueError(f"AutoRound g64 output width {out_dim} is not a multiple of 8")
+    if qz.shape != (groups, out_dim // 8):
+        raise ValueError(f"AutoRound g64 qzeros shape {qz.shape}, expected {(groups, out_dim // 8)}")
+    if not np.all(qz == np.int32(AR_QZEROS_CONSTANT)):
+        raise ValueError("AutoRound g64 qzeros must be symmetric 0x77777777 everywhere")
+    if row_perm is not None:
+        perm = np.asarray(row_perm, dtype=np.int64)
+        if perm.shape != (out_dim,) or not np.array_equal(np.sort(perm), np.arange(out_dim)):
+            raise ValueError("AutoRound g64 row permutation has the wrong shape or is not a permutation")
+        qw = np.ascontiguousarray(qw[:, perm])
+        sc = np.ascontiguousarray(sc[:, perm])
+    # [groups, 8 words, out] -> [out, groups, 8 words] -> the 32 code bytes of each group.
+    qbytes = np.ascontiguousarray(qw.reshape(groups, 8, out_dim).transpose(2, 0, 1)).view(np.uint8)
+    qbytes = qbytes.reshape(out_dim, groups, 32)
+    sbytes = np.ascontiguousarray(sc.T).view(np.uint8).reshape(out_dim, groups, 2)
+    out = np.empty((out_dim, groups, AR_G64_BLOCK_BYTES), dtype=np.uint8)
+    out[:, :, :32] = qbytes
+    out[:, :, 32:] = sbytes
+    return out
+
+
 def mxfp4_compressed_to_ggml(packed: np.ndarray, scale: np.ndarray) -> np.ndarray:
     """compressed-tensors even_low MXFP4 -> ggml block_mxfp4 payload (scale byte + 16 split_half bytes).
 
@@ -299,8 +383,43 @@ def build_targets(ckpt: A.SourceCheckpoint, geom: Geometry, params: dict,
 
     conv_needed: dict[int, dict[str, str]] = {}
     qscale_pairs: list[str] = []
+    ar_groups: dict[tuple[int, str], dict[str, str]] = {}
+    for name in ckpt.where:
+        am = AR_GDP_RE.match(name)
+        if am:
+            src_layer, proj, field_name = int(am.group(1)), am.group(2), am.group(3)
+            ar_groups.setdefault((src_layer, proj), {})[field_name] = name
+    for (src_layer, proj), fields in sorted(ar_groups.items()):
+        if set(fields) != {"qweight", "scales", "qzeros"}:
+            raise ValueError(f"layers.{src_layer}.attention.{proj}: incomplete AutoRound triplet "
+                             f"{sorted(fields)}")
+        if src_layer >= len(geom.block_ids):
+            raise ValueError(f"layers.{src_layer}.attention.{proj}: source layer out of range")
+        bid = geom.block_ids[src_layer]
+        if "M" not in geom.blocks[bid]:
+            raise ValueError(f"layers.{src_layer}.attention.{proj}: quantized linear on non-GDP block {bid}")
+        _, qdt, qshape, _, _ = source(fields["qweight"])
+        _, sdt, sshape, _, _ = source(fields["scales"])
+        _, zdt, zshape, _, _ = source(fields["qzeros"])
+        if qdt != "I32" or sdt != "F16" or zdt != "I32" or len(qshape) != 2:
+            raise ValueError(f"layers.{src_layer}.attention.{proj}: unexpected AutoRound dtypes "
+                             f"{qdt}/{sdt}/{zdt} shapes {qshape}/{sshape}/{zshape}")
+        in_dim, out_dim = int(qshape[0]) * 8, int(qshape[1])
+        if in_dim % 128 or in_dim % AR_G64_GROUP:
+            raise ValueError(f"layers.{src_layer}.attention.{proj}: input width {in_dim} must be a multiple "
+                             f"of the 128-wide Hadamard block and 64-value group")
+        if sshape != [in_dim // AR_G64_GROUP, out_dim] or zshape != [in_dim // AR_G64_GROUP, out_dim // 8]:
+            raise ValueError(f"layers.{src_layer}.attention.{proj}: scale/zero shapes {sshape}/{zshape} "
+                             f"do not match input {in_dim} output {out_dim}")
+        tail = AR_GDP_TAILS[proj]
+        reorder = proj in ("wk", "wv", "w_beta")
+        add(Target(f"blk.{bid}.{tail}", AUTOROUND_G64_TYPE, [in_dim, out_dim],
+                   out_dim * (in_dim // AR_G64_GROUP) * AR_G64_BLOCK_BYTES, "autoround_g64",
+                   source=(fields["qweight"], fields["scales"], fields["qzeros"], reorder)))
 
     for name in ckpt.where:
+        if AR_GDP_RE.match(name):
+            continue
         if name.endswith(".qscale_weight"):
             weight = name[:-len(".qscale_weight")] + ".weight"
             if ckpt.has(weight):
@@ -554,6 +673,23 @@ def _write_tensor(desc: Target, out: np.memmap, ckpt: A.SourceCheckpoint, params
             raise ValueError(f"{desc.name}: fuse produced {len(blob)} bytes, expected {desc.nbytes}")
         dst[:] = np.frombuffer(blob, dtype=np.uint8)
         return
+    if desc.kind == "autoround_g64":
+        qw_name, sc_name, qz_name, reorder = desc.source
+        _, qdt, qshape, _, _ = ckpt.where[qw_name]
+        _, sdt, sshape, _, _ = ckpt.where[sc_name]
+        _, zdt, zshape, _, _ = ckpt.where[qz_name]
+        if qdt != "I32" or sdt != "F16" or zdt != "I32":
+            raise ValueError(f"{desc.name}: AutoRound source dtypes {qdt}/{sdt}/{zdt} are not I32/F16/I32")
+        qweight = ckpt.raw_view(qw_name).view("<i4").reshape(qshape)
+        scales = ckpt.raw_view(sc_name).view("<f2").reshape(sshape)
+        qzeros = ckpt.raw_view(qz_name).view("<i4").reshape(zshape)
+        perm = reorder_row_perm(int(qshape[1]), int(qshape[0]) * 8, params) if reorder else None
+        rows = autoround_g64_rot_rows(qweight, scales, qzeros, row_perm=perm)
+        raw = np.ascontiguousarray(rows).tobytes()
+        if len(raw) != desc.nbytes:
+            raise ValueError(f"{desc.name}: AutoRound rows produced {len(raw)} bytes, expected {desc.nbytes}")
+        dst[:] = np.frombuffer(raw, dtype=np.uint8)
+        return
     if desc.kind == "experts":
         bid, proj, entries = desc.source
         out_dim = int(desc.shape[1])
@@ -671,7 +807,8 @@ def _sha256(path: pathlib.Path) -> str:
 
 def build_native_pack(model_dir: pathlib.Path, out_dir: pathlib.Path, *,
                       repository: str = "mistralai/NemoChonk-Nano-95B-A7B-Preview",
-                      revision: str = "", include_mtp: bool = True, include_vision: bool = True,
+                      revision: str = "", base_repository: str = "", base_revision: str = "",
+                      include_mtp: bool = True, include_vision: bool = True,
                       hash_files: bool = True) -> dict:
     model_dir = pathlib.Path(model_dir)
     out_dir = pathlib.Path(out_dir)
@@ -766,6 +903,34 @@ def build_native_pack(model_dir: pathlib.Path, out_dir: pathlib.Path, *,
     # Pack manifest.
     expert_bytes = sum(t.nbytes for t in targets if t.kind == "experts")
     expert_layers = len({t.name.split(".")[1] for t in targets if t.kind == "experts"})
+    ar_targets = [t for t in targets if t.dtype == AUTOROUND_G64_TYPE]
+    ar_blocks = sorted({int(t.name.split(".")[1]) for t in ar_targets})
+    autoround_meta = {
+        "status": "ready" if ar_targets else "absent",
+        "format": "W4A16 g64 symmetric AutoRound (auto_gptq packing), pre-rotated inputs",
+        "native_type": AUTOROUND_G64_TYPE,
+        "bits": 4,
+        "group_size": AR_G64_GROUP,
+        "symmetric": True,
+        "zero_point_code": 8,
+        "block_bytes": AR_G64_BLOCK_BYTES,
+        "linears": len(ar_targets),
+        "blocks": len(ar_blocks),
+        "block_ids": ar_blocks,
+        "bytes": sum(t.nbytes for t in ar_targets),
+        "qzeros_constant": f"0x{AR_QZEROS_CONSTANT:08x}",
+        "roles": ["attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_output.weight",
+                  "attn_gate.weight", "ssm_alpha.weight", "ssm_beta.weight"],
+        "input_rotation": {
+            "kind": "block_hadamard",
+            "block": 128,
+            "normalised": True,
+            "order": "sylvester",
+            "stored": "W R",
+            "runtime": "x R",
+            "linears": ["wq", "wk", "wv", "wo_gate", "wo", "w_decay", "w_beta"],
+        },
+    }
     created = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     manifest = {
         "format": FORMAT,
@@ -775,6 +940,8 @@ def build_native_pack(model_dir: pathlib.Path, out_dir: pathlib.Path, *,
             "repository": repository,
             "revision": revision,
             "checkpoint": str(model_dir),
+            **({"base_repository": base_repository, "base_revision": base_revision}
+               if base_repository or base_revision else {}),
         },
         "architecture": "nemochonk",
         "geometry": {
@@ -802,10 +969,14 @@ def build_native_pack(model_dir: pathlib.Path, out_dir: pathlib.Path, *,
         },
         "quantization": {
             "experts": "lossless repack of source compressed-tensors MXFP4 to ggml block_mxfp4 (17 B per 32 values)",
-            "dense": "source BF16/F32 bytes preserved exactly; stream logits/decay transforms as llama.cpp NemoChonk converter",
+            "dense": ("AutoRound W4A16 g64 rotated linears in AutoRoundG64Rot128 when present; other source "
+                      "BF16/F32 bytes preserved exactly; stream logits/decay transforms as llama.cpp NemoChonk converter"),
+            "autoround": "AutoRoundG64Rot128: 34 B per 64 values (32 code bytes + fp16 scale), value=(code-8)*scale"
+                         if ar_targets else "none in source",
             "mtp": "MTP layer in blk.40.* of the same tensor store; experts MXFP4",
             "vision": "raw source vision tensors in vision.bin; native vision runtime mapping pending",
         },
+        "autoround": autoround_meta,
         "metadata_file": "model.meta",
         "tensor_store": {
             "file": "tensors.bin",
@@ -871,11 +1042,14 @@ def main() -> int:
     ap.add_argument("--out", required=True, type=pathlib.Path, help="native pack output directory")
     ap.add_argument("--repository", default="mistralai/NemoChonk-Nano-95B-A7B-Preview")
     ap.add_argument("--revision", default="")
+    ap.add_argument("--base-repository", default="", help="upstream base checkpoint repository (for AutoRound sources)")
+    ap.add_argument("--base-revision", default="", help="upstream base checkpoint revision (for AutoRound sources)")
     ap.add_argument("--no-mtp", action="store_true", help="omit MTP tensors and nextn metadata")
     ap.add_argument("--no-vision", action="store_true", help="omit the raw vision store")
     ap.add_argument("--no-hash", action="store_true", help="skip per-file SHA-256 in the manifest")
     args = ap.parse_args()
     manifest = build_native_pack(args.model, args.out, repository=args.repository, revision=args.revision,
+                                 base_repository=args.base_repository, base_revision=args.base_revision,
                                  include_mtp=not args.no_mtp, include_vision=not args.no_vision,
                                  hash_files=not args.no_hash)
     print(f"nemochonk-native: wrote {args.out} ({manifest['format']}): "

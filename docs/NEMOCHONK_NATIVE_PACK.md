@@ -138,16 +138,86 @@ python3 tools/nemochonk_native.py --model /home/webadmin/nemochonk-base \
   `unsloth-Qwen4-35B-A3B-UD-Q4_K_XL` archive and `qwen4-native-tp2-halves.tar` only.  Production remained
   ready on `xe2:32124` throughout (no GPU window used).
 
+## AutoRound-first pivot (2026-12-27, supersedes MXFP4-first for NemoChonk)
+
+The first MXFP4 native pack above stays as the lossless fallback/baseline, but the active NemoChonk native-pack
+direction is **AutoRound first** (more work, better Intel fit):
+
+- **Source checkpoint:** `urakozz/NemoChonk-Nano-95B-A7B-Preview-W4A16-g64-AutoRound`, pinned revision
+  `0014ce4321ab80f8347e16149e6bddeae0a8c6de` (5 consolidated shards, **56.3 GiB**, 61,309 tensors).  It is
+  derived from `mistralai/NemoChonk-Nano-95B-A7B-Preview` (`8b1fcd46…`, identical geometry/params to
+  `001e8a39…`) under the same Mistral 5 Ecosystem Open-Weight License.
+- **What AutoRound quantized:** **224 gated-delta linears** = 32 `M` blocks × 7 projections (`wq`, `wk`, `wv`,
+  `wo`, `wo_gate`, `w_decay`, `w_beta`), W4A16 group-64 symmetric `auto_round:auto_gptq` (`qweight` I32
+  `[in/8, out]`, `scales` F16 `[in/64, out]`, symmetric `qzeros` all `0x77777777`; `w=(q-8)*scale`), calibrated
+  with AutoRound 0.18 on 1.59M tokens and folded with a 128-wide normalized Sylvester block-Hadamard rotation
+  (`W' = W R`, runtime `x R`; `wo` reads the rotated `o_norm` output).  The 224 linears become **0.976 GiB**
+  (4.25 bpw) from ~3.9 GiB BF16.
+- **Everything else** is the base checkpoint: routed experts remain MXFP4 (the base has no BF16 experts to
+  calibrate), dense/attention/MTP tensors stay exact BF16/F32, and `qzeros` is validated to be constant.
+  AutoRound is therefore applied where BF16 weights still exist; re-quantizing the already-MXFP4 experts would
+  only double-quantize them.
+- **New native tensor type `AutoRoundG64Rot128`:** canonical `tensors.txt` type, row-major
+  `[out, in/64, 34]`: 32 code bytes per 64-value group (8 little-endian int32 words, code 2j low nibble, code
+  2j+1 high nibble) + 2-byte fp16 scale; value `(code - 8) * scale`.  Proposed engine type id
+  `0x5853000A`, with runtime H128 activation rotation before these linears.  `tools/nemochonk_native.py`
+  detects the `.qweight/.scales/.qzeros` triplets, validates shapes/dtypes/qzeros, maps them to the same
+  canonical `blk.N.attn_*`/`ssm_*` names, and records the rotation/recipe in `xeway_model.json`; host tests cover
+  the layout, manifest, and non-symmetric-qzeros refusal.
+- **Storage plan executed:** the old base local source was removed after its canonical tensors were captured in
+  the MXFP4 pack; the pinned AutoRound checkpoint was downloaded to local NVMe at
+  `/home/webadmin/nemochonk-autoround-base` (57 GiB).  The MXFP4 pack was verified as the base-tensor reference
+  and tar-archived to CIFS `/home/webadmin/model-staging/archive/nemochonk-native-mxfp4-v1.tar` (59 GiB), then
+  removed from local NVMe to make room for `/home/webadmin/xeway-native-nemochonk-ar-g64-v1` (57 GiB).  Final
+  local free space: ~48 GiB; CIFS remains cold archive/evidence only.
+
+### Real AutoRound pack built (2026-12-27)
+
+Output: `/home/webadmin/xeway-native-nemochonk-ar-g64-v1`, built with:
+
+```bash
+python3 tools/nemochonk_native.py --model /home/webadmin/nemochonk-autoround-base \
+  --out /home/webadmin/xeway-native-nemochonk-ar-g64-v1 \
+  --repository urakozz/NemoChonk-Nano-95B-A7B-Preview-W4A16-g64-AutoRound \
+  --revision 0014ce4321ab80f8347e16149e6bddeae0a8c6de \
+  --base-repository mistralai/NemoChonk-Nano-95B-A7B-Preview \
+  --base-revision 8b1fcd46eae2d962c3ccdab0d1dc929990ac2a07
+```
+
+- Manifest `xeway_model.json` SHA-256 `b9c29d22fc4afb171ef513c366eb316e466aefb0b5500eaa3e25b5ab0389195b`,
+  `total_bytes` 60,257,389,270: **1,075 text/MTP tensors** in `tensors.bin` (56,884,532,544 B, SHA-256
+  `b2b8e731efd0d9189509aadb46ac16161164b67c08090e2cac9ac86d6254c760`) = 487 BF16, 306 F32, **224
+  `AutoRoundG64Rot128` linears** (1,047,822,336 B, 32 GDP blocks × 7 projections, 0.976 GiB) and 58 MXFP4 expert
+  tensors (49,627,004,928 B, 29 layers × up/down × 512 experts); plus 276 raw vision tensors in `vision.bin`
+  (3,339,231,232 B, SHA-256 `dfef14cf8907e0ee2758f6bf1b8a5928dc7746dbd549955ada2f695fe35ba056`), `model.meta`
+  (1,777 B, SHA-256 `1217a1f4873e2e30a2f2a7bfd9ef01f378b89a0b49a3e1dd66e7af1192337a50`), `tensors.txt`
+  (61,583 B, SHA-256 `8bf74b98f6bc7476b86d2ed2c08e2309e427d3f6e80d616c07edcb329534b5eb`), `tokenizer/tekken.json`
+  and `LICENSE.md`.
+- Pre-build parity against the archived base-derived MXFP4 pack: unquantized raw tensors (`attention_norm`,
+  dense `ffn.ffn.w1`, `*`-layer `attention.wq`, `mtp_linear`), vision `ln_pre` and `blk.3` expert 0 bytes are
+  **byte-exact**; AutoRound `w_decay`/`wq` dequantized + H128-rotated match the base BF16 at cosine **0.9955**
+  (mean abs error 1.39e-3 / 1.65e-3), and `w_beta`/`wk`/`wv` match at the same cosine after the converter's
+  M-layer output-row reorder is applied (without it the cosine is ~0.1/0.03, so the reorder is required).
+- Pack checks: 1,075/1,075 canonical names/shapes match the qualified local Unbound MXFP4 GGUF (0 missing /
+  extra / shape mismatch); raw BF16 copies, all sampled AutoRound linears (`blk.0.ssm_alpha`, `blk.0.attn_q`,
+  reordered `blk.4.attn_k`) and expert sample bytes match their source formulas, and qzeros are constant
+  `0x77777777` across all 224 linears.  Host tests: 8/8 in `tests/test_nemochonk_native.py`.
+- **Engine work still required:** a native-tensor-store loader for `NcStage`/`NemoChonk`, `AutoRoundG64Rot128`
+  MMVQ/MMQ/CPU kernels (group 64 + fp16 scale), and the H128 activation rotation for the seven GDP inputs plus
+  `wo`'s `o_norm` input.  The archived MXFP4 pack remains the fallback until the AutoRound pack passes those
+  gates.
+
 ## Planned phases / status
 
 1. **Pin geometry and tensor map** — DONE (above; source revision pinned, 1,075/1,075 name+shape parity).
-2. **Define and build a GGUF-free pack** — DONE: converter + tests + real pack at
-   `/home/webadmin/xeway-native-nemochonk-v1` with the evidence above.  Dense BF16 is exact by default; a Q8_0
-   dense option can be added after engine parity.
+2. **Define and build a GGUF-free pack** — DONE for the lossless MXFP4 fallback and **DONE for the real
+   AutoRound-first pack** `/home/webadmin/xeway-native-nemochonk-ar-g64-v1` above.  Dense BF16 stays exact
+   outside the 224 AutoRound linears; a Q8_0 dense option can follow.
 3. **Engine loader** — NEXT: let `NcStage`/`NemoChonk::load` read `xeway_model.json` + `model.meta` +
-   `tensors.txt`/`tensors.bin` (a small native tensor store with the `GgufModel` lookup surface), preserving the
-   qualified kernel paths, multi-slot/checkpoint/vision behaviour and MTP; then wire `PlainModel::load` and the
-   plain tokenizer path off the GGUF file.
+   `tensors.txt`/`tensors.bin` (a small native tensor store with the `GgufModel` lookup surface), add the
+   `AutoRoundG64Rot128` dense kernels and H128 activation rotation, preserving the qualified kernel paths,
+   multi-slot/checkpoint/vision behaviour and MTP; then wire `PlainModel::load` and the plain tokenizer path off
+   the GGUF file.
 4. **Catalog/TUI** — add a `native_pack` source block (public base checkpoint) to the NemoChonk catalog family so
    `xeway get`/the TUI can download and pack automatically like Qwen4; keep GGUF families selectable as fallback
    until the native pack qualifies.

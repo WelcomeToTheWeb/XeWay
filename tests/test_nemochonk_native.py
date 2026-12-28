@@ -89,7 +89,33 @@ def _tiny_params(n_experts: int = 2) -> dict:
     }
 
 
-def _tiny_tensors(params: dict) -> dict[str, tuple[str, list[int], bytes]]:
+def _quant_params() -> dict:
+    """Dimensions large enough for the AutoRound g64/H128 fixture (all GDP inputs are multiples of 128)."""
+    p = _tiny_params()
+    p.update({"dim": 128, "head_dim": 16, "hidden_dim": 128, "n_heads": 8})
+    p["gdp"] = {"n_qk_heads": 8, "n_v_heads": 8, "qk_head_dim": 16, "v_head_dim": 16,
+                "conv_kernel_size": 4, "num_householder": 3}
+    p["moe"].update({"expert_hidden_dim": 128, "expert_latent_dim": 64})
+    return p
+
+
+def _add_autoround_linear(T: dict, prefix: str, in_dim: int, out_dim: int, seed: int) -> None:
+    """Emit auto_round:auto_gptq symmetric g64 qweight/scales/qzeros in the source's [in/8, out] layout."""
+    assert in_dim % 128 == 0 and out_dim % 8 == 0
+    words = np.zeros((in_dim // 8, out_dim), dtype=np.uint32)
+    for w in range(words.shape[0]):
+        for k in range(8):
+            codes = ((w * 8 + k) * 3 + np.arange(out_dim) * 5 + seed) & 0xF
+            words[w] |= codes.astype(np.uint32) << (4 * k)
+    qweight = words.view("<i4")
+    T[prefix + ".qweight"] = ("I32", list(qweight.shape), qweight.tobytes())
+    sc = (0.01 * (1 + ((np.arange(in_dim // 64)[:, None] + np.arange(out_dim)[None, :]) % 7))).astype("<f2")
+    T[prefix + ".scales"] = ("F16", list(sc.shape), sc.tobytes())
+    qz = np.full((in_dim // 64, out_dim // 8), 0x77777777, dtype="<i4")
+    T[prefix + ".qzeros"] = ("I32", list(qz.shape), qz.tobytes())
+
+
+def _tiny_tensors(params: dict, quantize_gdp: bool = False) -> dict[str, tuple[str, list[int], bytes]]:
     N = params["dim"]
     QW = params["gdp"]["n_qk_heads"] * params["gdp"]["qk_head_dim"]
     KW = QW * params["gdp"]["num_householder"]
@@ -112,17 +138,27 @@ def _tiny_tensors(params: dict) -> dict[str, tuple[str, list[int], bytes]]:
     T["output.weight"] = _bf16([params["vocab_size"], N], 0.5)
     T["norm.weight"] = _bf16([N], 1.0)
     T["wide_residual_readout.read_logit"] = _bf16([3], 0.0)
-    T["layers.0.attention.wq.qscale_weight"] = _f32([16, 1], 0.0)  # skipped dense FP8-metadata scale
+    if not quantize_gdp:
+        T["layers.0.attention.wq.qscale_weight"] = _f32([16, 1], 0.0)  # skipped dense FP8-metadata scale
 
     # block 0 = "M-" (dense FFN): mixer at source position 0, FFN at position 1.
     a = "layers.0.attention."
-    T[a + "wq.weight"] = _bf16([QW, N], 0.1)
-    T[a + "wk.weight"] = _bf16([KW, N], 0.2)
-    T[a + "wv.weight"] = _bf16([VW, N], 0.3)
-    T[a + "wo.weight"] = _bf16([N, HV], 0.4)
-    T[a + "wo_gate.weight"] = _bf16([HV, N], 0.5)
-    T[a + "w_decay.weight"] = _bf16([H, N], 0.6)
-    T[a + "w_beta.weight"] = _bf16([H * R, N], 0.7)
+    if quantize_gdp:
+        _add_autoround_linear(T, a + "wq", N, QW, 1)
+        _add_autoround_linear(T, a + "wk", N, KW, 2)
+        _add_autoround_linear(T, a + "wv", N, VW, 3)
+        _add_autoround_linear(T, a + "wo", HV, N, 4)
+        _add_autoround_linear(T, a + "wo_gate", N, HV, 5)
+        _add_autoround_linear(T, a + "w_decay", N, H, 6)
+        _add_autoround_linear(T, a + "w_beta", N, H * R, 7)
+    else:
+        T[a + "wq.weight"] = _bf16([QW, N], 0.1)
+        T[a + "wk.weight"] = _bf16([KW, N], 0.2)
+        T[a + "wv.weight"] = _bf16([VW, N], 0.3)
+        T[a + "wo.weight"] = _bf16([N, HV], 0.4)
+        T[a + "wo_gate.weight"] = _bf16([HV, N], 0.5)
+        T[a + "w_decay.weight"] = _bf16([H, N], 0.6)
+        T[a + "w_beta.weight"] = _bf16([H * R, N], 0.7)
     T[a + "q_conv1d.weight"] = _bf16([QW, 4], 0.8)
     T[a + "k_conv1d.weight"] = _bf16([KW, 4], 0.9)
     T[a + "v_conv1d.weight"] = _bf16([VW, 4], 1.0)
@@ -383,6 +419,91 @@ class NemoChonkNativeTest(unittest.TestCase):
         self.assertEqual({r[0] for r in vrows},
                          {"vision_encoder.ln_pre.weight", "patch_merger.merging_layer.weight",
                           "pre_mm_projector_norm.weight"})
+
+    def _make_autoround_model(self) -> tuple[Path, dict]:
+        d = self.tmp / "armodel"
+        d.mkdir()
+        params = _quant_params()
+        (d / "params.json").write_text(json.dumps(params), encoding="utf-8")
+        _write_safetensors(d / "consolidated-00001-of-00001.safetensors",
+                           _tiny_tensors(params, quantize_gdp=True))
+        return d, params
+
+    def test_autoround_g64_pack_layout_and_manifest(self):
+        d, params = self._make_autoround_model()
+        out = self.tmp / "arpack"
+        manifest = N.build_native_pack(d, out, repository="urakozz/NemoChonk-Nano-95B-A7B-Preview-W4A16-g64-AutoRound",
+                                       revision="0014ce4321ab80f8347e16149e6bddeae0a8c6de", hash_files=False)
+        self.assertEqual(manifest["autoround"]["status"], "ready")
+        self.assertEqual(manifest["autoround"]["linears"], 7)
+        self.assertEqual(manifest["autoround"]["blocks"], 1)
+        self.assertEqual(manifest["autoround"]["block_ids"], [0])
+        self.assertEqual(manifest["autoround"]["group_size"], 64)
+        self.assertEqual(manifest["autoround"]["native_type"], N.AUTOROUND_G64_TYPE)
+        self.assertEqual(manifest["autoround"]["input_rotation"]["block"], 128)
+        self.assertEqual(manifest["experts"]["layers"], 2)  # block 1 and MTP block 2
+
+        rows = {}
+        for line in (out / "tensors.txt").read_text().splitlines():
+            if not line or line.startswith("#"):
+                continue
+            name, dtype, shape, off, nbytes = line.split()
+            rows[name] = (dtype, [int(x) for x in shape.split(",")], int(off), int(nbytes))
+        self.assertFalse(any(k.endswith((".qweight", ".scales", ".qzeros")) for k in rows))
+        self.assertEqual(rows["blk.1.attn_q.weight"][0], "BF16")  # non-GDP attention block unchanged
+
+        T = _tiny_tensors(params, quantize_gdp=True)
+        blob = np.memmap(out / "tensors.bin", dtype=np.uint8, mode="r")
+        targets = {
+            "blk.0.attn_q.weight": "wq",
+            "blk.0.attn_k.weight": "wk",
+            "blk.0.attn_v.weight": "wv",
+            "blk.0.attn_output.weight": "wo",
+            "blk.0.attn_gate.weight": "wo_gate",
+            "blk.0.ssm_alpha.weight": "w_decay",
+            "blk.0.ssm_beta.weight": "w_beta",
+        }
+        total_ar = 0
+        for target, proj in targets.items():
+            dtype, shape, off, n = rows[target]
+            self.assertEqual(dtype, "AutoRoundG64Rot128")
+            base = f"layers.0.attention.{proj}"
+            _, qs, qraw = T[base + ".qweight"]
+            _, ss, sraw = T[base + ".scales"]
+            _, zs, zraw = T[base + ".qzeros"]
+            self.assertEqual(shape, [qs[0] * 8, qs[1]])
+            groups = qs[0] // 8
+            self.assertEqual(n, qs[1] * groups * 34)
+            qw = np.frombuffer(qraw, dtype="<i4").reshape(qs)
+            sc = np.frombuffer(sraw, dtype="<f2").reshape(ss)
+            qz = np.frombuffer(zraw, dtype="<i4").reshape(zs)
+            reorder = proj in ("wk", "wv", "w_beta")
+            perm = N.reorder_row_perm(qs[1], qs[0] * 8, params) if reorder else None
+            want = N.autoround_g64_rot_rows(qw, sc, qz, row_perm=perm)
+            got = blob[off:off + n].reshape(qs[1], groups, 34)
+            self.assertEqual(got.tobytes(), want.tobytes())
+            if not reorder:
+                # first row/group: 32 code bytes from the 8 little-endian words, then the fp16 scale
+                bytes0 = b"".join((int(qw[w, 0]) & 0xFFFFFFFF).to_bytes(4, "little") for w in range(8))
+                self.assertEqual(got[0, 0, :32].tobytes(), bytes0)
+                self.assertEqual(got[0, 0, 32:].tobytes(),
+                                 np.asarray(sc[0, 0], dtype="<f2").tobytes())
+            total_ar += n
+        self.assertEqual(manifest["autoround"]["bytes"], total_ar)
+
+    def test_autoround_g64_refuses_non_symmetric_qzeros(self):
+        d = self.tmp / "arbad"
+        d.mkdir()
+        params = _quant_params()
+        (d / "params.json").write_text(json.dumps(params), encoding="utf-8")
+        T = _tiny_tensors(params, quantize_gdp=True)
+        key = "layers.0.attention.wq.qzeros"
+        dt, shape, raw = T[key]
+        z = np.full(shape, 0, dtype="<i4")
+        T[key] = (dt, shape, z.tobytes())
+        _write_safetensors(d / "consolidated-00001-of-00001.safetensors", T)
+        with self.assertRaises(ValueError):
+            N.build_native_pack(d, self.tmp / "arbadpack", hash_files=False)
 
     def test_no_mtp_and_no_vision(self):
         out = self.tmp / "pack2"
