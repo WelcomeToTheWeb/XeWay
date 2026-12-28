@@ -2362,7 +2362,8 @@ CATALOG = [
      "source": "intel-ai/DeepSeek-V4.1-Flash-1214-MXFP4-AutoRound",
      "dir": "intel-DeepSeek-V4.1-Flash-1214-MXFP4-AutoRound-native",
      "id": "xeway-ds41-autoround-native", "tier": "MXFP4",
-     "ple": 202.76, "kv_token": 6400, "scores_token": 16, "seq_gib": 0.0, "fixed_gib": 1.0,
+     "ple": 188.83, "resident_bytes": 9770947008, "kv_token": 6400, "scores_token": 16,
+     "seq_gib": 0.0, "fixed_gib": 1.0,
      "max_ctx": 1048576, "max_par": 1, "spill_experts": True, "needs": "deepseek41", "vision": False,
      "tokenizer": "pack", "license": "mit", "match": "DeepSeek-V4.1-Flash-1214-MXFP4-AutoRound-native",
      "sampling": {"temperature": 1.0, "top_p": 1.0},
@@ -2650,7 +2651,7 @@ def local_sizes(e: dict) -> list[dict]:
             manifest_path = tdir / "xeway_model.json"
             missing: list[str] = []
             files: list[dict] = []
-            total = dense_bytes = experts_bytes = 0
+            total = dense_bytes = experts_bytes = ple_bytes_est = 0
             resident = int(e.get("resident_bytes") or 0)
             try:
                 manifest = json.loads(manifest_path.read_text())
@@ -2671,21 +2672,34 @@ def local_sizes(e: dict) -> list[dict]:
                     dense = manifest.get("dense") or {}
                     experts = manifest.get("experts") or {}
                     experts_bytes = int(experts.get("bytes") or 0)
+                    ple_bytes_est = int((manifest.get("ple") or {}).get("bytes") or 0)
                     if fmt == "xeway-native-nemochonk-v1":
                         resident = int((manifest.get("tensor_store") or {}).get("bytes") or 0) or resident
                         dense_bytes = max(0, resident - experts_bytes)
                     else:
                         dense_bytes = int(dense.get("pool_bytes") or 0)
-                        resident = dense_bytes + experts_bytes or resident
+                        # A spill_experts family keeps its dense path in VRAM and streams the routed experts from the
+                        # file; the dense and expert bytes are reported apart (model_need does the same once a config
+                        # exists), so the fit sees the dense path rather than the whole pack.
+                        resident = dense_bytes if e.get("spill_experts") else (dense_bytes + experts_bytes or resident)
                     if manifest_path.is_file():
                         total += manifest_path.stat().st_size
                         files.append({"path": manifest_path.name, "name": manifest_path.name, "i": 1,
                                       "size": manifest_path.stat().st_size, "sha256": None})
+            else:
+                # Not downloaded yet: with a prebuilt repo the staged pack size is its download; estimate the dense
+                # and expert split for a spill_experts family from the catalog's own dense/PLE figures.
+                est = int(cfg.get("pack_bytes") or e.get("size_bytes") or 0)
+                ple_cat = e.get("ple", 0)
+                ple_bytes_est = int(ple_cat * GiB) if isinstance(ple_cat, (int, float)) else 0
+                dense_bytes = resident
+                if e.get("spill_experts") and est and dense_bytes:
+                    experts_bytes = max(0, est - dense_bytes - ple_bytes_est)
             est = int(cfg.get("pack_bytes") or e.get("size_bytes") or 0)
             return {"tier": qtier, "sub": "", "label": qtier, "dir": tdir, "pack": tdir,
                     "files": files,
                     "download": total or (est if (cfg.get("prebuilt_repo") or not missing) else 0),
-                    "resident": resident, "experts": experts_bytes,
+                    "resident": resident, "experts": experts_bytes, "ple": ple_bytes_est,
                     "about": quants.get(qtier, ""), "known": True,
                     "id": tid, "parts": [], "drafter": None, "drafter_pack": None, "drafter_path": None,
                     "mmproj": tdir / Path(e["mmproj"]["path"]).name if e.get("mmproj") else None,

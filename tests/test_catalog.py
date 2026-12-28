@@ -678,6 +678,21 @@ class DeepSeek41(unittest.TestCase):
         self.assertIn("Engram", said[-1])
         self.assertFalse((self.root / "configs" / f"{t['id']}.json").exists())
 
+    def test_its_native_pack_entry_reports_dense_engram_and_tier_rows(self):
+        e = X.variant("ds41-autoround-native")
+        self.assertEqual((e["kind"], e["local"], e["local_kind"], e["tier"]),
+                         ("native", True, "native-pack", "MXFP4"))
+        self.assertEqual(list(e["quants"]), ["MXFP4", "INT4", "INT3", "INT2"])
+        self.assertEqual((e["resident_bytes"], e["ple"], e["max_par"], e["spill_experts"]),
+                         (9770947008, 188.83, 1, True))
+        rows = X.local_sizes(e)
+        self.assertEqual([t["tier"] for t in rows], ["MXFP4", "INT4", "INT3", "INT2"])
+        for t in rows:
+            self.assertFalse(t["installed"])
+            self.assertEqual(t["resident"], 9770947008)               # dense path only; experts are spilled by design
+            self.assertEqual(t["ple"], int(188.83 * X.GiB))
+            self.assertGreater(t["experts"], 100e9)                   # estimated from the tier's catalog pack_bytes
+
     def test_its_release_is_one_with_the_runner(self):
         e = X.variant("ds41-unsloth")
         self.release("shared-pass")
