@@ -17,7 +17,7 @@ throughput **161.2 vs 148.2 tok/s c=1 (+8.8%) / 203.2 vs 189.6 tok/s c=2 (+7.2%)
 vs 1.85–1.97 s**. The earlier pre-HC_Q8 result was 150.5/189.3 tok/s (parity). The frozen release was rebuilt with the
 HC_Q8 hook (`release/xeway-1.3.0-native-rc1`, engine `xestrata-engine` SHA-256
 `ce7fd1a4f5dea0e58673a8e1e57a9478128451de459b8c5b5a760f06968a51bd`), the catalog points at the frozen AR4 pack, and
-the private Hub artifact `XeWay/Model-INTx-Autoround` was uploaded. Seeded serve requests run a deterministic
+the public Hub artifact `XeWay/Qwen4-35B-A3B-AutoRound-Native-INT4` was uploaded. Seeded serve requests run a deterministic
 window/draft mode (Stage B8), so the seeded sampled probe replays; greedy seedless requests still use the cost-aware
 window policy (see the AR4 doc).**
 
@@ -274,7 +274,7 @@ GPU tests on `xe0`:
 `MODELS_DIR/<dir>`:
 
 - the quants pane lists the AutoRound quant plan **INT8, INT4, INT3, INT2** in one XeWay Native entry; INT4/INT3/INT2
-  download complete prebuilt private staged packs (Qwen4 INT4/INT3/INT2 and Qwen3.8 INT4/INT3/INT2 are wired), while
+  download complete prebuilt public staged packs (Qwen4 INT4/INT3/INT2 and Qwen3.8 INT4/INT3/INT2 are wired), while
   INT8 stays planned.  INT3/INT2 tiers are derived by the native writer from the same checkpoint's own AutoRound INT4
   experts (2026-12-28); full quality/speed gates for the new tiers stay open;
 
@@ -343,7 +343,7 @@ smoke returned `4<|im_end|>` and the frozen release server stack loaded in 20.0 
 vision `red`. The release is a single-shape (qwen4) build under the worktree and was verified; it is not yet installed
 into the main checkout.
 
-**HF upload:** withheld. `XeWay/Model-INTx-Autoround` was not created and nothing was pushed because the gates did
+**HF upload:** withheld. `XeWay/Qwen4-35B-A3B-AutoRound-Native-INT4` was not created and nothing was pushed because the gates did
 not check out.
 
 ## Stage B7 — AutoRound4 qualification, promotion and Hub upload (2026-12-27)
@@ -368,7 +368,7 @@ implemented in the writer/engine and qualified as the promoted INT4 pack; full l
 - **Catalog:** `qwen4-35b-autoround-native` points at the frozen AR4 pack; `xeway sizes` shows `INT4 44.2 GB needs
   19.2 GiB ... 256K x1 local files ready`, and `xeway get ... INT4` generated the config without stale
   `STRATA_PREFILL_MMQ=0`.
-- **Hub:** private model repository `XeWay/Model-INTx-Autoround` with the frozen pack files, `README.md` and
+- **Hub:** public model repository `XeWay/Qwen4-35B-A3B-AutoRound-Native-INT4` with the frozen pack files, `README.md` and
   `LICENSE`.
 - **vLLM-XPU sidecar:** catalog `--gpu-memory-utilization` raised to 0.92 (one 32 GB card needs it for KV); matched
   A/B and docs updated in `docs/VLLM_XPU_SIDECAR_IMPLEMENTATION.md` and `MODELS.md`.
@@ -427,9 +427,9 @@ AutoRound-calibrated checkpoint) at `xeway-native-auto-round-ar{8,3,2}-v1`: expe
 `xe0`: INT8 `4`/`Tokyo`, INT3 `4`/`Tokyo`, INT2 `2` (wrong)/verbose `Tokyo` (quality degraded, no quality gate).
 Frozen release rebuilt then (engine `61bce113…`, MANIFEST 544/544 OK `d011da77…`; later rebuilt with the HC_Q8 hook
 to final engine `ce7fd1a4…`, MANIFEST `0b28c7a3…`).  On 2026-12-28 INT3/INT2 were rebuilt from Qwen4's own
-AutoRound compressed-tensors checkpoint (not FP8) and staged privately at `XeWay/Qwen4-35B-A3B-AutoRound-Native-INT3`
-(rev `65c530d6…`) and `…-INT2` (rev `c3d7c3f2…`), wired as prebuilt tiles; INT4 is staged at
-`XeWay/Model-INTx-Autoround` (rev `251c3f72…`).  Qwen3.8-Flash-Next native INT4/INT3/INT2 is staged at
+AutoRound compressed-tensors checkpoint (not FP8) and staged publicly at `XeWay/Qwen4-35B-A3B-AutoRound-Native-INT3`
+(rev `ebbc2d03…`) and `…-INT2` (rev `ed71770a…`), wired as prebuilt tiles; INT4 is staged at
+`XeWay/Qwen4-35B-A3B-AutoRound-Native-INT4` (rev `64a617d1…`).  Qwen3.8-Flash-Next native INT4/INT3/INT2 is staged at
 `XeWay/Qwen3.8-Flash-Next-AutoRound-Native-INT4/INT3/INT2` (see [`QWEN38_AUTOROUND_NATIVE.md`](QWEN38_AUTOROUND_NATIVE.md)).
 Full quality/speed gates for the new tiers remain open.
 
@@ -550,7 +550,7 @@ native family no longer sets `no_helper`).
 ## Remaining work
 
 1. **AutoRound quant tiers INT8/INT3/INT2:** native formats/kernels (`AutoRound8/3/2`) and local expert packs are
-   built and parity-tested.  Qwen4 INT3/INT2 and Qwen3.8 INT4/INT3/INT2 are staged privately as complete prebuilt
+   built and parity-tested.  Qwen4 INT3/INT2 and Qwen3.8 INT4/INT3/INT2 are staged publicly as complete prebuilt
    packs and wired into one XeWay Native entry per family (Qwen3.8 measured 2026-12-28: basic 5/5 all tiers,
    INT4 quality 19/24 vs Unsloth UD-Q4_K_XL 20/24, decode 38.2/40.9 vs 29.6/30.5 tok/s c1/c2; see
    [`QWEN38_AUTOROUND_NATIVE.md`](QWEN38_AUTOROUND_NATIVE.md)).  INT8 stays planned; full quality/speed gates for the
@@ -566,11 +566,11 @@ native family no longer sets `no_helper`).
 4. **Stage A physical pruning:** CUTLASS/HIP-kitchen modules, AOTriton/cuDNN CMake blocks, vendor license trees and
    Windows packaging scripts are removed and the `XEWAY_INTEL_ONLY` configure is re-verified; remaining inherited
    vendor prose/setup.py paths are incidental upstream code outside the Intel support contract.
-5. **Hub distribution:** `XeWay/Model-INTx-Autoround` holds the private AR4 pack and HC_Q8 model card; Qwen4
-   INT3/INT2 are in `XeWay/Qwen4-35B-A3B-AutoRound-Native-INT3` (rev `65c530d6…`) and `…-INT2` (rev `c3d7c3f2…`);
+5. **Hub distribution:** `XeWay/Qwen4-35B-A3B-AutoRound-Native-INT4` holds the public AR4 pack and HC_Q8 model card; Qwen4
+   INT3/INT2 are in `XeWay/Qwen4-35B-A3B-AutoRound-Native-INT3` (rev `ebbc2d03…`) and `…-INT2` (rev `ed71770a…`);
    Qwen3.8 INT4/INT3/INT2 are in `XeWay/Qwen3.8-Flash-Next-AutoRound-Native-INT4/INT3/INT2` (final revisions
-   `92f3c3ac…`, `be01cd8e…`, `903266cb…`).  The AutoRound safetensors checkpoints remain mirrored privately at
-   `XeWay/Qwen4-35B-A3B-W4A16-AutoRound` (39 files, 65.9 GB) and source `Intel/Qwen3.8-Flash-Next-W4A16-AutoRound`.
+   `92f3c3ac…`, `be01cd8e…`, `903266cb…`).  The AutoRound safetensors checkpoints remain mirrored publicly at
+   `XeWay/Qwen4-35B-A3B-W4A16-BF16PLE-AutoRound` (39 files, 65.9 GB) and source `Intel/Qwen3.8-Flash-Next-W4A16-AutoRound`.
    INT8 tiles stay planned.
 6. **Other models / NemoChonk Nano:** Hy4-Flash and Qwen3.6-35B families are removed from the catalog.  NemoChonk
    Nano already has a dedicated XeStrata native runner and qualified GGUF catalog families; the GGUF-free native-pack

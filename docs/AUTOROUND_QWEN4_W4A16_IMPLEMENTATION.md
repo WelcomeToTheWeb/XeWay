@@ -272,16 +272,17 @@ Local catalog storage (installed on this reference rig; the PLE table is a symli
 ### Pinned XeWay Hub mirror (2026-12-27)
 
 The verified upstream checkpoint (revision `98de0d6ff9b8407189f1f2c6d505c1c3243fdb3d`, 39 files, 65,917,522,354 B,
-14 safetensors) is mirrored privately at **`XeWay/Qwen4-35B-A3B-W4A16-AutoRound`** for XeWay installs:
+14 safetensors) is mirrored publicly at **`XeWay/Qwen4-35B-A3B-W4A16-BF16PLE-AutoRound`** for XeWay installs:
 `diff -rq --exclude=.cache` against the staged upstream copy had no differences, the 18 LFS files match upstream
 sizes, and the repo tree matches the manifest (40 files, 65,917,532,367 B including the new `README.md` and preserved
 `UPSTREAM_README.md`). Commits: checkpoint `b38a63be26b74f03ac6e73922699e3d99c900333`, XeWay model card
 `0df359abd7517c6695631ebb5054f29868cf10fd`, upstream README preservation
-`8eae6e7049cf5b2b942d446e1f92f4694cc5ab51` (final `8eae6e70…`). The `.cache/` download metadata is excluded; the
-repo stays private until explicitly requested public. `hf download XeWay/Qwen4-35B-A3B-W4A16-AutoRound --local-dir
+`8eae6e7049cf5b2b942d446e1f92f4694cc5ab51`; renamed/cleaned model card
+`cb822ee9dae2b927d8eb4e04af7babe2d068f861` (final `cb822ee9…`). The `.cache/` download metadata is excluded.
+The repo is public. `hf download XeWay/Qwen4-35B-A3B-W4A16-BF16PLE-AutoRound --local-dir
 ~/.local/share/xestrata/models/intel-Qwen4-35B-A3B-W4A16-BF16PLE-AutoRound` restores the sidecar checkpoint; XeWay
-still performs no automatic Hub download. The first private upload attempt hit the free-account private-storage
-limit; after the account moved to Pro the upload completed and storage verification passed. Evidence:
+still performs no automatic Hub download. After the account moved to Pro, the upload completed and storage
+verification passed. Evidence:
 `verification.json` (`safetensors_hub_mirror_2026_12_27`).
 
 ## Direct safetensors route through vLLM-XPU (investigated 2026-12-26)
