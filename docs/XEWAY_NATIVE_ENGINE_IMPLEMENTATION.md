@@ -571,8 +571,10 @@ native family no longer sets `no_helper`).
    migration has pinned the base revision/72->40(+MTP) geometry, resolved local storage, and pivoted to an
    AutoRound-first pack: `/home/webadmin/xeway-native-nemochonk-ar-g64-v1` (224 `AutoRoundG64Rot128` GDP linears,
    lossless MXFP4 experts, exact BF16 elsewhere) built with `tools/nemochonk_native.py`; the earlier lossless
-   MXFP4 pack is archived on CIFS.  See [NEMOCHONK_NATIVE_PACK.md](NEMOCHONK_NATIVE_PACK.md).  The engine
-   native-pack loader and AutoRoundG64Rot128/H128 kernels (phase 3) are next; GGUF remains the working catalog
-   route until that pack passes its gates.
+   MXFP4 pack is archived on CIFS.  The native engine loader is implemented and GPU-smoke-tested on `xe0+xe1`
+   (native tensor store, `model.meta` parser, MTP block 40, load-time AutoRound dequant/H128 de-rotation to Q8_0);
+   direct int4 G64 MMVQ/MMQ kernels and full qualification remain next.  See
+   [NEMOCHONK_NATIVE_PACK.md](NEMOCHONK_NATIVE_PACK.md).  GGUF remains the working catalog route until that pack
+   passes its gates.
 
 Local-storage rule still applies to any GPU run.

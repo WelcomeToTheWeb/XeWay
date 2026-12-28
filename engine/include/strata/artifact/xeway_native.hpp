@@ -31,9 +31,181 @@ inline bool is_xeway_native_pack_dir(const std::string& pack_dir) {
     return static_cast<bool>(f);
 }
 
-/// Populates `ModelSpec` for a native pack (v1 is qwen4exp) from model.meta.  The key names and their
-/// validation mirror read_model_spec()'s qwen4exp path; a missing required field or malformed value is an
-/// error naming the key, never a default guessed from the compiled shape.
+/// NemoChonk's native model.meta carries the same keys as the GGUF `nemochonk.*` metadata that
+/// read_nemochonk() consumes.  This mirrors its geometry validation without constructing a GgufFile.
+inline bool read_nemochonk_spec_meta(const XewayMeta& m, ModelSpec& s, std::string& err) {
+    s = ModelSpec{};
+    const std::string A = "nemochonk";
+    s.arch = ModelArch::NemoChonk;
+    s.arch_name = A;
+    auto req_int = [&](const char* key, int64_t& out) -> bool {
+        if (!m.integer(A + "." + key, out)) {
+            err = "xeway model.meta: missing or invalid " + A + "." + key;
+            return false;
+        }
+        return true;
+    };
+    auto opt_int = [&](const char* key, int64_t dflt = 0) -> int64_t {
+        int64_t v = dflt;
+        return m.integer(A + "." + key, v) ? v : dflt;
+    };
+    auto req_num = [&](const char* key, double& out) -> bool {
+        if (!m.number(A + "." + key, out)) {
+            err = "xeway model.meta: missing or invalid " + A + "." + key;
+            return false;
+        }
+        return true;
+    };
+    auto opt_num = [&](const char* key, double dflt = 0.0) -> double {
+        double v = dflt;
+        return m.number(A + "." + key, v) ? v : dflt;
+    };
+    const char* required[] = {"block_count", "embedding_length", "attention.head_count",
+                              "attention.head_count_kv", "attention.indexer.head_count",
+                              "attention.indexer.key_length", "attention.indexer.top_k", "ssm.conv_kernel",
+                              "ssm.inner_size", "ssm.state_size", "ssm.time_step_rank", "ssm.group_count",
+                              "hyper_connection.count", "moe_latent_size", "expert_count",
+                              "expert_used_count", "expert_shared_count", "expert_feed_forward_length",
+                              "expert_weights_scale", "expert_weights_norm", "expert_gating_func",
+                              "router_bias_space", "attention.layer_norm_epsilon",
+                              "attention.layer_norm_rms_epsilon", "attention.key_length",
+                              "attention.value_length"};
+    for (const char* k : required)
+        if (!m.has(A + "." + k)) {
+            err = "xeway model.meta: missing " + A + "." + k;
+            return false;
+        }
+    int64_t n_all = 0;
+    if (!req_int("block_count", n_all)) return false;
+    s.n_nextn = opt_int("nextn_predict_layers", 0);
+    if (n_all <= 0 || s.n_nextn < 0 || s.n_nextn >= n_all) {
+        err = A + ".block_count " + std::to_string(n_all) + " with " + std::to_string(s.n_nextn) + " MTP layers";
+        return false;
+    }
+    s.n_layer = n_all - s.n_nextn;
+    s.context_length = opt_int("context_length", 0);
+    s.n_embd = opt_int("embedding_length", 0);
+    s.n_head = opt_int("attention.head_count", 0);
+    s.key_length = opt_int("attention.key_length", 0);
+    s.value_length = opt_int("attention.value_length", 0);
+    if (!req_num("attention.layer_norm_rms_epsilon", s.rms_eps) ||
+        !req_num("attention.layer_norm_epsilon", s.norm_eps)) return false;
+    s.rope_dims = s.key_length;
+    s.rope_base = opt_num("rope.freq_base", 10000.0);
+    {
+        std::vector<int64_t> kv;
+        int64_t single = 0;
+        if (m.integer(A + ".attention.head_count_kv", single)) {
+            kv.assign((size_t) n_all, single);
+        } else if (!m.int_array(A + ".attention.head_count_kv", kv) || (int64_t) kv.size() != n_all) {
+            err = "xeway model.meta: invalid " + A + ".attention.head_count_kv";
+            return false;
+        }
+        s.n_head_kv = std::move(kv);
+    }
+    const std::string bias = m.str(A + ".router_bias_space");
+    if (bias != "score" && bias != "logit") {
+        err = A + ".router_bias_space must be score or logit";
+        return false;
+    }
+    s.router_bias_on_logits = bias == "logit";
+    s.idx_n_head = opt_int("attention.indexer.head_count", 0);
+    s.idx_key_length = opt_int("attention.indexer.key_length", 0);
+    s.idx_top_k = opt_int("attention.indexer.top_k", 0);
+    s.hc = opt_int("hyper_connection.count", 0);
+    s.hc_static = true;
+    s.n_expert_latent = opt_int("moe_latent_size", 0);
+    s.n_expert = opt_int("expert_count", 0);
+    s.n_expert_used = opt_int("expert_used_count", 0);
+    s.n_expert_shared = opt_int("expert_shared_count", 0);
+    s.expert_weights_scale = opt_num("expert_weights_scale", 0.0);
+    s.expert_weights_norm = opt_int("expert_weights_norm", 0) != 0;
+    s.gating = (ExpertGating) opt_int("expert_gating_func", 0);
+    s.ssm_decay_min = opt_num("ssm.decay_min", 0.0);
+    s.ssm_d_conv = opt_int("ssm.conv_kernel", 0);
+    s.ssm_d_inner = opt_int("ssm.inner_size", 0);
+    s.ssm_d_state = opt_int("ssm.state_size", 0);
+    s.ssm_dt_rank = opt_int("ssm.time_step_rank", 0);
+    s.ssm_n_group = opt_int("ssm.group_count", 0);
+    s.ssm_householder = 3;
+    s.relu_clamp = 16.0;
+    s.no_rope = true;
+    s.moe_has_gate = false;
+    s.moe_act = 2;
+    if (s.ssm_d_state != 128 || s.ssm_dt_rank != s.ssm_n_group || s.ssm_n_group <= 0 || s.ssm_n_group > 256 ||
+        s.ssm_d_inner != 64 * s.ssm_n_group || s.ssm_d_conv != 4 || s.hc != 3 ||
+        s.gating != ExpertGating::Sigmoid || s.n_expert_shared != 1 || s.idx_top_k <= 0 ||
+        s.idx_n_head <= 0 || s.idx_key_length <= 0) {
+        err = A + ": unsupported NemoChonk configuration (state 128, time_step_rank = group_count, inner 64 a group, "
+              "conv 4, 3 streams, sigmoid gating, one shared expert, an indexer)";
+        return false;
+    }
+    if (s.n_layer <= 0 || s.n_head <= 0 || s.key_length <= 0 || s.key_length != s.value_length) {
+        err = A + ": invalid layer count or attention dimensions";
+        return false;
+    }
+    std::vector<int64_t> ff, fe;
+    if (!m.int_array(A + ".expert_feed_forward_length", fe) || (int64_t) fe.size() != n_all) {
+        err = "xeway model.meta: " + A + ".expert_feed_forward_length must have one value per block";
+        return false;
+    }
+    if (m.has(A + ".feed_forward_length")) {
+        if (!m.int_array(A + ".feed_forward_length", ff) || (int64_t) ff.size() != n_all) {
+            err = "xeway model.meta: " + A + ".feed_forward_length must have one value per block";
+            return false;
+        }
+    } else {
+        ff.assign((size_t) n_all, 0);
+    }
+    s.ff_dense.assign((size_t) s.n_layer, 0);
+    s.ff_exp.assign((size_t) s.n_layer, 0);
+    s.moe_map.assign((size_t) s.n_layer, -1);
+    s.recurrent.assign((size_t) n_all, false);
+    s.n_moe_count = 0;
+    s.n_ff_exp = 0;
+    s.n_ff = 0;
+    for (int64_t i = 0; i < n_all; ++i) {
+        const bool rec = s.n_head_kv[(size_t) i] == 0;
+        const int64_t f = ff[(size_t) i], fx = fe[(size_t) i];
+        if (i >= s.n_layer) {
+            if (rec || fx <= 0 || f != 0) {
+                err = A + ": expected an MTP attention and MoE layer";
+                return false;
+            }
+            s.recurrent[(size_t) i] = rec;
+            continue;
+        }
+        if (!rec && s.n_head_kv[(size_t) i] != 1) {
+            err = A + ": attention layer " + std::to_string(i) + " has " +
+                  std::to_string(s.n_head_kv[(size_t) i]) + " K/V heads (NemoChonk's MQA has one)";
+            return false;
+        }
+        if (f > 0 && fx > 0) {
+            err = A + ": layer " + std::to_string(i) + " has both a dense FFN and experts";
+            return false;
+        }
+        s.recurrent[(size_t) i] = rec;
+        s.ff_dense[(size_t) i] = f;
+        s.ff_exp[(size_t) i] = fx;
+        s.n_ff = std::max(s.n_ff, f);
+        if (fx > 0) {
+            s.moe_map[(size_t) i] = s.n_moe_count++;
+            s.n_ff_exp = std::max(s.n_ff_exp, fx);
+        }
+    }
+    s.n_ff_shexp = s.n_ff_exp;
+    if (s.n_moe_count > 0 && (s.n_expert <= 0 || s.n_expert_used <= 0 || s.n_expert_used > s.n_expert ||
+                              s.n_expert_latent <= 0 || s.n_expert_latent > s.n_embd)) {
+        err = A + ": invalid expert count, used count or moe_latent_size";
+        return false;
+    }
+    s.expert_gate_bias = s.n_moe_count > 0;
+    return true;
+}
+
+/// Populates `ModelSpec` for a native pack (qwen4exp or nemochonk) from model.meta.  The key names and their
+/// validation mirror read_model_spec()'s paths; a missing required field or malformed value is an error naming
+/// the key, never a default guessed from the compiled shape.
 inline bool read_model_spec_meta(const XewayMeta& m, ModelSpec& s, std::string& err) {
     s = ModelSpec{};
     const std::string A = m.str("general.architecture");
@@ -41,8 +213,9 @@ inline bool read_model_spec_meta(const XewayMeta& m, ModelSpec& s, std::string& 
         err = "xeway model.meta: missing general.architecture";
         return false;
     }
+    if (A == "nemochonk") return read_nemochonk_spec_meta(m, s, err);
     if (A != "qwen4exp") {
-        err = "xeway model.meta: architecture '" + A + "' is not supported by the qwen4exp native loader";
+        err = "xeway model.meta: architecture '" + A + "' is not supported by the native loader";
         return false;
     }
     s.arch = ModelArch::Qwen4Exp;

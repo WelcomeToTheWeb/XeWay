@@ -26,6 +26,9 @@
 #include "strata/core/vision.hpp"
 
 #include "strata/artifact/gguf_reader.hpp"
+#include "strata/artifact/xeway_meta.hpp"
+#include "strata/artifact/xeway_native.hpp"
+#include "strata/artifact/xeway_tensor_store.hpp"
 #include "strata/artifact/strata_manifest.hpp"
 #include "strata/artifact/rad_reader.hpp"
 #include "strata/artifact/yskn.hpp"
@@ -131,6 +134,15 @@ bool parse_ids(std::string_view text, std::vector<int32_t>& out) {
 // Throws when the file cannot be opened (missing, unreadable, or refused by the reader, as a GGUF or .strata with
 // bytes after its data).
 std::string architecture(const std::string& path) {
+    if (std::filesystem::is_directory(path) && strata::artifact::is_xeway_native_pack_dir(path)) {
+        strata::artifact::XewayMeta xm;
+        strata::ModelSpec spec;
+        std::string err;
+        if (!strata::artifact::read_xeway_meta(path + "/model.meta", xm, err) ||
+            !strata::artifact::read_model_spec_meta(xm, spec, err))
+            throw std::runtime_error(err);
+        return spec.arch_name;
+    }
     if (std::filesystem::is_directory(path) && strata::core::ernie5_5::is_ernie5_5_dir(path)) return "ernie5_5_moe";
     if (std::filesystem::is_directory(path) && strata::is_suzume_safetensors_dir(path)) return "suzume";
     if (strata::artifact::is_strata_file(path)) {
@@ -167,6 +179,7 @@ bool is_ernie_arch(const std::string& arch) {
 // load, so the dense products' W8A8 choice (Gemm::llm_w8a8) and the int8 library it may load land before the
 // weights take the room.  A key it does not carry reads as 0 (a dense model's, model_spec.hpp).
 bool dense_gguf(const std::string& path, const std::string& arch) {
+    if (std::filesystem::is_directory(path) && strata::artifact::is_xeway_native_pack_dir(path)) return false;
     if (arch.empty() || is_ernie_arch(arch) || arch == "suzume" || strata::artifact::is_strata_file(path) ||
         strata::artifact::is_yskn_text_file(path) || strata::rad::RadReader::probe(path) ||
         strata::rad::RadReader::probe_mix(path))
@@ -185,6 +198,10 @@ bool dense_gguf(const std::string& path, const std::string& arch) {
 // Muse Glimmer defaults to EOT only; an explicit --eos-ids list never comes through this default loader.
 std::vector<int32_t> eos_tokens(const std::string& path, const std::string& arch) {
     std::vector<int32_t> ids;
+    if (std::filesystem::is_directory(path) && strata::artifact::is_xeway_native_pack_dir(path)) {
+        if (arch == "nemochonk") return {2};   // </s> in the pack's tekken.json (special rank 2)
+        return {};
+    }
     if (std::filesystem::is_directory(path) && strata::core::ernie5_5::is_ernie5_5_dir(path)) return {2, 8};
     if (std::filesystem::is_directory(path) && strata::is_suzume_safetensors_dir(path)) {
         std::ifstream f(std::filesystem::path(path) / "config.json", std::ios::binary);
@@ -252,6 +269,23 @@ std::vector<int32_t> eos_tokens(const std::string& path, const std::string& arch
 
 // The id of the token spelled `text` in the GGUF's vocabulary, -1 when it has none
 int32_t token_id(const std::string& path, const char* text) {
+    if (std::filesystem::is_directory(path) && strata::artifact::is_xeway_native_pack_dir(path)) {
+        if (text == nullptr) return -1;
+        std::ifstream f(std::filesystem::path(path) / "tokenizer" / "tekken.json", std::ios::binary);
+        if (!f) return -1;
+        const std::string all((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        const std::string needle = std::string("\"token_str\": \"") + text + "\"";
+        const size_t at = all.find(needle);
+        if (at == std::string::npos) return -1;
+        const size_t rank_pos = all.rfind("\"rank\":", at);
+        if (rank_pos == std::string::npos) return -1;
+        const char* q = all.c_str() + rank_pos + 7;
+        while (*q == ' ' || *q == '\t') ++q;
+        char* end = nullptr;
+        const long v = std::strtol(q, &end, 10);
+        if (end == q || v < 0 || v > 1000000000) return -1;
+        return (int32_t) v;
+    }
     if (strata::artifact::is_strata_file(path) || strata::artifact::is_yskn_text_file(path)) return -1;
     if (strata::rad::RadReader::probe(path) || strata::rad::RadReader::probe_mix(path)) {
         strata::rad::RadReader rd;
