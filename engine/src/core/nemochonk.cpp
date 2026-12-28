@@ -1109,14 +1109,19 @@ struct NcStage {
         size_t sh = 0;
         const TensorInfo* tsu = find(p + "ffn_up_shexp.weight", sh);
         const TensorInfo* teu = find(p + "ffn_up_exps.weight", sh);
-        if (tsu == nullptr || teu == nullptr || teu->shape.size() < 3 || (int64_t) teu->shape[0] != L ||
-            (int64_t) teu->shape[2] != E || (int64_t) tsu->shape[0] != N) {
+        const TensorInfo* tdu = find(p + "ffn_down_exps.weight", sh);
+        if (tsu == nullptr || teu == nullptr || tdu == nullptr || teu->shape.size() < 3 ||
+            tdu->shape.size() < 3 || (int64_t) teu->shape[0] != L || (int64_t) teu->shape[2] != E ||
+            (int64_t) tdu->shape[0] != (int64_t) teu->shape[1] || (int64_t) tdu->shape[2] != E || (int64_t) tsu->shape[0] != N) {
             err = "nemochonk: the MTP head (" + p + "*) is not this model's shape";
             return false;
         }
         b.F = (int64_t) tsu->shape[1];
         b.Fe = (int64_t) teu->shape[1];
-        if (b.Fe % 128 != 0 || !k::nc_mmq_type_ok(GGML_TYPE_Q8_0)) { err = "nemochonk: the MTP head's experts' width"; return false; }
+        if ((int64_t) tdu->shape[1] != L || b.Fe % 128 != 0 || !k::nc_mmq_type_ok(GGML_TYPE_Q8_0)) {
+            err = "nemochonk: the MTP head's experts' width";
+            return false;
+        }
         if (!(b.attn_norm = vec(p + "attn_norm.weight", N, err)) || !mat_q8(p + "attn_q.weight", N, NH * HD, b.q, err) ||
             !mat_q8(p + "attn_k.weight", N, HD, b.k, err) || !mat_q8(p + "attn_v.weight", N, HD, b.v, err) ||
             !mat_q8(p + "attn_output.weight", NH * HD, N, b.o, err) ||
@@ -1135,6 +1140,18 @@ struct NcStage {
         static const bool mx4 = [] { const char* v = std::getenv("NC_MTP_MXFP4"); return v == nullptr || v[0] != '0'; }();
         if (mx4 && teu->type == GGML_TYPE_MXFP4) {   // as the file has them (NC_MTP_MXFP4=0: to Q8_0, twice the bytes)
             if (!mx4_experts(b, p + "ffn_up_exps.weight", p + "ffn_down_exps.weight", err)) return false;
+        } else if (teu->type == tdu->type && teu->type != GGML_TYPE_MXFP4 &&
+                   k::nc_mmq_type_ok((int) teu->type)) {
+            // A native pack's own expert format (AutoRound4/3/2, Q8_0, ...): keep the bytes as stored, as load_layer
+            // does for the trunk, instead of converting the MTP head's experts to Q8_0.
+            if (!(b.up_exps = raw(p + "ffn_up_exps.weight", teu, err, spill)) ||
+                !(b.dn_exps = raw(p + "ffn_down_exps.weight", tdu, err, spill)))
+                return false;
+            b.up_type = (int) teu->type;
+            b.dn_type = (int) tdu->type;
+            b.up_bytes = k::nc_mmq_row_bytes(b.up_type, L) * (size_t) b.Fe;
+            b.dn_bytes = k::nc_mmq_row_bytes(b.dn_type, b.Fe) * (size_t) L;
+            if (!to_native(b, err)) return false;
         } else {
             std::fprintf(stderr, "nemochonk: the MTP head's experts to Q8_0 on GPU %d ...\n", dev);
             if (!(b.up_exps = q8_rows(p + "ffn_up_exps.weight", L, b.Fe * E, err, spill)) ||

@@ -57,7 +57,8 @@ def build_native_pack(out: Path, *, dense: int = 1000, experts: int = 2000, ple:
     return manifest
 
 
-def build_nemochonk_native_pack(out: Path, *, dense: int = 3000, experts: int = 2000) -> dict:
+def build_nemochonk_native_pack(out: Path, *, dense: int = 3000, experts: int = 2000,
+                                tier: str = "INT4") -> dict:
     out.mkdir(parents=True, exist_ok=True)
     files = {
         "model.meta": b"general.architecture string nemochonk\n",
@@ -79,12 +80,14 @@ def build_nemochonk_native_pack(out: Path, *, dense: int = 3000, experts: int = 
     manifest = {
         "format": "xeway-native-nemochonk-v1",
         "version": 1,
+        "tier": tier,
         "architecture": "nemochonk",
         "geometry": {"trunk_blocks": 40, "mtp_blocks": 1, "pack_blocks": 41},
         "config": {"num_hidden_layers": 72, "hidden_size": 3072},
         "tensor_store": {"file": "tensors.bin", "index": "tensors.txt", "tensors": 10,
                          "bytes": dense + experts},
-        "experts": {"format": "MXFP4", "bytes": experts},
+        "experts": {"format": {"INT4": "AutoRound4", "INT3": "AutoRound3", "INT2": "AutoRound2"}[tier],
+                    "bytes": experts},
         "mtp": {"status": "ready", "block": 40},
         "vision": {"status": "ready", "format": "xeway-native-vision-v1", "projector_type": "pixtral",
                    "file": "vision.bin", "index": "vision.txt", "tensors": 277},
@@ -500,18 +503,34 @@ class NemoChonkNativeVariant(unittest.TestCase):
         e = self.e
         self.assertEqual(e["arch"], "nemochonk")
         self.assertEqual(e["title"], "NemoChonk Nano 95B-A7B XeWay Native AutoRound")
-        self.assertEqual(e["tier"], "W4A16")
-        self.assertEqual(e["native_pack"]["repo"], "urakozz/NemoChonk-Nano-95B-A7B-Preview-W4A16-g64-AutoRound")
-        self.assertEqual(e["native_pack"]["revision"], "0014ce4321ab80f8347e16149e6bddeae0a8c6de")
-        self.assertEqual(e["native_pack"]["config_file"], "params.json")
-        self.assertEqual(e["native_pack"]["converter"], "tools/nemochonk_native.py")
-        self.assertEqual(X.native_pack_estimate(e), (60447863241, 60272485278))
+        self.assertEqual(e["tier"], "INT4")
+        self.assertEqual(list(e["quants"]), ["INT4", "INT3", "INT2"])
+        ap = e["native_pack"]
+        self.assertEqual(ap["repo"], "urakozz/NemoChonk-Nano-95B-A7B-Preview-W4A16-g64-AutoRound")
+        self.assertEqual(ap["revision"], "0014ce4321ab80f8347e16149e6bddeae0a8c6de")
+        self.assertEqual(ap["config_file"], "params.json")
+        self.assertEqual(ap["converter"], "tools/nemochonk_native.py")
+        self.assertEqual(ap["tiers"]["INT4"]["dir"], "intel-NemoChonk-Nano-95B-A7B-W4A16-AutoRound-native")
+        self.assertEqual(ap["tiers"]["INT3"]["dir"], "intel-NemoChonk-Nano-95B-A7B-AutoRound-native-int3")
+        self.assertEqual(ap["tiers"]["INT2"]["dir"], "intel-NemoChonk-Nano-95B-A7B-AutoRound-native-int2")
+        self.assertTrue(ap["tiers"]["INT4"]["prebuilt_repo"].endswith("-INT4"))
+        self.assertTrue(ap["tiers"]["INT3"]["prebuilt_repo"].endswith("-INT3"))
+        self.assertTrue(ap["tiers"]["INT2"]["prebuilt_repo"].endswith("-INT2"))
+        for tier in ("INT4", "INT3", "INT2"):
+            self.assertEqual(len(ap["tiers"][tier]["prebuilt_revision"]), 40)
+        self.assertEqual(X.native_pack_estimate(e), (60447863241, ap["pack_bytes"]))
         sizes = X.hf_sizes(e)
-        self.assertEqual(len(sizes), 1)
-        self.assertFalse(sizes[0]["installed"])
+        self.assertEqual([t["tier"] for t in sizes], ["INT4", "INT3", "INT2"])
+        self.assertEqual([t["id"] for t in sizes],
+                         ["xeway-nemochonk-autoround-native", "xeway-nemochonk-autoround-native-int3",
+                          "xeway-nemochonk-autoround-native-int2"])
+        for t in sizes:
+            self.assertFalse(t["installed"])
+            self.assertEqual(t["prebuilt_repo"], ap["tiers"][t["tier"]]["prebuilt_repo"])
+            self.assertEqual(t["download"], ap["tiers"][t["tier"]]["pack_bytes"])
         self.assertIn("xeway_model.json", sizes[0]["local_missing"])
         build_nemochonk_native_pack(self.pack)
-        t = X.hf_sizes(e)[0]
+        t = next(x for x in X.hf_sizes(e) if x["tier"] == "INT4")
         self.assertTrue(t["installed"])
         self.assertEqual(t["local_missing"], [])
         self.assertEqual(t["resident"], 5000)
@@ -524,11 +543,13 @@ class NemoChonkNativeVariant(unittest.TestCase):
                                                      "xeway": {"family": self.FAMILY}}})
         self.assertEqual(need["resident"], 5000)
         self.assertEqual(need["download"], t["download"])
+        self.assertEqual(X.quant_of({"id": t["id"], "cfg": {"args": ["--native", str(self.pack)],
+                                                            "xeway": {}}}), "INT4")
 
     def test_fetch_writes_scalable_plain_path_config(self):
         build_nemochonk_native_pack(self.pack)
         rel = self.make_release()
-        t = X.hf_sizes(self.e)[0]
+        t = next(x for x in X.hf_sizes(self.e) if x["tier"] == "INT4")
         host = {"cards": 3, "vram": 3 * 31 * GiB, "ram": 96 * GiB, "card_vram": 31 * GiB,
                 "vram_use": 3 * 29.5 * GiB, "ram_use": 80 * GiB}
         cards = [("0000:03:00.0", "a"), ("0000:07:00.0", "b"), ("0000:0d:00.0", "c")]
@@ -563,7 +584,7 @@ class NemoChonkNativeVariant(unittest.TestCase):
     def test_one_card_config_has_no_layer_split(self):
         build_nemochonk_native_pack(self.pack)
         rel = self.make_release()
-        t = X.hf_sizes(self.e)[0]
+        t = next(x for x in X.hf_sizes(self.e) if x["tier"] == "INT4")
         with mock.patch.object(X, "release_for", lambda e: rel), \
                 mock.patch.object(X, "_intel_cards", lambda: [("0000:03:00.0", "a")]):
             self.assertEqual(X.fetch(self.e, t, say=lambda s: None), t["id"])
@@ -574,8 +595,55 @@ class NemoChonkNativeVariant(unittest.TestCase):
         self.assertEqual(cfg["gpu_pci"], "0000:03:00.0")
         self.assertNotIn("env", cfg)
 
-    def test_autopack_downloads_and_invokes_nemochonk_converter(self):
+    def test_prebuilt_nemochonk_int3_tier_download_uses_tier_repo_and_dir(self):
+        import io
+        import shutil
+        import urllib.parse
         e = self.e
+        src = self.root / "staged-int3-src"
+        build_nemochonk_native_pack(src, tier="INT3")
+        files = [{"type": "file", "path": p.relative_to(src).as_posix(), "size": p.stat().st_size}
+                 for p in sorted(src.rglob("*")) if p.is_file()]
+        seen_urls = []
+        class FakePopen:
+            def __init__(self, cmd, **kw):
+                out = Path(cmd[cmd.index("-o") + 1])
+                url = cmd[-1]
+                seen_urls.append(url)
+                path = urllib.parse.unquote(url.split("/resolve/", 1)[1].split("/", 1)[1])
+                out.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(src / path, out)
+                self.returncode = 0
+                self.stderr = io.BytesIO(b"")
+            def poll(self):
+                return 0
+            def wait(self):
+                return 0
+        rel = self.make_release()
+        host = {"cards": 2, "vram": 2 * 31 * GiB, "ram": 96 * GiB, "card_vram": 31 * GiB,
+                "vram_use": 2 * 29.5 * GiB, "ram_use": 80 * GiB}
+        cards = [("0000:03:00.0", "a"), ("0000:07:00.0", "b")]
+        with mock.patch.object(X, "hf_files", return_value=files), \
+                mock.patch.object(X, "release_for", lambda ev: rel), \
+                mock.patch.object(X, "host_memory", lambda cards=None: host), \
+                mock.patch.object(X, "_intel_cards", lambda: cards), \
+                mock.patch.object(X, "running", lambda *a, **k: None), \
+                mock.patch.object(X.subprocess, "Popen", FakePopen):
+            t = next(x for x in X.hf_sizes(e) if x["tier"] == "INT3")
+            self.assertEqual(X.fetch(e, t, say=lambda s: None), t["id"])
+        self.assertTrue(any("XeWay/NemoChonk-Nano-95B-A7B-AutoRound-Native-INT3/resolve/" in u for u in seen_urls))
+        dst = self.models / e["native_pack"]["tiers"]["INT3"]["dir"]
+        self.assertTrue((dst / "xeway_model.json").is_file())
+        cfg = json.loads((self.configs / f"{t['id']}.json").read_text())
+        self.assertEqual(X.arg_of(cfg, "--native"), str(dst))
+        self.assertEqual(X.quant_of({"id": t["id"], "cfg": cfg}), "INT3")
+
+    def test_autopack_downloads_and_invokes_nemochonk_converter(self):
+        import copy
+        e = copy.deepcopy(self.e)
+        for cfg in e["native_pack"]["tiers"].values():
+            cfg.pop("prebuilt_repo", None)
+            cfg.pop("prebuilt_revision", None)
         ap = e["native_pack"]
         ckpt = self.models / ap["dir"]
         ckpt.mkdir()
@@ -588,6 +656,7 @@ class NemoChonkNativeVariant(unittest.TestCase):
             "import argparse, json, pathlib\n"
             "p = argparse.ArgumentParser(); p.add_argument('--model'); p.add_argument('--out')\n"
             "p.add_argument('--repository'); p.add_argument('--revision')\n"
+            "p.add_argument('--expert-tier', default='MXFP4')\n"
             "p.add_argument('--base-repository', default=''); p.add_argument('--base-revision', default='')\n"
             "a = p.parse_args(); out = pathlib.Path(a.out); out.mkdir(parents=True, exist_ok=True)\n"
             "files = {'model.meta': b'm', 'tensors.txt': b'i', 'tensors.bin': b'T', 'vision.bin': b'V',\n"
@@ -623,6 +692,7 @@ class NemoChonkNativeVariant(unittest.TestCase):
             self.assertEqual(args["revision"], e["native_pack"]["revision"])
             self.assertEqual(args["base_repository"], e["native_pack"]["base_repo"])
             self.assertEqual(args["base_revision"], e["native_pack"]["base_revision"])
+            self.assertEqual(args["expert_tier"], "INT4")
 
 
 if __name__ == "__main__":

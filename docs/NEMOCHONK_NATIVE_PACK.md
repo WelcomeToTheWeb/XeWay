@@ -272,26 +272,76 @@ python3 tools/nemochonk_native.py --model /home/webadmin/nemochonk-autoround-bas
       440–508 offered / 257–291 accepted).
     - Qualification against the local comparator and final evidence are recorded in the Phase 5 section below.
 
+## INT4 / INT3 / INT2 routed-expert tiers (2026-12-28)
+
+The AutoRound source checkpoint's 224 gated-delta projections are AutoRound W4A16 g64 with an input H128 rotation
+(`AutoRoundG64Rot128`); its routed experts are the base checkpoint's compressed-tensors MXFP4 tensors.  To give
+NemoChonk the same INT4/INT3/INT2 ladder as the other XeWay Native models, `tools/nemochonk_native.py` now accepts
+`--expert-tier INT4|INT3|INT2` both on a source build (`--model <checkpoint>`) and as a derivation from a completed
+MXFP4 native pack (`--from-pack <base-pack> --expert-tier <tier>`):
+
+| Tier | Routed-expert format | Bits/weight | Engine type | Pack total | Manifest SHA-256 |
+|---|---|---:|---|---:|---|
+| INT4 | AutoRound4 group-128 (64 code bytes + fp16 scale per 128) | 4.125 | `0x58530006` | 58,812,868,526 B | `0d5dc50cb4ead3fb6cbf5f30fcdcbdbc8777962f4898806fc93353b45f66fcbe` |
+| INT3 | AutoRound3 group-128 affine (3-bit codes + fp16 scale/bias) | 3.25 | `0x58530008` | 48,595,543,936 B | `3aec4cd0cbc6952ee64ee0c6dfcecceb1defc5dad1f42e02f50bc0397cabebec` |
+| INT2 | AutoRound2 group-128 affine (2-bit codes + fp16 scale/bias) | 2.25 | `0x58530009` | 36,918,601,539 B | `7838a35a6fb29473fa176241116260a49dfd23c41ce9e06df5be2c6f85f75c94` |
+
+- **Expert data:** the 29 routed-expert layers × 512 experts (28 trunk MoE blocks plus MTP block 40) are decoded
+  from the pack's own `block_mxfp4` rows to float32 and quantized to the tier's `AutoRound4`/`AutoRound3`/`AutoRound2`
+  format.  Expert bytes are 48,167,387,136 B (INT4),
+  37,950,062,592 B (INT3) and 26,273,120,256 B (INT2).
+- **Shared data:** the 224 `AutoRoundG64Rot128` gated-delta linears (1,047,822,336 B), exact BF16/F32 dense and MTP
+  tensors, Pixtral `vision.bin`/`vision.txt` and the converted `tekken` tokenizer are carried over unchanged; each
+  tier manifest records `tier`, `derived_from`, `experts.format`/`engine_format`/`ggml_type`/`bits`/`group_size`/
+  `block_bytes` and per-file sizes/hashes.
+- **Engine:** `gguf_reader.hpp` maps the `AutoRound4`/`AutoRound8`/`AutoRound3`/`AutoRound2` type names and block
+  geometry (128 values: 66/130/52/36 bytes), `xeway_tensor_store.hpp` accepts those names in `tensors.txt`, and
+  `nemochonk.cpp` keeps native expert tensor types as stored for the trunk and for MTP block 40 (instead of
+  converting the MTP head's experts to Q8_0).  The native expert/MMQ/MMVQ/CPU kernels handle all three tier formats.
+- **Catalog/TUI:** the single `nemochonk-autoround-native` entry carries INT4/INT3/INT2 tiles with per-tier
+  prebuilt repositories and revisions; `xeway` detects the tier from the manifest/experts format, exposes the
+  derived config ids (`…-int3`, `…-int2`) and passes `--expert-tier` when building from the upstream checkpoint.
+- **Public staging:** `XeWay/NemoChonk-Nano-95B-A7B-AutoRound-Native-INT4` rev
+  `ac677e09c4f3939bb951fdc99eb10a05d7adde93` (58,812,868,526 B),
+  `XeWay/NemoChonk-Nano-95B-A7B-AutoRound-Native-INT3` rev
+  `6f1ccab9f3c3f8306dcf4fd1ca836c14d896ed58` (48,595,543,936 B),
+  `XeWay/NemoChonk-Nano-95B-A7B-AutoRound-Native-INT2` rev
+  `a366487b350f37d87bd2e5661d5d633aadf34abb` (36,918,601,539 B).  Model cards follow the same Basalt-style theme as
+  the Qwen/Hy4 packs.
+- **GPU smoke (INT4/INT3/INT2, 2026-12-28):** the rebuilt engine (SHA-256
+  `9e41e7c64f2cf8362b8751bfa8badecade4e20f1ea4ce159437ea29604a9c662`, `xestrata-vision`
+  `f7968556626dc0e7ad2548e980c5d80fc14bf31b5d75ade6690de7ce0b3395c2`) loaded all three packs on xe0+xe1
+  (`--layer-split 21 --split-device 1 --max-context 4096 --spec 3`) and each generated `tokens: 1035,1032` (the
+  same tokens as the earlier packed smoke): INT4 189.6 s load / 51.57 GiB, INT3 180.1 s load / 42.05 GiB, INT2
+  137.5 s load / 31.18 GiB on the two cards.  Production stayed on xe2 and `xeway status` reported it ready after
+  every window.  Full per-tier quality/speed gates remain open.
+- **Tests:** `tests/test_nemochonk_native.py::test_expert_tier_derivation_and_source_build` checks the three
+  derived manifests/type ids/bytes, that non-expert tensors and shared files are unchanged, that expert bytes equal
+  the direct quantization of the base pack's MXFP4 experts, and that a direct source build with `--expert-tier`
+  produces the same expert bytes as the `--from-pack` derivation.  `tests/test_native_variant.py` covers the
+  three-tier catalog rows, config ids and prebuilt tier download.
+
 ## Planned phases / status
 
 1. **Pin geometry and tensor map** — DONE (above; source revision pinned, 1,075/1,075 name+shape parity).
-2. **Define and build a GGUF-free pack** — DONE for the lossless MXFP4 fallback and **DONE for the real
-   AutoRound-first pack** `/home/webadmin/xeway-native-nemochonk-ar-g64-v1` above.  Dense BF16 stays exact
-   outside the 224 AutoRound linears; a Q8_0 dense option can follow.
+2. **Define and build a GGUF-free pack** — DONE for the lossless MXFP4 fallback, **DONE for the real
+   AutoRound-first pack** `/home/webadmin/xeway-native-nemochonk-ar-g64-v1` above, and **DONE for its
+   INT4/INT3/INT2 routed-expert tiers** (see the tier section above).  Dense BF16 stays exact outside the 224
+   AutoRound linears; a Q8_0 dense option can follow.
 3. **Engine loader** — DONE for the full CLI load path and the direct int4 G64 path (native store, `model.meta`
    parser, `PlainModel` native branch, `NemoChonk` native/MTP load, `AutoRoundG64Rot128` direct MMVQ/MMQ/CPU
    kernels with H128 activation rotation, parity test; no Q8_0 conversion for AutoRound linears), and DONE for
    native serve/vision wiring (Tekken->tokenizer conversion, `vision.bin`/`vision.txt` Pixtral reader for
    CPU/GPU/staged, serve text+image smoke).
-4. **Catalog/TUI** — DONE: `nemochonk-autoround-native` native-pack variant, generic native-pack fetch/converter
-   dispatch, plain-path `--native` pack-dir recognition and scalable NemoChonk config writer; GGUF families stay
-   selectable as fallback.
+4. **Catalog/TUI** — DONE: one `nemochonk-autoround-native` native-pack entry with INT4/INT3/INT2 tiles,
+   per-tier public prebuilt repos/revisions, generic native-pack fetch/converter dispatch, plain-path `--native`
+   pack-dir recognition and scalable NemoChonk config writer; GGUF families stay selectable as fallback.
 5. **Qualification** — local comparator qualification, real-pack vision/tokenizer parity and slot draft telemetry are
    recorded below.  Full Phase 4 matrix on a frozen release (including 4/6/8-card and Alchemist/smaller-VRAM shapes)
    remains tracked as unmeasured until those shapes are tested.
 
 The existing GGUF catalog entries remain the working default route; the native-pack catalog entry is selectable
-once its local qualification evidence is recorded (below) and a release contains the new engine/vision binaries.
+now that its local qualification evidence is recorded (below), while full per-tier and frozen-release gates stay open.
 
 ## Local qualification and serve evidence (2026-12-27)
 
@@ -303,8 +353,9 @@ prior build `d1744286…` before the `BDONE` draft-counter fix) and `xestrata-vi
 `--split-device 0000:07:00.0`, `--max-context 131072`, `parallel: 2`, `--spec 3`, `--conversation-cache-mib 2048
 --conversation-cache-slots 4`, `--vram-reserve-mib 512`, dynamic vision loan on the native arm), with production
 left serving on `xe2:32124` (`xeway status` ready throughout).  All weights/evidence were read from local NVMe:
-pack `/home/webadmin/.local/share/xestrata/models/intel-NemoChonk-Nano-95B-A7B-W4A16-AutoRound-native` (manifest
-SHA-256 `fa4fe85c2d46d1f0590917ba75623deb8c2110a9db203e4fb462ddcd15af3273`), comparator
+pack `/home/webadmin/.local/share/xestrata/models/intel-NemoChonk-Nano-95B-A7B-W4A16-AutoRound-native-mxfp4` (the
+source AutoRound pack, manifest SHA-256 `fa4fe85c2d46d1f0590917ba75623deb8c2110a9db203e4fb462ddcd15af3273`; the
+catalog's INT4/INT3/INT2 dirs now hold the derived routed-expert tiers above), comparator
 `/home/webadmin/.local/share/xestrata/models/nokeepai-Mistral-5-Nano-95B-A7B-Unbound-MXFP4_MOE` (a different
 fine-tune, used only as a render/throughput comparator, not a same-weights quality baseline).  Evidence:
 `/home/webadmin/XeWay/build/nemochonk-ar-qual/` (`summary.json`, `fixverify/result.json`, logs, raw JSON/JSONL).
@@ -331,7 +382,8 @@ max abs 0.0).  Tiny-store CPU and GPU smokes passed as well.
 **Fixed quality probe (24 questions: 12 greedy + 12 sampled, max_tokens 24576):** native AutoRound **21/24** (greedy
 10/12, sampled 11/12; failures `q9`, `q11`, `s9`; 1,417.0 s).  The Unbound comparator's quality probe was stopped
 after the first question because it is a different fine-tune; no same-weights quality claim is made from it.  The
-same-base MXFP4 archived pack remains the future quality reference once local storage permits restoring it.
+same-base source MXFP4 pack is kept locally as `intel-NemoChonk-Nano-95B-A7B-W4A16-AutoRound-native-mxfp4`
+for the future tier comparison.
 
 **Throughput (4 writing prompts × 512 tokens, thinking off, temp 0, no cache reuse, 2 repeats/cell):**
 
@@ -346,5 +398,5 @@ showing `MTP head from the native pack` / `2 draft(s) a window`; the post-fix ve
 real draft counts.
 
 **Still unmeasured:** full Phase 4 frozen-release matrix for the native pack (4/6/8-card pairs, Alchemist/smaller
-VRAM shapes, long multi-slot soak, and same-base quality vs the archived MXFP4 pack).  The native catalog variant is
+VRAM shapes, long multi-slot soak, and same-base quality vs the source MXFP4 pack).  The native catalog variant is
 implemented and local-qualified at this level but remains an optional local variant; GGUF stays the default.

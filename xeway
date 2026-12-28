@@ -2077,28 +2077,32 @@ CATALOG = [
                   "{\"method\":\"mtp\",\"num_speculative_tokens\":2,\"index_share_for_mtp_iteration\":true}",
                   "--reasoning-parser", "qwen4", "--enable-auto-tool-choice", "--tool-call-parser", "qwen4"],
      }},
-    # NemoChonk Nano AutoRound W4A16 in XeWay's own GGUF-free native pack (2026-12-27): 224 gated-delta
-    # linears (32 GDP blocks x 7 projections) in AutoRoundG64Rot128 (4.25 bpw, runtime H128 input rotation),
-    # routed experts stay lossless MXFP4 (BlockX8), other dense tensors exact BF16/F32, combined MTP block 40,
-    # native Pixtral vision (vision.bin/vision.txt + converted tekken tokenizer).  Local-only until the native
-    # quality/performance qualification is recorded; the GGUF families stay selectable as the fallback route.
+    # NemoChonk Nano AutoRound W4A16 in XeWay's own GGUF-free native pack (2026-12-28): 224 gated-delta
+    # linears in AutoRoundG64Rot128 (4.25 bpw, runtime H128 rotation), routed experts as AutoRound4/3/2
+    # group-128 derived from this checkpoint's own MXFP4 experts for the INT4/INT3/INT2 tiles, exact BF16/F32
+    # dense, combined MTP block 40, native Pixtral vision and converted tekken tokenizer.  The three public
+    # prebuilt packs are pinned per tier; the GGUF families stay selectable as the fallback route.
     {"family": "nemochonk-autoround-native", "group": "nemochonk", "author": "XeWay Native",
      "title": "NemoChonk Nano 95B-A7B XeWay Native AutoRound", "arch": "nemochonk",
      "kind": "native", "local": True, "local_kind": "native-pack",
-     "by": "XeWay Native pack with AutoRound W4A16 gated-delta linears",
+     "by": "XeWay Native pack with AutoRound routed experts and gated-delta linears",
      "engine": "(XeWay: nemochonk runner)",
-     "about": "XeWay Native pack: AutoRound W4A16 g64 rotated GDP linears, MXFP4 routed experts, exact BF16/F32 dense, native Pixtral vision and MTP; qualification pending",
+     "about": "XeWay Native pack: AutoRound4/3/2 group-128 routed experts, AutoRound W4A16 g64 rotated GDP linears, exact BF16/F32 dense, native Pixtral vision and MTP",
      "source": "urakozz/NemoChonk-Nano-95B-A7B-Preview-W4A16-g64-AutoRound",
      "dir": "intel-NemoChonk-Nano-95B-A7B-W4A16-AutoRound-native",
-     "id": "xeway-nemochonk-autoround-native", "tier": "W4A16",
+     "id": "xeway-nemochonk-autoround-native", "tier": "INT4",
      "ple": 0, "kv_token": 11520, "scores_token": 2048, "seq_gib": 0.118,
      "fixed_gib": 5.8, "layers": 40, "spill_dense_gib": 5.3, "needs": "nemochonk", "split_at": 21,
      "vision": True, "mmproj": {"path": "vision.bin"},
      "vision_cfg": {"gpu": False, "max_tokens": 2116, "min_tokens": 0},
-     "match": "NemoChonk-Nano-95B-A7B-W4A16-AutoRound-native",
+     "match": "intel-NemoChonk-Nano-95B-A7B-",
      "license": "mistral-5-ecosystem-open-weight-license",
-     "resident_bytes": 56884532544, "size_bytes": 60272485278,
-     "quants": {"W4A16": "AutoRound W4A16 g64 rotated GDP linears (4.25 bpw), MXFP4 routed experts, exact BF16/F32 dense, native Pixtral vision/MTP; qualification pending"},
+     "resident_bytes": 55424914752, "size_bytes": 58812868526,
+     "quants": {
+         "INT4": "AutoRound INT4: AutoRound4 group-128 routed experts derived from this checkpoint's own MXFP4 experts (4.125 bpw), AutoRound W4A16 g64 rotated GDP linears, exact BF16/F32 dense, native Pixtral vision/MTP",
+         "INT3": "AutoRound INT3: AutoRound3 group-128 affine routed experts derived from this checkpoint's own MXFP4 experts (3.25 bpw), same AutoRound G64 linears, dense, Pixtral vision/MTP",
+         "INT2": "AutoRound INT2: AutoRound2 group-128 affine routed experts derived from this checkpoint's own MXFP4 experts (2.25 bpw), same AutoRound G64 linears, dense, Pixtral vision/MTP",
+     },
      "native_pack": {
          "repo": "urakozz/NemoChonk-Nano-95B-A7B-Preview-W4A16-g64-AutoRound",
          "revision": "0014ce4321ab80f8347e16149e6bddeae0a8c6de",
@@ -2107,7 +2111,12 @@ CATALOG = [
          "config_file": "params.json",
          "base_repo": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
          "base_revision": "8b1fcd46eae2d962c3ccdab0d1dc929990ac2a07",
-         "checkpoint_bytes": 60447863241, "pack_bytes": 60272485278,
+         "checkpoint_bytes": 60447863241, "pack_bytes": 58812868526,
+         "tiers": {
+             "INT4": {"dir": "intel-NemoChonk-Nano-95B-A7B-W4A16-AutoRound-native", "tier": "INT4", "prebuilt_repo": "XeWay/NemoChonk-Nano-95B-A7B-AutoRound-Native-INT4", "prebuilt_revision": "ac677e09c4f3939bb951fdc99eb10a05d7adde93", "pack_bytes": 58812868526, "resident_bytes": 55424914752},
+             "INT3": {"dir": "intel-NemoChonk-Nano-95B-A7B-AutoRound-native-int3", "tier": "INT3", "prebuilt_repo": "XeWay/NemoChonk-Nano-95B-A7B-AutoRound-Native-INT3", "prebuilt_revision": "6f1ccab9f3c3f8306dcf4fd1ca836c14d896ed58", "pack_bytes": 48595543936, "resident_bytes": 45207590208},
+             "INT2": {"dir": "intel-NemoChonk-Nano-95B-A7B-AutoRound-native-int2", "tier": "INT2", "prebuilt_repo": "XeWay/NemoChonk-Nano-95B-A7B-AutoRound-Native-INT2", "prebuilt_revision": "a366487b350f37d87bd2e5661d5d633aadf34abb", "pack_bytes": 36918601539, "resident_bytes": 33530647872},
+         },
      }},
     # ---- NemoChonk Nano (Mistral 5 Nano, llama.cpp's `nemochonk`): 40 layers (8 NoPE MQA + 32 GDP, 28 latent MoE),
     #      scalable across 1..N cards (all-VRAM or NC_SPILL host-RAM routed experts) and 1..16 slots (--batch N), with
@@ -2496,7 +2505,10 @@ def _native_pack_tier(pack: Path) -> str | None:
     except (OSError, ValueError):
         return None
     if man.get("format") == "xeway-native-nemochonk-v1":
-        return None
+        if man.get("tier") in ("INT4", "INT3", "INT2"):
+            return str(man["tier"])
+        fmt = str((man.get("experts") or {}).get("format") or "")
+        return {"AutoRound4": "INT4", "AutoRound3": "INT3", "AutoRound2": "INT2"}.get(fmt)
     fmt = str((man.get("experts") or {}).get("format") or "")
     return {"AutoRound4": "INT4", "AutoRound3": "INT3", "AutoRound2": "INT2", "AutoRound8": "INT8",
             "Mxfp4": "MXFP4", "MXFP4": "MXFP4", "Q4_0": "INT4"}.get(fmt)
@@ -2528,7 +2540,7 @@ def local_sizes(e: dict) -> list[dict]:
             missing: list[str] = []
             files: list[dict] = []
             total = dense_bytes = experts_bytes = 0
-            resident = int(e.get("resident_bytes") or 0)
+            resident = int(cfg.get("resident_bytes") or e.get("resident_bytes") or 0)
             try:
                 manifest = json.loads(manifest_path.read_text())
             except (OSError, ValueError):
@@ -4083,6 +4095,8 @@ def fetch_native_pack(e: dict, t: dict, say=print, progress=None) -> str | None:
     if e.get("arch") == "nemochonk" or str(ap.get("converter") or "").endswith("nemochonk_native.py"):
         cmd = [py, str(script), "--model", str(ckpt_dir), "--out", str(tmp_dir),
                "--repository", repo, "--revision", str(rev or "")]
+        if str(t.get("tier") or "") in ("INT4", "INT3", "INT2"):
+            cmd += ["--expert-tier", str(t["tier"])]
         if ap.get("base_repo"):
             cmd += ["--base-repository", str(ap["base_repo"]),
                     "--base-revision", str(ap.get("base_revision") or "")]

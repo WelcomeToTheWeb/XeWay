@@ -49,9 +49,12 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import copy
 import datetime
 import hashlib
 import json
+import multiprocessing as mp
+import os
 import pathlib
 import re
 import shutil
@@ -63,6 +66,7 @@ import numpy as np
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT / "engine" / "tools"))
+import autoround_qwen4_native as AR  # noqa: E402
 import autoround_qwen4_pack as A  # noqa: E402
 import strata_tokenizer as ST  # noqa: E402
 
@@ -93,6 +97,14 @@ AR_GDP_TAILS = {
 AR_G64_GROUP = 64
 AR_G64_BLOCK_BYTES = 34          # 32 code bytes + 2 fp16 scale bytes
 AR_QZEROS_CONSTANT = 0x77777777  # auto_round symmetric zero code (value = (q - 8) * scale)
+# Routed-expert tiers: the same AutoRound group-128 formats the other XeWay Native models use.
+EXPERT_TIERS = {
+    "INT4": {"name": "AutoRound4", "type_id": 0x58530006, "group": 128, "block_bytes": 66, "bits": 4.125},
+    "INT3": {"name": "AutoRound3", "type_id": 0x58530008, "group": 128, "block_bytes": 52, "bits": 3.25},
+    "INT2": {"name": "AutoRound2", "type_id": 0x58530009, "group": 128, "block_bytes": 36, "bits": 2.25},
+}
+MXFP4_LUT = np.array([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
+                      -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0], dtype=np.float32)
 
 
 @dataclass
@@ -359,8 +371,317 @@ def mxfp4_compressed_to_ggml(packed: np.ndarray, scale: np.ndarray) -> np.ndarra
     return out
 
 
+def mxfp4_compressed_to_f32(packed: np.ndarray, scale: np.ndarray) -> np.ndarray:
+    """compressed-tensors even_low MXFP4 U8 [rows, cols/2] + E8M0 [rows, cols/32] -> float32 [rows, cols]."""
+    p = np.ascontiguousarray(packed, dtype=np.uint8)
+    s = np.ascontiguousarray(scale, dtype=np.uint8)
+    if p.ndim != 2 or s.ndim != 2:
+        raise ValueError("MXFP4 packed and scale must be 2-D")
+    rows, half = p.shape
+    cols = half * 2
+    if cols % 32 or s.shape != (rows, cols // 32):
+        raise ValueError(f"MXFP4 scale shape {s.shape} does not match packed {p.shape}")
+    b = p.reshape(rows, cols // 32, 16)
+    codes = np.empty((rows, cols // 32, 32), dtype=np.uint8)
+    codes[:, :, 0::2] = b & 0x0F
+    codes[:, :, 1::2] = b >> 4
+    vals = MXFP4_LUT[codes]
+    fac = np.ldexp(np.float32(1.0), s.astype(np.int32) - 127).astype(np.float32)
+    return (vals * fac[:, :, None]).reshape(rows, cols)
+
+
+def mxfp4_blocks_to_f32(blob: np.ndarray, rows: int, cols: int) -> np.ndarray:
+    """ggml block_mxfp4 rows [rows, cols/32, 17] (scale + 16 split_half bytes) -> float32 [rows, cols]."""
+    raw = np.ascontiguousarray(blob, dtype=np.uint8)
+    if raw.ndim == 1:
+        raw = raw.reshape(rows, -1)
+    if cols % 32 or raw.shape != (rows, (cols // 32) * 17):
+        raise ValueError(f"MXFP4 block blob shape {raw.shape} does not fit [{rows}, {cols}]")
+    b = raw.reshape(rows, cols // 32, 17)
+    scales = b[:, :, 0]
+    qs = b[:, :, 1:]
+    codes = np.concatenate([qs & 0x0F, qs >> 4], axis=-1).astype(np.uint8)
+    vals = MXFP4_LUT[codes]
+    fac = np.ldexp(np.float32(1.0), scales.astype(np.int32) - 127).astype(np.float32)
+    return (vals * fac[:, :, None]).reshape(rows, cols)
+
+
+def autoround4_rows_from_f32(w: np.ndarray) -> np.ndarray:
+    """AutoRound4 group-128 blocks (64 code bytes + fp16 scale = 66 B) from float rows."""
+    x = np.ascontiguousarray(w, dtype=np.float32)
+    rows, cols = x.shape
+    if cols % 128:
+        raise ValueError(f"AutoRound4 needs cols % 128 == 0, got {cols}")
+    g = x.reshape(rows, cols // 128, 128)
+    pos = np.maximum(g, 0).max(axis=2)
+    neg = np.maximum(-g, 0).max(axis=2)
+    scale = np.maximum(pos / np.float32(7.0), neg / np.float32(8.0))
+    scale16 = scale.astype(np.float16)
+    sc = scale16.astype(np.float32)
+    safe = np.where(sc > 0, sc, np.float32(1.0))
+    q = np.where(sc[:, :, None] > 0, np.rint(g / safe[:, :, None]) + 8, np.float32(8.0))
+    q = np.clip(q, 0, 15).astype(np.uint8).reshape(rows, cols // 128, 64, 2)
+    packed = (q[..., 0] | (q[..., 1] << 4)).astype(np.uint8)
+    out = np.empty((rows, cols // 128, 66), dtype=np.uint8)
+    out[:, :, :64] = packed
+    out[:, :, 64:66] = np.ascontiguousarray(scale16).view(np.uint8).reshape(rows, cols // 128, 2)
+    return out.reshape(rows, cols // 128 * 66)
+
+
+def quantize_expert_rows(tier: str, w: np.ndarray) -> np.ndarray:
+    if tier == "INT4":
+        return autoround4_rows_from_f32(w)
+    if tier == "INT3":
+        return AR.autoround3_rows(w)
+    if tier == "INT2":
+        return AR.autoround2_rows(w)
+    raise ValueError(f"unknown expert tier {tier!r}")
+
+
+_DERIVE_BASE_MM = None
+_DERIVE_OUT_FD = -1
+
+
+def _derive_worker_init(base_path: str, out_path: str) -> None:
+    global _DERIVE_BASE_MM, _DERIVE_OUT_FD
+    _DERIVE_BASE_MM = np.memmap(base_path, dtype=np.uint8, mode="r")
+    _DERIVE_OUT_FD = os.open(out_path, os.O_RDWR)
+
+
+def _derive_worker_task(task) -> tuple[str, int, int]:
+    (name, rows, cols, e0, e1, base_off, new_off, base_per, new_per, tier) = task
+    fmt = EXPERT_TIERS[tier]
+    if base_per != rows * (cols // 32) * 17:
+        raise ValueError(f"{name}: base expert bytes {base_per} do not fit {rows}x{cols} MXFP4")
+    if new_per != rows * (cols // fmt["group"]) * fmt["block_bytes"]:
+        raise ValueError(f"{name}: target expert bytes {new_per} do not fit {rows}x{cols} {fmt['name']}")
+    mm = _DERIVE_BASE_MM
+    for e in range(e0, e1):
+        a = base_off + e * base_per
+        raw = np.asarray(mm[a:a + base_per], dtype=np.uint8)
+        w = mxfp4_blocks_to_f32(raw, rows, cols)
+        q = quantize_expert_rows(tier, w)
+        if q.nbytes != new_per:
+            raise RuntimeError(f"{name} expert {e}: quantized {q.nbytes} bytes, planned {new_per}")
+        payload = np.ascontiguousarray(q).tobytes()
+        got = os.pwrite(_DERIVE_OUT_FD, payload, new_off + e * new_per)
+        if got != len(payload):
+            raise RuntimeError(f"{name} expert {e}: short write {got}/{len(payload)}")
+    return name, e0, e1
+
+
+def _parse_tensor_index(path: pathlib.Path) -> list[tuple[str, str, list[int], int, int]]:
+    out = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if not line or line.startswith("#"):
+            continue
+        name, dtype, shape_s, off_s, bytes_s = line.split()
+        out.append((name, dtype, [int(x) for x in shape_s.split(",")], int(off_s), int(bytes_s)))
+    return out
+
+
+def _hardlink_or_copy(src: pathlib.Path, dst: pathlib.Path) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if dst.exists() or dst.is_symlink():
+        dst.unlink()
+    try:
+        os.link(src, dst)
+    except OSError:
+        shutil.copy2(src, dst)
+
+
+def _copy_file_range(src_fd: int, dst_fd: int, count: int, src_off: int, dst_off: int) -> None:
+    remaining, s, d = count, src_off, dst_off
+    while remaining > 0:
+        try:
+            n = os.copy_file_range(src_fd, dst_fd, remaining, s, d)
+        except (AttributeError, OSError):
+            n = 0
+        if n <= 0:
+            chunk = os.pread(src_fd, min(remaining, 8 << 20), s)
+            if not chunk:
+                raise RuntimeError("copy_file_range: unexpected end of source file")
+            got = os.pwrite(dst_fd, chunk, d)
+            if got != len(chunk):
+                raise RuntimeError("copy_file_range: short fallback write")
+            n = len(chunk)
+        s += n
+        d += n
+        remaining -= n
+
+
+def derive_tier_pack(base_dir: pathlib.Path, out_dir: pathlib.Path, tier: str, *,
+                     hash_files: bool = True) -> dict:
+    """Derive an INT4/INT3/INT2 expert tier from a completed MXFP4 NemoChonk native pack.
+
+    Every non-expert tensor (dense BF16/F32, the AutoRoundG64Rot128 GDP linears, vision/tokenizer/LICENSE)
+    is carried over unchanged; the 29 routed-expert layers' MXFP4 up/down tensors (including MTP block 40)
+    are decoded to float32 and quantized to the tier's AutoRound group-128 format."""
+    base_dir, out_dir = pathlib.Path(base_dir), pathlib.Path(out_dir)
+    if tier not in EXPERT_TIERS:
+        raise ValueError(f"unsupported expert tier {tier!r}")
+    base_manifest_path = base_dir / "xeway_model.json"
+    base_man = json.loads(base_manifest_path.read_text(encoding="utf-8"))
+    if base_man.get("format") != FORMAT or base_man.get("architecture") != "nemochonk":
+        raise ValueError(f"{base_dir} is not a {FORMAT} pack")
+    base_experts = base_man.get("experts") or {}
+    if base_experts.get("format") != "MXFP4":
+        raise ValueError(f"{base_dir} is not an MXFP4 base pack (experts format {base_experts.get('format')!r})")
+    base_man_sha = _sha256(base_manifest_path)
+    records = _parse_tensor_index(base_dir / "tensors.txt")
+    expert_names = {name for name, dtype, shape, off, nb in records
+                    if name.endswith((".ffn_up_exps.weight", ".ffn_down_exps.weight"))}
+    if not expert_names:
+        raise ValueError(f"{base_dir}: no routed-expert tensors in tensors.txt")
+    fmt = EXPERT_TIERS[tier]
+
+    out_records = []
+    offset = 0
+    expert_bytes = 0
+    expert_layers = set()
+    for name, dtype, shape, old_off, old_bytes in records:
+        if name in expert_names:
+            if dtype != "MXFP4":
+                raise ValueError(f"{base_dir}: {name} is {dtype}, not MXFP4")
+            if int(shape[0]) % fmt["group"]:
+                raise ValueError(f"{base_dir}: {name} shape {shape} is not a whole {fmt['name']} row")
+            new_dtype = fmt["name"]
+            new_bytes = int(shape[0]) * int(shape[1]) * int(shape[2]) // fmt["group"] * fmt["block_bytes"]
+            expert_bytes += new_bytes
+            expert_layers.add(name.split(".")[1])
+        else:
+            new_dtype, new_bytes = dtype, old_bytes
+        offset = (offset + ALIGN - 1) // ALIGN * ALIGN
+        out_records.append((name, new_dtype, shape, offset, new_bytes, old_off, old_bytes))
+        offset += new_bytes
+    total_text = (offset + ALIGN - 1) // ALIGN * ALIGN
+    expected_layers = int(base_experts.get("layers") or 0)
+    if len(expert_layers) != expected_layers:
+        raise ValueError(f"{base_dir}: found {len(expert_layers)} expert layers, manifest says {expected_layers}")
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_bin = out_dir / "tensors.bin"
+    base_bin = base_dir / "tensors.bin"
+    out_fd = os.open(out_bin, os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o644)
+    base_fd = os.open(base_bin, os.O_RDONLY)
+    try:
+        os.ftruncate(out_fd, total_text)
+        for name, dtype, shape, new_off, new_bytes, old_off, old_bytes in out_records:
+            if name not in expert_names:
+                _copy_file_range(base_fd, out_fd, old_bytes, old_off, new_off)
+    finally:
+        os.close(out_fd)
+        os.close(base_fd)
+
+    tasks = []
+    chunk_experts = 8
+    for name, dtype, shape, new_off, new_bytes, old_off, old_bytes in out_records:
+        if name not in expert_names:
+            continue
+        rows, cols, n_experts = int(shape[1]), int(shape[0]), int(shape[2])
+        base_per = old_bytes // n_experts
+        new_per = new_bytes // n_experts
+        if base_per != rows * (cols // 32) * 17:
+            raise ValueError(f"{name}: base bytes {old_bytes} do not fit [{rows},{cols}]x{n_experts} MXFP4")
+        if new_per != rows * (cols // fmt["group"]) * fmt["block_bytes"]:
+            raise ValueError(f"{name}: target bytes {new_bytes} do not fit [{rows},{cols}]x{n_experts}")
+        for e0 in range(0, n_experts, chunk_experts):
+            tasks.append((name, rows, cols, e0, min(n_experts, e0 + chunk_experts),
+                          old_off, new_off, base_per, new_per, tier))
+    workers = max(1, min(16, int(os.environ.get("NC_DERIVE_WORKERS", (os.cpu_count() or 4) - 1))))
+    total_chunks: dict[str, int] = {}
+    for t in tasks:
+        total_chunks[t[0]] = total_chunks.get(t[0], 0) + 1
+    done_by_tensor = {name: 0 for name in expert_names}
+    ctx = mp.get_context("fork")
+    with ctx.Pool(workers, initializer=_derive_worker_init, initargs=(str(base_bin), str(out_bin))) as pool:
+        for name, e0, e1 in pool.imap_unordered(_derive_worker_task, tasks, chunksize=1):
+            done_by_tensor[name] += 1
+            if done_by_tensor[name] == total_chunks[name]:
+                print(f"nemochonk-native: derived {tier} {name} "
+                      f"({done_by_tensor[name]}/{total_chunks[name]} chunks)", flush=True)
+
+    txt = out_dir / "tensors.txt"
+    with open(txt, "w", encoding="utf-8", newline="\n") as f:
+        f.write("# xeway native tensor index v1 -- generated by tools/nemochonk_native.py\n")
+        f.write(f"# tier {tier} from {base_dir.name} ({base_man_sha})\n")
+        f.write(f"# align {ALIGN} file tensors.bin total_bytes {total_text} tensors {len(out_records)}\n")
+        f.write("# name type shape offset bytes\n")
+        for name, dtype, shape, off, nbytes, _, _ in out_records:
+            f.write(f"{name} {dtype} {','.join(str(x) for x in shape)} {off} {nbytes}\n")
+
+    base_paths = [f["path"] for f in base_man.get("files") or []]
+    for rel in base_paths:
+        if rel in ("tensors.bin", "tensors.txt", "xeway_model.json"):
+            continue
+        src = base_dir / rel
+        if not src.is_file():
+            raise FileNotFoundError(f"{base_dir}/{rel} is missing")
+        _hardlink_or_copy(src, out_dir / rel)
+
+    man = copy.deepcopy(base_man)
+    man["created"] = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    man["tier"] = tier
+    man["derived_from"] = {
+        "pack": base_dir.name,
+        "manifest_sha256": base_man_sha,
+        "experts_format": "MXFP4",
+        "method": (f"routed experts decoded from this pack's own MXFP4 blocks and quantized to {fmt['name']} "
+                   f"group-{fmt['group']}; dense, AutoRoundG64Rot128 linears, vision and tokenizer unchanged"),
+    }
+    man["quantization"]["experts"] = (
+        f"AutoRound {tier} ({fmt['name']}, type {fmt['type_id']}): group-{fmt['group']} derived by XeWay from this "
+        f"pack's own MXFP4 routed experts (decoded to float32, quantized to {fmt['bits']} bpw); includes MTP block 40")
+    if "mtp" in man["quantization"]:
+        man["quantization"]["mtp"] = f"MTP layer in blk.* of the same tensor store; experts {fmt['name']}"
+    man["tensor_store"]["bytes"] = total_text
+    man["tensor_store"]["tensors"] = len(out_records)
+    man["experts"] = {
+        "format": tier,
+        "engine_format": fmt["name"],
+        "ggml_type": fmt["type_id"],
+        "bits": fmt["bits"],
+        "group_size": fmt["group"],
+        "block_bytes": fmt["block_bytes"],
+        "layers": len(expert_layers),
+        "experts_per_layer": int(base_experts.get("experts_per_layer") or 0),
+        "bytes": expert_bytes,
+    }
+    base_file_recs = {f["path"]: f for f in base_man.get("files") or []}
+    files = []
+    for rel in base_paths:
+        p = out_dir / rel
+        if not p.is_file():
+            raise FileNotFoundError(f"derived pack is missing {rel}")
+        rec = {"path": rel, "bytes": p.stat().st_size}
+        if hash_files:
+            old = base_file_recs.get(rel) or {}
+            if rel not in ("tensors.bin", "tensors.txt") and old.get("sha256") and old.get("bytes") == rec["bytes"]:
+                rec["sha256"] = old["sha256"]
+            else:
+                rec["sha256"] = _sha256(p)
+        files.append(rec)
+    man["files"] = files
+    payload_bytes = sum(f["bytes"] for f in files)
+    total = payload_bytes
+    for _ in range(4):
+        man["total_bytes"] = total
+        text = json.dumps(man, indent=2) + "\n"
+        actual = payload_bytes + len(text.encode("utf-8"))
+        if actual == total:
+            break
+        total = actual
+    man["total_bytes"] = total
+    text = json.dumps(man, indent=2) + "\n"
+    if payload_bytes + len(text.encode("utf-8")) != total:
+        raise RuntimeError("xeway_model.json total_bytes did not converge")
+    (out_dir / "xeway_model.json").write_text(text, encoding="utf-8")
+    return man
+
+
 def build_targets(ckpt: A.SourceCheckpoint, geom: Geometry, params: dict,
-                  include_mtp: bool = True) -> tuple[list[Target], list[dict], list[tuple[str, str]]]:
+                  include_mtp: bool = True, expert_tier: str = "MXFP4"
+                  ) -> tuple[list[Target], list[dict], list[tuple[str, str]]]:
     """Plan canonical text tensors plus the raw vision list and skipped qscale list."""
     targets: dict[str, Target] = {}
     vision: list[dict] = []
@@ -540,15 +861,25 @@ def build_targets(ckpt: A.SourceCheckpoint, geom: Geometry, params: dict,
                    _shape_bytes([4, total_rows], _source_itemsize(dtype)), "conv_fuse",
                    source=(srcs, [int(source(s)[2][0]) for s in srcs])))
 
-    # Stack experts into ggml block_mxfp4 tensors.
+    # Stack experts into one tensor per layer/role in the requested expert format.
+    if expert_tier != "MXFP4" and expert_tier not in EXPERT_TIERS:
+        raise ValueError(f"unknown expert tier {expert_tier!r}")
     for (bid, proj), entries in sorted(expert_groups.items()):
         if sorted(entries) != list(range(n_experts)):
             raise ValueError(f"block {bid} {proj}: expected experts 0..{n_experts - 1}, got {len(entries)}")
         in_dim, out_dim = (latent, moe_f) if proj == "w1" else (moe_f, latent)
         role = "up" if proj == "w1" else "down"
         tname = f"blk.{bid}.ffn_{role}_exps.weight"
-        per_expert = out_dim * (in_dim // 32) * 17
-        add(Target(tname, "MXFP4", [in_dim, out_dim, n_experts], per_expert * n_experts, "experts",
+        if expert_tier == "MXFP4":
+            exp_dtype = "MXFP4"
+            per_expert = out_dim * (in_dim // 32) * 17
+        else:
+            fmt = EXPERT_TIERS[expert_tier]
+            if in_dim % fmt["group"]:
+                raise ValueError(f"block {bid} {proj}: input width {in_dim} is not a whole {fmt['name']} row")
+            exp_dtype = fmt["name"]
+            per_expert = out_dim * (in_dim // fmt["group"]) * fmt["block_bytes"]
+        add(Target(tname, exp_dtype, [in_dim, out_dim, n_experts], per_expert * n_experts, "experts",
                    source=(bid, proj, [entries[e] for e in range(n_experts)])))
         # source order is w1=up, w2=down; validate every expert has both fields below
 
@@ -711,9 +1042,8 @@ def _write_tensor(desc: Target, out: np.memmap, ckpt: A.SourceCheckpoint, params
         return
     if desc.kind == "experts":
         bid, proj, entries = desc.source
-        out_dim = int(desc.shape[1])
-        in_dim = int(desc.shape[0])
         per_expert = desc.nbytes // int(desc.shape[2])
+        tier_name = next((t for t, f in EXPERT_TIERS.items() if f["name"] == desc.dtype), None)
         for eid, entry in enumerate(entries):
             _, dt, wshape, _, _ = ckpt.where[entry["weight"]]
             _, sdt, sshape, _, _ = ckpt.where[entry["weight_scale"]]
@@ -721,8 +1051,13 @@ def _write_tensor(desc: Target, out: np.memmap, ckpt: A.SourceCheckpoint, params
                 raise ValueError(f"block {bid} {proj} expert {eid}: MXFP4 tensors are not U8")
             packed = ckpt.raw_view(entry["weight"]).reshape(wshape)
             scale = ckpt.raw_view(entry["weight_scale"]).reshape(sshape)
-            ggml = mxfp4_compressed_to_ggml(packed, scale)
-            raw = np.ascontiguousarray(ggml).tobytes()
+            if desc.dtype == "MXFP4":
+                raw = np.ascontiguousarray(mxfp4_compressed_to_ggml(packed, scale)).tobytes()
+            else:
+                if tier_name is None:
+                    raise ValueError(f"block {bid} {proj} expert {eid}: unknown expert dtype {desc.dtype}")
+                w = mxfp4_compressed_to_f32(packed, scale)
+                raw = np.ascontiguousarray(quantize_expert_rows(tier_name, w)).tobytes()
             if len(raw) != per_expert:
                 raise ValueError(f"block {bid} {proj} expert {eid}: byte count {len(raw)} != {per_expert}")
             dst[eid * per_expert:(eid + 1) * per_expert] = np.frombuffer(raw, dtype=np.uint8)
@@ -900,7 +1235,7 @@ def build_native_pack(model_dir: pathlib.Path, out_dir: pathlib.Path, *,
                       repository: str = "mistralai/NemoChonk-Nano-95B-A7B-Preview",
                       revision: str = "", base_repository: str = "", base_revision: str = "",
                       include_mtp: bool = True, include_vision: bool = True,
-                      hash_files: bool = True) -> dict:
+                      hash_files: bool = True, expert_tier: str = "MXFP4") -> dict:
     model_dir = pathlib.Path(model_dir)
     out_dir = pathlib.Path(out_dir)
     if not (model_dir / "params.json").is_file():
@@ -913,7 +1248,8 @@ def build_native_pack(model_dir: pathlib.Path, out_dir: pathlib.Path, *,
     if geom.mtp_block is not None and not has_mtp_tensors:
         geom = parse_geometry(params, include_mtp=False)
     targets, vision_specs, skipped_qscale = build_targets(ckpt, geom, params,
-                                                          include_mtp=geom.mtp_block is not None)
+                                                          include_mtp=geom.mtp_block is not None,
+                                                          expert_tier=expert_tier)
 
     out_dir.mkdir(parents=True, exist_ok=True)
     # Layout canonical tensors with 64-byte alignment.
@@ -1076,12 +1412,16 @@ def build_native_pack(model_dir: pathlib.Path, out_dir: pathlib.Path, *,
             "max_position_embeddings": int(params["max_position_embeddings"]),
         },
         "quantization": {
-            "experts": "lossless repack of source compressed-tensors MXFP4 to ggml block_mxfp4 (17 B per 32 values)",
+            "experts": ("lossless repack of source compressed-tensors MXFP4 to ggml block_mxfp4 (17 B per 32 values)"
+                        if expert_tier == "MXFP4" else
+                        f"AutoRound {expert_tier} ({EXPERT_TIERS[expert_tier]['name']}, type "
+                        f"{EXPERT_TIERS[expert_tier]['type_id']}): group-128 derived by XeWay from this checkpoint's "
+                        f"own compressed-tensors MXFP4 routed experts ({EXPERT_TIERS[expert_tier]['bits']} bpw)"),
             "dense": ("AutoRound W4A16 g64 rotated linears in AutoRoundG64Rot128 when present; other source "
                       "BF16/F32 bytes preserved exactly; stream logits/decay transforms as llama.cpp NemoChonk converter"),
             "autoround": "AutoRoundG64Rot128: 34 B per 64 values (32 code bytes + fp16 scale), value=(code-8)*scale"
                          if ar_targets else "none in source",
-            "mtp": "MTP layer in blk.40.* of the same tensor store; experts MXFP4",
+            "mtp": f"MTP layer in blk.40.* of the same tensor store; experts {expert_tier}",
             "vision": ("raw source vision tensors + derived row-break vector in vision.bin/vision.txt; "
                        "native Pixtral runtime mapping"),
         },
@@ -1095,13 +1435,19 @@ def build_native_pack(model_dir: pathlib.Path, out_dir: pathlib.Path, *,
             "tensors": len(targets),
             "bytes": total_text,
         },
-        "experts": {
-            "format": "MXFP4",
-            "ggml_type": 39,
-            "layers": expert_layers,
-            "experts_per_layer": int(params["moe"]["num_experts"]),
-            "bytes": expert_bytes,
-        },
+        "experts": ({"format": "MXFP4", "ggml_type": 39,
+                     "layers": expert_layers,
+                     "experts_per_layer": int(params["moe"]["num_experts"]),
+                     "bytes": expert_bytes}
+                    if expert_tier == "MXFP4" else
+                    {"format": expert_tier, "engine_format": EXPERT_TIERS[expert_tier]["name"],
+                     "ggml_type": EXPERT_TIERS[expert_tier]["type_id"],
+                     "bits": EXPERT_TIERS[expert_tier]["bits"],
+                     "group_size": EXPERT_TIERS[expert_tier]["group"],
+                     "block_bytes": EXPERT_TIERS[expert_tier]["block_bytes"],
+                     "layers": expert_layers,
+                     "experts_per_layer": int(params["moe"]["num_experts"]),
+                     "bytes": expert_bytes}),
         "mtp": {
             "status": "ready" if geom.mtp_block is not None else "absent",
             "block": geom.mtp_block,
@@ -1148,7 +1494,11 @@ def build_native_pack(model_dir: pathlib.Path, out_dir: pathlib.Path, *,
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--model", required=True, type=pathlib.Path, help="base safetensors checkpoint directory")
+    ap.add_argument("--model", type=pathlib.Path, default=None, help="base safetensors checkpoint directory")
+    ap.add_argument("--from-pack", type=pathlib.Path, default=None,
+                    help="derive an INT4/INT3/INT2 expert tier from an existing MXFP4 native pack")
+    ap.add_argument("--expert-tier", choices=("MXFP4",) + tuple(EXPERT_TIERS), default="MXFP4",
+                    help="routed-expert format (MXFP4 for a source build, or an AutoRound tier)")
     ap.add_argument("--out", required=True, type=pathlib.Path, help="native pack output directory")
     ap.add_argument("--repository", default="mistralai/NemoChonk-Nano-95B-A7B-Preview")
     ap.add_argument("--revision", default="")
@@ -1158,12 +1508,22 @@ def main() -> int:
     ap.add_argument("--no-vision", action="store_true", help="omit the raw vision store")
     ap.add_argument("--no-hash", action="store_true", help="skip per-file SHA-256 in the manifest")
     args = ap.parse_args()
-    manifest = build_native_pack(args.model, args.out, repository=args.repository, revision=args.revision,
-                                 base_repository=args.base_repository, base_revision=args.base_revision,
-                                 include_mtp=not args.no_mtp, include_vision=not args.no_vision,
-                                 hash_files=not args.no_hash)
+    if args.from_pack is not None:
+        if args.model is not None:
+            ap.error("--from-pack and --model are mutually exclusive")
+        if args.expert_tier == "MXFP4":
+            ap.error("--from-pack needs --expert-tier INT4, INT3 or INT2")
+        manifest = derive_tier_pack(args.from_pack, args.out, args.expert_tier, hash_files=not args.no_hash)
+    else:
+        if args.model is None:
+            ap.error("--model is required unless --from-pack is given")
+        manifest = build_native_pack(args.model, args.out, repository=args.repository, revision=args.revision,
+                                     base_repository=args.base_repository, base_revision=args.base_revision,
+                                     include_mtp=not args.no_mtp, include_vision=not args.no_vision,
+                                     hash_files=not args.no_hash, expert_tier=args.expert_tier)
     print(f"nemochonk-native: wrote {args.out} ({manifest['format']}): "
-          f"{manifest['tensor_store']['tensors']} tensors, {manifest['tensor_store']['bytes'] / 2**30:.2f} GiB")
+          f"{manifest['tensor_store']['tensors']} tensors, {manifest['tensor_store']['bytes'] / 2**30:.2f} GiB, "
+          f"experts {manifest['experts']['format']}")
     return 0
 
 

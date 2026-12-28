@@ -562,6 +562,85 @@ class NemoChonkNativeTest(unittest.TestCase):
             total_ar += n
         self.assertEqual(manifest["autoround"]["bytes"], total_ar)
 
+    def _make_tier_model(self) -> Path:
+        d = self.tmp / "tiermodel"
+        d.mkdir()
+        params = _quant_params()
+        params["moe"]["expert_latent_dim"] = 128
+        (d / "params.json").write_text(json.dumps(params), encoding="utf-8")
+        _write_safetensors(d / "consolidated-00001-of-00001.safetensors",
+                           _tiny_tensors(params, quantize_gdp=True))
+        (d / "tekken.json").write_text(json.dumps(_tiny_tekken()), encoding="utf-8")
+        (d / "LICENSE.md").write_text("license\n", encoding="utf-8")
+        return d
+
+    def test_expert_tier_derivation_and_source_build(self):
+        model = self._make_tier_model()
+        base = self.tmp / "tierbase"
+        base_man = N.build_native_pack(model, base, hash_files=False,
+                                       repository="urakozz/NemoChonk-Nano-95B-A7B-Preview-W4A16-g64-AutoRound",
+                                       revision="0014ce4321ab80f8347e16149e6bddeae0a8c6de")
+        self.assertEqual(base_man["experts"]["format"], "MXFP4")
+        base_rows = {r[0]: r for r in N._parse_tensor_index(base / "tensors.txt")}
+        base_blob = np.memmap(base / "tensors.bin", dtype=np.uint8, mode="r")
+        self.assertEqual(base_rows["blk.1.ffn_up_exps.weight"][1], "MXFP4")
+        for tier, name, type_id, block_bytes in (("INT4", "AutoRound4", 0x58530006, 66),
+                                                 ("INT3", "AutoRound3", 0x58530008, 52),
+                                                 ("INT2", "AutoRound2", 0x58530009, 36)):
+            out = self.tmp / f"tier-{tier.lower()}"
+            man = N.derive_tier_pack(base, out, tier, hash_files=False)
+            self.assertEqual(man["tier"], tier)
+            self.assertEqual(man["experts"]["format"], tier)
+            self.assertEqual(man["experts"]["engine_format"], name)
+            self.assertEqual(man["experts"]["ggml_type"], type_id)
+            self.assertEqual(man["experts"]["bits"], N.EXPERT_TIERS[tier]["bits"])
+            self.assertEqual(man["experts"]["layers"], 2)   # block 1 and MTP block 2
+            rows = {r[0]: r for r in N._parse_tensor_index(out / "tensors.txt")}
+            exp = rows["blk.1.ffn_up_exps.weight"]
+            self.assertEqual(exp[1], name)
+            self.assertEqual(exp[2], [128, 128, 2])
+            per_expert = 128 * (128 // 128) * block_bytes
+            self.assertEqual(exp[4], per_expert * 2)
+            self.assertEqual(rows["blk.2.ffn_down_exps.weight"][1], name)
+            self.assertEqual(rows["token_embd.weight"][1], "BF16")
+            # non-expert bytes are unchanged
+            tok = rows["token_embd.weight"]
+            self.assertEqual(base_blob[base_rows["token_embd.weight"][3]:
+                                       base_rows["token_embd.weight"][3] + base_rows["token_embd.weight"][4]].tobytes(),
+                             np.asarray(np.memmap(out / "tensors.bin", dtype=np.uint8, mode="r",
+                                                  offset=tok[3], shape=tok[4])).tobytes())
+            # expert bytes are exactly the tier quantization of the base pack's own MXFP4 experts
+            out_blob = np.memmap(out / "tensors.bin", dtype=np.uint8, mode="r")
+            up_base = base_rows["blk.1.ffn_up_exps.weight"]
+            bper = up_base[4] // 2
+            for e in range(2):
+                src = base_blob[up_base[3] + e * bper: up_base[3] + (e + 1) * bper]
+                w = N.mxfp4_blocks_to_f32(src, 128, 128)
+                want = N.quantize_expert_rows(tier, w).tobytes()
+                got = out_blob[exp[3] + e * per_expert: exp[3] + (e + 1) * per_expert].tobytes()
+                self.assertEqual(got, want)
+            # shared files are the same bytes
+            self.assertEqual((out / "vision.bin").read_bytes(), (base / "vision.bin").read_bytes())
+            self.assertEqual((out / "tokenizer" / "vocab.json").read_bytes(),
+                             (base / "tokenizer" / "vocab.json").read_bytes())
+            self.assertEqual(man["files"], [f for f in man["files"]])
+        # A direct source build with --expert-tier produces the same expert bytes as the derived tier.
+        src_out = self.tmp / "tier-int3-source"
+        src_man = N.build_native_pack(model, src_out, hash_files=False, expert_tier="INT3")
+        self.assertEqual(src_man["experts"]["format"], "INT3")
+        r1 = {r[0]: r for r in N._parse_tensor_index(self.tmp / "tier-int3" / "tensors.txt")}
+        r2 = {r[0]: r for r in N._parse_tensor_index(src_out / "tensors.txt")}
+        for nm in ("blk.1.ffn_up_exps.weight", "blk.1.ffn_down_exps.weight",
+                   "blk.2.ffn_up_exps.weight", "blk.2.ffn_down_exps.weight"):
+            a, b = r1[nm], r2[nm]
+            self.assertEqual((a[1], a[2], a[4]), (b[1], b[2], b[4]))
+            self.assertEqual(np.asarray(np.memmap(self.tmp / "tier-int3" / "tensors.bin", dtype=np.uint8,
+                                                   mode="r", offset=a[3], shape=a[4])).tobytes(),
+                             np.asarray(np.memmap(src_out / "tensors.bin", dtype=np.uint8,
+                                                   mode="r", offset=b[3], shape=b[4])).tobytes())
+        with self.assertRaises(ValueError):
+            N.derive_tier_pack(self.tmp / "tier-int2", self.tmp / "bad-derive", "INT4", hash_files=False)
+
     def test_autoround_g64_refuses_non_symmetric_qzeros(self):
         d = self.tmp / "arbad"
         d.mkdir()

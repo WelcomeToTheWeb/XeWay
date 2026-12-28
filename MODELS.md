@@ -219,7 +219,7 @@ than Q4_0 repack; per-file SHA-256 in `xeway_model.json`), linked at
 `python3 tools/autoround_qwen4_native.py --model <checkpoint> --out <dir> --q8-dense --mtp-experts q8_0 --ple-format q8_0 --expert-tiers tools/tier_plans/qwen4-35b-autoround-ar4.json`.
 `xeway get qwen4-35b-autoround-native INT4` writes a config that reads only `--pack`, with the pack's native MTP
 drafts and dynamic vision.  One XeWay Native catalog entry (`qwen4-35b-autoround-native`) carries the INT4, INT3
-and INT2 tiles; staged private repositories are `XeWay/Model-INTx-Autoround` (INT4, rev `251c3f72…`),
+and INT2 tiles; staged public repositories are `XeWay/Model-INTx-Autoround` (INT4, rev `251c3f72…`),
 `XeWay/Qwen4-35B-A3B-AutoRound-Native-INT3` (rev `65c530d6…`) and
 `XeWay/Qwen4-35B-A3B-AutoRound-Native-INT2` (rev `c3d7c3f2…`).  The INT3/INT2 packs are derived from the same
 AutoRound checkpoint's own INT4 expert weights, not another model's quantization; their complete staged packs are
@@ -281,7 +281,7 @@ in 28.02 s (`mxfp4_qual/release_smoke/`). **Trade-off:** slightly lower fixed-pr
 
 `qwen4-35b-autoround-vllm` · Intel AutoRound W4A16 safetensors served directly by stock vLLM-XPU · source: `intel-ai/Qwen4-35B-A3B-W4A16-BF16PLE-AutoRound` · Apache-2.0
 
-The same checkpoint as the local AutoRound variant, without GGUF conversion. A pinned byte-identical private mirror is
+The same checkpoint as the local AutoRound variant, without GGUF conversion. A pinned byte-identical public mirror is
 at **`XeWay/Qwen4-35B-A3B-W4A16-AutoRound`** (upstream revision `98de0d6…`; 39 checkpoint files, 65.9 GB; model card
 plus preserved `UPSTREAM_README.md`; commit `8eae6e70…`). Download it manually to the local path (XeWay does not
 auto-download; the upstream public repo is also usable):
@@ -368,10 +368,10 @@ PLE is mixed in. The tokenizer promotes the template's protocol literals (`<thin
 `<tool_response>` and closing tags) to CONTROL tokens because the checkpoint marks them added tokens with
 `special=false`, which Hugging Face matches whole but the engine's BPE path would split.
 
-One catalog entry carries the three quant tiles; private staged Hub repositories are
+One catalog entry carries the three quant tiles; public staged Hub repositories are
 `XeWay/Qwen3.8-Flash-Next-AutoRound-Native-INT4` (INT4 pack commit `23638005…` + model card), `…-INT3`
-(rev `be01cd8e…`) and `…-INT2` (rev `903266cb…`). The TUI/`xeway get` downloads the complete staged pack with private
-Hub token auth into `MODELS_DIR` (no local re-quantization); uninstalled tiles show their staged pack bytes. The
+(rev `be01cd8e…`) and `…-INT2` (rev `903266cb…`). The TUI/`xeway get` downloads the complete staged pack from the
+public Hub into `MODELS_DIR` (no local re-quantization); uninstalled tiles show their staged pack bytes. The
 existing GGUF variants of Qwen3.8-Flash-Next stay unchanged.
 
 **Measured 2026-12-28** (one Arc Pro B70 `xe0`, local ext4 SSD, 32K context, int8 KV, MTP spec4, dynamic CPU vision,
@@ -385,7 +385,7 @@ vs Unsloth `UD-Q4_K_XL` **c=1 29.6 tok/s (30.4, 28.8); c=2 30.5 tok/s (30.6, 30.
 Evidence: `/home/webadmin/model-staging/autoround/qwen38-flash-next-w4a16-xeway/`; details and format in
 [`docs/QWEN38_AUTOROUND_NATIVE.md`](docs/QWEN38_AUTOROUND_NATIVE.md). Only the one-B70 shape is measured here;
 smaller VRAM, more cards and Alchemist remain unmeasured (no local cap is baked into the catalog). Until the
-frozen-release gates pass the tiers are staged/private, not release-qualified defaults.
+frozen-release gates pass the tiers are staged publicly, not release-qualified defaults.
 
 ### Swift 1.5 (UkisAI, GSQ-RCO)
 
@@ -540,16 +540,27 @@ whose BUILDINFO features list `nemochonk` (1.2.0 on) and `nemochonk-vision` for 
 
 `nemochonk-unbound` · Unbound GGUFs, Pixtral mmproj & MXFP4 MTP by nokeep labs · [huggingface.co/nokeepai/Mistral-5-Nano-95B-A7B-Unbound-GGUF](https://huggingface.co/nokeepai/Mistral-5-Nano-95B-A7B-Unbound-GGUF)
 
-GGUF-free native-pack migration: the geometry pin, storage plan, converter and two real packs are recorded in
-[`docs/NEMOCHONK_NATIVE_PACK.md`](docs/NEMOCHONK_NATIVE_PACK.md); the active AutoRound-first pack is
-`/home/webadmin/.local/share/xestrata/models/intel-NemoChonk-Nano-95B-A7B-W4A16-AutoRound-native` (224
-`AutoRoundG64Rot128` gated-delta linears, MXFP4 experts, exact BF16 elsewhere, combined MTP block 40, native
-Pixtral `vision.bin`/`vision.txt` matching the qualified GGUF vision output byte-for-byte, and the `tekken.json`
-source converted into the same tokenizer files as the qualified GGUF), with the earlier lossless MXFP4 pack archived
-on CIFS. The native engine loader, direct int4 G64 MMVQ/MMQ/CPU kernels (`ar64_parity` 0 failures), `--serve` text
-and image lifecycle, and the `nemochonk-autoround-native` catalog/TUI writer are implemented and host-tested; the
-pack is selectable as a local native variant, while the qualified GGUF families above remain the default
-NemoChonk route until a frozen-release full-matrix qualification is recorded.
+GGUF-free native-pack migration: the geometry pin, converter and real packs are recorded in
+[`docs/NEMOCHONK_NATIVE_PACK.md`](docs/NEMOCHONK_NATIVE_PACK.md); the one XeWay Native entry
+(`nemochonk-autoround-native`) carries **INT4, INT3 and INT2** tiles.  All three keep the 224 gated-delta linears in
+`AutoRoundG64Rot128` (4-bit group-64 with H128 rotation, 4.25 bpw), exact BF16/F32 dense and MTP tensors, the source
+Pixtral `vision.bin`/`vision.txt` store (byte-identical embeddings to the qualified `mmproj-BF16.gguf`) and the
+`tekken.json`-derived tokenizer, while the 29 routed-expert layers × 512 experts (including MTP block 40) use
+AutoRound4/AutoRound3/AutoRound2 group-128 derived from the checkpoint's own MXFP4 experts (4.125/3.25/2.25 bpw).
+Public staged repos: `XeWay/NemoChonk-Nano-95B-A7B-AutoRound-Native-INT4` rev
+`ac677e09c4f3939bb951fdc99eb10a05d7adde93` (58,812,868,526 B),
+`XeWay/NemoChonk-Nano-95B-A7B-AutoRound-Native-INT3` rev
+`6f1ccab9f3c3f8306dcf4fd1ca836c14d896ed58` (48,595,543,936 B), and
+`XeWay/NemoChonk-Nano-95B-A7B-AutoRound-Native-INT2` rev
+`a366487b350f37d87bd2e5661d5d633aadf34abb` (36,918,601,539 B); the catalog/TUI downloads them prebuilt
+into `intel-NemoChonk-Nano-95B-A7B-W4A16-AutoRound-native` and its `-int3`/`-int2` siblings.  The engine loader,
+direct `AutoRoundG64Rot128` MMVQ/MMQ/CPU kernels and `AutoRound4/3/2` expert kernels, native MTP block loading, and
+the `nemochonk-autoround-native` catalog/TUI writer are implemented and host-tested.  The source AutoRound pack was
+local-qualified on 2× B70 (basic 7/7, tools 40/40, vision, 120K needle, fixed quality 21/24, decode 77.8/80.2 tok/s
+at c=1/c=2 against the Unbound comparator 80.8/82.6); all three tiers passed a two-B70 load/generate smoke
+(`tokens: 1035,1032`; INT4 189.6 s / 51.57 GiB, INT3 180.1 s / 42.05 GiB, INT2 137.5 s / 31.18 GiB on xe0+xe1,
+production on xe2 verified ready after each window), and full per-tier/frozen-release qualification remains open.
+The GGUF families remain the default NemoChonk route until that matrix is recorded.
 
 – Vision ✓ (CPU reader and GPU Dynamic Vision Loan on all layouts, solo and concurrent) · – Video · – Image gen · ✓ MTP drafts (a 5.1 GB file by ox-ox, fetched with the model) · ✓ Batching (1–16 time-sliced slots via `--batch N`, with prefix reuse & RAM/disk conversation cache)
 

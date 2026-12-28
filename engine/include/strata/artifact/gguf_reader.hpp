@@ -105,6 +105,14 @@ inline const char* ggml_type_name(uint32_t t) {
         return "Q2_0";
     case 43:   // XeMaya: Hy4-flash's Engram table
         return "F8_E4M3";
+    case 0x58530006:
+        return "AutoRound4";
+    case 0x58530007:
+        return "AutoRound8";
+    case 0x58530008:
+        return "AutoRound3";
+    case 0x58530009:
+        return "AutoRound2";
     case 0x5853000A:   // XeWay: NemoChonk AutoRound W4A16 g64 pre-rotated dense (kernels/autoround_g64.hpp)
         return "AutoRoundG64Rot128";
     // PrismML group-128 Q2_0 (Bonsai ternary checkpoints) and Agention's APR trellis expert types (docs/GYRO.md)
@@ -230,6 +238,22 @@ inline bool block_geometry(uint32_t t, int& elems, int& bytes) {
     case 39:   // MXFP4: 32 values = an E8M0 scale + 16 bytes of E2M1 codes (NemoChonk's MTP head's experts)
         elems = 32;
         bytes = 17;
+        return true;
+    case 0x58530006:   // AutoRound4 group-128: 64 code bytes + fp16 scale per 128 values
+        elems = 128;
+        bytes = 66;
+        return true;
+    case 0x58530007:   // AutoRound8 group-128: 128 int8 codes + fp16 scale
+        elems = 128;
+        bytes = 130;
+        return true;
+    case 0x58530008:   // AutoRound3 group-128 affine: 48 code bytes + fp16 scale/bias
+        elems = 128;
+        bytes = 52;
+        return true;
+    case 0x58530009:   // AutoRound2 group-128 affine: 32 code bytes + fp16 scale/bias
+        elems = 128;
+        bytes = 36;
         return true;
     case 0x5853000A:   // AutoRound W4A16 group-64 pre-rotated dense: 32 code bytes + fp16 scale per 64 values
         elems = 64;
