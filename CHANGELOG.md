@@ -3,7 +3,7 @@
 Notable changes to XeWay by release. Measured numbers apply to the setup named on each line; see
 [MODELS.md](MODELS.md) for full benchmark tables and hardware details.
 
-## Unreleased — XeWay 2.0 preparation (2026-12-28)
+## 2.0.0 — 2026-12-28 (local test build; release gates below open)
 
 ### Qwen3.8-Flash-Next XeWay Native AutoRound INT4/INT3/INT2 (staged, public)
 

@@ -4,8 +4,8 @@ SPDX-License-Identifier: MIT
 -->
 # XeWay 2.0 release preparation — Intel Native engine featured
 
-Updated: 2026-12-27. Status: **preparation / staged artifacts**; the 2.0 version bump and promotion of native variants
-as release-qualified defaults stay gated on the frozen-release checks below.
+Updated: 2026-12-28. Status: **local 2.0.0 test build** of the merged XeWay Native engine; promotion of native
+variants as release-qualified defaults stays gated on the frozen-release checks below.
 
 ## What 2.0 features
 
