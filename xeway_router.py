@@ -66,7 +66,9 @@ class Table:
             return None
         want = " ".join(str(name).split()).lower()
         for b in self.get():
-            if want in [n.lower() for n in b["names"]] or want == " ".join(str(b.get("label") or "").split()).lower() \
+            aliases = [" ".join(str(a).split()).lower() for a in (b.get("aliases") or [])]
+            if want in [n.lower() for n in b["names"]] or want in aliases \
+                    or want == " ".join(str(b.get("label") or "").split()).lower() \
                     or want == str(b.get("id") or "").lower():
                 return b
         return None

@@ -3181,7 +3181,19 @@ bool native_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y
         gm.iqr(X, *w->iq, Y, T, ldy);
         return true;
     }
-    if (!w->native_data) { err = "prefill: " + name + " has no native GGUF blocks (run with --native)"; return false; }
+    if (!w->native_data) {
+        // A XeWay manifest-native pack stores its dense projections as canonical BF16 tensors
+        // (WeightKind::Bf16InF32, data in the arena) with no GGUF form / NativeDense blocks.  Only
+        // fall back to this when no native/iqr serving form exists: a legacy pack may keep both and
+        // is served through its native blocks as before.  The prompt projections' X is FP16; convert
+        // the activation to BF16 for the BF16 GEMM.
+        if (w->kind == core::WeightKind::Bf16InF32 && w->data != nullptr) {
+            if (w->ne0 <= 0 || w->ne1 <= 0) { err = "prefill: " + name + " has invalid BF16 dimensions"; return false; }
+            gm.bf16_with_f16_act(X, static_cast<const uint16_t*>(w->data), Y, T, w->ne1, w->ne0, ldy);
+            return true;
+        }
+        err = "prefill: " + name + " has no native GGUF blocks (run with --native)"; return false;
+    }
     // dense=false: this engine's models have experts (Prefill::init rejects n_expert < 1), so the W8A8 form is
     // their opt-in (XESTRATA_LLM_W8A8=1), never the timed default
     gm.native_llm(X, w->native_type, w->native_data, Y, T, w->ne1, w->ne0, /*dense=*/false, ldy);

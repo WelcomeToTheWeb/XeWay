@@ -14,7 +14,7 @@ $ xeway start xeway-qwen4-35b-a3b-ud-iq3-xxs
 $ curl http://127.0.0.1:32124/v1/chat/completions -d '{"messages":[{"role":"user","content":"Hello!"}]}'
 ```
 
-Version **1.3.0** · Linux · Intel Arc (Battlemage and Alchemist) · [model list and benchmarks](MODELS.md) · [changelog](CHANGELOG.md)
+Version **1.3.0** · Linux · Intel Arc only (Battlemage and Alchemist) · [model list and benchmarks](MODELS.md) · [changelog](CHANGELOG.md)
 
 ---
 
@@ -23,6 +23,13 @@ Version **1.3.0** · Linux · Intel Arc (Battlemage and Alchemist) · [model lis
 - **Big models on desktop GPUs.** Mixture-of-experts models from 6 GB up to 94 GB: the experts that don't fit in VRAM
   sit in RAM, and the most used ones are cached on the card. Example: Qwen3.8 Flash-Next (an 84 GB model) decodes at
   about 75 tok/s on a single 32 GB Arc Pro B70.
+- **Intel-native quantization.** XeWay Native carries the GGUF-free AutoRound packs for **Qwen4-35B-A3B** (AutoRound
+  W4A16 INT4: higher fixed quality than UD-Q4_K_XL, 21/24 vs 19/24, at throughput parity; INT3/INT2 staged privately)
+  and **Qwen3.8-Flash-Next** (one **XeWay Native** model entry with INT4/INT3/INT2, built from Intel's own AutoRound
+  checkpoint; one-card measured: basic 5/5, quality 19/24 vs matched Unsloth UD-Q4_K_XL 20/24, decode 38.2/40.9 vs
+  29.6/30.5 tok/s c=1/c=2). Keep the packs on local NVMe/SSD; the TUI/`xeway get` downloads the staged private packs
+  prebuilt (private Hub token). See [MODELS.md](MODELS.md#qwen4-35b-a3b-w4a16-autoround-intel-local) and
+  [MODELS.md](MODELS.md#qwen38-flash-next-xeway-native-autoround-int4int3int2-staged).
 - **Fast decoding.** Speculative decoding with each model's MTP draft layer: about 125 tok/s on Qwen4-35B-A3B on one
   card.
 - **Drop-in APIs.** OpenAI (`/v1/chat/completions`, `/v1/responses`, `/v1/completions`), Anthropic (`/v1/messages`),
@@ -76,14 +83,17 @@ terminal UI.
 
 | | |
 | --- | --- |
-| **GPU** | An Intel Arc GPU: Arc Pro B70 / B60, Arc B580 / B570, Arc A770 / A750 and others. 32 GB cards run everything in [MODELS.md](MODELS.md); smaller cards run the smaller models. |
+| **GPU** | An Intel Arc GPU only: Alchemist (Arc A-series, such as A770 / A750 / A380) or Battlemage (Arc B-series, such as Arc Pro B70 / B60, Arc B580 / B570). 32 GB cards run everything in [MODELS.md](MODELS.md); smaller cards run the smaller models, using RAM for experts that do not fit. |
 | **CPU** | x86-64 with AVX2 |
-| **RAM** | 32 GB for the one-card models (Qwen4-35B-A3B, Qwen3.6-35B-A3B); 48–64 GB for Qwen3.8 Flash-Next; 96 GB to run two models at once |
-| **Disk** | About 10 GB for XeWay and its compiler, plus the models (6–94 GB each; NVMe recommended) |
+| **RAM** | 32 GB for the one-card models (Qwen4-35B-A3B); 48–64 GB for Qwen3.8 Flash-Next; 96 GB to run two models at once |
+| **Disk** | About 10 GB for XeWay and its compiler, plus the models (6–94 GB each; local SSD/NVMe required for qualification and strongly recommended for serving) |
 | **System** | Linux with glibc 2.38+ (Ubuntu 24.04+, Fedora 40+), the `xe` or `i915` driver, Intel's compute runtime (Level Zero), Python 3.10+ |
-| **Optional** | `ffmpeg` (video input); Docker for the [monitoring stack](#monitoring) |
+| **Optional** | `ffmpeg` (video input); Docker for the vLLM-XPU sidecar and the [monitoring stack](#monitoring) |
 
-See [MODELS.md](MODELS.md) for exactly what each model needs.
+**Intel-only support.** XeWay supports Intel Arc Alchemist and Battlemage, from one card to multiple cards and from
+small to large VRAM. NVIDIA and AMD GPUs are out of scope. See the
+[Intel-only support contract](docs/INTEL_SUPPORT_CONTRACT.md) for the hardware matrix, artifact tiers, and local-storage
+benchmark rules. See [MODELS.md](MODELS.md) for exactly what each model needs.
 
 ## Install
 
@@ -124,7 +134,7 @@ xeway
 
 Press **n** for a new setup. It walks you through each choice, one step at a time:
 
-1. **Family**: the architecture (Qwen4-35B-A3B, Qwen 3.8 Flash-Next, Qwen3.6, Hy4-Flash, NemoChonk, Muse Glimmer 1.5 (experimental), Inkling, SenseNova, GLM-5.3-Flash).
+1. **Family**: the architecture (Qwen4-35B-A3B, Qwen 3.8 Flash-Next, NemoChonk, Muse Glimmer 1.5 (experimental), Inkling, SenseNova, GLM-5.3-Flash).
 2. **Model**: whose build of it (Unsloth, Swift 1.5, AtomicChat, huihui-ai, ISTA-DASLab, ...). Names drop the family prefix, leaving the maker or fine-tune.
 3. **Quant**: every size on Hugging Face, each marked **✓ fits**, **~ RAM** (runs, partly from RAM) or
    **✗ too big** for your machine.
@@ -160,8 +170,9 @@ image and paired-frame video, interleaved media, ATEM tool calls, JSON/schema ou
 | **5 Log** | this session's activity and each server's log | `←→` log source, `↑↓` scroll, `G` end |
 | **6 Bench** | benchmark a model: pick a test, compare one setting, see tok/s and TTFT | `←→` change, `Space` pick value, `Enter` start, `s` stop |
 
-Everywhere: `1`-`6` jump to a section, `Tab` moves between the sidebar and the content, `n` starts a setup, `?` lists
-every key, `q` quits (servers keep running). Starting, stopping and removing always ask first. The UI needs at least
+Everywhere: `1`-`6` jump to a section, `Tab` moves between the sidebar and the content, `n` starts a setup, `U`
+checks GitHub Releases and updates XeWay through the normal installer upgrade path, `?` lists every key, `q` quits
+(servers keep running). Starting, stopping and removing always ask first. The UI needs at least
 80 x 24; it follows `NO_COLOR` and falls back to plain symbols on terminals without UTF-8.
 
 Or do the same from the command line:
@@ -232,7 +243,8 @@ terminal UI or with `xeway set`. `xeway router off` turns it off.
 | `xeway get FAMILY SIZE` | download, prepare and configure a model |
 | `xeway presets` / `xeway preset start NAME` | saved setups (a model plus how it runs) |
 | `xeway rm ID [--files]` | remove a model's config (and, with `--files`, its downloaded files) |
-| `xeway version` | the XeWay version |
+| `xeway version [--check]` | the XeWay version, or its version against the latest GitHub release |
+| `xeway self-update [--check] [--yes]` | update XeWay itself from the latest GitHub release (normal installer upgrade; per-user `.run`; system installs download the package for the package manager) |
 
 ## Settings
 

@@ -3,6 +3,11 @@ SPDX-FileCopyrightText: 2026 MistVVK and the XeStrata contributors
 SPDX-License-Identifier: LGPL-3.0-or-later
 -->
 
+> **XeWay scope:** XeWay ships this engine for **Intel Arc only** (Alchemist and Battlemage, Linux). The upstream
+> XeStrata guidelines below still apply to code quality, but XeWay contributions, tests, qualification, and release
+> gates do not target NVIDIA, AMD, ROCm, CUDA, or Windows. Do not add those cells or vendor compatibility claims for
+> XeWay work. See `../docs/INTEL_SUPPORT_CONTRACT.md`.
+>
 > **XeMaya** is a fork of XeStrata focused on Intel Arc and on Qwen3.8-Flash-Next, GLM-5.3-Flash, DeepSeek-V4.1-Flash. The
 > guidelines below are XeStrata's and apply here too. For XeMaya, please also include a parity test for new kernels
 > and a token-level comparison against llama.cpp for model changes.

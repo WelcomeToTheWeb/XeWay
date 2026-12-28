@@ -164,9 +164,6 @@ install(FILES ${CMAKE_BINARY_DIR}/package/BUILD.json DESTINATION ${_pkg_engine})
 install(FILES ${CMAKE_BINARY_DIR}/package/NOTICES.json DESTINATION ${_pkg_engine})
 install(FILES third_party/main/intel-llvm/LICENSE.TXT
         DESTINATION ${CMAKE_INSTALL_DATAROOTDIR}/doc/${STRATA_PACKAGE_NAME} RENAME LICENSE.intel-llvm)
-# ROCm's device libraries: the engine's code for AMD GPUs carries parts of them (NCSA asks for the notice with binaries)
-install(FILES third_party/main/rocm-device-libs/LICENSE.TXT
-        DESTINATION ${CMAKE_INSTALL_DATAROOTDIR}/doc/${STRATA_PACKAGE_NAME} RENAME LICENSE.rocm-device-libs)
 install(FILES third_party/main/stb/LICENSE   # stb_image, compiled into xestrata-image
         DESTINATION ${CMAKE_INSTALL_DATAROOTDIR}/doc/${STRATA_PACKAGE_NAME} RENAME LICENSE.stb)
 if(TARGET strata_xgrammar)   # XGrammar, picojson and DLPack, compiled into the engine (grammar-constrained decoding)
@@ -200,17 +197,6 @@ endif()
 if(_strata_cudnn_frontend)   # compiled into the image engine
   install(FILES third_party/main/cudnn-frontend/LICENSE.txt
           DESTINATION ${CMAKE_INSTALL_DATAROOTDIR}/doc/${STRATA_PACKAGE_NAME} RENAME LICENSE.cudnn-frontend)
-endif()
-if(_strata_kitchen)   # the module beside the engine
-  install(TARGETS strata_hip_kitchen LIBRARY DESTINATION ${_pkg_engine}/lib)   # where i8_gemm.cpp looks for it
-  install(FILES third_party/main/comfy-kitchen/LICENSE
-          DESTINATION ${CMAKE_INSTALL_DATAROOTDIR}/doc/${STRATA_PACKAGE_NAME} RENAME LICENSE.comfy-kitchen)
-  install(FILES third_party/main/comfy-kitchen/NOTICE
-          DESTINATION ${CMAKE_INSTALL_DATAROOTDIR}/doc/${STRATA_PACKAGE_NAME} RENAME NOTICE.comfy-kitchen)
-endif()
-if(_strata_cutlass)   # compiled into the engine
-  install(FILES third_party/main/cutlass/LICENSE.txt
-          DESTINATION ${CMAKE_INSTALL_DATAROOTDIR}/doc/${STRATA_PACKAGE_NAME} RENAME LICENSE.cutlass)
 endif()
 install(FILES NOTICE COPYING COPYING.LESSER DESTINATION ${CMAKE_INSTALL_DATAROOTDIR}/doc/${STRATA_PACKAGE_NAME})
 

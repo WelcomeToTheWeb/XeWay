@@ -7,6 +7,11 @@ argument-hint: "[VERSION, e.g. 0.1.39 or 0.1.39.1]"
 
 # Releasing XeStrata
 
+> **XeWay scope notice:** this upstream XeStrata release procedure is not XeWay's release process or gate. XeWay
+> releases are Intel Arc only (Alchemist and Battlemage); the NVIDIA/AMD packages, checks, and speed tables below are
+> upstream history and out of scope for XeWay. See
+> [`../../../../docs/INTEL_SUPPORT_CONTRACT.md`](../../../../docs/INTEL_SUPPORT_CONTRACT.md).
+
 A release is the annotated tag `xe<VERSION>` on `main`, pushed to origin, a published GitHub release on it, and an OBS (`home:MistVVKs:xestrata`) update for the free packages, made in two stages:
 
 - the preliminary release (先行報): the three contrib-llvm packages (Ubuntu 26.04 `cuda13.1` / `cuda12.4`, Fedora 45 `cuda13.5`), the `xestrata-gui` deb and rpm (Ubuntu 26.04, Fedora 45), the Windows 7z, `SHA256SUMS` and the notes on GitHub Releases, plus `xestrata-free` and `xestrata-gui` updated on OBS (`home:MistVVKs:xestrata`);

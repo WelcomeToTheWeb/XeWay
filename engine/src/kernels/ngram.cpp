@@ -11,6 +11,7 @@
 #include "strata/ngram/ple_reader.hpp"
 #include "strata/core/progress.hpp"
 #include "strata/platform/memory.hpp"
+#include "strata/platform/mapped_file.hpp"
 
 #include <cerrno>
 #include <cmath>
@@ -23,6 +24,8 @@
 #endif
 #include <algorithm>
 #include <atomic>
+#include <filesystem>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -366,6 +369,7 @@ struct PleTable::Impl {
     // reader's tickets and the prefetch slots are shared, so every entry that touches them takes this
     mutable std::recursive_mutex mu;
     GgufFile* file = nullptr;
+    std::unique_ptr<strata::platform::MappedFile> map;   // raw table mapping (Mmap mode)
     const uint8_t* data = nullptr;
     uint64_t n_rows = 0;
     const PleFormatInfo* fmt = &ple_format_info(PleFormat::IQ4_NL);   // the table's format (#296: Q5_0 is one of them)
@@ -391,6 +395,79 @@ struct PleTable::Impl {
     std::vector<std::pair<const void*, uint64_t>> hint_ranges;  // reusable coalesced prefetch ranges for Mmap
     void decode(const uint8_t* row, float* out) const { ple_dequant_row_n(fmt->id, row, scale, out, hd); }
 };
+
+namespace {
+// Lock or pre-touch a mapped PLE table (Mmap mode with io.lock).  Kept beside the two openers so the
+// GGUF and raw-BF16 paths cannot drift on how they treat mlock and the working set.
+void ple_lock_mapped(const uint8_t* data, uint64_t need, bool& locked) {
+#if defined(_WIN32)
+    MEMORYSTATUSEX ms;
+    ms.dwLength = sizeof(ms);
+    if (GlobalMemoryStatusEx(&ms) && need > ms.ullTotalPhys / 2)
+        std::fprintf(stderr, "xestrata: warning: --ple-io ram locks %.1f GiB, more than half of this PC's %.1f GiB of RAM\n",
+                     (double) need / (1ull << 30), (double) ms.ullTotalPhys / (1ull << 30));
+    const strata::platform::LockResult lr =
+        strata::platform::lock_resident((void*) data, need);
+    if (lr.ok && lr.locked_bytes >= need) {
+        locked = true;
+    } else {
+        if (lr.locked_bytes > 0) strata::platform::unlock_resident((void*) data, lr.locked_bytes);
+        std::fprintf(stderr, "xestrata: PLE table lock failed (%s): touching its pages instead\n",
+                     lr.note.c_str());
+        volatile uint8_t sink = 0;
+        for (uint64_t off = 0; off < need; off += 4096) sink = sink + data[off];
+        (void) sink;
+    }
+#else
+    const uint64_t page = 4096;
+    const uintptr_t a0 = (uintptr_t) data & ~(uintptr_t) (page - 1);
+    const uintptr_t a1 = (uintptr_t) data + (uintptr_t) need;
+    madvise((void*) a0, a1 - a0, MADV_WILLNEED);
+    {
+        constexpr uintptr_t kPiece = 64ull << 20;
+        const uintptr_t pieces = (a1 - a0 + kPiece - 1) / kPiece;
+        const unsigned threads = std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
+        std::atomic<uintptr_t> next{0};
+        auto touch = [&] {
+            volatile uint8_t sink = 0;
+            for (uintptr_t i; (i = next.fetch_add(1)) < pieces;)
+                for (uintptr_t p = a0 + i * kPiece, e = std::min(a1, p + kPiece); p < e; p += page)
+                    sink = sink + *(const volatile uint8_t*) p;
+            (void) sink;
+        };
+        std::vector<std::thread> pool;
+        pool.reserve(threads);
+        for (unsigned t = 0; t < threads; ++t) pool.emplace_back(touch);
+        for (auto& t : pool) t.join();
+    }
+    struct rlimit rl {};
+    if (getrlimit(RLIMIT_MEMLOCK, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY && (uint64_t) rl.rlim_cur < need &&
+        rl.rlim_max > rl.rlim_cur) {
+        const rlim_t room = (rlim_t) need + ((rlim_t) 1 << 30);
+        const rlim_t want = rl.rlim_max == RLIM_INFINITY ? room : std::min<rlim_t>(rl.rlim_max, room);
+        struct rlimit up = rl;
+        up.rlim_cur = want;
+        if (setrlimit(RLIMIT_MEMLOCK, &up) == 0)
+            std::fprintf(stderr, "xestrata: the memory this program may lock was %llu MiB; raised to %llu MiB for the PLE table\n",
+                         (unsigned long long) (rl.rlim_cur >> 20), (unsigned long long) (want >> 20));
+    }
+    if (mlock((const void*) a0, a1 - a0) == 0) {
+        locked = true;
+    } else {
+        const int why = errno;
+        struct rlimit now {};
+        if (getrlimit(RLIMIT_MEMLOCK, &now) == 0 && now.rlim_cur != RLIM_INFINITY && (uint64_t) now.rlim_cur < need)
+            std::fprintf(stderr, "xestrata: the PLE table (%.1f GiB) was not locked in RAM: this program may lock only %.1f GiB "
+                                 "(RLIMIT_MEMLOCK). It still works, with the table's pages faulted in but reclaimable; the lock was measured "
+                                 "up to 6%% faster in decode (#4671). In a systemd service set LimitMEMLOCK=infinity, elsewhere run `ulimit -l unlimited`\n",
+                         (double) need / (1ull << 30), (double) now.rlim_cur / (1ull << 30));
+        else
+            std::fprintf(stderr, "xestrata: PLE table mlock failed (%s; raise `ulimit -l`): its pages stay faulted in "
+                                 "but may be reclaimed\n", std::strerror(why));
+    }
+#endif
+}
+}  // namespace
 
 PleTable::PleTable() : impl_(new Impl) {}
 PleTable::~PleTable() { close(); delete impl_; }
@@ -503,86 +580,93 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
         impl_->reader.set_keepalive(io.keepalive_ms, io.keepalive_window_s);
         impl_->n_rows = n_rows;
     }
-    if (io.mode == PleIo::Mmap && io.lock && impl_->data != nullptr) {
-#if defined(_WIN32)
-        // Windows has no mlock: the platform helper raises the process's minimum working set and
-        // VirtualLocks the mapped table instead (ordinary accounts hold the privilege). A failure
-        // falls back to touching the pages, i.e. plain mmap behaviour, with a warning - same as POSIX.
-        // A table that is more than half of the RAM leaves the rest of the process little (the locked pages cannot be
-        // paged out): say so, and go on (recommend, never force).
-        MEMORYSTATUSEX ms;
-        ms.dwLength = sizeof(ms);
-        if (GlobalMemoryStatusEx(&ms) && need > ms.ullTotalPhys / 2)
-            std::fprintf(stderr, "xestrata: warning: --ple-io ram locks %.1f GiB, more than half of this PC's %.1f GiB of RAM\n",
-                         (double) need / (1ull << 30), (double) ms.ullTotalPhys / (1ull << 30));
-        const strata::platform::LockResult lr =
-            strata::platform::lock_resident((void*) impl_->data, need);
-        if (lr.ok && lr.locked_bytes >= need) {
-            impl_->locked = true;
-        } else {
-            // a partial lock is not a lock: the unlocked rest would fault on the token path, so give it back
-            if (lr.locked_bytes > 0) strata::platform::unlock_resident((void*) impl_->data, lr.locked_bytes);
-            std::fprintf(stderr, "xestrata: PLE table lock failed (%s): touching its pages instead\n",
-                         lr.note.c_str());
-            volatile uint8_t sink = 0;
-            for (uint64_t off = 0; off < need; off += 4096) sink = sink + impl_->data[off];
-            (void) sink;
-        }
-#else
-        const uint64_t page = 4096;
-        const uintptr_t a0 = (uintptr_t) impl_->data & ~(uintptr_t) (page - 1);
-        const uintptr_t a1 = (uintptr_t) impl_->data + (uintptr_t) need;
-        madvise((void*) a0, a1 - a0, MADV_WILLNEED);
-        // Fault the table in with several threads first: mlock (and a single toucher) brings it in one page at a time
-        // from one thread, ~0.5 GB/s from a cold file - 106 s for a 54 GB Q8_0 table.  The pages are then resident
-        // and mlock only pins them.
-        {
-            constexpr uintptr_t kPiece = 64ull << 20;
-            const uintptr_t pieces = (a1 - a0 + kPiece - 1) / kPiece;
-            const unsigned threads = std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
-            std::atomic<uintptr_t> next{0};
-            auto touch = [&] {
-                volatile uint8_t sink = 0;
-                for (uintptr_t i; (i = next.fetch_add(1)) < pieces;)
-                    for (uintptr_t p = a0 + i * kPiece, e = std::min(a1, p + kPiece); p < e; p += page)
-                        sink = sink + *(const volatile uint8_t*) p;
-                (void) sink;
-            };
-            std::vector<std::thread> pool;
-            pool.reserve(threads);
-            for (unsigned t = 0; t < threads; ++t) pool.emplace_back(touch);
-            for (auto& t : pool) t.join();
-        }
-        // upstream 5a13c34f (#4671): a systemd service without LimitMEMLOCK may lock 8 MiB (soft and hard), a login
-        // shell far more.  Raise the soft limit to what the hard limit allows first (no privilege needed); if the table
-        // still does not fit, say what to set.
-        struct rlimit rl {};
-        if (getrlimit(RLIMIT_MEMLOCK, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY && (uint64_t) rl.rlim_cur < need &&
-            rl.rlim_max > rl.rlim_cur) {
-            const rlim_t room = (rlim_t) need + ((rlim_t) 1 << 30);
-            const rlim_t want = rl.rlim_max == RLIM_INFINITY ? room : std::min<rlim_t>(rl.rlim_max, room);
-            struct rlimit up = rl;
-            up.rlim_cur = want;
-            if (setrlimit(RLIMIT_MEMLOCK, &up) == 0)
-                std::fprintf(stderr, "xestrata: the memory this program may lock was %llu MiB; raised to %llu MiB for the PLE table\n",
-                             (unsigned long long) (rl.rlim_cur >> 20), (unsigned long long) (want >> 20));
-        }
-        if (mlock((const void*) a0, a1 - a0) == 0) {
-            impl_->locked = true;
-        } else {
-            const int why = errno;
-            struct rlimit now {};
-            if (getrlimit(RLIMIT_MEMLOCK, &now) == 0 && now.rlim_cur != RLIM_INFINITY && (uint64_t) now.rlim_cur < need)
-                std::fprintf(stderr, "xestrata: the PLE table (%.1f GiB) was not locked in RAM: this program may lock only %.1f GiB "
-                                     "(RLIMIT_MEMLOCK). It still works, with the table's pages faulted in but reclaimable; the lock was measured "
-                                     "up to 6%% faster in decode (#4671). In a systemd service set LimitMEMLOCK=infinity, elsewhere run `ulimit -l unlimited`\n",
-                             (double) need / (1ull << 30), (double) now.rlim_cur / (1ull << 30));
-            else
-                std::fprintf(stderr, "xestrata: PLE table mlock failed (%s; raise `ulimit -l`): its pages stay faulted in "
-                                     "but may be reclaimed\n", std::strerror(why));
-        }
-#endif
+    if (io.mode == PleIo::Mmap && io.lock && impl_->data != nullptr) ple_lock_mapped(impl_->data, need, impl_->locked);
+    impl_->mode = io.mode;
+    return true;
+}
+
+bool PleTable::open_raw_bf16(const std::string& path, int head_dim, std::string& err) {
+    return open_raw(path, "BF16", head_dim, err, PleIoOptions{});
+}
+
+bool PleTable::open_raw_bf16(const std::string& path, int head_dim, std::string& err, const PleIoOptions& io) {
+    return open_raw(path, "BF16", head_dim, err, io);
+}
+
+bool PleTable::open_raw(const std::string& path, const char* format, int head_dim, std::string& err) {
+    return open_raw(path, format, head_dim, err, PleIoOptions{});
+}
+
+bool PleTable::open_raw(const std::string& path, const char* format, int head_dim, std::string& err,
+                        const PleIoOptions& io) {
+    close();
+    const PleFormatInfo* fmt = format != nullptr ? ple_format_for_type(format) : nullptr;
+    if (fmt == nullptr) {
+        err = std::string("raw PLE table: unknown format '") + (format != nullptr ? format : "") + "'";
+        return false;
     }
+    const std::string what = std::string("raw ") + fmt->name + " PLE table";
+    if (fmt->needs_scale) {
+        err = what + ": a scaled format needs GGUF metadata, not a headerless raw table";
+        return false;
+    }
+    if (head_dim <= 0 || head_dim > PLE_HEAD_DIM || (head_dim % 32) != 0) {
+        err = what + ": invalid head_dim " + std::to_string(head_dim);
+        return false;
+    }
+    impl_->fmt = fmt;
+    impl_->hd = head_dim;
+    impl_->rb = ple_row_bytes_for(fmt->id, head_dim);
+    if (impl_->rb == 0) {
+        err = what + ": head_dim " + std::to_string(head_dim) + " has no whole block size";
+        close();
+        return false;
+    }
+    std::error_code ec;
+    const uint64_t file_size = std::filesystem::file_size(path, ec);
+    if (ec) {
+        err = "cannot stat " + what + " " + path + ": " + ec.message();
+        close();
+        return false;
+    }
+    if (file_size == 0 || file_size % impl_->rb != 0) {
+        err = what + " " + path + " is " + std::to_string(file_size) + " B, not a positive multiple of " +
+              std::to_string(impl_->rb) + " B rows";
+        close();
+        return false;
+    }
+    const uint64_t n_rows = file_size / impl_->rb;
+    if (n_rows == 0 || n_rows > std::numeric_limits<uint64_t>::max() / impl_->rb) {
+        err = what + " " + path + ": invalid row count";
+        close();
+        return false;
+    }
+    impl_->n_rows = n_rows;
+    const uint64_t need = file_size;
+    if (io.mode == PleIo::Direct) {
+        if (!impl_->reader.open(path, 0, n_rows, io.max_inflight, io.cache_rows, err, io.io_thread,
+                                (uint32_t) impl_->rb)) {
+            close();
+            return false;
+        }
+        impl_->reader.set_keepalive(io.keepalive_ms, io.keepalive_window_s);
+        impl_->mode = io.mode;
+        return true;
+    }
+    try {
+        impl_->map = std::make_unique<strata::platform::MappedFile>(path);
+    } catch (const std::exception& e) {
+        err = e.what();
+        close();
+        return false;
+    }
+    if (impl_->map->size() != need) {
+        err = what + " " + path + " changed size while opening";
+        close();
+        return false;
+    }
+    impl_->data = impl_->map->data();
+    if (io.lock && impl_->data != nullptr) ple_lock_mapped(impl_->data, need, impl_->locked);
     impl_->mode = io.mode;
     return true;
 }
@@ -614,6 +698,7 @@ void PleTable::close() {
     impl_->mode = PleIo::Mmap;
     delete impl_->file;
     impl_->file = nullptr;
+    impl_->map.reset();
     impl_->data = nullptr;
     impl_->n_rows = 0;
     impl_->hd = PLE_HEAD_DIM;

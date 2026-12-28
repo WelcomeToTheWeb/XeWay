@@ -3,6 +3,55 @@
 Notable changes to XeWay by release. Measured numbers apply to the setup named on each line; see
 [MODELS.md](MODELS.md) for full benchmark tables and hardware details.
 
+## Unreleased — XeWay 2.0 preparation (2026-12-28)
+
+### Qwen3.8-Flash-Next XeWay Native AutoRound INT4/INT3/INT2 (staged, public)
+
+- **GGUF-free native pack pipeline:** `tools/autoround_qwen4_native.py` / `tools/autoround_qwen4_pack.py` read Intel's
+  `Intel/Qwen3.8-Flash-Next-W4A16-AutoRound` (rev `4c67bf68…`) own GPTQ g128 experts + BF16 dense/PLE/vision, write
+  `AutoRound4` experts (no requantization), Q8_0 dense/head and Q8_0 PLE from the same checkpoint, native `mtp-rt` and
+  `vision.safetensors`; INT3/INT2 tiers derive from the same checkpoint's own INT4 experts. No other model's weights or
+  PLE table are used.
+- **Tokenizer fix:** `make_tokenizer` promotes template protocol literals marked `special=false` (`<think>`, `</think>`,
+  `<tool_call>`, `<tool_response>` and closing tags) to CONTROL tokens so prompts use the checkpoint's own token IDs
+  instead of splitting them into byte pieces.
+- **Matched TUI wiring:** one XeWay Native entry per family (`qwen38-flash-next-autoround-native`: family
+  Qwen3.8-Flash-Next, model XeWay Native, quants INT4 INT3 INT2) with prebuilt pack download from public Hub repos.
+  Staged commits: INT4 `92f3c3ac8934a16d3faad9a24d60e38f7017e832` 127,149,168,097 B; INT3
+  `be01cd8ef0ddfdac92d460b3342557529f1e8be1` 113,937,110,727 B; INT2 `903266cbd555e5ac6c3c3b2b5ad2dc55b57a40d9`
+  98,837,616,321 B.  Qwen4 INT4/INT3/INT2 staged repos are wired prebuilt too (`XeWay/Qwen4-35B-A3B-AutoRound-Native-INT4` rev `64a617d1…`,
+  INT3 rev `ebbc2d03…`, INT2 rev `ed71770a…`).
+- **Qualification evidence (one B70 xe0, local SSD, 32K, dev engine `xe0.2.23-3`):** INT4 basic 5/5, INT3/INT2 basic
+  5/5 each and expert gate bytes exact; matched bench (parallel 2, prefill 4096, resident 52 GiB) native **38.2 c=1 /
+  40.9 c=2 tok/s** vs Unsloth `UD-Q4_K_XL` **29.6 / 30.5**; fixed quality probe **19/24 vs baseline 20/24** (q11
+  baseline timed out at 1200 s, counted not answered).  Evidence
+  `/home/webadmin/model-staging/autoround/qwen38-flash-next-w4a16-xeway/`; details
+  [`docs/QWEN38_AUTOROUND_NATIVE.md`](docs/QWEN38_AUTOROUND_NATIVE.md).
+- **Baseline MTP helper:** `engine/tools/mtp_rt_gguf.py` now accepts Unsloth MTP GGUF separate `hc_<g>_down.weight` /
+  `hc_<g>_inject.weight` tensors.
+
+### NemoChonk Nano XeWay Native AutoRound INT4/INT3/INT2 (public staged)
+
+- **Expert tiers:** `tools/nemochonk_native.py` now accepts `--expert-tier INT4|INT3|INT2` for source builds and
+  `--from-pack` derivations from a completed MXFP4 native pack.  The 29 routed-expert layers × 512 experts
+  (including MTP block 40) are decoded to float32 and quantized to AutoRound4/AutoRound3/AutoRound2 group-128
+  (4.125/3.25/2.25 bpw); the 224 `AutoRoundG64Rot128` gated-delta linears, exact BF16/F32 dense/MTP tensors,
+  Pixtral `vision.bin`/`vision.txt` and converted tokenizer stay shared.
+- **Engine:** `gguf_reader.hpp`/`xeway_tensor_store.hpp` accept `AutoRound4`/`AutoRound8`/`AutoRound3`/`AutoRound2`
+  type names and block geometry; `nemochonk.cpp` keeps native MTP block 40 expert format instead of forcing Q8_0;
+  the shared AutoRound tier kernels serve the routed experts.
+- **Catalog/TUI:** one `nemochonk-autoround-native` entry with INT4/INT3/INT2 prebuilt tiles and per-tier repos
+  (`XeWay/NemoChonk-Nano-95B-A7B-AutoRound-Native-INT4` rev `ac677e09c4f3939bb951fdc99eb10a05d7adde93`, 58,812,868,526 B; `XeWay/NemoChonk-Nano-95B-A7B-AutoRound-Native-INT3` rev
+  `6f1ccab9f3c3f8306dcf4fd1ca836c14d896ed58`, 48,595,543,936 B; `XeWay/NemoChonk-Nano-95B-A7B-AutoRound-Native-INT2` rev `a366487b350f37d87bd2e5661d5d633aadf34abb`,
+  36,918,601,539 B), public Hub repos with model cards.  `xeway` detects the manifest tier and passes
+  `--expert-tier` for source builds; tests cover the three tiers and prebuilt downloads.
+- **Smoke/qualification:** all three tiers loaded on xe0+xe1 (layer split 21, 4096 context, spec 3) and each
+  generated `tokens: 1035,1032`: INT4 189.6 s / 51.57 GiB, INT3 180.1 s / 42.05 GiB, INT2 137.5 s / 31.18 GiB;
+  production stayed on xe2 and `xeway status` was verified ready after every window.  The base AutoRound native
+  pack's 2026-12-27 qualification remains basic 7/7, tools 40/40, vision, 120K needle exact, fixed quality 21/24,
+  decode 77.8/80.2 tok/s c=1/c=2.  Full per-tier and frozen-release matrix remains open; details in
+  [`docs/NEMOCHONK_NATIVE_PACK.md`](docs/NEMOCHONK_NATIVE_PACK.md).
+
 ## 1.3.0 — 2026-12-21
 
 ### Muse Glimmer 1.5 (30B) multimodal support

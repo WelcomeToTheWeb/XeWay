@@ -120,7 +120,9 @@ public:
     /// changed) where the file is not there or holds no fewer tokens.
     bool use_vocab_file(const std::string& name);
     const std::string& vocab_file() const { return vocab_file_; }
-    void share_experts(const MtpDrafter& owner) { experts_ = owner.experts_; experts_host_ = owner.experts_host_; }
+    void share_experts(const MtpDrafter& owner) {
+        experts_ = owner.experts_; experts_host_ = owner.experts_host_; experts_q4_ = owner.experts_q4_; experts_q8_ = owner.experts_q8_;
+    }
     /// DF-05: the gathered draft-head rows and vocabulary (this drafter keeps owning them), for the DFlash2 drafter
     /// to share when they are the same bytes (the same head and vocabulary file).  rows null: the whole head.
     struct SharedHead { const uint8_t* rows; const int32_t* vocab_dev; int64_t n; int type; };
@@ -351,6 +353,8 @@ private:
     bool parkable_head_ = false;
     uint8_t* experts_ = nullptr;
     bool experts_host_ = false;   ///< experts_ is pinned host memory (experts_to_host)
+    bool experts_q4_ = false;     ///< experts.bin is Q4_0 blobs (format.txt "q4_0")
+    bool experts_q8_ = false;     ///< experts.bin is Q8_0 blobs (format.txt "q8_0"); neither: Q2_0 S2 blobs
     void* state_arena_ = nullptr;
     QsaState st_;
     void* arena_ = nullptr;

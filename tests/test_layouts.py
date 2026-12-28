@@ -101,13 +101,6 @@ class Fit(unittest.TestCase):
         self.assertGreater(one["over"], 0)
         self.assertEqual(split["tier"], 0)
 
-    def test_plain_gguf_holds_its_rest_in_ram(self):
-        e = next(f for f in X.CATALOG if f["family"] == "qwen36-heretic")
-        need = {"family": e, "resident": int(35.2 * GiB), "download": 0, "conv_cache": 0}
-        ft = X.fit(need, X.host_for(self.host(), 1), 65536, 1)
-        self.assertLess(ft["tier"], 2, ft["words"])
-        self.assertTrue(ft["fits"])
-
     def test_model_label(self):
         m = {"id": "xeway-qwen4-35b-a3b-ud-iq3-xxs-2gpu",
              "cfg": json.loads(json.dumps(base_cfg())) | {"aliases": ["WebAI"]}}

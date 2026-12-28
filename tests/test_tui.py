@@ -765,10 +765,15 @@ class TuiCleanup(Fixture):
 
         group_titles = {gk: gt for gk, gt, _ in real_x.GROUPS}
         self.assertEqual(group_titles["qwen38"], "Qwen3.8-Flash-Next")
-        self.assertEqual(group_titles["hy4"], "Hy4-Flash")
         self.assertEqual(group_titles["nemochonk"], "NemoChonk")
         self.assertEqual(group_titles["glimmer"], "Glimmer 1.5")
         self.assertEqual(group_titles["qwen4"], "Qwen4-35B-A3B")
+        self.assertNotIn("hy4", group_titles)
+        self.assertNotIn("qwen36", group_titles)
+        families = {e["family"] for e in real_x.CATALOG}
+        self.assertNotIn("hy4-maya", families)
+        for gone in ("qwen36", "qwen36-heretic", "qwen36-apex"):
+            self.assertNotIn(gone, families)
 
         banned_model_words = ("qwen", "hy4", "nemochonk", "glimmer", "inkling", "sensenova")
         banned_fluff = ("untested", "unmeasured", "unverified", "experimental", "bring-up",

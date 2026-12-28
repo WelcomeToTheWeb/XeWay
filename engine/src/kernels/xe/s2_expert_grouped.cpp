@@ -265,6 +265,37 @@ inline float chunk_dot(const uint8_t* cbytes, const int* xw, float dw, float dx)
     return dw * dx * (float) (s - hx);
 }
 
+// Q4_0's 32-value block: 2-byte signed fp16 d followed by 16 bytes of nibbles (low nibble element j, high nibble
+// element j + 16 for j = 0..15).  Codes are centred ((q - 8) * d), the same integer form ggml-cpu's q4_0 dot uses.
+inline float chunk_dot_q4(const uint8_t* cbytes, const int* xw, float dw, float dx) {
+    int s = 0, hx = 0;
+    const int ones = 0x01010101;
+    for (int half = 0; half < 2; ++half) {
+        const unsigned sh = half ? 4u : 0u;
+        for (int w = 0; w < 4; ++w) {
+            const uint8_t* b = cbytes + w * 4;
+            const int cw = (int) (((uint32_t) ((b[0] >> sh) & 15u)) |
+                                  ((uint32_t) ((b[1] >> sh) & 15u) << 8) |
+                                  ((uint32_t) ((b[2] >> sh) & 15u) << 16) |
+                                  ((uint32_t) ((b[3] >> sh) & 15u) << 24));
+            s = dp4a(cw, xw[half * 4 + w], s);
+            hx = dp4a(ones, xw[half * 4 + w], hx);
+        }
+    }
+    return dw * dx * (float) (s - 8 * hx);
+}
+
+// Q8_0's 32-value block: signed int8 codes times the fp16 d (the activation is already Q8_0 int8).
+inline float chunk_dot_q8(const uint8_t* cbytes, const int* xw, float dw, float dx) {
+    int s = 0;
+    for (int w = 0; w < 8; ++w) {
+        int cw;
+        std::memcpy(&cw, cbytes + w * 4, 4);
+        s = dp4a(cw, xw[w], s);
+    }
+    return dw * dx * (float) s;
+}
+
 }  // namespace
 
 uint64_t moe_hit_grouped_scratch_bytes(int64_t n_hits, int64_t n_embd, int64_t n_ff) {
@@ -634,6 +665,347 @@ void moe_grouped_s2_window(const unsigned long long* grp_ptr, const int32_t* grp
                                           x_q8_0, x_scales, scratch, out, stream, window_rows);
     else
         fail("moe_grouped_s2: unsupported geometry (" + std::to_string(h) + ", " + std::to_string(ff) + ")");
+}
+
+namespace {
+template <int Ht, int FFt>
+void moe_grouped_q4_window_impl(const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups,
+                                const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups, int64_t cap_entries,
+                                const uint8_t* x_q8_0, const float* x_scales, void* scratch, float* out, void* stream,
+                                int window_rows) {
+    constexpr int blocks_gu = Ht / 32;
+    constexpr int blocks_d = FFt / 32;
+    constexpr int row_gu = blocks_gu * 16;
+    constexpr int row_d = blocks_d * 16;
+    constexpr int sc_gu = blocks_gu;
+    constexpr int sc_d = blocks_d;
+    constexpr size_t o_d_codes = (size_t) 2 * FFt * row_gu;
+    constexpr size_t o_gu_scales = o_d_codes + (size_t) Ht * row_d;
+    constexpr size_t o_d_scales = o_gu_scales + (size_t) 2 * FFt * sc_gu * 2;
+    static_assert(Ht % 32 == 0 && FFt % 32 == 0, "moe_grouped_q4 geometry");
+    const bool second = window_rows > GMAX;
+    auto& q = Q(stream);
+    const uint64_t gu_bytes = ((uint64_t) cap_entries * (uint64_t) (2 * FFt) * 4 + 15) & ~15ull;
+    const uint64_t q8_bytes = ((uint64_t) cap_entries * (uint64_t) (FFt / 32) * 34 + 15) & ~15ull;
+    float* gate_up = (float*) scratch;
+    uint8_t* h_q8_0 = (uint8_t*) scratch + gu_bytes;
+    float* h_scales = reinterpret_cast<float*>((uint8_t*) scratch + gu_bytes + q8_bytes);
+    const int cap_e = (int) cap_entries;
+    const auto gate_up_pass = [&]<int SKIP>() {
+        q.submit([&](sycl::handler& hd) {
+            sycl::local_accessor<int, 1> xs_q(sycl::range<1>((size_t) GMAX * (size_t) blocks_gu * 8), hd);
+            sycl::local_accessor<float, 1> xs_d(sycl::range<1>((size_t) GMAX * (size_t) blocks_gu), hd);
+            hd.parallel_for(sycl::nd_range<2>({(size_t) cap_groups, (size_t) (2 * FFt / GU_ROWS) * 256}, {1, 256}),
+                            [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(WARP)]] {
+                const sycl::sub_group sg = it.get_sub_group();
+                const int g = (int) it.get_group(0);
+                if (g >= *n_groups) return;
+                const int e0 = grp_start[g] + SKIP, ne = sycl::min(grp_start[g + 1] - e0, GMAX);
+                if constexpr (SKIP > 0)
+                    if (ne <= 0) return;
+                const int t = (int) it.get_local_id(1), lane = t & 31, warp = t >> 5;
+                for (int i = t; i < ne * blocks_gu; i += 256) {
+                    const int k = i / blocks_gu, c = i - k * blocks_gu;
+                    const uint8_t* xb = x_q8_0 + (size_t) ent_tok[e0 + k] * (size_t) blocks_gu * 34 + (size_t) c * 34;
+                    xs_d[k * blocks_gu + c] = x_scales ? x_scales[(size_t) ent_tok[e0 + k] * blocks_gu + c] : f16_at(xb);
+                    const int8_t* qq = (const int8_t*) (xb + 2);
+                    for (int w = 0; w < 8; ++w) {
+                        int v;
+                        std::memcpy(&v, qq + (size_t) 4 * w, 4);
+                        xs_q[k * blocks_gu * 8 + c * 8 + w] = v;
+                    }
+                }
+                sycl::group_barrier(it.get_group());
+                const uint8_t* blob = (const uint8_t*) grp_ptr[g];
+                const int row0 = (int) it.get_group(1) * GU_ROWS;
+                for (int rr = warp; rr < GU_ROWS; rr += 8) {
+                    const int i = row0 + rr;
+                    const uint8_t* codes = blob + (size_t) i * row_gu;
+                    const uint8_t* scales = blob + o_gu_scales + (size_t) i * sc_gu * 2;
+                    uint8_t cb[blocks_gu][16];
+                    float dw[blocks_gu];
+                    for (int qc = 0; qc < (blocks_gu + 31) / 32; ++qc) {
+                        const int c = lane + 32 * qc;
+                        if (c < blocks_gu) {
+                            std::memcpy(cb[c], codes + (size_t) c * 16, 16);
+                            dw[c] = f16_at(scales + (size_t) c * 2);
+                        }
+                    }
+                    for (int k = 0; k < ne; ++k) {
+                        float acc = 0.0f;
+                        for (int c = lane; c < blocks_gu; c += 32) {
+                            int xw[8];
+                            for (int j = 0; j < 8; ++j) xw[j] = xs_q[k * blocks_gu * 8 + c * 8 + j];
+                            acc += chunk_dot_q4(cb[c], xw, dw[c], xs_d[k * blocks_gu + c]);
+                        }
+                        const float sum = warp_sum(sg, acc);
+                        if (lane == 0) {
+                            const int en = e0 + k, r = i >> 1;
+                            const size_t b = (i & 1) ? ((size_t) cap_e * FFt + (size_t) en * FFt) : ((size_t) en * FFt);
+                            gate_up[b + (size_t) r] = sum;
+                        }
+                    }
+                }
+            });
+        });
+    };
+    gate_up_pass.template operator()<0>();
+    if (second) gate_up_pass.template operator()<GMAX>();
+    void* s = &q;
+    if (x_scales != nullptr) {
+        swiglu_q8_launch(q, gate_up, cap_entries * (long long) FFt, h_q8_0, h_scales);
+    } else {
+        swiglu_launch(q, gate_up, cap_entries * (long long) FFt);
+        quantize_q8_0(gate_up, h_q8_0, cap_entries * (int64_t) FFt, s);
+    }
+    const float* hs = x_scales != nullptr ? h_scales : nullptr;
+    const auto down_pass = [&]<int SKIP>() {
+        return q.submit([&](sycl::handler& hd) {
+            sycl::local_accessor<int, 1> hs_q(sycl::range<1>((size_t) GMAX * (size_t) blocks_d * 8), hd);
+            sycl::local_accessor<float, 1> hs_d(sycl::range<1>((size_t) GMAX * (size_t) blocks_d), hd);
+            hd.parallel_for(sycl::nd_range<2>({(size_t) cap_groups, (size_t) (Ht / D_ROWS) * 256}, {1, 256}),
+                            [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(WARP)]] {
+                const sycl::sub_group sg = it.get_sub_group();
+                const int g = (int) it.get_group(0);
+                if (g >= *n_groups) return;
+                const int e0 = grp_start[g] + SKIP, ne = sycl::min(grp_start[g + 1] - e0, GMAX);
+                if constexpr (SKIP > 0)
+                    if (ne <= 0) return;
+                const int t = (int) it.get_local_id(1), lane = t & 31, warp = t >> 5;
+                for (int i = t; i < ne * blocks_d; i += 256) {
+                    const int k = i / blocks_d, c = i - k * blocks_d;
+                    const uint8_t* xb = h_q8_0 + (size_t) (e0 + k) * (size_t) blocks_d * 34 + (size_t) c * 34;
+                    hs_d[k * blocks_d + c] = hs ? hs[(size_t) (e0 + k) * blocks_d + c] : f16_at(xb);
+                    const int8_t* qq = (const int8_t*) (xb + 2);
+                    for (int w = 0; w < 8; ++w) {
+                        int v;
+                        std::memcpy(&v, qq + (size_t) 4 * w, 4);
+                        hs_q[k * blocks_d * 8 + c * 8 + w] = v;
+                    }
+                }
+                sycl::group_barrier(it.get_group());
+                const uint8_t* blob = (const uint8_t*) grp_ptr[g];
+                const int row0 = (int) it.get_group(1) * D_ROWS;
+                for (int rr = warp; rr < D_ROWS; rr += 8) {
+                    const int r = row0 + rr;
+                    const uint8_t* codes = blob + o_d_codes + (size_t) r * row_d;
+                    const uint8_t* scales = blob + o_d_scales + (size_t) r * sc_d * 2;
+                    uint8_t cb[16];
+                    float dw = 0.0f;
+                    if (lane < blocks_d) {
+                        std::memcpy(cb, codes + (size_t) lane * 16, 16);
+                        dw = f16_at(scales + (size_t) lane * 2);
+                    }
+                    for (int k = 0; k < ne; ++k) {
+                        float acc = 0.0f;
+                        if (lane < blocks_d) {
+                            int xw[8];
+                            for (int j = 0; j < 8; ++j) xw[j] = hs_q[k * blocks_d * 8 + lane * 8 + j];
+                            acc += chunk_dot_q4(cb, xw, dw, hs_d[k * blocks_d + lane]);
+                        }
+                        const float sum = warp_sum(sg, acc);
+                        if (lane == 0) out[(size_t) ent_dst[e0 + k] * Ht + r] = sum;
+                    }
+                }
+            });
+        });
+    };
+    sycl::event e = down_pass.template operator()<0>();
+    if (second) e = down_pass.template operator()<GMAX>();
+    if (!stream) core::Runtime::get().wait(e, "moe_grouped_q4");
+}
+}  // namespace
+
+void moe_grouped_q4(const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups,
+                    const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups, int64_t cap_entries,
+                    const uint8_t* x_q8_0, const float* x_scales, void* scratch, float* out, void* stream,
+                    int n_embd, int n_ff) {
+    if (cap_groups <= 0 || cap_entries <= 0) return;
+    const int h = n_embd > 0 ? n_embd : H;
+    const int ff = n_ff > 0 ? n_ff : FF;
+    if (h == 2560 && ff == 640)
+        moe_grouped_q4_window_impl<2560, 640>(grp_ptr, grp_start, n_groups, ent_dst, ent_tok, cap_groups, cap_entries,
+                                              x_q8_0, x_scales, scratch, out, stream, kVerifyNarrowT);
+    else if (h == 2048 && ff == 512)
+        moe_grouped_q4_window_impl<2048, 512>(grp_ptr, grp_start, n_groups, ent_dst, ent_tok, cap_groups, cap_entries,
+                                              x_q8_0, x_scales, scratch, out, stream, kVerifyNarrowT);
+    else if (h == H && ff == FF)
+        moe_grouped_q4_window_impl<H, FF>(grp_ptr, grp_start, n_groups, ent_dst, ent_tok, cap_groups, cap_entries,
+                                          x_q8_0, x_scales, scratch, out, stream, kVerifyNarrowT);
+    else
+        fail("moe_grouped_q4: unsupported geometry (" + std::to_string(h) + ", " + std::to_string(ff) + ")");
+}
+
+namespace {
+template <int Ht, int FFt>
+void moe_grouped_q8_window_impl(const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups,
+                                const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups, int64_t cap_entries,
+                                const uint8_t* x_q8_0, const float* x_scales, void* scratch, float* out, void* stream,
+                                int window_rows) {
+    constexpr int blocks_gu = Ht / 32;
+    constexpr int blocks_d = FFt / 32;
+    constexpr int row_gu = blocks_gu * 32;
+    constexpr int row_d = blocks_d * 32;
+    constexpr int sc_gu = blocks_gu;
+    constexpr int sc_d = blocks_d;
+    constexpr size_t o_d_codes = (size_t) 2 * FFt * row_gu;
+    constexpr size_t o_gu_scales = o_d_codes + (size_t) Ht * row_d;
+    constexpr size_t o_d_scales = o_gu_scales + (size_t) 2 * FFt * sc_gu * 2;
+    constexpr int gu_qc = (blocks_gu + 31) / 32;
+    static_assert(Ht % 32 == 0 && FFt % 32 == 0, "moe_grouped_q8 geometry");
+    const bool second = window_rows > GMAX;
+    auto& q = Q(stream);
+    const uint64_t gu_bytes = ((uint64_t) cap_entries * (uint64_t) (2 * FFt) * 4 + 15) & ~15ull;
+    const uint64_t q8_bytes = ((uint64_t) cap_entries * (uint64_t) (FFt / 32) * 34 + 15) & ~15ull;
+    float* gate_up = (float*) scratch;
+    uint8_t* h_q8_0 = (uint8_t*) scratch + gu_bytes;
+    float* h_scales = reinterpret_cast<float*>((uint8_t*) scratch + gu_bytes + q8_bytes);
+    const int cap_e = (int) cap_entries;
+    const auto gate_up_pass = [&]<int SKIP>() {
+        q.submit([&](sycl::handler& hd) {
+            sycl::local_accessor<int, 1> xs_q(sycl::range<1>((size_t) GMAX * (size_t) blocks_gu * 8), hd);
+            sycl::local_accessor<float, 1> xs_d(sycl::range<1>((size_t) GMAX * (size_t) blocks_gu), hd);
+            hd.parallel_for(sycl::nd_range<2>({(size_t) cap_groups, (size_t) (2 * FFt / GU_ROWS) * 256}, {1, 256}),
+                            [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(WARP)]] {
+                const sycl::sub_group sg = it.get_sub_group();
+                const int g = (int) it.get_group(0);
+                if (g >= *n_groups) return;
+                const int e0 = grp_start[g] + SKIP, ne = sycl::min(grp_start[g + 1] - e0, GMAX);
+                if constexpr (SKIP > 0)
+                    if (ne <= 0) return;
+                const int t = (int) it.get_local_id(1), lane = t & 31, warp = t >> 5;
+                for (int i = t; i < ne * blocks_gu; i += 256) {
+                    const int k = i / blocks_gu, c = i - k * blocks_gu;
+                    const uint8_t* xb = x_q8_0 + (size_t) ent_tok[e0 + k] * (size_t) blocks_gu * 34 + (size_t) c * 34;
+                    xs_d[k * blocks_gu + c] = x_scales ? x_scales[(size_t) ent_tok[e0 + k] * blocks_gu + c] : f16_at(xb);
+                    const int8_t* qq = (const int8_t*) (xb + 2);
+                    for (int w = 0; w < 8; ++w) {
+                        int v;
+                        std::memcpy(&v, qq + (size_t) 4 * w, 4);
+                        xs_q[k * blocks_gu * 8 + c * 8 + w] = v;
+                    }
+                }
+                sycl::group_barrier(it.get_group());
+                const uint8_t* blob = (const uint8_t*) grp_ptr[g];
+                const int row0 = (int) it.get_group(1) * GU_ROWS;
+                for (int rr = warp; rr < GU_ROWS; rr += 8) {
+                    const int i = row0 + rr;
+                    const uint8_t* codes = blob + (size_t) i * row_gu;
+                    const uint8_t* scales = blob + o_gu_scales + (size_t) i * sc_gu * 2;
+                    uint8_t cb[gu_qc][32];
+                    float dw[gu_qc];
+                    for (int qc = 0; qc < gu_qc; ++qc) {
+                        const int c = lane + 32 * qc;
+                        if (c < blocks_gu) {
+                            std::memcpy(cb[qc], codes + (size_t) c * 32, 32);
+                            dw[qc] = f16_at(scales + (size_t) c * 2);
+                        }
+                    }
+                    for (int k = 0; k < ne; ++k) {
+                        float acc = 0.0f;
+                        for (int qc = 0; qc < gu_qc; ++qc) {
+                            const int c = lane + 32 * qc;
+                            if (c >= blocks_gu) break;
+                            int xw[8];
+                            for (int j = 0; j < 8; ++j) xw[j] = xs_q[k * blocks_gu * 8 + c * 8 + j];
+                            acc += chunk_dot_q8(cb[qc], xw, dw[qc], xs_d[k * blocks_gu + c]);
+                        }
+                        const float sum = warp_sum(sg, acc);
+                        if (lane == 0) {
+                            const int en = e0 + k, r = i >> 1;
+                            const size_t b = (i & 1) ? ((size_t) cap_e * FFt + (size_t) en * FFt) : ((size_t) en * FFt);
+                            gate_up[b + (size_t) r] = sum;
+                        }
+                    }
+                }
+            });
+        });
+    };
+    gate_up_pass.template operator()<0>();
+    if (second) gate_up_pass.template operator()<GMAX>();
+    void* s = &q;
+    if (x_scales != nullptr) {
+        swiglu_q8_launch(q, gate_up, cap_entries * (long long) FFt, h_q8_0, h_scales);
+    } else {
+        swiglu_launch(q, gate_up, cap_entries * (long long) FFt);
+        quantize_q8_0(gate_up, h_q8_0, cap_entries * (int64_t) FFt, s);
+    }
+    const float* hs = x_scales != nullptr ? h_scales : nullptr;
+    const auto down_pass = [&]<int SKIP>() {
+        return q.submit([&](sycl::handler& hd) {
+            sycl::local_accessor<int, 1> hs_q(sycl::range<1>((size_t) GMAX * (size_t) blocks_d * 8), hd);
+            sycl::local_accessor<float, 1> hs_d(sycl::range<1>((size_t) GMAX * (size_t) blocks_d), hd);
+            hd.parallel_for(sycl::nd_range<2>({(size_t) cap_groups, (size_t) (Ht / D_ROWS) * 256}, {1, 256}),
+                            [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(WARP)]] {
+                const sycl::sub_group sg = it.get_sub_group();
+                const int g = (int) it.get_group(0);
+                if (g >= *n_groups) return;
+                const int e0 = grp_start[g] + SKIP, ne = sycl::min(grp_start[g + 1] - e0, GMAX);
+                if constexpr (SKIP > 0)
+                    if (ne <= 0) return;
+                const int t = (int) it.get_local_id(1), lane = t & 31, warp = t >> 5;
+                for (int i = t; i < ne * blocks_d; i += 256) {
+                    const int k = i / blocks_d, c = i - k * blocks_d;
+                    const uint8_t* xb = h_q8_0 + (size_t) (e0 + k) * (size_t) blocks_d * 34 + (size_t) c * 34;
+                    hs_d[k * blocks_d + c] = hs ? hs[(size_t) (e0 + k) * blocks_d + c] : f16_at(xb);
+                    const int8_t* qq = (const int8_t*) (xb + 2);
+                    for (int w = 0; w < 8; ++w) {
+                        int v;
+                        std::memcpy(&v, qq + (size_t) 4 * w, 4);
+                        hs_q[k * blocks_d * 8 + c * 8 + w] = v;
+                    }
+                }
+                sycl::group_barrier(it.get_group());
+                const uint8_t* blob = (const uint8_t*) grp_ptr[g];
+                const int row0 = (int) it.get_group(1) * D_ROWS;
+                for (int rr = warp; rr < D_ROWS; rr += 8) {
+                    const int r = row0 + rr;
+                    const uint8_t* codes = blob + o_d_codes + (size_t) r * row_d;
+                    const uint8_t* scales = blob + o_d_scales + (size_t) r * sc_d * 2;
+                    uint8_t cb[32];
+                    float dw = 0.0f;
+                    if (lane < blocks_d) {
+                        std::memcpy(cb, codes + (size_t) lane * 32, 32);
+                        dw = f16_at(scales + (size_t) lane * 2);
+                    }
+                    for (int k = 0; k < ne; ++k) {
+                        float acc = 0.0f;
+                        if (lane < blocks_d) {
+                            int xw[8];
+                            for (int j = 0; j < 8; ++j) xw[j] = hs_q[k * blocks_d * 8 + lane * 8 + j];
+                            acc += chunk_dot_q8(cb, xw, dw, hs_d[k * blocks_d + lane]);
+                        }
+                        const float sum = warp_sum(sg, acc);
+                        if (lane == 0) out[(size_t) ent_dst[e0 + k] * Ht + r] = sum;
+                    }
+                }
+            });
+        });
+    };
+    sycl::event e = down_pass.template operator()<0>();
+    if (second) e = down_pass.template operator()<GMAX>();
+    if (!stream) core::Runtime::get().wait(e, "moe_grouped_q8");
+}
+}  // namespace
+
+void moe_grouped_q8(const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups,
+                    const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups, int64_t cap_entries,
+                    const uint8_t* x_q8_0, const float* x_scales, void* scratch, float* out, void* stream,
+                    int n_embd, int n_ff) {
+    if (cap_groups <= 0 || cap_entries <= 0) return;
+    const int h = n_embd > 0 ? n_embd : H;
+    const int ff = n_ff > 0 ? n_ff : FF;
+    if (h == 2560 && ff == 640)
+        moe_grouped_q8_window_impl<2560, 640>(grp_ptr, grp_start, n_groups, ent_dst, ent_tok, cap_groups, cap_entries,
+                                              x_q8_0, x_scales, scratch, out, stream, kVerifyNarrowT);
+    else if (h == 2048 && ff == 512)
+        moe_grouped_q8_window_impl<2048, 512>(grp_ptr, grp_start, n_groups, ent_dst, ent_tok, cap_groups, cap_entries,
+                                              x_q8_0, x_scales, scratch, out, stream, kVerifyNarrowT);
+    else if (h == H && ff == FF)
+        moe_grouped_q8_window_impl<H, FF>(grp_ptr, grp_start, n_groups, ent_dst, ent_tok, cap_groups, cap_entries,
+                                          x_q8_0, x_scales, scratch, out, stream, kVerifyNarrowT);
+    else
+        fail("moe_grouped_q8: unsupported geometry (" + std::to_string(h) + ", " + std::to_string(ff) + ")");
 }
 
 void moe_hit_add(float* parts, const float* hit_out, const int32_t* dst, const int32_t* count, int64_t cap,

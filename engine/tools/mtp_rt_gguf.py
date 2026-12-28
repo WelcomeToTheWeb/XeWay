@@ -87,10 +87,15 @@ def main() -> int:
         ("hyper_connection_mixer.input_mix_weight_up.weight", "bf16", W("nextn.hc_head_up.weight")),
     ]
     for g, hf in (("attn", "attn_hyper_connection"), ("ffn", "mlp_hyper_connection")):
-        di = W(f"hc_{g}_down_inject.weight")
-        assert di.shape[0] > hc_lr, di.shape
-        dense += [(f"{hf}.input_mix_weight_down.weight", "bf16", di[:hc_lr]),
-                  (f"{hf}.block_inject_weight.weight", "bf16", di[hc_lr:]),
+        if f"hc_{g}_down_inject.weight" in T:
+            di = W(f"hc_{g}_down_inject.weight")
+            assert di.shape[0] > hc_lr, di.shape
+            down, inject = di[:hc_lr], di[hc_lr:]
+        else:   # Unsloth's separate MTP GGUF: hc_<g>_down.weight and hc_<g>_inject.weight
+            down, inject = W(f"hc_{g}_down.weight"), W(f"hc_{g}_inject.weight")
+            assert down.shape[0] == hc_lr, down.shape
+        dense += [(f"{hf}.input_mix_weight_down.weight", "bf16", down),
+                  (f"{hf}.block_inject_weight.weight", "bf16", inject),
                   (f"{hf}.input_mix_weight_up.weight", "bf16", W(f"hc_{g}_up.weight")),
                   (f"{hf}.hc_norm.weight", "f32", W(f"hc_{g}_norm.weight"))]
     dense += [

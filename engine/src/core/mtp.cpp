@@ -102,6 +102,18 @@ uint64_t s2_blob_bytes(const ModelGeometry& g) {
     return 3ull * (uint64_t) g.n_embd * (uint64_t) g.n_ff * 18ull / 64ull;
 }
 
+uint64_t q4_blob_bytes(const ModelGeometry& g) {
+    return 3ull * (uint64_t) g.n_embd * (uint64_t) g.n_ff * 18ull / 32ull;
+}
+
+uint64_t q8_blob_bytes(const ModelGeometry& g) {
+    return 3ull * (uint64_t) g.n_embd * (uint64_t) g.n_ff * 34ull / 32ull;
+}
+
+uint64_t experts_blob_bytes(const ModelGeometry& g, bool q4, bool q8) {
+    return q8 ? q8_blob_bytes(g) : q4 ? q4_blob_bytes(g) : s2_blob_bytes(g);
+}
+
 strata::kernels::QsaShapes shapes_of(const ModelGeometry& g) {
     strata::kernels::QsaShapes s = strata::kernels::qsa_real_shapes();
     s.n_head = g.n_head;
@@ -290,6 +302,8 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
         hc_q8_ = shared->hc_q8_;
         experts_ = shared->experts_;
         experts_host_ = shared->experts_host_;
+        experts_q4_ = shared->experts_q4_;
+        experts_q8_ = shared->experts_q8_;
         tensors_ = shared->tensors_;
         owns_weights_ = false;
         owns_draft_head_ = false;
@@ -297,6 +311,18 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
     // Loader fix (0.1.15+loaderfix.2): the two reads below are the whole “drafter files” cost; reporting
     // them apart from the rest of the stage is what makes the next regression visible.
     const auto t_files = std::chrono::steady_clock::now();
+    if (shared == nullptr) {
+        experts_q4_ = false;
+        experts_q8_ = false;
+        std::ifstream fmt(rt_dir + "/format.txt");
+        if (fmt) {
+            std::string line;
+            std::getline(fmt, line);
+            while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '\t')) line.pop_back();
+            experts_q4_ = line == "q4_0" || line == "Q4_0";
+            experts_q8_ = line == "q8_0" || line == "Q8_0";
+        }
+    }
     // ---- the index and the dense weights
     if (shared == nullptr) {
         std::ifstream idx(rt_dir + "/dense.txt");
@@ -398,7 +424,8 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
     }
     // ---- the 512 routed experts, one blob each
     if (shared == nullptr) {
-        const uint64_t bytes = (uint64_t) g.n_expert * s2_blob_bytes(g);
+        const uint64_t blob_bytes = experts_blob_bytes(g, experts_q4_, experts_q8_);
+        const uint64_t bytes = (uint64_t) g.n_expert * blob_bytes;
         FILE* f = std::fopen((rt_dir + "/experts.bin").c_str(), "rb");
         if (f == nullptr) { err = "mtp: cannot open experts.bin"; return false; }
         struct Closer {
@@ -540,9 +567,9 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
     else
         std::fprintf(stderr, "xestrata mtp: draft layer loaded, %.0f MiB of VRAM (experts %.0f, dense %.0f), files read in "
                              "%.2f s (%.0f MiB/s)\n",
-                     (double) vram_ / 1048576.0, (double) g.n_expert * (double) s2_blob_bytes(g) / 1048576.0,
+                     (double) vram_ / 1048576.0, (double) g.n_expert * (double) (experts_blob_bytes(g, experts_q4_, experts_q8_)) / 1048576.0,
                      (double) tensors_.back().off / 1048576.0, files_s,
-                     files_s > 0 ? ((double) g.n_expert * (double) s2_blob_bytes(g) + (double) tensors_.back().off) /
+                     files_s > 0 ? ((double) g.n_expert * (double) (experts_blob_bytes(g, experts_q4_, experts_q8_)) + (double) tensors_.back().off) /
                                        1048576.0 / files_s : 0.0);
     return true;
 }
@@ -596,7 +623,7 @@ bool MtpDrafter::experts_to_host(std::string& err) {
         return false;
     }
     const OnDevice on(device_);
-    const uint64_t bytes = (uint64_t) g_->n_expert * s2_blob_bytes(*g_);
+    const uint64_t bytes = (uint64_t) g_->n_expert * (experts_blob_bytes(*g_, experts_q4_, experts_q8_));
     uint8_t* h = nullptr;
     if (!strata::gpu::alloc_host((void**) &h, bytes)) {
         err = "mtp: " + std::to_string(bytes >> 20) + " MiB of pinned memory for the routed experts: " +
@@ -1367,11 +1394,19 @@ bool MtpDrafter::record_forward(int T, int step_row0, strata::gpu::Stream cs, st
             else router_top10(logits_ + t * g.n_expert, 1, (int) g.n_expert, (int) K, ids_ + t * K, w_ + t * K, cs);
         }
         tick("router gemv, top10");
-        moe_group_resident(ids_, (int) (T * K), (int) K, experts_, (int64_t) s2_blob_bytes(g), grp_ptr_,
+        const int64_t blob_bytes = (int64_t) (experts_blob_bytes(g, experts_q4_, experts_q8_));
+        moe_group_resident(ids_, (int) (T * K), (int) K, experts_, blob_bytes, grp_ptr_,
                            grp_start_, grp_counts_, hit_dst_, hit_slot_, cs);
         quantize_q8_0_scaled(mixed_, hit_xq_, hit_xs_, (int64_t) T * N, cs);
-        moe_grouped_s2(grp_ptr_, grp_start_, grp_counts_, hit_dst_, hit_slot_, (int64_t) T * K, (int64_t) T * K, hit_xq_,
-                       hit_xs_, hit_scratch_, parts_, cs, (int) N, (int) g.n_ff);
+        if (experts_q8_)
+            moe_grouped_q8(grp_ptr_, grp_start_, grp_counts_, hit_dst_, hit_slot_, (int64_t) T * K, (int64_t) T * K,
+                           hit_xq_, hit_xs_, hit_scratch_, parts_, cs, (int) N, (int) g.n_ff);
+        else if (experts_q4_)
+            moe_grouped_q4(grp_ptr_, grp_start_, grp_counts_, hit_dst_, hit_slot_, (int64_t) T * K, (int64_t) T * K,
+                           hit_xq_, hit_xs_, hit_scratch_, parts_, cs, (int) N, (int) g.n_ff);
+        else
+            moe_grouped_s2(grp_ptr_, grp_start_, grp_counts_, hit_dst_, hit_slot_, (int64_t) T * K, (int64_t) T * K,
+                           hit_xq_, hit_xs_, hit_scratch_, parts_, cs, (int) N, (int) g.n_ff);
         tick("group, q8_0, routed experts");
         if (branch && !strata::gpu::stream_join(cs, side_)) {
             err = std::string("mtp: the shared expert's branch: ") + strata::gpu::last_error();

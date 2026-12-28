@@ -6,6 +6,10 @@ it needs and whether it fits, plus how fast the models ran on the reference mach
 In the terminal UI the same catalog is **3 Models** (Families › Models › Quants, each quant marked for *your*
 machine). From the command line: `xeway families`, `xeway sizes FAMILY` and `xeway recommend ID`.
 
+**Supported hardware:** Intel Arc only — Alchemist (A-series) and Battlemage (B-series), across supported card counts
+and VRAM sizes. NVIDIA and AMD are out of scope. See the
+[Intel-only support contract](docs/INTEL_SUPPORT_CONTRACT.md).
+
 ## How to read the numbers
 
 **The quant tables** list what each repository offered when this file was written (`xeway sizes` asks again).
@@ -25,6 +29,9 @@ machine). From the command line: `xeway families`, `xeway sizes FAMILY` and `xew
   otherwise. **Prefill** is how fast the prompt is read.
 - **Reference machine:** 2× Intel Arc Pro B70 (32 GB each), Intel Core i7-14700K, Ubuntu 26.04 (kernel 7.0).
   Most runs had 48 GB of DDR5 RAM; the Qwen4-35B-A3B runs and the quant tables' fit had 96 GB.
+- **Storage:** qualified benchmark and qualification runs use local storage, never CIFS/SMB/NFS network shares. A
+  number measured from a network share is a storage experiment, not a comparable model result. Each benchmark record
+  names its release, engine hash, layout, context, concurrency, and storage where applicable.
 - The runs used made-up prompts (random words, needle-in-a-haystack tests), mostly one run per row. Treat the
   numbers as a guide, not as guarantees. Decode moves by about ±5% between runs.
 - **Quality** is the score on a private set of 24 hard reasoning questions (12 × 2 variants), with the same probe
@@ -37,9 +44,7 @@ machine). From the command line: `xeway families`, `xeway sizes FAMILY` and `xew
 | Family | Engine | Cards | RAM | Decode, 1 chat | Prefill | Vision | Max context |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | [Qwen4-35B-A3B](#qwen4-35b-a3b) | `engine-qwen4_35b_a3b/` | 1 | 32 GB+ | 118–128 tok/s (MTP) | 3,273 tok/s | images + video | 1M |
-| [Qwen3.6-35B-A3B](#qwen36-35b-a3b) | `engine/` | 1 | 32 GB+ | 116–118 sampled, 178–189 greedy | 2,680–2,885 tok/s | images | 256K |
 | [Qwen3.8 Flash-Next](#qwen38-flash-next) | `engine/` | 1–2 | 48–64 GB | 71–94 tok/s (MTP) | 1,567–1,700 tok/s | images + video* | 256K |
-| [Hy4-Flash (Maya)](#hy4-flash-maya) | `engine/` | 2 | 64 GB+ | 41–44 tok/s | 644–669 tok/s | — | 1M |
 | [NemoChonk Nano](#nemochonk-nano) | `engine/` (1.2.0+) | 2 | 16 GB+ | 79–93 tok/s (MTP; +5–13% in 1.3.0) | 2,146–2,929 tok/s | — | 128K |
 | [Muse Glimmer 1.5](#muse-glimmer-15-experimental) (experimental) | `engine/` (1.3.0, BUILDINFO `glimmer`) | 1–2 | 32 GB+ | 31–35 tok/s base, 36–48 tok/s (DFlash2) | 1,370–1,510 tok/s (19K–125K) | images + video (GPU/dynamic) | 128K verified (1M metadata) |
 | [Inkling-2-Mini](#inkling-2-mini) | `engine/` | 1 | 16 GB+ | 26–29 tok/s | 150–171 tok/s | — | 32K |
@@ -174,6 +179,133 @@ need an engine release built from this version or a later one; with an older rel
 tables are linked, not downloaded, when a model with the same one is installed. Q4_K_M was run on
 one B70 and on two (2026-12-12); the other sizes are checked from the files' headers, not run on a GPU yet.
 
+### Qwen4-35B-A3B W4A16 AutoRound (Intel, local)
+
+`qwen4-35b-autoround` · Intel AutoRound W4A16 experts, local BF16 PLE and converted GGUF/pack · source: `intel-ai/Qwen4-35B-A3B-W4A16-BF16PLE-AutoRound` · Apache-2.0
+
+Intel's accuracy-tuned W4A16 experts converted locally to XeWay's Qwen4 GGUF path (Q4_0 experts, Q8_0 head, BF16 dense);
+pictures and video. This is a **local artifact**: prepare it with `tools/autoround_qwen4_pack.py` into
+`models/intel-Qwen4-35B-A3B-W4A16-AutoRound/` and `packs/intel-qwen4-35b-a3b-autoround-w4a16/`; keep the main GGUF, pack
+and 38.2 GiB BF16 PLE table on local NVMe/SSD, not CIFS/SMB/NFS. Then `xeway get qwen4-35b-autoround W4A16` writes
+its config.
+
+✓ Vision · ✓ Video · – Image gen · ✓ MTP drafts · ✓ Batching
+
+| Quant | Download | In memory | 1 card | 2 cards | Notes |
+| --- | ---: | ---: | --- | --- | --- |
+| W4A16 | 65.7 GB | 22.2 GiB | ✓ 128K × 1 | ✓ 128K × 2 | AutoRound W4A16 experts + BF16 PLE (38.2 GiB on SSD) |
+
+**Measured** (2× Arc Pro B70, frozen release `xeway-1.3.0`, local storage): fixed quality **21/24** vs UD-Q4_K_XL
+**19/24**; tools **40/40** both. Matched decode median (3 repeats): **144.4 vs 146.4 tok/s** at 1 chat (−1.4%) and
+**170.8 vs 173.8 tok/s** at 2 chats (−1.7%) — throughput parity within noise, **not a speed win**. One-card layout:
+28K needle exact and image `red`; layer-split media-concurrency corners pass (two images, video+text, 32K
+needle+image); two replicas on two cards served four concurrent requests plus vision. Tensor parallel is not offered
+for this variant yet. Full evidence and limitations:
+[`docs/AUTOROUND_QWEN4_W4A16_IMPLEMENTATION.md`](docs/AUTOROUND_QWEN4_W4A16_IMPLEMENTATION.md).
+
+### Qwen4-35B-A3B XeWay Native (AutoRound, local)
+
+`qwen4-35b-autoround-native` · XeWay Native pack with AutoRound quantization · source: `intel-ai/Qwen4-35B-A3B-W4A16-BF16PLE-AutoRound` · Apache-2.0
+
+The same AutoRound checkpoint packed directly from safetensors by `tools/autoround_qwen4_native.py` into a
+self-contained native directory (`xeway_model.json`, `dense.bin`, **AutoRound4 group-128** `experts.bin` — the
+checkpoint's unchanged packed words plus one FP16 scale per 128 values, 4.125 bpw — Q8_0 `ple.bin`, native
+`mtp-rt/` and `vision.safetensors`; no GGUF weight or metadata shard). Keep the pack on local NVMe/SSD. `xeway get`/the TUI can download the public upstream checkpoint and run
+`tools/autoround_qwen4_native.py` automatically (resume, disk check, SHA-256 verification; source checkpoint kept for
+rebuilds); `xeway self-update`/TUI `U` updates the XeWay program from GitHub Releases. The frozen
+INT4 pack is at `/home/webadmin/xeway-native-auto-round-ar4-v1` (44.2 GB total; experts **16.61 GB**, 8.33% smaller
+than Q4_0 repack; per-file SHA-256 in `xeway_model.json`), linked at
+`~/.local/share/xestrata/models/intel-Qwen4-35B-A3B-W4A16-AutoRound-native`; rebuild with
+`python3 tools/autoround_qwen4_native.py --model <checkpoint> --out <dir> --q8-dense --mtp-experts q8_0 --ple-format q8_0 --expert-tiers tools/tier_plans/qwen4-35b-autoround-ar4.json`.
+`xeway get qwen4-35b-autoround-native INT4` writes a config that reads only `--pack`, with the pack's native MTP
+drafts and dynamic vision.  One XeWay Native catalog entry (`qwen4-35b-autoround-native`) carries the INT4, INT3
+and INT2 tiles; staged public repositories are `XeWay/Qwen4-35B-A3B-AutoRound-Native-INT4` (INT4, rev `64a617d1…`),
+`XeWay/Qwen4-35B-A3B-AutoRound-Native-INT3` (rev `ebbc2d03…`) and
+`XeWay/Qwen4-35B-A3B-AutoRound-Native-INT2` (rev `ed71770a…`).  The INT3/INT2 packs are derived from the same
+AutoRound checkpoint's own INT4 expert weights, not another model's quantization; their complete staged packs are
+downloaded directly by the TUI/`xeway get`.
+
+**Qualified 2026-12-27** (one Arc Pro B70 `xe0`, local NVMe, 131K context, rebuilt frozen release
+`xeway-1.3.0-native-rc1`, engine SHA-256 `ce7fd1a4...` with the native `XESTRATA_HC_Q8` dense path): 131K core
+**20/20**, tools **40/40**, MTP on/off parity **3/3**, vision **4/6** (the known red-rectangle-on-white ambiguity,
+same encoding as the GGUF reference). Fixed 24-question probe after seeded deterministic mode: **22/24** (greedy
+11/12 + sampled 11/12; only q9/s9 fail) vs matched UD-Q4_K_XL **21/24**; deterministic greedy-24 comparison
+**20/24 vs 20/24**. Seeded requests (`seed=N`) now fix the verify windows and disable lookup/copy-edit drafts so the
+same seed replays the same sampled text; greedy seedless requests still use the cost-aware window policy. Matched
+decode with the HC_Q8 dense path: **161.2 tok/s c=1 / 203.2 c=2** vs baseline **148.2 / 189.6** (**+8.8% / +7.2%**),
+prompt cells 1.68–1.88 s vs 1.85–1.97 s, load 30.01 s. The earlier pre-HC_Q8 measurement was 150.5 / 189.3
+(+1.6% / −0.2%, parity); see the ablation in the format doc.
+
+**Two-card tensor parallel (2026-12-27, `xe0`+`xe1`, final release `106f9f25…` single / `8b7facf1…` tp2):** the
+halves are built by `engine/tools/native_pack_half.py` (`xeway set <id> layout tensor` or `xeway halves ID`; ~24 GB
+extra local disk).  Load **24.01 s**, parity **3/3**, core **20/20**, tools **40/40**, vision **4/6**, fixed
+quality **21/24** (11/12 + 10/12; failures q9/s9/s10) vs baseline 21/24 and single-card 22/24, deterministic greedy
+**20/24 vs 20/24**.  Matched decode **188.3 tok/s c=1 / 232.6 c=2** vs single-card **161.2 / 203.2**
+(**+16.8% / +14.5%**) and baseline **148.2 / 189.6** (**+27.1% / +22.7%**); prompt cells **1.96–2.23 s** (slower
+than single-card 1.68–1.88 s) — the usual TP trade-off.  Layer split (20/20) and two single-card replicas are
+smoke-tested; the helper-card layout is offered and smoke-tested (load 40.02 s, 2/2); 4/6/8-card pairs and Alchemist
+are unmeasured/code-only. Evidence and
+format details: [`docs/AUTOROUND4_NATIVE_FORMAT.md`](docs/AUTOROUND4_NATIVE_FORMAT.md).
+
+| AutoRound tier | Status |
+| --- | --- |
+| INT8 | `AutoRound8` native expert kernel implemented and parity-tested; local FP8-derived pack built (`ar8`), catalog tile planned pending AutoRound-calibrated checkpoint + quality gate |
+| INT4 | **current native pack** — AutoRound4 group-128 experts, Q8_0 dense/PLE/head, Q8_0 draft, native vision |
+| INT3 | `AutoRound3` native expert kernel implemented and parity-tested; staged from Qwen4's own AutoRound INT4 experts at `XeWay/Qwen4-35B-A3B-AutoRound-Native-INT3` (40,649,581,590 B pack; manifest `4f17d8a4…`); catalog tile wired prebuilt; full quality/speed gate open |
+| INT2 | `AutoRound2` native expert kernel implemented and parity-tested; staged from Qwen4's own AutoRound INT4 experts at `XeWay/Qwen4-35B-A3B-AutoRound-Native-INT2` (36,623,049,695 B pack; manifest `f91dc6ef…`); catalog tile wired prebuilt; full quality/speed gate open |
+| MXFP4 | `kNativeMxfp4` native writer/kernel qualified: 20/24 fixed quality, 155.7/202.2 tok/s c=1/c=2; catalog/TUI selectable (AR4 remains primary) |
+
+### Qwen4-35B-A3B XeWay Native MXFP4 (AutoRound, local)
+
+`qwen4-35b-autoround-mxfp4-native` · XeWay Native pack with AutoRound MXFP4 experts · source: `intel-ai/Qwen4-35B-A3B-MXFP4-AutoRound` · Apache-2.0
+
+A second native pack from the upstream MXFP4 checkpoint (revision `2e67c19a…`): routed experts stay in the native
+`kNativeMxfp4` BlockX8 layout (E2M1 codes, E8M0 scale per 32 values, 4.25 bpw; **17.11 GB** experts), the PLE table is
+decoded from the checkpoint's MXFP8 shards into Q8_0 (`21.76 GB`), dense/head/MTP/vision are the same native forms.
+Pack at `/home/webadmin/xeway-native-auto-round-mxfp4-v1` (`44,676,106,912 B`, 16 files, manifest SHA-256
+`ed6581643101ee709bd92fa6b097473f2916ee3fa5655162c37d803be9e02f58`), linked at
+`~/.local/share/xestrata/models/intel-Qwen4-35B-A3B-MXFP4-AutoRound-native`. The TUI/catalog family downloads the
+public checkpoint and runs the packer automatically; `xeway get qwen4-35b-autoround-mxfp4-native MXFP4` writes the
+config once ready.
+
+**Qualified 2026-12-27** (one B70 `xe0`, local NVMe, 131K, spec4 MTP, batch 2; build engine `91f94cde…`, evidence
+`ar4-qual-20261227/mxfp4_qual/`): parity **3/3**, load **28.02 s**, core **20/20**, tools **40/40**, vision **6/6**,
+quality **20/24** (greedy 11/12 + sampled 9/12; failures q9/s9/s10/s11) vs AR4 22/24 and baseline 21/24;
+deterministic greedy-24 20/24. Decode **155.7 tok/s c=1 / 202.2 c=2** (prompt cells 1.53–1.88 s) vs AR4
+**161.2 / 203.2** and baseline **148.2 / 189.6** — +5.1%/+6.6% over baseline, about 3% slower at c=1 and equal at
+c=2 vs AR4. Frozen release `release/xeway-1.3.0-native-rc2` (engine `6c20b085…`, tp2 `dd957faa…`) smoke-loaded it
+in 28.02 s (`mxfp4_qual/release_smoke/`). **Trade-off:** slightly lower fixed-probe quality than AutoRound INT4, so
+**AR4 remains the primary native pack**; MXFP4 is the qualified alternative for the upstream MXFP4 checkpoint.
+
+### Qwen4-35B-A3B W4A16 AutoRound (vLLM-XPU sidecar, local)
+
+`qwen4-35b-autoround-vllm` · Intel AutoRound W4A16 safetensors served directly by stock vLLM-XPU · source: `intel-ai/Qwen4-35B-A3B-W4A16-BF16PLE-AutoRound` · Apache-2.0
+
+The same checkpoint as the local AutoRound variant, without GGUF conversion. A pinned byte-identical public mirror is
+at **`XeWay/Qwen4-35B-A3B-W4A16-BF16PLE-AutoRound`** (upstream revision `98de0d6…`; 39 checkpoint files, 65.9 GB; model card
+plus preserved `UPSTREAM_README.md`; commit `cb822ee9…`). Download it manually to the local path (XeWay does not
+auto-download; the upstream public repo is also usable):
+`hf download XeWay/Qwen4-35B-A3B-W4A16-BF16PLE-AutoRound --local-dir ~/.local/share/xestrata/models/intel-Qwen4-35B-A3B-W4A16-BF16PLE-AutoRound`.
+Place (or symlink) the checkout under `models/intel-Qwen4-35B-A3B-W4A16-BF16PLE-AutoRound/`, then
+`xeway get qwen4-35b-autoround-vllm W4A16` writes a `backend: vllm-xpu` config. XeWay runs the pinned stock image
+`vllm/vllm-openai-xpu@sha256:2bc19772cd5db314baa35f49767cba2feb484bda3ce8920614e99ea0f4f93e03` through
+`xeway_sidecar.py`, with MTP-2, graphs, PLE disk offload, Qwen4 reasoning/tool parsers, and no `--enforce-eager` or
+CUDA-only Marlin flag. Docker is required; the checkpoint and BF16 PLE table must be on local NVMe/SSD for
+qualification.
+
+The XeWay lifecycle (config, start/stop/restart, status, logs, router/aliases, API key, memory check, local-storage
+warning) is implemented and host-tested; real GPU `xeway start/status/stop` lifecycle qualification passed **13/13**
+(clean start 90 s, tools 40/40, SSE streaming, reasoning/JSON, 30K needle, over-limit 400, 4×512 at 237 tok/s,
+MTP-2 acceptance 2.69–3.00; evidence `ar4-qual-20261227/sidecar_lifecycle/`). No `/v1/status` adapter; vision and
+>32K are outside the sidecar scope. The 44 GB figure is an admission estimate / Docker cgroup ceiling, not pinned
+host RAM; PLE is disk-offloaded. The standalone vLLM-XPU measurements were tools 40/40 and 19/24 fixed
+quality at 32K context, language only. Matched one-card/local-NVMe/32K/MTP A/B against native XeWay AutoRound4
+(2026-12-27, 3 repeats): native **145.0 / 237.1 tok/s** at c=1/c=4 vs vLLM-XPU **96.7 / 242.6 tok/s** (native
++50.0% at c=1, −2.3% at c=4); load 34.0 vs 72.1 s, prefill 1.54–1.87 vs 4.26–8.88 s. The sidecar needs
+`--gpu-memory-utilization 0.92` on one 32 GB card (0.85 left no KV cache). Real GPU lifecycle qualification through
+`xeway start/status/stop` and vision remain open. See
+[`docs/VLLM_XPU_SIDECAR_IMPLEMENTATION.md`](docs/VLLM_XPU_SIDECAR_IMPLEMENTATION.md).
+
 ### Qwen4-35B-A3B Uncensored (AtomicChat)
 
 `qwen4-35b-atomicchat` · by Qwen; AtomicChat's abliterated quantizations · [huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF](https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF) · Apache-2.0
@@ -214,82 +346,46 @@ The capability record behind these rows, with its requalification evidence and t
 at the long boundary, live video and image generation, the non-tensor layouts on the current release), is in
 `docs/QWEN4_35B_A3B_IMPLEMENTATION.md`.
 
-## Qwen3.6-35B-A3B
-
-35B parameters with 3B active per token, on XeStrata's plain engine path, on one card. It uses the GGUF's own MTP
-layer for drafts. Most variations are uncensored ("heretic").
-
-### Qwen3.6-35B-A3B heretic (llmfan46)
-
-`qwen36-heretic` · by llmfan46, MTP layer kept · [huggingface.co/llmfan46/Qwen3.6-35B-A3B-uncensored-heretic-Native-MTP-Preserved-GGUF](https://huggingface.co/llmfan46/Qwen3.6-35B-A3B-uncensored-heretic-Native-MTP-Preserved-GGUF) · Apache-2.0
-
-35B, 3B active; refusals reduced (Heretic + MPOA), so check what it writes; MTP drafts.
-
-✓ Vision · – Video · – Image gen · ✓ MTP drafts · ✓ Batching
-
-| Quant | Download | In memory | 1 card | 2 cards | Notes |
-| --- | ---: | ---: | --- | --- | --- |
-| Q3_K_M | 17.3 GB | 16.1 GiB | ✓ 200K × 1 | ✓ 128K × 3 | untested size |
-| Q3_K_L | 18.7 GB | 17.4 GiB | ✓ 200K × 1 | ✓ 128K × 3 | untested size |
-| Q4_K_S | 20.4 GB | 19.0 GiB | ✓ 200K × 1 | ✓ 128K × 3 | untested size |
-| Q4_K_M | 21.8 GB | 20.3 GiB | ✓ 200K × 1 | ✓ 128K × 3 | 4-bit: 20.3 GiB, room for longer contexts |
-| Q5_K_S | 24.6 GB | 22.9 GiB | ✓ 200K × 1 | ✓ 128K × 3 | untested size |
-| Q5_K_M | 25.4 GB | 23.6 GiB | ✓ 200K × 1 | ✓ 128K × 3 | 5-bit: 23.6 GiB |
-| Q6_K | 29.3 GB | 27.3 GiB | ~ 200K × 1 | ✓ 128K × 3 | 6-bit: 27.3 GiB, little room left on one 32 GB card |
-| Q8_0 | 37.8 GB | 35.2 GiB | ~ 200K × 1 | ✓ 128K × 3 | untested size |
-| BF16 | 71.1 GB | 66.2 GiB | ~ 200K × 1 | ~ 128K × 3 | untested size |
-
-### Qwen3.6-35B-A3B (Unsloth)
-
-`qwen36` · by Qwen; GGUFs with the MTP layer by Unsloth · [huggingface.co/unsloth/Qwen3.6-35B-A3B-MTP-GGUF](https://huggingface.co/unsloth/Qwen3.6-35B-A3B-MTP-GGUF) · Apache-2.0
-
-35B, 3B active, the original model; MTP drafts.
-
-✓ Vision · – Video · – Image gen · ✓ MTP drafts · ✓ Batching
-
-| Quant | Download | In memory | 1 card | 2 cards | Notes |
-| --- | ---: | ---: | --- | --- | --- |
-| UD-Q4_K_XL | 22.9 GB | 21.3 GiB | ✓ 200K × 1 | ✓ 128K × 3 | 4-bit (Unsloth Dynamic), the engine's tested size: 21.3 GiB |
-| UD-Q6_K_XL | 32.6 GB | 30.4 GiB | ~ 200K × 1 | ✓ 128K × 3 | 6-bit: 30.4 GiB |
-| Q8_0 | 37.8 GB | 35.2 GiB | ~ 200K × 1 | ✓ 128K × 3 | 8-bit: 35.2 GiB |
-
-### Qwen3.6-35B-A3B heretic (APEX by SC117)
-
-`qwen36-apex` · by llmfan46; APEX GGUFs by SC117 · [huggingface.co/SC117/Qwen3.6-35B-A3B-uncensored-heretic-Native-MTP-Preserved-APEX-GGUF](https://huggingface.co/SC117/Qwen3.6-35B-A3B-uncensored-heretic-Native-MTP-Preserved-APEX-GGUF) · Apache-2.0
-
-Llmfan46's heretic model in APEX mixed precision; check what it writes; MTP drafts.
-
-✓ Vision · – Video · – Image gen · ✓ MTP drafts · ✓ Batching
-
-| Quant | Download | In memory | 1 card | 2 cards | Notes |
-| --- | ---: | ---: | --- | --- | --- |
-| MINI | 14.3 GB | 13.3 GiB | ✓ 200K × 1 | ✓ 128K × 3 | 2 and 3 bits: 13.3 GiB |
-| Compact | 17.0 GB | 15.8 GiB | ✓ 200K × 1 | ✓ 128K × 3 | 3 and 4 bits: 15.9 GiB |
-| Quality | 23.5 GB | 21.9 GiB | ✓ 200K × 1 | ✓ 128K × 3 | mixed 4 to 6 bits, the best by its authors' numbers: 21.9 GiB |
-| Balanced | 26.0 GB | 24.2 GiB | ~ 200K × 1 | ✓ 128K × 3 | 5 and 6 bits: 24.2 GiB |
-
-**Needs:** one 32 GB card for the sizes up to about 26 GiB: the experts stay in VRAM and are read from the file
-(`--mmap-experts`), so RAM use is small (16 GB works, 32 GB is comfortable). A bigger size keeps the experts one card
-cannot hold in RAM (`--resident-experts`), or splits its layers over two cards (the *layer split* layout).
-
-**Measured** (heretic):
-
-| Setup | Decode | Prefill |
-| --- | --- | --- |
-| Q5_K_M, 32K × 2, FP16 KV, alone | greedy 178–189 tok/s · sampled 116–118 tok/s | 2,777 tok/s (24.6K prompt) |
-| Q5_K_M, two chats at once | 94–96 tok/s each, 168–188 in total | — |
-| Q5_K_M, 64K × 2, Q8 KV | greedy 142–165 · sampled 114–115 · after a 25K prompt 121 | 2,876 tok/s (25K) · 2,680 tok/s (57K) |
-| Q4_K_M, 221K × 2, Q8 KV | 400-token replies with both chats full | 1,700 tok/s (224.5K prompt in ~133 s) |
-| Q4_K_M, 110K × 4, Q8 KV | 147 greedy alone · 4 short chats 44–59 each, 155 in total | 2,430 tok/s (111K prompt in 46 s) |
-
-Recall (finding planted codes in long prompts) was 3 of 3 in every long-context run. Tool calls: 9 of 9 correct.
-
 ## Qwen3.8 Flash-Next
 
 The large one: a 512-expert MoE whose files are 66–94 GB. The experts that do not fit in VRAM live in RAM, and the
 engine keeps the most used ones on the card (an expert cache that learns from your traffic and is saved between
 starts). It runs on one card with a lot of RAM, or split across two cards. Its MTP draft layer (about 5 GB, from the
 original checkpoint) is downloaded and prepared on the first setup.
+
+### Qwen3.8-Flash-Next XeWay Native (AutoRound INT4/INT3/INT2, staged)
+
+`qwen38-flash-next-autoround-native` · **Family: Qwen3.8-Flash-Next · Model: XeWay Native · Quants: INT4, INT3, INT2**
+
+GGUF-free Intel-native packs built by `tools/autoround_qwen4_native.py` from `Intel/Qwen3.8-Flash-Next-W4A16-AutoRound`
+revision `4c67bf686b7f7fd386bae6b07ab59e8ff1d5b897` (GPTQ group-128 symmetric routed experts + BF16 dense/PLE/vision).
+The INT4 pack keeps the checkpoint's packed words/scales in `AutoRound4` (62,285,414,400 B experts; Q8_0 dense/head
+and own Q8_0 PLE 54,400,261,120 B; native `mtp-rt/` and `vision.safetensors`; 127,149,168,097 B total including the
+6,319 B manifest). INT3/INT2 are quantized by our native writer from that same checkpoint's AutoRound INT4 experts
+in `AutoRound3`/`AutoRound2` layouts (49,073,356,800 B / 33,973,862,400 B experts; 113,937,110,727 B / 98,837,616,321 B
+complete packs). Dense/head/PLE/MTP/vision/tokenizer come only from the same checkpoint; no other model's weights or
+PLE is mixed in. The tokenizer promotes the template's protocol literals (`<think>`, `</think>`, `<tool_call>`,
+`<tool_response>` and closing tags) to CONTROL tokens because the checkpoint marks them added tokens with
+`special=false`, which Hugging Face matches whole but the engine's BPE path would split.
+
+One catalog entry carries the three quant tiles; public staged Hub repositories are
+`XeWay/Qwen3.8-Flash-Next-AutoRound-Native-INT4` (INT4 pack commit `23638005…` + model card), `…-INT3`
+(rev `be01cd8e…`) and `…-INT2` (rev `903266cb…`). The TUI/`xeway get` downloads the complete staged pack from the
+public Hub into `MODELS_DIR` (no local re-quantization); uninstalled tiles show their staged pack bytes. The
+existing GGUF variants of Qwen3.8-Flash-Next stay unchanged.
+
+**Measured 2026-12-28** (one Arc Pro B70 `xe0`, local ext4 SSD, 32K context, int8 KV, MTP spec4, dynamic CPU vision,
+dev engine `xe0.2.23-3`, SHA-256 `9fe728ec…`; production untouched on `xe2:32124`, verified ready after every run):
+basic **5/5** native and baseline; INT3/INT2 basic smoke **5/5** each and expert gate bytes exact for layer0-expert0
+and layer47-expert511 vs source re-quantization. Matched bench (parallel 2, prefill 4096, 52 GiB resident budget,
+4 prompts × 512 tokens, median of 2 repeats): native **c=1 38.2 tok/s (37.2, 39.2); c=2 40.9 tok/s (40.9, 41.0)**
+vs Unsloth `UD-Q4_K_XL` **c=1 29.6 tok/s (30.4, 28.8); c=2 30.5 tok/s (30.6, 30.4)** (40 GiB budget earlier gave native 31.2 / 35.4). Fixed 24-question probe
+(thinking on): native **19/24** (greedy 10/12 + sampled 9/12; failures q4, q9, s9, s10, s11) vs baseline **20/24**
+(greedy 9/12 + sampled 11/12; q9, q10, s9 wrong and q11 timed out at the probe's 1200 s limit, counted not answered).
+Evidence: `/home/webadmin/model-staging/autoround/qwen38-flash-next-w4a16-xeway/`; details and format in
+[`docs/QWEN38_AUTOROUND_NATIVE.md`](docs/QWEN38_AUTOROUND_NATIVE.md). Only the one-B70 shape is measured here;
+smaller VRAM, more cards and Alchemist remain unmeasured (no local cap is baked into the catalog). Until the
+frozen-release gates pass the tiers are staged publicly, not release-qualified defaults.
 
 ### Swift 1.5 (UkisAI, GSQ-RCO)
 
@@ -423,31 +519,6 @@ B70 on a PCIe x4 link, UD-Q3_K_XL at 256K ran fastest at 28 (the engine's choice
 about 12% faster, long prompts 36% faster, short turns 25% faster. The best split moves with the quant, the context
 and the link, so a number measured on another machine is not a default.
 
-## Hy4-Flash (Maya)
-
-A large MoE on XeStrata's plain path, quantized by peasantsmith (Project Maya). It answers one chat at a time: its
-weights do not fit in VRAM, so the engine runs it with no parallel slots.
-
-### Hy4-Flash Maya (peasantsmith)
-
-`hy4-maya` · by peasantsmith's Maya quantizations of Hy4-Flash · [huggingface.co/peasantsmith/Hy4-Flash-Maya-GGUF](https://huggingface.co/peasantsmith/Hy4-Flash-Maya-GGUF)
-
-Text only (no vision tower); its MTP drafter is the sub-variant's file; Strata offers no batch slots for it, so concurrency above 1 is untested.
-
-– Vision · – Video · – Image gen · ✓ MTP drafts · – Batching
-
-| Quant | Download | In memory | 2 cards | Notes |
-| --- | ---: | ---: | --- | --- |
-| Maya-XS IQ2_XXS | 108.1 GB | 41.7 GiB | ✓ 512K × 1 | IQ2_XXS, 44.8 + 63.4 GB |
-| Maya-S IQ2_S | 116.3 GB | 49.3 GiB | ✓ 512K × 1 | IQ2_S, 53.0 + 63.4 GB |
-| Maya-M IQ3_XXS | 131.8 GB | 63.7 GiB | ~ 512K × 1 | IQ3_XXS, 68.4 + 63.4 GB |
-| Maya-L IQ4_XS | 152.9 GB | 83.4 GiB | ~ 512K × 1 | IQ4_XS, 89.5 + 63.4 GB |
-
-**Needs:** two 32 GB cards and 64 GB or more of RAM.
-
-**Measured** (Maya-M, 2 cards, MTP drafter Q8, `--spec 3`): layer split 23 gave prefill 652–669 tok/s and decode
-41 tok/s; split 24 gave 644 tok/s and 44 tok/s. A 2-hour soak test served 384 requests with no failures.
-
 ## NemoChonk Nano
 
 Mistral AI's 95B mixture-of-experts model (Mistral 5 Nano, 7B active): 32 gated delta-product layers, 8
@@ -468,6 +539,28 @@ whose BUILDINFO features list `nemochonk` (1.2.0 on) and `nemochonk-vision` for 
 `nemochonk-atomicchat` · GGUFs by AtomicChat · [huggingface.co/AtomicChat/NemoChonk-Nano-95B-A7B-Uncensored-GGUF](https://huggingface.co/AtomicChat/NemoChonk-Nano-95B-A7B-Uncensored-GGUF)
 
 `nemochonk-unbound` · Unbound GGUFs, Pixtral mmproj & MXFP4 MTP by nokeep labs · [huggingface.co/nokeepai/Mistral-5-Nano-95B-A7B-Unbound-GGUF](https://huggingface.co/nokeepai/Mistral-5-Nano-95B-A7B-Unbound-GGUF)
+
+GGUF-free native-pack migration: the geometry pin, converter and real packs are recorded in
+[`docs/NEMOCHONK_NATIVE_PACK.md`](docs/NEMOCHONK_NATIVE_PACK.md); the one XeWay Native entry
+(`nemochonk-autoround-native`) carries **INT4, INT3 and INT2** tiles.  All three keep the 224 gated-delta linears in
+`AutoRoundG64Rot128` (4-bit group-64 with H128 rotation, 4.25 bpw), exact BF16/F32 dense and MTP tensors, the source
+Pixtral `vision.bin`/`vision.txt` store (byte-identical embeddings to the qualified `mmproj-BF16.gguf`) and the
+`tekken.json`-derived tokenizer, while the 29 routed-expert layers × 512 experts (including MTP block 40) use
+AutoRound4/AutoRound3/AutoRound2 group-128 derived from the checkpoint's own MXFP4 experts (4.125/3.25/2.25 bpw).
+Public staged repos: `XeWay/NemoChonk-Nano-95B-A7B-AutoRound-Native-INT4` rev
+`ac677e09c4f3939bb951fdc99eb10a05d7adde93` (58,812,868,526 B),
+`XeWay/NemoChonk-Nano-95B-A7B-AutoRound-Native-INT3` rev
+`6f1ccab9f3c3f8306dcf4fd1ca836c14d896ed58` (48,595,543,936 B), and
+`XeWay/NemoChonk-Nano-95B-A7B-AutoRound-Native-INT2` rev
+`a366487b350f37d87bd2e5661d5d633aadf34abb` (36,918,601,539 B); the catalog/TUI downloads them prebuilt
+into `intel-NemoChonk-Nano-95B-A7B-W4A16-AutoRound-native` and its `-int3`/`-int2` siblings.  The engine loader,
+direct `AutoRoundG64Rot128` MMVQ/MMQ/CPU kernels and `AutoRound4/3/2` expert kernels, native MTP block loading, and
+the `nemochonk-autoround-native` catalog/TUI writer are implemented and host-tested.  The source AutoRound pack was
+local-qualified on 2× B70 (basic 7/7, tools 40/40, vision, 120K needle, fixed quality 21/24, decode 77.8/80.2 tok/s
+at c=1/c=2 against the Unbound comparator 80.8/82.6); all three tiers passed a two-B70 load/generate smoke
+(`tokens: 1035,1032`; INT4 189.6 s / 51.57 GiB, INT3 180.1 s / 42.05 GiB, INT2 137.5 s / 31.18 GiB on xe0+xe1,
+production on xe2 verified ready after each window), and full per-tier/frozen-release qualification remains open.
+The GGUF families remain the default NemoChonk route until that matrix is recorded.
 
 – Vision ✓ (CPU reader and GPU Dynamic Vision Loan on all layouts, solo and concurrent) · – Video · – Image gen · ✓ MTP drafts (a 5.1 GB file by ox-ox, fetched with the model) · ✓ Batching (1–16 time-sliced slots via `--batch N`, with prefix reuse & RAM/disk conversation cache)
 

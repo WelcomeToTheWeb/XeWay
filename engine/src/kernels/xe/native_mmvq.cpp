@@ -34,6 +34,7 @@
 // The CUDA file keeps separate ncols = 1 kernels and a multi-column kernel built to be bitwise equal to them; here
 // the multi-column kernel with NCOLS = 1 and the ncols = 1 layout (4 warps, 1 row, or 4 rows for small K) is the
 // single-column path, so both share one set of dot-product traits.  A warp is a sub-group of 32.
+#include "strata/kernels/autoround_g64.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/q8_act.hpp"
 #include "strata/kernels/iq_kernels.hpp"
@@ -399,6 +400,15 @@ void mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out
                     y + std::size_t(c0) * n_out, n_in, n_out, std::min(MAX_NCOLS, ncols - c0), stream);
         return;
     }
+    if constexpr (kWideFmt<F> < 0) {
+        if (ncols > 8) {   // no 9..16-column device image: 8-column exact calls, each column as in one call
+            const std::size_t col_bytes = std::size_t(n_in / Q8K) * sizeof(Q81Block);
+            for (int c0 = 0; c0 < ncols; c0 += 8)
+                mmvq<F>(weights, static_cast<const uint8_t*>(x_q8_1) + std::size_t(c0) * col_bytes,
+                        y + std::size_t(c0) * n_out, n_in, n_out, std::min(8, ncols - c0), stream);
+            return;
+        }
+    }
     const int layout = row_layout<F>(q, stream, weights, x_q8_1, y, n_in, n_out);
     switch (ncols) {
         case 1: launch_n<F, 1>(q, weights, x_q8_1, y, n_in, n_out, layout); break;
@@ -727,7 +737,8 @@ bool native_mmvq_supported(int ggml_type) noexcept {
            ggml_type == 10 || ggml_type == 11 ||
            ggml_type == 12 || ggml_type == 13 || ggml_type == 14 || ggml_type == 20 ||
            ggml_type == 23 || ggml_type == 42 || ggml_type == 142 || ggml_type == 16 || ggml_type == 17 || ggml_type == 18 ||
-           ggml_type == 21 || ggml_type == 22 || ggml_type == 29 || ggml_type == 19;
+           ggml_type == 21 || ggml_type == 22 || ggml_type == 29 || ggml_type == 19 ||
+           ggml_type == autoround_g64::kType;
 }
 
 std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out) {
@@ -749,6 +760,7 @@ std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out) {
     case 23: block_elems = 256; block_bytes = 136; break;
     case 42: block_elems = 64; block_bytes = 18; break;
     case 142: block_elems = 128; block_bytes = 34; break;
+    case autoround_g64::kType: block_elems = autoround_g64::kGroup; block_bytes = autoround_g64::kBlockBytes; break;
     case 16: case 17: case 18: case 19: case 21: case 22: case 29:
         block_elems = 256; block_bytes = (int) iq_row_bytes(ggml_type, 256); break;
     default: throw std::invalid_argument("unsupported native MMVQ GGML type");
@@ -776,6 +788,7 @@ bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void*
         return native_q8_0_rows_ok(n_in) && mmvq_pair<Q80RowTraits>(w1, w2, x_q8_1, y1, y2, n_in, n_out, ncols, stream, n_out2);
     case 23: return mmvq_pair<IQ4XSTraits>(w1, w2, x_q8_1, y1, y2, n_in, n_out, ncols, stream, n_out2);
     case 142: return mmvq_pair<PQ20Traits>(w1, w2, x_q8_1, y1, y2, n_in, n_out, ncols, stream, n_out2);
+    case autoround_g64::kType: return mmvq_pair<AR64Traits>(w1, w2, x_q8_1, y1, y2, n_in, n_out, ncols, stream, n_out2);
     default: return false;   // the K-quants' and i-quants' own kernels: two launches
     }
 }
@@ -834,6 +847,7 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
     case 23: mmvq<IQ4XSTraits>(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
     case 42: mmvq<Q20Traits>(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
     case 142: mmvq<PQ20Traits>(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
+    case autoround_g64::kType: mmvq<AR64Traits>(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
     // Q4_1, Q5_1 and the i-quants: their dot products are iq_kernels.cpp's (iq_gemv.hpp)
     case 3: iq_body<3>(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
     case 7: iq_body<7>(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
@@ -922,6 +936,7 @@ void native_mmvq_tune(int ggml_type, const void* weights, int n_in, int n_out, v
     case 23: mmvq_tune<IQ4XSTraits>(weights, n_in, n_out, stream, r); break;
     case 42: mmvq_tune<Q20Traits>(weights, n_in, n_out, stream, r); break;
     case 142: mmvq_tune<PQ20Traits>(weights, n_in, n_out, stream, r); break;
+    case autoround_g64::kType: mmvq_tune<AR64Traits>(weights, n_in, n_out, stream, r); break;
     case 3: iq_tune<3>(weights, n_in, n_out, stream); break;
     case 7: iq_tune<7>(weights, n_in, n_out, stream); break;
     case 16: iq_tune<16>(weights, n_in, n_out, stream); break;

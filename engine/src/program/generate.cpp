@@ -141,6 +141,7 @@
 #include "strata/core/window_rows.hpp"
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/artifact/model_spec.hpp"
+#include "strata/artifact/xeway_native.hpp"
 #include "strata/platform/direct_file.hpp"
 #include "strata/platform/memory.hpp"
 #include "strata/platform/numa_balancing.hpp"
@@ -3726,6 +3727,30 @@ int main(int argc, char** argv) {
         (o.mtp_max_t == 0 || o.mtp_max_t > (int) strata::kernels::kVerifyNarrowT))
         o.mtp_max_t = strata::kernels::kVerifyNarrowT;
     strata::core::layer_set_shared_early(!o.shared_late);
+    // A XeWay native pack (tools/autoround_qwen4_native.py) is identified by its manifest and model.meta;
+    // its dense/head/embedding weights are canonical engine forms and its PLE table is raw BF16 ple.bin.
+    const bool manifest_native = strata::artifact::is_xeway_native_pack_dir(o.pack);
+    if (manifest_native && !o.native_preset.empty()) {
+        std::fprintf(stderr, "xestrata generate: %s is a XeWay native pack; it does not take a GGUF --native shard\n",
+                     o.pack.c_str());
+        return 2;
+    }
+    bool ple_raw = false;
+    std::string ple_raw_format = "BF16";
+    if (manifest_native && !o.no_ple) {
+        const std::string native_ple = o.pack + "/ple.bin";
+        if (o.ple_gguf.empty()) {
+            o.ple_gguf = native_ple;
+            ple_raw = true;
+        } else if (o.ple_gguf == native_ple) {
+            ple_raw = true;
+        }
+    }
+    if (ple_raw && !std::filesystem::is_regular_file(o.ple_gguf)) {
+        std::fprintf(stderr, "xestrata generate: native pack %s has no raw PLE table at %s (use --no-ple only "
+                             "for the diagnostic ablation)\n", o.pack.c_str(), o.ple_gguf.c_str());
+        return 1;
+    }
     const bool is_mix = !o.native_preset.empty() && strata::rad::RadReader::probe_mix(o.native_preset);
     if (is_mix) {
         if (!o.no_ple && o.ple_gguf.empty()) {
@@ -3785,6 +3810,10 @@ int main(int argc, char** argv) {
         }
         // Plan v0.3 (24 Sep): the CPU experts stay on the VNNI kernel.  The llama.cpp-CPU-exact q8_0 contract
         // cost 27.0 vs 17.2 ms/token of pool time and G-C does not need it; `--cpu-oracle-q8-0` still selects it.
+    } else if (manifest_native) {
+        // Native pack: no GGUF --native / --ple-gguf shard is needed.  The experts are native Q4_0 blobs
+        // and the canonical dense/head/embedding loads from pack/index.txt + dense.bin.
+        o.stream_token = true;
     }
     if (o.logits_stride > 1 && (o.max_new != 1 || o.dump_logits.empty())) {
         std::fprintf(stderr, "xestrata generate: --logits-stride > 1 requires --max-new 1 and --dump-logits\n");
@@ -4004,6 +4033,35 @@ int main(int argc, char** argv) {
                          o.native_preset.c_str(), e.what());
             return 1;
         }
+    } else if (manifest_native) {
+        const std::string meta_path = o.pack + "/model.meta";
+        strata::artifact::XewayMeta meta;
+        strata::ModelSpec spec;
+        std::string meta_err;
+        if (!strata::artifact::read_xeway_meta(meta_path, meta, meta_err) ||
+            !strata::artifact::read_model_spec_meta(meta, spec, meta_err) ||
+            !strata::core::geometry_from_spec(spec, g, meta_err)) {
+            std::fprintf(stderr, "xestrata generate: %s: %s\n", meta_path.c_str(), meta_err.c_str());
+            return 1;
+        }
+        K = spec.n_expert_used;
+        gguf_rope_base = spec.rope_base;
+        gguf_rope_type = spec.rope_scaling_type;
+        gguf_rope_factor = spec.rope_scaling_factor;
+        gguf_rope_orig_ctx = spec.rope_scaling_orig_ctx;
+        std::string ple_meta_err;
+        if (strata::artifact::ple_consts_from_meta(meta, gguf_ple_consts, ple_meta_err)) {
+            has_gguf_ple_consts = true;
+            if (std::memcmp(gguf_ple_consts.vocab, strata::kernels::ple_artifact_consts().vocab,
+                            sizeof gguf_ple_consts.vocab) != 0)
+                std::fprintf(stderr, "xestrata generate: n-gram heads from %s (not the built-in Flash-Next table)\n",
+                             meta_path.c_str());
+        } else if (!ple_meta_err.empty()) {
+            std::fprintf(stderr, "xestrata generate: %s: %s\n", meta_path.c_str(), ple_meta_err.c_str());
+            return 1;
+        }
+        const std::string ple_fmt = meta.str("qwen4exp.ple.format");
+        if (!ple_fmt.empty()) ple_raw_format = ple_fmt;
     }
     // Plan v0.3 P6: where the experts live.  A native pack (tools/iq_pack.py: the IQ2_XS / IQ3_XXS files) keeps
     // every quantized tensor in its GGUF form, so it needs --native (the dense projections, head and embedding
@@ -4020,6 +4078,11 @@ int main(int argc, char** argv) {
         }
     }
     const bool native_pack = !is_mix && strata::kernels::cpu::expert_layout().native;
+    if (manifest_native && !native_pack) {
+        std::fprintf(stderr, "xestrata generate: %s is a XeWay native pack but has no usable native_experts.txt "
+                             "(or this build lacks STRATA_NATIVE_EXPERTS)\n", o.pack.c_str());
+        return 1;
+    }
     if (o.expert_cache_remote[0] > 0) {
         // Keep CUDA1's proven startup order: initialise its context before
         // allocating GPU0 weights or mapping the large host expert arena.
@@ -4240,25 +4303,29 @@ int main(int argc, char** argv) {
                      strata::env_get("NO_IQ256") == nullptr ? "AVX-2" : "ggml-cpu vec_dot (XESTRATA_NO_IQ256 set)");
     strata::core::NativeEmbed native_embed;
     if (native_pack) {
-        if (o.native_preset.empty() || o.spec < 2 || o.keep_canonical ||
+        if ((!manifest_native && o.native_preset.empty()) || o.spec < 2 ||
+            (!manifest_native && o.keep_canonical) ||
             (o.prefill_chunk <= 0 && o.tokens.size() > 1)) {
-            std::fprintf(stderr, "xestrata generate: %s is a native (IQ) pack: it needs --native SHARD1, --spec T (T >= 2) "
-                                 "and --prefill CHUNK\n", o.pack.c_str());
+            std::fprintf(stderr, "xestrata generate: %s is a native pack: it needs %s--spec T (T >= 2) "
+                                 "and --prefill CHUNK\n", o.pack.c_str(),
+                         manifest_native ? "" : "--native SHARD1, ");
             return 2;
         }
-        const auto embed_t0 = std::chrono::steady_clock::now();
-        if (!native_embed.load(o.embd_gguf.empty() ? o.native_preset : o.embd_gguf, g.n_embd, 248320, err)) {
-            std::fprintf(stderr, "xestrata generate: %s\n", err.c_str());
-            return 1;
+        if (!manifest_native) {
+            const auto embed_t0 = std::chrono::steady_clock::now();
+            if (!native_embed.load(o.embd_gguf.empty() ? o.native_preset : o.embd_gguf, g.n_embd, 248320, err)) {
+                std::fprintf(stderr, "xestrata generate: %s\n", err.c_str());
+                return 1;
+            }
+            strata::core::set_native_embed(&native_embed);
+            std::fprintf(stderr, "xestrata generate: native pack: %s experts (largest blob %.2f MB), token embedding "
+                                 "%s %s (%.0f MiB, %.1f s)\n",
+                         o.pack.c_str(), (double) strata::kernels::cpu::expert_layout().max_blob / 1e6,
+                         strata::ggml_type_name((uint32_t) native_embed.type()),
+                         native_embed.in_vram() ? "in VRAM" : "in mapped host memory",
+                         (double) native_embed.bytes() / 1048576.0,
+                         std::chrono::duration<double>(std::chrono::steady_clock::now() - embed_t0).count());
         }
-        strata::core::set_native_embed(&native_embed);
-        std::fprintf(stderr, "xestrata generate: native pack: %s experts (largest blob %.2f MB), token embedding "
-                             "%s %s (%.0f MiB, %.1f s)\n",
-                     o.pack.c_str(), (double) strata::kernels::cpu::expert_layout().max_blob / 1e6,
-                     strata::ggml_type_name((uint32_t) native_embed.type()),
-                     native_embed.in_vram() ? "in VRAM" : "in mapped host memory",
-                     (double) native_embed.bytes() / 1048576.0,
-                     std::chrono::duration<double>(std::chrono::steady_clock::now() - embed_t0).count());
     }
     // Plan v0.3 P1: tensors served in native form are not also loaded in canonical form (~2.7 GB of VRAM back
     // to the expert cache with --native).  `--keep-canonical` loads both, as before.
@@ -4270,12 +4337,14 @@ int main(int argc, char** argv) {
             return 1;
         }
         if (!o.native_head_gguf.empty()) skip.insert("output.weight");
-        // the PLE module validates its canonical key at construction (8 MB); a native pack has none to load
-        if (!native_pack) skip.erase("blk.1.ple_key.weight");
+        // the PLE module validates its canonical key at construction (8 MB); a legacy native pack (GGUF
+        // dense projections) has none to load, while a XeWay manifest native pack loads its canonical
+        // BF16 key, embedding and Q8_0 head from dense.bin.
+        if (!native_pack || manifest_native) skip.erase("blk.1.ple_key.weight");
         else if (!strata::core::NativeDense::keep_unquantized_ple_key(o.pack, skip, err)) {
             std::fprintf(stderr, "xestrata generate: %s\n", err.c_str()); return 1;
         }
-        if (native_pack) skip.insert("token_embd.weight");
+        if (native_pack && !manifest_native) skip.insert("token_embd.weight");
     }
     // ---- --layer-split auto: the split points, chosen before anything is loaded - from what this PC measures and
     // the sizes the files and the geometry give - so the placement then loads as an explicit one: each GPU's sessions
@@ -5336,6 +5405,13 @@ int main(int argc, char** argv) {
         }
         std::fprintf(stderr, "xestrata generate: %zu native projection matrices, %.2f MiB of weights, in %.1f s\n",
                      native_dense.tensor_count(), (double) native_dense.weight_bytes() / (1024.0 * 1024.0), load_s());
+    } else if (manifest_native && !o.keep_canonical) {
+        // XeWay native packs keep their hyper-connection down/up projections as canonical BF16 rows.  Build the same
+        // XESTRATA_HC_Q8 copies the GGUF NativeDense path uses, so the fused read takes the faster Q8 path here too.
+        if (!native_dense.load_hc_q8_only(wt, err)) {
+            std::fprintf(stderr, "xestrata generate: %s\n", err.c_str());
+            return 1;
+        }
     }
 
     // Plan v0.3 P3: the fused hyper-connection read; the per-stage and dump measurements need the unfused layout of R,
@@ -5808,6 +5884,11 @@ int main(int argc, char** argv) {
     float* ple_emb_dev = nullptr;
     float* ple_scratch = nullptr;
     if (!o.ple_gguf.empty()) {
+        auto open_ple = [&](const strata::kernels::PleIoOptions& opts, std::string& open_err) {
+            if (ple_raw)
+                return ple_table.open_raw(o.ple_gguf, ple_raw_format.c_str(), (int) g.ple_head_dim(), open_err, opts);
+            return ple_table.open(o.ple_gguf, open_err, opts);
+        };
         strata::kernels::PleIoOptions pio;
         pio.mode = o.ple_io == "mmap" || o.ple_io == "ram" ? strata::kernels::PleIo::Mmap : strata::kernels::PleIo::Direct;
         pio.lock = o.ple_io == "ram";   // upstream 12fd16c / 9ec069b
@@ -5826,7 +5907,7 @@ int main(int argc, char** argv) {
             pio.keepalive_window_s = kw != nullptr && *kw ? std::clamp(std::strtod(kw, nullptr), 1.0, 86400.0) : 60.0;
             if (pio.mode != strata::kernels::PleIo::Direct || !pio.io_thread) pio.keepalive_ms = 0;
         }
-        if (!ple_table.open(o.ple_gguf, err, pio)) {
+        if (!open_ple(pio, err)) {
             std::fprintf(stderr, "xestrata generate: %s\n", err.c_str());
             return 1;
         }
@@ -5856,7 +5937,7 @@ int main(int argc, char** argv) {
                 pio.lock = true;
                 pio.keepalive_ms = 0;
                 std::string ram_err;
-                if (ple_table.open(o.ple_gguf, ram_err, pio)) {
+                if (open_ple(pio, ram_err)) {
                     ple_auto_ram = true;
                     ple_lock_by_policy = ple_table.locked();
                     std::fprintf(stderr, "xestrata generate: --ple-io ram chosen by the residency policy (the table is %.1f "
@@ -5868,7 +5949,7 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "xestrata generate: resident PLE table failed (%s); keeping direct reads\n",
                                  ram_err.c_str());
                     pio = direct_pio;
-                    if (!ple_table.open(o.ple_gguf, err, pio)) {
+                    if (!open_ple(pio, err)) {
                         std::fprintf(stderr, "xestrata generate: %s\n", err.c_str());
                         return 1;
                     }
@@ -5907,7 +5988,7 @@ int main(int argc, char** argv) {
                         pio.mode = strata::kernels::PleIo::Mmap;
                         pio.keepalive_ms = 0;
                         std::string mmap_err;
-                        if (ple_table.open(o.ple_gguf, mmap_err, pio)) {
+                        if (open_ple(pio, mmap_err)) {
                             mmap_rps = ple_direct_rows_per_s(ple_table);
                             use_mmap = mmap_rps > rps * 1.05;   // a clear win, not run-to-run noise
                         } else {
@@ -5917,7 +5998,7 @@ int main(int argc, char** argv) {
                         if (!use_mmap) {   // back to the reads that were there: mmap must beat direct clearly
                             ple_table.close();
                             pio.mode = strata::kernels::PleIo::Direct;
-                            if (!ple_table.open(o.ple_gguf, err, pio)) {
+                            if (!open_ple(pio, err)) {
                                 std::fprintf(stderr, "xestrata generate: %s\n", err.c_str());
                                 return 1;
                             }
@@ -5930,7 +6011,7 @@ int main(int argc, char** argv) {
                             ple_table.close();
                             pio.mode = strata::kernels::PleIo::Mmap;
                             pio.keepalive_ms = 0;
-                            if (!ple_table.open(o.ple_gguf, err, pio)) {
+                            if (!open_ple(pio, err)) {
                                 std::fprintf(stderr, "xestrata generate: %s\n", err.c_str());
                                 return 1;
                             }
@@ -6161,8 +6242,24 @@ int main(int argc, char** argv) {
             return 1;
         }
         const strata::core::WeightRef* wo_s = st.wt.find("output.weight");
-        if (wo_s == nullptr ||
-            (last && !o.native_head_gguf.empty() && !st.head.load(o.native_head_gguf, g.n_embd, wo_s->ne1, err))) {
+        bool head_ok = wo_s != nullptr;
+        if (head_ok && last && manifest_native && o.native_head_gguf.empty()) {
+            // a XeWay native pack has no GGUF head shard: attach the pack's output.weight as the last stage's head
+            // (the same path the single-GPU native-pack branch uses), so layer-split MTP drafts can bind to it
+            if (wo_s->native_data != nullptr && wo_s->native_type >= 0) {
+                head_ok = st.head.attach(wo_s->native_data, wo_s->native_type, wo_s->ne0, wo_s->ne1, wo_s->bytes, err);
+                if (head_ok)
+                    std::fprintf(stderr, "xestrata generate: layer split, CUDA%d native pack head attached (%lld x %lld, "
+                                         "%llu bytes)\n", st.dev, (long long) wo_s->ne0, (long long) wo_s->ne1,
+                                 (unsigned long long) st.head.weight_bytes());
+            } else {
+                err = "the native pack has no usable output.weight for the last stage's head";
+                head_ok = false;
+            }
+        } else if (head_ok && last && !o.native_head_gguf.empty()) {
+            head_ok = st.head.load(o.native_head_gguf, g.n_embd, wo_s->ne1, err);
+        }
+        if (!head_ok) {
             std::fprintf(stderr, "xestrata generate: layer split, CUDA%d head: %s%s\n", st.dev,
                          wo_s == nullptr ? "output.weight is missing" : err.c_str(),
                          wo_s == nullptr ? "" : vram_free_note().c_str());
@@ -6218,10 +6315,13 @@ int main(int argc, char** argv) {
                (b0 == std::string::npos ? p0 : p0.substr(b0 + 1));
     };
     if (!o.tp_pack.empty()) {
-        if (o.tp_native.empty() || o.tp_device.empty() || (!o.mtp.empty() && o.tp_mtp.empty()) || multi_gpu ||
-            !native_pack) {
-            std::fprintf(stderr, "xestrata generate: the tensor-parallel layout needs --tp-native, --tp-device (and "
-                                 "--tp-mtp with --mtp), a native pack and no layer split\n");
+        // A GGUF model needs the second GGUF shard (--tp-native); a XeWay native pack has its own half pack on
+        // --tp-pack and no GGUF file, so it needs no --tp-native.
+        if ((!manifest_native && o.tp_native.empty()) || o.tp_device.empty() || (!o.mtp.empty() && o.tp_mtp.empty()) ||
+            multi_gpu || !native_pack) {
+            std::fprintf(stderr, "xestrata generate: the tensor-parallel layout needs --tp-device (and --tp-mtp with "
+                                 "--mtp), a native pack and no layer split%s\n",
+                         manifest_native ? "" : " (and --tp-native for a GGUF model shard)");
             return 2;
         }
         // not yet: the pipelined windows.  The prompt cache's checkpoints hold GPU 1's running state as their one
@@ -6304,6 +6404,12 @@ int main(int argc, char** argv) {
                 }
                 strata::gpu::free(hc_arena_t);
             }
+        } else if (manifest_native && !o.keep_canonical) {
+            // XeWay native pack: GPU 1 makes the same Q8_0 hyper-connection copies GPU 0 makes, on its own device.
+            if (!st.dense.load_hc_q8_only(st.wt, err)) {
+                std::fprintf(stderr, "xestrata generate: tensor parallel, CUDA%d: %s\n", st.dev, err.c_str());
+                return 1;
+            }
         }
         void* sbuf_t = nullptr;
         const bool session_ok = strata::gpu::alloc_device(&sbuf_t, strata::core::session_bytes(g, o.max_context, K, 0, -1)) &&
@@ -6316,8 +6422,19 @@ int main(int argc, char** argv) {
             return 1;
         }
         const strata::core::WeightRef* wo_t = st.wt.find("output.weight");
-        if (wo_t == nullptr ||
-            (!o.native_head_gguf.empty() && !st.head.load(tp_path(o.native_head_gguf), g.n_embd, wo_t->ne1, err))) {
+        bool head_t_ok = wo_t != nullptr;
+        if (head_t_ok && !o.native_head_gguf.empty())
+            head_t_ok = st.head.load(tp_path(o.native_head_gguf), g.n_embd, wo_t->ne1, err);
+        else if (head_t_ok && manifest_native) {
+            // The native pack's half carries the whole kind-6 output.weight; borrow it as GPU 1's native head so
+            // the split head and the split draft head can both run.
+            if (wo_t->native_data == nullptr || wo_t->native_type < 0)
+                err = "the native pack's output.weight has no native rows";
+            else
+                head_t_ok = st.head.attach(wo_t->native_data, wo_t->native_type, wo_t->ne0, wo_t->ne1, wo_t->bytes,
+                                           err);
+        }
+        if (!head_t_ok) {
             std::fprintf(stderr, "xestrata generate: tensor parallel, CUDA%d head: %s\n", st.dev,
                          wo_t == nullptr ? "output.weight is missing" : err.c_str());
             return 1;
@@ -6621,6 +6738,18 @@ int main(int argc, char** argv) {
         if (!wo->iq || !native_head.load_iqr(*wo->iq, wo->bytes, err)) {
             std::fprintf(stderr, "xestrata generate: MIX1 head: %s\n", err.c_str());
             return 1;
+        }
+    } else if (manifest_native && !multi_gpu) {
+        const strata::core::WeightRef* wo_native = wt.find("output.weight");
+        if (wo_native != nullptr && wo_native->native_data != nullptr && wo_native->native_type >= 0) {
+            if (!native_head.attach(wo_native->native_data, wo_native->native_type, wo_native->ne0, wo_native->ne1,
+                                    wo_native->bytes, err)) {
+                std::fprintf(stderr, "xestrata generate: %s\n", err.c_str());
+                return 1;
+            }
+            std::fprintf(stderr, "xestrata generate: native pack head attached (%lld x %lld, %llu bytes)\n",
+                         (long long) wo_native->ne0, (long long) wo_native->ne1,
+                         (unsigned long long) native_head.weight_bytes());
         }
     } else if (!o.native_head_gguf.empty() && !multi_gpu) {   // a layer split's head is on its last stage
         const auto head_t0 = std::chrono::steady_clock::now();
@@ -9519,7 +9648,7 @@ int main(int argc, char** argv) {
     if (tp_st) {
         GpuStage& st = *tp_st;
         const strata::core::OnDevice on(st.dev);
-        tp_src.set_gguf(o.tp_native);
+        if (!o.tp_native.empty()) tp_src.set_gguf(o.tp_native);
         if (!tp_src.open(o.tp_pack, g.n_layers, g.n_expert, err)) {
             std::fprintf(stderr, "xestrata generate: tensor parallel, CUDA%d experts: %s\n", st.dev, err.c_str());
             return 1;
@@ -15106,6 +15235,10 @@ int main(int argc, char** argv) {
             float req_temperature = 0.0f, req_top_p = 1.0f;
             int req_top_k = 20;   // the sampler's own default; the sampled path REQUIRES top_k in 1..64
             uint64_t req_seed = 0;
+            // A request with an explicit seed replays the same text: fixed min-p window rule (no timing-learned
+            // window sizes) and no prompt-lookup / copy-edit draft paths.  `req_deterministic` is set after the GEN
+            // keys are parsed.
+            bool req_deterministic = false;
             float req_min_p = 0.0f, req_penalty_repeat = 1.0f, req_penalty_freq = 0.0f, req_penalty_present = 0.0f;
             int req_penalty_last_n = 0;
             int req_no_repeat_ngram = 0;
@@ -15223,6 +15356,13 @@ int main(int argc, char** argv) {
                 kf.allowed = &req_allowed; kf.img_keys = &req_img_keys;
                 strata::program::parse_gen_keys(endp, kf, geni, &emb_path);
             }
+            req_deterministic = req_seed != 0;
+            if (req_deterministic) {
+                // seeded requests: a fixed window rule and no timing-dependent lookup paths, so a seed replays the
+                // same sampled text across starts and window schedules (draft_policy.hpp's determinism contract)
+                req_minp_rule = true;
+                req_spec_min_p = 0.0;
+            }
             std::vector<float> req_bias;
             std::string bias_error;
             if (req_bias_present &&
@@ -15310,6 +15450,7 @@ int main(int argc, char** argv) {
                 if (req_df2 != policy_is_df2) { std::swap(policy, policy_idle); policy_is_df2 = req_df2; }
             }
             const bool req_copy_hybrid =
+                !req_deterministic &&
                 strata::spec::HybridDraftController::enabled() && o.suffix_draft > 0 && !probe_running &&
                 copy_hybrid_policy.choose(req_kind, n, true) == strata::spec::DrafterPolicy::Second;
             hybrid_ctrl.reset_request();
@@ -16941,6 +17082,7 @@ int main(int argc, char** argv) {
                                  gumbel_policy.tps(req_kind_g, n, strata::spec::DrafterPolicy::First),
                                  gumbel_policy.tps(req_kind_g, n, strata::spec::DrafterPolicy::Second));
                 }
+                if (req_deterministic) req_gumbel = false;
                 strata::kernels::set_gumbel_auto(req_gumbel);
             }
             // per-request sampling for the verify window's head (greedy when temperature is absent)
@@ -17243,11 +17385,14 @@ int main(int argc, char** argv) {
             std::vector<int32_t> drafts(DS, 0), window((size_t) S), outv((size_t) S);
             std::vector<float> dprob(DS, 0.0f);
             std::vector<int32_t> sbuf((size_t) S, 0);
-            const bool sfx_on = o.suffix_draft > 0 || o.lookup_chain > 0;
-            const bool ngram_on = o.ngram_chain > 0;
+            const bool req_sfx = !req_deterministic && o.suffix_draft > 0;
+            const int req_lookup_chain = req_deterministic ? 0 : o.lookup_chain;
+            const bool sfx_on = req_sfx || req_lookup_chain > 0;
+            const bool ngram_on = !req_deterministic && o.ngram_chain > 0;
             strata::spec::NgramChain ngram_chain;
-            const bool copy_edit_on = strata::spec::CopyEditDrafter::copy_index_enabled() ||
-                                      strata::spec::CopyEditDrafter::edit_copy_enabled();
+            const bool copy_edit_on = !req_deterministic &&
+                                      (strata::spec::CopyEditDrafter::copy_index_enabled() ||
+                                       strata::spec::CopyEditDrafter::edit_copy_enabled());
             strata::spec::WideCopyController wide_ctrl(wide_calib, S);
             if (sfx_on) {
                 sfx.reset();
@@ -17267,7 +17412,7 @@ int main(int argc, char** argv) {
                 for (size_t i = 0; i < ids.size(); ++i) p32[i] = (int32_t) ids[i];
                 omega.reset(p32.data(), p32.size());
             }
-            if (o.lookup_chain > 0) {
+            if (req_lookup_chain > 0) {
                 extra_sources_reset();
                 for (int64_t t : ids) { const int32_t t32 = (int32_t) t; extra_sources_append(&t32, 1); }
             }
@@ -17574,7 +17719,7 @@ int main(int argc, char** argv) {
                     return v ? (float) std::strtod(v, nullptr) : 0.75f;
                 }();
                 auto pick_lookup = [&](PW& w, const int32_t* chain0) {
-                    if (o.suffix_draft <= 0 || w.seq == 0) return;
+                    if (!req_sfx || w.seq == 0) return;
                     const int k = sfx.propose(2 * S - 1, pl_sbuf.data());
                     const int match = sfx.last_match();
                     if (k <= 0 || pl_sbuf[0] != chain0[0]) return;
@@ -17938,7 +18083,7 @@ int main(int argc, char** argv) {
                         // waits for no chain, so a copied stretch runs window behind window.  The drafter only catches up
                         // A's cells, as the serial loop does in a round that needs no draft.
                         PW nB;
-                        if (lookup_run && B.lk && o.suffix_draft > 0 && pl_lookup_pon > 0.0f) {
+                        if (lookup_run && B.lk && req_sfx && pl_lookup_pon > 0.0f) {
                             const int kl = sfx.propose_after(B.tok + 1, B.T - 1, S, pl_sbuf.data());
                             if (kl >= 1) {
                                 nB.seq = B.seq + 1;
@@ -18135,7 +18280,7 @@ int main(int argc, char** argv) {
                 if (copy_edit_on && !first_window) {
                     ce = copy_edit.propose(S_req - 1, strata::spec::kWideCopyMaxTokens - 1);
                 }
-                if (o.suffix_draft > 0 && !first_window) {
+                if (req_sfx && !first_window) {
                     copy_prop = sfx.propose_copy(strata::spec::SuffixDrafter::kMaxCopyDrafts, copy64_buf.data());
                     const int k = std::min(copy_prop.n, S - 1);
                     for (int i = 0; i < k; ++i) sbuf[(size_t) i] = copy64_buf[(size_t) i];
@@ -18222,11 +18367,11 @@ int main(int argc, char** argv) {
                 }
                 // --lookup-chain: what followed an earlier occurrence of the context + the MTP's drafts, after them
                 int chain_n = 0, cm = 0;
-                if (o.lookup_chain > 0 && !first_window && !from_sfx && T < S_req) {
+                if (req_lookup_chain > 0 && !first_window && !from_sfx && T < S_req) {
                     int csrc = -1;
                     const int nt = chain_tail(sfx, drafts.data(), T - 1, ctail);
                     chain_n = strata::spec::propose_from_sources(lookup_src, ctail.data(), nt, T - 1,
-                                                                 std::min(o.lookup_chain, S_req - T), o.lookup_chain_min,
+                                                                 std::min(req_lookup_chain, S_req - T), o.lookup_chain_min,
                                                                  cbuf.data(), &cm, &csrc);
                     // the policy keeps the chained tokens that pay at this machine's measured window costs
                     if (chain_n > 0 && !chain_fixed) {
@@ -18676,7 +18821,7 @@ int main(int argc, char** argv) {
                     if (ngram_on) ngram_chain.append(outv[(size_t) i]);
                     if (copy_edit_on) copy_edit.append(outv[(size_t) i]);
                     if (strata::spec::OmegaTreeBuilder::enabled()) omega.observe_committed(outv[(size_t) i]);
-                    if (o.lookup_chain > 0) extra_sources_append(&outv[(size_t) i], 1);
+                    if (req_lookup_chain > 0) extra_sources_append(&outv[(size_t) i], 1);
                     cur_phase = strata::program::step_phase(req_ps, cur_phase, outv[(size_t) i]);
                     eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outv[(size_t) i]) != o.eos_ids.end();
                 }
@@ -18967,8 +19112,10 @@ int main(int argc, char** argv) {
                         df2.note_rows(window.data(), a + 1, p);
                     }
                 } else if (!drafted && cur_mtp) {
+                    // The single-sync dev chain has no TP peer path yet: on tensor parallel use draft(), which
+                    // runs GPU 1's half on its worker beside GPU 0 (the seeded fixed-window requests take it).
                     const bool use_dev_chain = req_minp_rule && req_spec_min_p <= 0.0 && S_mtp_r >= 2 &&
-                                               !strata::core::MtpDrafter::top2_env();
+                                               !strata::core::MtpDrafter::top2_env() && !tp_st;
                     if (use_dev_chain) {
                         drafted = mtp.draft_chain_submit(ran_tree ? (a + 1) : T, outv.data(), p, a, S_mtp_r - 1, err);
                         mtp_chain_pending = drafted;
@@ -19111,7 +19258,7 @@ int main(int argc, char** argv) {
             if (df2_loaded && req_kind != 0 && req_probe == -2)   // --draft auto learn: this request's measured decode speed
                 drafter_policy.observe(req_kind, n, req_df2 ? strata::spec::DrafterPolicy::Df2
                                                             : strata::spec::DrafterPolicy::Mtp, produced_n, decode_ms);
-            if (o.suffix_draft > 0 && strata::spec::HybridDraftController::enabled() && req_kind != 0 &&
+            if (req_sfx && strata::spec::HybridDraftController::enabled() && req_kind != 0 &&
                 req_probe == -2 && !req_off && decode_ms > 0.0)
                 copy_hybrid_policy.observe(req_kind, n,
                                            req_copy_hybrid ? strata::spec::DrafterPolicy::Second
@@ -19455,7 +19602,7 @@ int main(int argc, char** argv) {
             if (sfx_windows > 0)
                 std::fprintf(stderr, "xestrata serve: suffix drafts: %lld windows, %lld of %lld drafts accepted\n",
                              (long long) sfx_windows, (long long) sfx_ok, (long long) sfx_drafts);
-            if (o.lookup_chain > 0)
+            if (req_lookup_chain > 0)
                 std::fprintf(stderr, "xestrata serve: lookup chain: %lld of %lld windows, %lld of %lld chained drafts accepted\n",
                              (long long) chain_windows, (long long) dec_windows, (long long) chain_ok, (long long) chain_drafts);
             if (strata::env_get("SPEC_DEPTH") != nullptr)
@@ -21497,7 +21644,7 @@ int main(int argc, char** argv) {
                 }
             } else if (!drafted && cur_mtp) {
                 const bool use_dev_chain = minp_rule && o.spec_min_p <= 0.0 && S_mtp >= 2 &&
-                                           !strata::core::MtpDrafter::top2_env();
+                                           !strata::core::MtpDrafter::top2_env() && !tp_st;
                 if (use_dev_chain) {
                     drafted = mtp.draft_chain_submit(ran_tree ? (a + 1) : T, outv.data(), p, a, S_mtp - 1, err);
                     mtp_chain_pending = drafted;

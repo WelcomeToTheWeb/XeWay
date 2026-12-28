@@ -26,6 +26,9 @@
 #include "strata/core/vision.hpp"
 
 #include "strata/artifact/gguf_reader.hpp"
+#include "strata/artifact/xeway_meta.hpp"
+#include "strata/artifact/xeway_native.hpp"
+#include "strata/artifact/xeway_tensor_store.hpp"
 #include "strata/artifact/strata_manifest.hpp"
 #include "strata/artifact/rad_reader.hpp"
 #include "strata/artifact/yskn.hpp"
@@ -131,6 +134,15 @@ bool parse_ids(std::string_view text, std::vector<int32_t>& out) {
 // Throws when the file cannot be opened (missing, unreadable, or refused by the reader, as a GGUF or .strata with
 // bytes after its data).
 std::string architecture(const std::string& path) {
+    if (std::filesystem::is_directory(path) && strata::artifact::is_xeway_native_pack_dir(path)) {
+        strata::artifact::XewayMeta xm;
+        strata::ModelSpec spec;
+        std::string err;
+        if (!strata::artifact::read_xeway_meta(path + "/model.meta", xm, err) ||
+            !strata::artifact::read_model_spec_meta(xm, spec, err))
+            throw std::runtime_error(err);
+        return spec.arch_name;
+    }
     if (std::filesystem::is_directory(path) && strata::core::ernie5_5::is_ernie5_5_dir(path)) return "ernie5_5_moe";
     if (std::filesystem::is_directory(path) && strata::is_suzume_safetensors_dir(path)) return "suzume";
     if (strata::artifact::is_strata_file(path)) {
@@ -167,6 +179,7 @@ bool is_ernie_arch(const std::string& arch) {
 // load, so the dense products' W8A8 choice (Gemm::llm_w8a8) and the int8 library it may load land before the
 // weights take the room.  A key it does not carry reads as 0 (a dense model's, model_spec.hpp).
 bool dense_gguf(const std::string& path, const std::string& arch) {
+    if (std::filesystem::is_directory(path) && strata::artifact::is_xeway_native_pack_dir(path)) return false;
     if (arch.empty() || is_ernie_arch(arch) || arch == "suzume" || strata::artifact::is_strata_file(path) ||
         strata::artifact::is_yskn_text_file(path) || strata::rad::RadReader::probe(path) ||
         strata::rad::RadReader::probe_mix(path))
@@ -185,6 +198,10 @@ bool dense_gguf(const std::string& path, const std::string& arch) {
 // Muse Glimmer defaults to EOT only; an explicit --eos-ids list never comes through this default loader.
 std::vector<int32_t> eos_tokens(const std::string& path, const std::string& arch) {
     std::vector<int32_t> ids;
+    if (std::filesystem::is_directory(path) && strata::artifact::is_xeway_native_pack_dir(path)) {
+        if (arch == "nemochonk") return {2};   // </s> in the pack's tekken.json (special rank 2)
+        return {};
+    }
     if (std::filesystem::is_directory(path) && strata::core::ernie5_5::is_ernie5_5_dir(path)) return {2, 8};
     if (std::filesystem::is_directory(path) && strata::is_suzume_safetensors_dir(path)) {
         std::ifstream f(std::filesystem::path(path) / "config.json", std::ios::binary);
@@ -252,6 +269,23 @@ std::vector<int32_t> eos_tokens(const std::string& path, const std::string& arch
 
 // The id of the token spelled `text` in the GGUF's vocabulary, -1 when it has none
 int32_t token_id(const std::string& path, const char* text) {
+    if (std::filesystem::is_directory(path) && strata::artifact::is_xeway_native_pack_dir(path)) {
+        if (text == nullptr) return -1;
+        std::ifstream f(std::filesystem::path(path) / "tokenizer" / "tekken.json", std::ios::binary);
+        if (!f) return -1;
+        const std::string all((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        const std::string needle = std::string("\"token_str\": \"") + text + "\"";
+        const size_t at = all.find(needle);
+        if (at == std::string::npos) return -1;
+        const size_t rank_pos = all.rfind("\"rank\":", at);
+        if (rank_pos == std::string::npos) return -1;
+        const char* q = all.c_str() + rank_pos + 7;
+        while (*q == ' ' || *q == '\t') ++q;
+        char* end = nullptr;
+        const long v = std::strtol(q, &end, 10);
+        if (end == q || v < 0 || v > 1000000000) return -1;
+        return (int32_t) v;
+    }
     if (strata::artifact::is_strata_file(path) || strata::artifact::is_yskn_text_file(path)) return -1;
     if (strata::rad::RadReader::probe(path) || strata::rad::RadReader::probe_mix(path)) {
         strata::rad::RadReader rd;
@@ -1412,6 +1446,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
         int64_t reply0 = 0;            // where its reply began in `ids` (the penalty window's start)
         int64_t prompt_len = 0;        // NemoChonk: prompt length of the turn held in this slot (for park vs next-turn)
         bool no_mtp = false;           // NemoChonk: draft=off, no MTP head, or active grammar
+        int64_t draft_accepted = 0, draft_offered = 0, draft_evaluated = 0;   // this slot's MTP counters (BDONE)
         bool req_ckpt = true;          // NemoChonk: ckpt=1 allows parking & disk save; ckpt=0 stays transient on slot
         std::unique_ptr<strata::core::Grammar> grammar;
         std::vector<uint32_t> grammar_row;
@@ -1428,8 +1463,9 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
         s.active = s.stop = false;
         s.held = true;
         if (s.grammar) s.grammar->stop();
-        std::printf("BDONE %d %lld %s %.1f\n", (int) b, (long long) s.produced, why,
-                    std::chrono::duration<double, std::milli>(Clock::now() - s.t0).count());
+        std::printf("BDONE %d %lld %s %.1f %lld %lld %lld\n", (int) b, (long long) s.produced, why,
+                    std::chrono::duration<double, std::milli>(Clock::now() - s.t0).count(),
+                    (long long) s.draft_accepted, (long long) s.draft_offered, (long long) s.draft_evaluated);
     };
     // --batch-groups (batch_groups.hpp, Qwen3.8-Flash-Next's rule): with a layer split the slots in groups pipelined
     // through the stages, each stage on another group at once (pipe_step); their windows carry no drafts, so
@@ -1516,8 +1552,12 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
             const int64_t step_lim = std::min<int64_t>(left, (g_on || s.no_mtp) ? 1 : opt.max_t);
             std::vector<int32_t> out((size_t) std::max<int64_t>(1, step_lim));
             int n_emit = 0;
+            const int64_t acc0 = model.spec_accepted(), off0 = model.spec_drafted(), ev0 = model.spec_evaluated();
             if (!model.spec_step(eos, step_lim, out.data(), n_emit, nullptr, berr))
                 return false;
+            s.draft_accepted += model.spec_accepted() - acc0;
+            s.draft_offered += model.spec_drafted() - off0;
+            s.draft_evaluated += model.spec_evaluated() - ev0;
             if (n_emit <= 0) {
                 berr = "nemochonk slot " + std::to_string(b) + " made no decode progress";
                 return false;
@@ -1603,7 +1643,10 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
             if (two) {
                 // the draft's row stays in the state when it was the token taken and the slot read it (it did not end
                 // there); else the slot's recurrent states go back to its first row's
+                bs[b].draft_offered += 1;
+                if (going) bs[b].draft_evaluated += 1;
                 if (going && outs[i] == d) {
+                    bs[b].draft_accepted += 1;
                     going = take(b, outs[i + 1]);
                     kept = 2;
                 } else if (!model.slot_rollback((int) b, berr)) {
@@ -2682,6 +2725,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
             sl.reply0 = reply0;
             sl.prompt_len = (!req_ckpt && keep_ckpt) ? prev_prompt_len : n;
             sl.no_mtp = no_mtp;
+            sl.draft_accepted = sl.draft_offered = sl.draft_evaluated = 0;
             sl.req_ckpt = keep_ckpt;
             sl.ids = std::move(ids);
             sl.keys = std::move(keys);

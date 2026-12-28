@@ -5,6 +5,11 @@ SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
 -->
 # XeStrata
 
+> **XeWay の対象範囲:** これは上流 XeStrata から引き継いだエンジンのドキュメントです。XeWay では **Intel Arc
+> （Alchemist / Battlemage、Linux）のみ** をサポートします。以下の NVIDIA・AMD・Windows に関する記述は上流の
+> 経緯であり、XeWay のサポート対象外です。詳細は
+> [`../docs/INTEL_SUPPORT_CONTRACT.md`](../docs/INTEL_SUPPORT_CONTRACT.md) を参照してください。
+
 [English](README.md) | 日本語
 
 **XeStrata は、自分の PC 1 台で ChatGPT 級の体験を完結させるローカル AI プラットフォームです。**

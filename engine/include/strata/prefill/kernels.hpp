@@ -196,6 +196,9 @@ void to_bf16(const float* x, uint16_t* y, int64_t n, void* stream, uint16_t* ylo
 /// bf16 -> fp16 bits, n elements, finite values past FP16's range saturated at +-65504 (Inf and NaN stay): exact for
 /// every value in FP16's normal range (Gemm::bf16 through FP16)
 void bf16_to_f16(const uint16_t* x, uint16_t* y, int64_t n, void* stream);
+/// fp16 bits -> bf16 bits, n elements (nearest-even through float).  Used when a canonical BF16 weight matrix takes
+/// the prompt path's FP16 activations (Gemm::bf16_with_f16_act).
+void f16_to_bf16(const uint16_t* x, uint16_t* y, int64_t n, void* stream);
 /// y = fp32(fp16(x)): what an FP16 store of x would read back (the FP16 indexer-key experiment)
 void round_f16(const float* x, float* y, int64_t n, void* stream);
 /// Expert blob -> FP16 (Q2_0 values are exact in FP16).

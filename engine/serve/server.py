@@ -2433,12 +2433,25 @@ class StrataEngine:
 
     def _apply_bdone(self, f: list[str]) -> None:
         """BDONE counts the admission token too, but its clock starts after the admission's DONE: the slot time includes
-        the admission time and the token is not counted twice; a figure the engine never reported stays unknown."""
+        the admission time and the token is not counted twice; a figure the engine never reported stays unknown.
+        A slot's MTP counters follow the clock (drafts accepted, offered, evaluated), as the DONE line's fields do."""
         if len(f) >= 5 and isinstance(self.last, dict):
             admission_ms = self.last.get("decode_ms")
-            self.last = {**self.last, "finish": f[3],
-                         "decode_ms": admission_ms + float(f[4]) if admission_ms is not None else None,
-                         "generated": int(f[2]) if f[2].isdigit() else None}
+            update = {"finish": f[3],
+                      "decode_ms": admission_ms + float(f[4]) if admission_ms is not None else None,
+                      "generated": int(f[2]) if f[2].isdigit() else None}
+            if len(f) >= 8:
+                try:
+                    update.update(drafts_accepted=int(f[5]), drafts_offered=int(f[6]),
+                                  drafts_evaluated=int(f[7]))
+                except ValueError:
+                    pass
+            elif len(f) >= 7:
+                try:
+                    update.update(drafts_accepted=int(f[5]), drafts_offered=int(f[6]))
+                except ValueError:
+                    pass
+            self.last = {**self.last, **update}
 
     def _bdone_after_eos(self, slot: int, wait_s: float = 2.0):
         """#1869: a request in a slot whose consumer left at the stop token has its BDONE right behind it (the engine

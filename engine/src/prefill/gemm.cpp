@@ -659,6 +659,10 @@ Gemm::~Gemm() {
         core::graph_epoch_bump();
         strata::gpu::free(tc_x_);
     }
+    if (bf16_x_) {
+        core::graph_epoch_bump();
+        strata::gpu::free(bf16_x_);
+    }
 }
 
 void Gemm::init_external(void* stream, uint16_t* scratch, int64_t scratch_elems) {
@@ -788,6 +792,26 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
         strata::kernels::xmx_gemm(XmxType::bf16, X, W, Y, T, N, K, ldy, stream_, accumulate);
     else
         strata::kernels::gemm_rows(XmxType::bf16, X, W, Y, T, N, K, ldy, stream_, accumulate);
+}
+
+void Gemm::bf16_with_f16_act(const uint16_t* X_f16, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K,
+                              int64_t ldy) {
+    if (T <= 0 || N <= 0 || K <= 0) return;
+    if (ldy <= 0) ldy = N;
+    const int64_t need = T * K;
+    if (bf16_x_elems_ < need) {
+        if (stream_ != nullptr && strata::gpu::is_capturing(stream_))
+            throw std::runtime_error("Gemm::bf16_with_f16_act: activation scratch not allocated before capture");
+        if (bf16_x_) {
+            core::graph_epoch_bump();
+            strata::gpu::free(bf16_x_);
+        }
+        bf16_x_ = static_cast<uint16_t*>(strata::gpu::alloc_device((size_t) need * sizeof(uint16_t)));
+        bf16_x_elems_ = bf16_x_ ? need : 0;
+        if (!bf16_x_) throw std::runtime_error("Gemm::bf16_with_f16_act: activation scratch allocation failed");
+    }
+    f16_to_bf16(X_f16, bf16_x_, need, stream_);
+    bf16(bf16_x_, W, Y, T, N, K, ldy);
 }
 
 bool Gemm::iqr_signed_i8(const strata::kernels::iqr::WeightDev& w, ActView x, ActView y, ActView x16) {
