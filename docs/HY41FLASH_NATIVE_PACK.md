@@ -99,6 +99,13 @@ Built from the pinned `intel-ai/Hy4.1-flash-MXFP4-AutoRound` checkpoint (217,889
   3 greedy tokens in 5.06 s (0.59 tok/s with experts streamed from the SSD; not a performance
   result). The pack ran end to end through the native loader and prompt/decode paths; full
   capability/quality/throughput qualification is still pending.
+- **Private staging:** the MXFP4 pack is staged at `XeWay/Hy4.1-Flash-AutoRound-Native-MXFP4`
+  (revision `1999b68a21c8f13f26a7a74deefb995041fd56a6`), wired as the prebuilt repo for its catalog
+  tile. Derived tiers are packaged locally from the base pack's MXFP4 experts with the same layout
+  and exact quantization; their packs are 211,428,388,530 B (INT4), 195,177,557,681 B (INT3) and
+  176,605,179,566 B (INT2), each reusing the base dense/PLE/meta files through symlinks. Their
+  staging revs are added when uploaded. The local source checkpoint was removed after the base pack
+  and tiers were built.
 
 ## Tests
 
