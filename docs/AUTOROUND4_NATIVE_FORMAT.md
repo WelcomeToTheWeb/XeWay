@@ -1,7 +1,7 @@
 # Native AutoRound W4A16 group-128 format (`AutoRound4`)
 
 Updated: 2026-12-27. Status: **qualified XeWay Native INT4 artifact** (Tier A Intel-native safetensors pack): frozen,
-catalog-promoted and uploaded privately to `XeWay/Model-INTx-Autoround` after the gates below.
+catalog-promoted and uploaded publicly to `XeWay/Qwen4-35B-A3B-AutoRound-Native-INT4` after the gates below.
 
 This is XeWay's Intel-native expert format for the `intel-ai/Qwen4-35B-A3B-W4A16-BF16PLE-AutoRound` checkpoint.
 It keeps the checkpoint's packed AutoRound words and one FP16 scale per 128 values instead of re-encoding experts as
@@ -71,7 +71,7 @@ python3 tools/autoround_qwen4_native.py \
   `691f63ba2d81f30ca7582b2c170ca5241f35ffcaa00ad0c280a7ef66169a887a`; `MANIFEST.sha256` 544/544 OK, SHA-256
   `0b28c7a395f67cb4f695a03abc3009e29ee777a82b1f560c311975173f93b241`); frozen-release server smoke on the frozen
   pack (`release_smoke_hcq8/`) loaded in 32.02 s and answered `4`.
-- Private Hub artifact: `XeWay/Model-INTx-Autoround` (private verified; `README.md`, `LICENSE`, and the frozen pack
+- Public Hub artifact: `XeWay/Qwen4-35B-A3B-AutoRound-Native-INT4` (public; `README.md`, `LICENSE`, and the frozen pack
   files with `xeway_model.json`; pack commit `4db5f31750edbbab04ce0743e1aecc9b8d881ae1`, model card refreshed with
   the final HC_Q8 results at commit `c7592c962c166d8a001f848bcc4f57bf788c3f07` and the tensor-parallel
   support/results at commit `bab8c623984c6d578c107d7c1c3e07a627efabce` and MXFP4/helper/sidecar/TUI update at commit
@@ -241,16 +241,16 @@ experiments were superseded on 2026-12-28.  The catalog INT3/INT2 packs are now 
 compressed-tensors checkpoint's own INT4 expert weights (`intel-ai/Qwen4-35B-A3B-W4A16-BF16PLE-AutoRound`, revision
 `98de0d6ff9b8407189f1f2c6d505c1c3243fdb3d`; `--tier-model` same checkpoint) with `--reuse-pack
 /home/webadmin/xeway-native-auto-round-ar4-v1`, so dense/PLE/vision/MTP/tokenizer are shared and only
-`experts.bin`/`native_experts.txt`/manifest are new.  The complete packs are staged privately on the Hub and wired
+`experts.bin`/`native_experts.txt`/manifest are new.  The complete packs are staged publicly on the Hub and wired
 into the one XeWay Native family entry (`qwen4-35b-autoround-native`, INT4/INT3/INT2 tiles):
 
-| Tier | Private staged repository (pack files) | Expert bytes | Pack bytes (files + manifest) | Manifest SHA-256 |
+| Tier | Public staged repository (pack files) | Expert bytes | Pack bytes (files + manifest) | Manifest SHA-256 |
 |---|---|---:|---:|---|
-| INT4 | `XeWay/Model-INTx-Autoround` rev `251c3f724993b24ecfeda8dd4abf39bb8839cd76` | 16,609,443,840 B | 44,172,796,674 B | `xeway_model.json` in repo |
-| INT3 | `XeWay/Qwen4-35B-A3B-AutoRound-Native-INT3` rev `65c530d6d5b837923e1daa5c6fe8d2588b57aba9` | 13,086,228,480 B | 40,649,581,590 B | `4f17d8a4a14dae89faebe923ed6deab6a0fd4fbe0a259ebd2050609519ed5593` |
-| INT2 | `XeWay/Qwen4-35B-A3B-AutoRound-Native-INT2` rev `c3d7c3f2690091a3a511530b27fa9afa270b702b` | 9,059,696,640 B | 36,623,049,695 B | `f91dc6ef9037f90e4e8137b0a07d6be02a72971932ae59d0c20c249b436ad21d` |
+| INT4 | `XeWay/Qwen4-35B-A3B-AutoRound-Native-INT4` rev `64a617d17ab977a2fd406132563b4e57de79caea` | 16,609,443,840 B | 44,172,796,674 B | `xeway_model.json` in repo |
+| INT3 | `XeWay/Qwen4-35B-A3B-AutoRound-Native-INT3` rev `ebbc2d0332eeeaf0f55a0102e433362056524207` | 13,086,228,480 B | 40,649,581,590 B | `4f17d8a4a14dae89faebe923ed6deab6a0fd4fbe0a259ebd2050609519ed5593` |
+| INT2 | `XeWay/Qwen4-35B-A3B-AutoRound-Native-INT2` rev `ed71770ad557501cd1b43d56373dcc54c5f9b103` | 9,059,696,640 B | 36,623,049,695 B | `f91dc6ef9037f90e4e8137b0a07d6be02a72971932ae59d0c20c249b436ad21d` |
 
-The INT4/INT3/INT2 tiles download the complete staged pack from those private repositories via the TUI/`xeway get`
+The INT4/INT3/INT2 tiles download the complete staged pack from those public repositories via the TUI/`xeway get`
 (no local re-quantization or upstream checkpoint download is needed for Qwen4 now).  INT3/INT2 bytes were built and
 uploaded; full quality/speed gates for those two tiers remain open, so INT4 stays the qualified primary pack and
 MXFP4 stays the qualified alternative.  MXFP8/FP8 compressed-tensors checkpoints remain on the vLLM-XPU sidecar path.
@@ -331,7 +331,7 @@ disk check, SHA-256 verification, source checkpoint kept for rebuilds).
 | Tier | Upstream checkpoint status (2026-12-27) | Native engine status |
 |---|---|---|
 | INT4 W4A16 | `intel-ai/Qwen4-35B-A3B-W4A16-BF16PLE-AutoRound` present | **implemented and qualified** (`AutoRound4`, this pack) |
-| INT8 / INT3 / INT2 | no AutoRound-calibrated INT8/3/2 checkpoint published; INT3/INT2 are quantized from Qwen4's own AutoRound INT4 experts | **native formats/kernels implemented** (`AutoRound8/3/2`, parity pass); INT3/INT2 packs staged privately and wired as tiles; INT8 tile planned; full INT3/INT2 quality/speed gates remain open |
+| INT8 / INT3 / INT2 | no AutoRound-calibrated INT8/3/2 checkpoint published; INT3/INT2 are quantized from Qwen4's own AutoRound INT4 experts | **native formats/kernels implemented** (`AutoRound8/3/2`, parity pass); INT3/INT2 packs staged publicly and wired as tiles; INT8 tile planned; full INT3/INT2 quality/speed gates remain open |
 | MXFP4 | `MXFP4-AutoRound`, `MXFP4-Tuning-AutoRound` present (`compressed-tensors`, E2M1 + E8M0/32) | **implemented and qualified** (`kNativeMxfp4` BlockX8 + MXFP8 PLE decoded to Q8_0; real pack, parity/load/core/tools/vision/quality/bench above); catalog/TUI selectable with trade-off note (AR4 remains primary) |
 | MXFP8 | `MXFP8-AutoRound` present (`compressed-tensors`, E4M3 + UE8M0/32) | not yet wired for the Qwen4 native pack (writer refuses MXFP8 experts; use the vLLM-XPU sidecar) |
 | FP8 generic | — | native FP8/compressed-tensors kernels remain deferred (sidecar/GGUF path) |

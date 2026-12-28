@@ -219,9 +219,9 @@ than Q4_0 repack; per-file SHA-256 in `xeway_model.json`), linked at
 `python3 tools/autoround_qwen4_native.py --model <checkpoint> --out <dir> --q8-dense --mtp-experts q8_0 --ple-format q8_0 --expert-tiers tools/tier_plans/qwen4-35b-autoround-ar4.json`.
 `xeway get qwen4-35b-autoround-native INT4` writes a config that reads only `--pack`, with the pack's native MTP
 drafts and dynamic vision.  One XeWay Native catalog entry (`qwen4-35b-autoround-native`) carries the INT4, INT3
-and INT2 tiles; staged public repositories are `XeWay/Model-INTx-Autoround` (INT4, rev `251c3f72…`),
-`XeWay/Qwen4-35B-A3B-AutoRound-Native-INT3` (rev `65c530d6…`) and
-`XeWay/Qwen4-35B-A3B-AutoRound-Native-INT2` (rev `c3d7c3f2…`).  The INT3/INT2 packs are derived from the same
+and INT2 tiles; staged public repositories are `XeWay/Qwen4-35B-A3B-AutoRound-Native-INT4` (INT4, rev `64a617d1…`),
+`XeWay/Qwen4-35B-A3B-AutoRound-Native-INT3` (rev `ebbc2d03…`) and
+`XeWay/Qwen4-35B-A3B-AutoRound-Native-INT2` (rev `ed71770a…`).  The INT3/INT2 packs are derived from the same
 AutoRound checkpoint's own INT4 expert weights, not another model's quantization; their complete staged packs are
 downloaded directly by the TUI/`xeway get`.
 
@@ -282,10 +282,10 @@ in 28.02 s (`mxfp4_qual/release_smoke/`). **Trade-off:** slightly lower fixed-pr
 `qwen4-35b-autoround-vllm` · Intel AutoRound W4A16 safetensors served directly by stock vLLM-XPU · source: `intel-ai/Qwen4-35B-A3B-W4A16-BF16PLE-AutoRound` · Apache-2.0
 
 The same checkpoint as the local AutoRound variant, without GGUF conversion. A pinned byte-identical public mirror is
-at **`XeWay/Qwen4-35B-A3B-W4A16-AutoRound`** (upstream revision `98de0d6…`; 39 checkpoint files, 65.9 GB; model card
-plus preserved `UPSTREAM_README.md`; commit `8eae6e70…`). Download it manually to the local path (XeWay does not
+at **`XeWay/Qwen4-35B-A3B-W4A16-BF16PLE-AutoRound`** (upstream revision `98de0d6…`; 39 checkpoint files, 65.9 GB; model card
+plus preserved `UPSTREAM_README.md`; commit `cb822ee9…`). Download it manually to the local path (XeWay does not
 auto-download; the upstream public repo is also usable):
-`hf download XeWay/Qwen4-35B-A3B-W4A16-AutoRound --local-dir ~/.local/share/xestrata/models/intel-Qwen4-35B-A3B-W4A16-BF16PLE-AutoRound`.
+`hf download XeWay/Qwen4-35B-A3B-W4A16-BF16PLE-AutoRound --local-dir ~/.local/share/xestrata/models/intel-Qwen4-35B-A3B-W4A16-BF16PLE-AutoRound`.
 Place (or symlink) the checkout under `models/intel-Qwen4-35B-A3B-W4A16-BF16PLE-AutoRound/`, then
 `xeway get qwen4-35b-autoround-vllm W4A16` writes a `backend: vllm-xpu` config. XeWay runs the pinned stock image
 `vllm/vllm-openai-xpu@sha256:2bc19772cd5db314baa35f49767cba2feb484bda3ce8920614e99ea0f4f93e03` through

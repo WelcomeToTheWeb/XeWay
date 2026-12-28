@@ -14,11 +14,11 @@ from local storage, and the TUI/CLI installs the staged packs from public Huggin
 
 1. **Qwen4-35B-A3B XeWay Native** (one entry: `qwen4-35b-autoround-native`, model **XeWay Native**, quants INT4
    INT3 INT2 + planned INT8): AutoRound4 W4A16 group-128 routed experts (`0x58530006`) with Q8_0 dense/PLE/head,
-   native MTP and Qwen3-VL vision. INT4 is staged at `XeWay/Model-INTx-Autoround` revision
-   `251c3f724993b24ecfeda8dd4abf39bb8839cd76`; INT3/INT2 are derived from the same compressed-tensors AutoRound
+   native MTP and Qwen3-VL vision. INT4 is staged at `XeWay/Qwen4-35B-A3B-AutoRound-Native-INT4` revision
+   `64a617d17ab977a2fd406132563b4e57de79caea`; INT3/INT2 are derived from the same compressed-tensors AutoRound
    checkpoint's own INT4 experts (not another model's quantization) and staged at
-   `XeWay/Qwen4-35B-A3B-AutoRound-Native-INT3` rev `65c530d6d5b837923e1daa5c6fe8d2588b57aba9` (40,649,581,590 B pack)
-   and `…-INT2` rev `c3d7c3f2690091a3a511530b27fa9afa270b702b` (36,623,049,695 B pack).  All three tiles download the
+   `XeWay/Qwen4-35B-A3B-AutoRound-Native-INT3` rev `ebbc2d0332eeeaf0f55a0102e433362056524207` (40,649,581,590 B pack)
+   and `…-INT2` rev `ed71770ad557501cd1b43d56373dcc54c5f9b103` (36,623,049,695 B pack).  All three tiles download the
    complete staged pack prebuilt through the TUI; INT4 remains the qualified pack, INT3/INT2 gates stay open.
 2. **Qwen3.8-Flash-Next XeWay Native** (one entry: `qwen38-flash-next-autoround-native`, family
    **Qwen3.8-Flash-Next**, model **XeWay Native**, quants **INT4 INT3 INT2**): built directly from
@@ -63,7 +63,7 @@ from local storage, and the TUI/CLI installs the staged packs from public Huggin
       their commit revisions and pack byte sizes in the catalog entries.  Keep **one XeWay Native entry per model
       family** (tiers are tiles inside that entry); leave the other GGUF variants as they are.  Done 2026-12-28:
       Qwen3.8 INT4 rev `92f3c3ac…`, INT3 rev `be01cd8e…`, INT2 rev `903266cb…`; Qwen4 INT4
-      rev `251c3f72…`, INT3 rev `65c530d6…`, INT2 rev `c3d7c3f2…`.  Uninstalled prebuilt tiles report their staged
+      rev `64a617d1…`, INT3 rev `ebbc2d03…`, INT2 rev `ed71770a…`.  Uninstalled prebuilt tiles report their staged
       pack byte size in the TUI.  NemoChonk Nano INT4/INT3/INT2 staged publicly and pinned: INT4
       rev `ac677e09…` (58,812,868,526 B), INT3 rev `6f1ccab9…`
       (48,595,543,936 B), INT2 rev `a366487b…` (36,918,601,539 B).
