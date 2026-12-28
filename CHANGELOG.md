@@ -43,11 +43,11 @@ Notable changes to XeWay by release. Measured numbers apply to the setup named o
   `xeway` accepts `xeway-native-plain-v1`, sizes resident memory from dense pool + experts, and writes plain
   native configs; `tests/test_hy41flash_native.py` covers the synthetic conversion and exact MXFP4 regroup.
   **Real pack built (2026-12-28):** 213,749,935,739 B MXFP4 pack from the pinned checkpoint, loaded and
-  ran a prompt/decode smoke on one B70 (44.2 s load), staged privately at
-  `XeWay/Hy4.1-Flash-AutoRound-Native-MXFP4` rev `1999b68a…`; derived INT4/INT3/INT2 packs built
-  from the base pack's own MXFP4 experts and staged at `XeWay/Hy4.1-Flash-AutoRound-Native-INT4`
-  rev `2511330d…`, `…-INT3` rev `4648613a…`, `…-INT2` rev `22b41acd…`; the derived INT4 pack
-  also passed a one-B70 load/generate smoke. **DFly2.1 drafter wired:** converter exports the
+  ran a prompt/decode smoke on one B70 (44.2 s load), staged publicly at
+  `XeWay/Hy4.1-Flash-AutoRound-Native-MXFP4` rev `404d24db…`; derived INT4/INT3/INT2 packs built
+  from the base pack's own MXFP4 experts and staged publicly at `XeWay/Hy4.1-Flash-AutoRound-Native-INT4`
+  rev `6503d977…`, `…-INT3` rev `4232cf49…`, `…-INT2` rev `92b68aa1…` (with the DFly2.1 sidecar
+  and model cards); the derived INT4 pack also passed a one-B70 load/generate smoke. **DFly2.1 drafter wired:** converter exports the
   checkpoint's own `model.dfly_layers.*` tensors into `dfly/` (97 tensors, 2,064,383,232 B:
   F32 vectors, BF16 projections, Q8_0 per-head split `k_b`/`v_b` and private `lm_head`) and the
   engine loads/drafts with it on the last split stage (`--layer-split 12,25 --split-device 1,2`

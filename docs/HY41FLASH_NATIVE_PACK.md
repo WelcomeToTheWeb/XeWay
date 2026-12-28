@@ -150,18 +150,20 @@ Built from the pinned `intel-ai/Hy4.1-flash-MXFP4-AutoRound` checkpoint (217,889
   (`load 358 s` while sharing the local SSD with a concurrent upload, prompt 5 tokens 47.0 s,
   1 token 2.13 s; experts from RAM/files with `--mmap-experts --resident-budget-gib 8`), so the
   derived layout and distribution are exercised by the native loader too.
-- **Private staging:** the MXFP4 pack is staged at `XeWay/Hy4.1-Flash-AutoRound-Native-MXFP4`
-  (revision `1999b68a21c8f13f26a7a74deefb995041fd56a6`), wired as the prebuilt repo for its catalog
-  tile. Derived tiers are packaged locally from the base pack's MXFP4 experts with the same layout
-  and exact quantization; their packs are 211,428,388,530 B (INT4), 195,177,557,681 B (INT3) and
-  178,669,571,129 B (INT2 with the DFly2.1 sidecar, 2,064,383,232 B), each reusing the base
-  dense/PLE/meta files through symlinks. Their staging repos:
-  `XeWay/Hy4.1-Flash-AutoRound-Native-INT4` rev `2511330d5954d87835a91e648099896a93c7b26b`,
-  `…-INT3` rev `4648613a721852309d33860e4b47253bbc334046`, `…-INT2` rev
-  `8fbb59335cb1ea7cda44f967961524ab7338f11b` (DFly2.1 sidecar added in rev
-  `1a9efa430297a8a0d5069ce84a4ed40b8eaa51f9`, manifest updated in `8fbb5933…`). The local source
-  checkpoint and local pack copies were removed after the base pack and tiers were built and
-  staged; the INT2 pack was re-downloaded locally to exercise the DFly sidecar.
+- **Public staging:** the MXFP4 pack is staged at `XeWay/Hy4.1-Flash-AutoRound-Native-MXFP4`
+  (revision `404d24db137673f141e8a8b7521db6637cfdecc6`, 215,814,327,302 B including the DFly2.1
+  sidecar), wired as the prebuilt repo for its catalog tile. Derived tiers are packaged locally
+  from the base pack's MXFP4 experts with the same layout and exact quantization; their packs are
+  213,492,780,093 B (INT4), 197,241,949,244 B (INT3) and 178,669,571,129 B (INT2 with the DFly2.1
+  sidecar, 2,064,383,232 B), each reusing the base dense/PLE/meta files through symlinks. Their
+  public staging repos (all carrying model cards and the DFly2.1 sidecar):
+  `XeWay/Hy4.1-Flash-AutoRound-Native-INT4` rev `6503d977f603cd080afa841bcdb5f589302af666`,
+  `…-INT3` rev `4232cf490974cd8cbc94b96ffb1d5e03205b037b`, `…-INT2` rev
+  `92b68aa1cfabadf6772a1d1902940a985bcb72a6` (DFly2.1 sidecar added in rev
+  `1a9efa430297a8a0d5069ce84a4ed40b8eaa51f9`, manifest updated in `8fbb5933…`, later card/final
+  upload commits above). The local source checkpoint and local pack copies were removed after the
+  base pack and tiers were built and staged; the INT2 pack was re-downloaded locally to exercise
+  the DFly sidecar.
 
 ## Tests
 
