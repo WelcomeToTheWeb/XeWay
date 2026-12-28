@@ -381,10 +381,28 @@ const WeightRef* need(const LayerView& v, const char* suffix, std::string& err) 
     return r;
 }
 
+bool is_bf16_proj(const WeightRef* w) {
+    return w != nullptr && w->kind == WeightKind::Bf16InF32 && w->data != nullptr && w->ne0 > 0 && w->ne1 > 0;
+}
+// A canonical BF16 projection is the fallback only for a manifest-native pack with no native GGUF/IQR
+// serving form.  A legacy pack can carry the canonical BF16 bytes beside its native dense blocks; those
+// must keep taking the native path (the BF16 image is not the one the head/experts were paired with).
+bool use_bf16_proj(const WeightRef* w) {
+    return is_bf16_proj(w) && w->native_data == nullptr && w->iq == nullptr;
+}
+void verify_bf16_proj(const WeightRef* w, const float* x, int64_t ldx, float* y, int64_t ldy, int64_t n_in,
+                      int64_t n_out, int n_tok, void* stream) {
+    if (n_tok == 1) {
+        strata::kernels::bf16_gemv_fp32_mmvf(x, static_cast<const uint16_t*>(w->data), y, n_in, n_out, stream);
+    } else {
+        strata::kernels::bf16_gemv_fp32_mmvf_multi(x, ldx, static_cast<const uint16_t*>(w->data), y, ldy, n_in, n_out,
+                                                    n_tok, stream);
+    }
+}
 bool native_of(const WeightRef* w, const std::string& name, std::string& err) {
     if (w == nullptr) return false;
-    if (w->native_data == nullptr && w->iq == nullptr) {
-        err = "verify: " + name + " is not served natively (run with --native)";
+    if (w->native_data == nullptr && w->iq == nullptr && !use_bf16_proj(w)) {
+        err = "verify: " + name + " is not served natively or as canonical BF16 (run with --native)";
         return false;
     }
     return true;
@@ -1109,7 +1127,18 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
     // STRATA_DF_BRANCH: mixer work that reads only the layer's input on a side branch of the graph.  fork(i): side i
     // after everything on cs so far; join(i): cs after everything on side i - a branch never races with what came
     // before its fork or after its join.  Not in a split or batch window, nor under the profiler (its stamps are on cs).
-    const bool br = df_branch_ && G == 1 && !batch_rec_ && !prof_on_ && !eager_mode && !loop_on && mix_loader_ == nullptr;
+    // A manifest-native pack stores its dense projections as canonical BF16; the branch path below
+    // assumes native GGUF blocks / IQR weights for every projection, so keep those layers unbranched.
+    bool has_bf16_proj = false;
+    for (int64_t l = 0; l < g.n_layers && !has_bf16_proj; ++l) {
+        const LayerView v(wt, l);
+        for (const char* sname : {"attn_qkv.weight", "attn_gate.weight", "ssm_out.weight", "attn_q.weight",
+                                  "attn_k.weight", "attn_v.weight", "attn_output.weight", "ffn_gate_shexp.weight",
+                                  "ffn_up_shexp.weight", "ffn_down_shexp.weight"})
+            if (use_bf16_proj(v.get(sname))) { has_bf16_proj = true; break; }
+    }
+    const bool br = df_branch_ && G == 1 && !batch_rec_ && !prof_on_ && !eager_mode && !loop_on &&
+                    mix_loader_ == nullptr && !has_bf16_proj;
     auto fork = [&](int i) { return strata::gpu::stream_fork(cs, df_side_[i]); };
     auto join = [&](int i) { return strata::gpu::stream_join(cs, df_side_[i]); };
     // see Verifier::commit; not in a pipelined window (always_publish_), which a misprediction rolls back
@@ -1355,8 +1384,10 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                                                        z_ + (size_t) tb * ZV, ZV, N, n, cs, false);
                     }
                     if (!qkv_z_paired) verify_iqr_proj(wqkv, xm, qkv + (size_t) tb * C, N, C, n, cs, false);
+                } else if (use_bf16_proj(wqkv)) {
+                    verify_bf16_proj(wqkv, xm, N, qkv + (size_t) tb * C, C, N, C, n, cs);
                 } else {
-                    if (!br && !wg->iq) {
+                    if (!br && !wg->iq && !use_bf16_proj(wg)) {
                         qkv_z_paired = native_mmvq_pair2(wqkv->native_type, wqkv->native_data, wg->native_type,
                                                          wg->native_data, xq_, qkv + (size_t) tb * C, z_ + (size_t) tb * ZV,
                                                          (int) N, (int) C, n, cs, (int) ZV);
@@ -1413,6 +1444,8 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                                                wqkv->iq->form.has_256_group() == wg->iq->form.has_256_group() &&
                                                wqkv->iq_xq == wg->iq_xq && wqkv->iq_xs == wg->iq_xs;
                             verify_iqr_proj(wg, xm, z_ + (size_t) tb * ZV, N, ZV, n, cs, xq_ok);
+                        } else if (use_bf16_proj(wg)) {
+                            verify_bf16_proj(wg, xm, N, z_ + (size_t) tb * ZV, ZV, N, ZV, n, cs);
                         } else {
                             native_mmvq(wg->native_type, wg->native_data, xq_, z_ + (size_t) tb * ZV, (int) N, (int) ZV,
                                         n, cs);
@@ -1494,6 +1527,8 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                 stamp(l, 6, grp);
                 if (wout->iq) {
                     verify_iqr_proj(wout, y_ + (size_t) tb * ZV, bo_ + tb * N, ZV, N, n, cs, false);
+                } else if (use_bf16_proj(wout)) {
+                    verify_bf16_proj(wout, y_ + (size_t) tb * ZV, ZV, bo_ + tb * N, N, ZV, N, n, cs);
                 } else {
                     if (!qfuse) quantize_q8_1(y_ + (size_t) tb * ZV, xq_, (int) ZV, n, Q81Rule::Decode, cs);
                     native_mmvq(wout->native_type, wout->native_data, xq_, bo_ + tb * N, (int) ZV, (int) N, n, cs);
@@ -1587,7 +1622,10 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                 bool kv_iqr_g256 = false;
                 const int8_t* kv_iqr_xq_ptr = nullptr;
                 const float* kv_iqr_xs_ptr = nullptr;
-                if (wk->iq || wv->iq) {
+                if (use_bf16_proj(wk) && use_bf16_proj(wv)) {
+                    verify_bf16_proj(wk, xm, N, kcur_ + tb * NKV * HD, NKV * HD, N, NKV * HD, n, cs);
+                    verify_bf16_proj(wv, xm, N, vcur_ + tb * NKV * HD, NKV * HD, N, NKV * HD, n, cs);
+                } else if (wk->iq || wv->iq) {
                     if (verify_iqr_pair(wk, wv, xm, kcur_ + tb * NKV * HD, NKV * HD, vcur_ + tb * NKV * HD, NKV * HD,
                                         N, n, cs, false)) {
                         kv_iqr_xq_ready = true;
@@ -1730,6 +1768,8 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                                               wq->iq->form.has_256_group() == kv_iqr_g256 &&
                                               wq->iq_xq == kv_iqr_xq_ptr && wq->iq_xs == kv_iqr_xs_ptr;
                         verify_iqr_proj(wq, xm, qfull_ + tb * NH * 2 * HD, N, NH * 2 * HD, n, cs, reuse_kv);
+                    } else if (use_bf16_proj(wq)) {
+                        verify_bf16_proj(wq, xm, N, qfull_ + tb * NH * 2 * HD, NH * 2 * HD, N, NH * 2 * HD, n, cs);
                     } else {
                         native_mmvq(wq->native_type, wq->native_data, xq_, qfull_ + tb * NH * 2 * HD, (int) N,
                                     (int) (NH * 2 * HD), n, cs);
@@ -1899,6 +1939,8 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                 stamp(l, 14, grp);
                 if (wo->iq) {
                     verify_iqr_proj(wo, attn32_ + tb * NH * HD, bo_ + tb * N, NH * HD, N, n, cs, false);
+                } else if (use_bf16_proj(wo)) {
+                    verify_bf16_proj(wo, attn32_ + tb * NH * HD, NH * HD, bo_ + tb * N, N, NH * HD, N, n, cs);
                 } else {
                     quantize_q8_1(attn32_ + tb * NH * HD, xq_, (int) (NH * HD), n, Q81Rule::Decode, cs);
                     native_mmvq(wo->native_type, wo->native_data, xq_, bo_ + tb * N, (int) (NH * HD), (int) N, n, cs);
@@ -2028,9 +2070,15 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                 !native_of(wsd, v.name("ffn_down_shexp.weight"), err))
                 return false;
             NativeSharedWeights nsw;
-            nsw.gate_type = wsg->native_type; nsw.gate_data = wsg->native_data;
-            nsw.up_type = wsu->native_type; nsw.up_data = wsu->native_data;
-            nsw.down_type = wsd->native_type; nsw.down_data = wsd->native_data;
+            nsw.gate_bf16 = use_bf16_proj(wsg);
+            nsw.up_bf16 = use_bf16_proj(wsu);
+            nsw.down_bf16 = use_bf16_proj(wsd);
+            nsw.gate_type = wsg->native_type;
+            nsw.gate_data = nsw.gate_bf16 ? wsg->data : wsg->native_data;
+            nsw.up_type = wsu->native_type;
+            nsw.up_data = nsw.up_bf16 ? wsu->data : wsu->native_data;
+            nsw.down_type = wsd->native_type;
+            nsw.down_data = nsw.down_bf16 ? wsd->data : wsd->native_data;
             nsw.q8_1 = xq_;
             nsw.iqr_gate = wsg->iq; nsw.iqr_up = wsu->iq; nsw.iqr_down = wsd->iq;
             nsw.iqr_xq = wsg->iq_xq ? wsg->iq_xq : (wsu->iq_xq ? wsu->iq_xq : wsd->iq_xq);

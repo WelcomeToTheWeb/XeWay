@@ -105,7 +105,7 @@ for s in "${SPECS[@]}"; do
         ED="$D/engine-$g"
         mkdir -p "$ED"
         ln -s ../engine/lib "$ED/lib"
-        progs="xestrata-engine xestrata-vision"
+        progs="xestrata-engine xestrata-vision xestrata-device"
     fi
     for x in $progs; do
         if [ -f "$b/$x" ]; then install -m 755 "$b/$x" "$ED/$x"; fi

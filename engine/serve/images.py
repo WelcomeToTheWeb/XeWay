@@ -102,7 +102,7 @@ The config's "images" section (written by setup --images, tools/image/qimage.py)
    "reload": "lazy"|"eager", "max_n": 16, "budget_s": 600, "max_side": 2048, "timeout_s": 3600, "uma": false,
    "out_dir": null, "keep_files": 64,
    "vision": "...mmproj-F16.gguf", "max_refs": 10, "reserve_mib": 512, "spare_mib": 1024, "ssd_offload": false,
-   "text_encoder": "stock", "text_quant": "Q4_K",
+   "text_encoder": "stock", "text_quant": "Q4_K", "keep_vram": "none"|"streamed"|"resident",
    "quant_lowered": {"from": "Q8_0", "to": "Q6_K", "text_from": "Q8_0", "text_to": "Q4_K", "need_gb": 20.2,
                      "ram_left_gb": 14.0}}
 HunyuanImage 3.0's instead: {"model_name": "hunyuan-image-3-distil", "family": "hunyuan-image-3", "exe",
@@ -126,7 +126,12 @@ byte-level BPE: tools/strata_tokenizer.py's Tokenizer.from_hf), "system_prompt":
   "steps" overrides it; Turbo's 8 are its own); vision: Qwen3-VL's vision encoder (mmproj), for the edits (without it
   they are refused); max_refs: the reference images an edit takes at most; reserve_mib: VRAM the
   image engine leaves free when it sizes itself; spare_mib: the free VRAM that must remain after a job under keep for
-  the engine to keep its layers; quant_lowered (only when setup lowered them): the sizes setup took instead of the ones
+  the engine to keep its layers; keep_vram (setup --image-vram; informational here): the person's choice of how much
+  VRAM the image model keeps while the text model is loaded - "none" (an image job takes it when it runs: the policy
+  ladder above), "streamed" (setup wrote "gpu_policy": "keep"; the image works in the free VRAM and streams), or
+  "resident" (the same, and setup kept the image's own need free on its card through the text engine's
+  --vram-reserve-mib / --vram-reserve-later-mib, so the image runs at full speed); quant_lowered (only when setup
+  lowered them): the sizes setup took instead of the ones
   asked for, because the RAM the text model leaves was short (note(): the server's log and the web page say so).
 """
 from __future__ import annotations

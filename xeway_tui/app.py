@@ -167,19 +167,20 @@ class App:
                 return [("type", "to edit"), ("Enter", "keep"), ("Esc", "cancel"), ("Ctrl-U", "clear")]
             return [("↑↓", "move"), ("←→", "change"), ("Enter", "choose"), ("Esc", "back"), ("Ctrl-X", "leave setup")]
         if self.focus == "side":
-            return [("↑↓", "section"), ("Enter →", "open"), ("1-6", "jump"), ("n", "new setup")]
+            return [("↑↓", "section"), ("Enter →", "open"), ("1-6", "jump"), ("n", "new setup"),
+                    ("U", "update XeWay")]
         s = self.section
         nav = [("↑↓", "move")]
         if s == "running":
             return nav + [("s", "stop"), ("r", "restart"), ("e", "settings"), ("l", "log"), ("o", "router on/off"),
-                          ("Tab", "sidebar")]
+                          ("U", "update XeWay"), ("Tab", "sidebar")]
         if s == "presets":
             return nav + [("Enter", "start"), ("e", "edit"), ("x", "delete"), ("n", "new")]
         if s == "models":
             return [("↑↓", "move"), ("←→", "switch pane"), ("Enter", "set up"), ("i", "install"), ("r", "refresh")]
         if s == "installed":
             return nav + [("Enter", "start"), ("s", "stop"), ("e", "settings"), ("p", "save preset"), ("u", "update"),
-                          ("c", "check Hub"), ("x", "remove")]
+                          ("c", "check Hub"), ("U", "update XeWay"), ("x", "remove")]
         if s == "bench":
             b = self.bench
             if b["row"] == self.BENCH_VALUES:
@@ -219,6 +220,8 @@ class App:
             return
         if ch == "n":
             return self.open_wizard()
+        if ch == "U" and hasattr(self.X, "check_self_update"):
+            return self.ask_self_update()
         if k == 9 or k == 353:
             self.focus = "main" if self.focus == "side" else "side"
             return
@@ -270,6 +273,55 @@ class App:
             self.focus = "side"
             return True
         return False
+
+    def ask_self_update(self) -> None:
+        """U: check GitHub Releases and update XeWay itself through the normal installer upgrade path."""
+        X = self.X
+
+        def job(say, progress):
+            progress("checking github.com/WelcomeToTheWeb/XeWay releases")
+            try:
+                return ("info", X.check_self_update(refresh=True))
+            except Exception as ex:  # noqa: BLE001
+                return ("err", f"update check failed: {ex}")
+
+        def checked(res):
+            if not res:
+                return
+            if res[0] == "err":
+                self.jobs.say("! " + res[1])
+                return
+            info = res[1]
+            if not info["update"]:
+                self.jobs.note(f"XeWay {info['current']} is up to date (latest release {info['tag'] or '?'})", "ok")
+                return
+            if info.get("source_checkout"):
+                self.jobs.note(f"update available {info['tag']} ({info.get('url')}); source checkout: git pull and "
+                               "./install.sh", "warn")
+                return
+            lines = [f"XeWay {info['current']} -> {info['latest']}"]
+            body = (info.get("body") or "").strip().splitlines()
+            lines += body[:6]
+            if info.get("system_install"):
+                lines.append("System install (/opt/xeway): downloads the verified package; then install it with "
+                             "your package manager (the exact command is shown in the Log).")
+            else:
+                lines.append(f"Downloads the verified release installer and upgrades {X.HERE}; configs, presets, "
+                             "models and older releases stay.")
+                if self.live_view["snaps"]:
+                    lines.append("Running models keep the old release until restarted.")
+
+            def go():
+                def then(out):
+                    ok = bool(out and out[0])
+                    self.jobs.note(("updated: " if ok else "! ") + (out[1] if out else "update did not finish"),
+                                   "ok" if ok else "warn")
+                self.run_job(f"updating XeWay to {info['latest']}",
+                             lambda say, progress: X.run_self_update(info, say=say, progress=progress, assume_yes=True),
+                             then)
+            self.confirm(f"Update XeWay to {info['tag']}?", lines, [("go", "Update XeWay", "warn")], go)
+
+        self.run_job("checking for XeWay updates", job, checked)
 
     def key_running(self, k, ch) -> None:
         snaps = self.live_view["snaps"]
@@ -849,6 +901,9 @@ class App:
             f["video"][name] = choices[(i + d) % len(choices)]
         elif key == "images":
             wz.cycle("images", [None] + list(X.IMAGE_QUANTS[::-1]), d)
+        elif key == "img_vram":
+            f["img_vram"] = f.get("img_vram") or "none"
+            wz.cycle("img_vram", list(getattr(X, "IMG_VRAM", ("none", "streamed", "resident"))), d)
         elif key == "uncensored":
             f["uncensored"] = not f["uncensored"]
         elif key == "network":
@@ -914,6 +969,7 @@ class App:
         settings, preset = wz.settings(), wz.settings(for_preset=True)
         name = f["name"] if f["save"] else None
         images, unc, had = f["images"], f["uncensored"], wz.had_images
+        vram = f.get("img_vram") or "none"
         start = f["start"]
 
         def job(say, progress):
@@ -931,10 +987,17 @@ class App:
             except (ValueError, OSError) as ex:
                 return ("err", f"settings not saved: {ex}")
             if images and not had:
-                if not X.images_on(m, images, unc, say=say, progress=progress):
+                if not X.images_on(m, images, unc, vram=vram, say=say, progress=progress):
                     return ("err", "image generation was not added: see the Log")
             elif not images and had:
                 X.images_off(m)
+            if images and hasattr(X, "images_vram"):   # the choice is the machine's, not one model's
+                if not had:                     # the installer wrote it here; every other config gets the same
+                    progress(f"image model VRAM: {vram}, for every config with image generation")
+                    X.images_vram(vram, say=say, skip=m["id"])
+                elif vram != X.image_vram_of(m["cfg"]):
+                    progress(f"image model VRAM: {vram}, for every config with image generation")
+                    X.images_vram(vram, say=say)
             if name:
                 try:
                     X.save_preset(name, {**preset, "model": m["id"]})
@@ -1088,9 +1151,27 @@ class App:
         gtitle = next((g[1] for g in self.cat.groups() if g[0] == e.get("group")), "")
         author = model_label(e, gtitle)
         title = f"{gtitle} ({author}) {t['label']}" if gtitle else f"{author} {t['label']}"
-        lines = [f"{t['download'] / 1e9:.1f} GB from huggingface.co/{e['repo']} ({free:.0f} GB free).",
-                 f"{V.sym(self.g, ft['sym'])} {ft['words']}.",
-                 f"License: {e.get('license') or 'see repository'}."]
+        if e.get("local"):
+            if not t.get("installed") and not t.get("planned") and e.get("native_pack"):
+                ck, pk = X.native_pack_estimate(e)
+                lines = [f"Downloads huggingface.co/{e['native_pack']['repo']} ({ck / 1e9:.0f} GB) and builds the "
+                         f"native pack ({pk / 1e9:.0f} GB) into {t['dir']}.",
+                         f"{free:.0f} GB free; needs about {(ck + pk) / 1e9 + 4:.0f} GB (source checkpoint kept for rebuilds).",
+                         f"{V.sym(self.g, ft['sym'])} {ft['words']}.",
+                         f"License: {e.get('license') or 'see source repository'}."]
+                button = "Download and pack"
+            else:
+                lines = [f"Local artifact at {t['dir']} ({free:.0f} GB free).",
+                         f"{V.sym(self.g, ft['sym'])} {ft['words']}.",
+                         f"License: {e.get('license') or 'see source repository'}."]
+                if not t.get("installed"):
+                    lines.insert(0, "Local files are missing: " + ", ".join(t.get("local_missing") or []))
+                button = "Set up" if t.get("installed") else "Check again"
+        else:
+            lines = [f"{t['download'] / 1e9:.1f} GB from huggingface.co/{e['repo']} ({free:.0f} GB free).",
+                     f"{V.sym(self.g, ft['sym'])} {ft['words']}.",
+                     f"License: {e.get('license') or 'see repository'}."]
+            button = "Download and install"
 
         def job(say, progress):
             return X.fetch(e, t, say=say, progress=progress)
@@ -1101,7 +1182,7 @@ class App:
                 self.jobs.note(f"{t['label']} installed as configs/{mid}.json", "ok")
             else:
                 self.jobs.say(f"! {t['label']} was not installed: see the Log (installing again resumes)")
-        self.confirm(f"Install {title}?", lines, [("go", "Download and install", "ok")],
+        self.confirm(f"Install {title}?", lines, [("go", button, "ok")],
                      lambda: self.run_job(f"installing {t['label']}", job, then))
 
     def ask_remove(self, m, layouts=()) -> None:

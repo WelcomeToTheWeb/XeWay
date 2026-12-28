@@ -36,6 +36,11 @@ public:
     /// Y[T, N] (fp32, row stride ldy) = X[T, K] (bf16, row-major) . W[N, K]^T (bf16, row-major); `accumulate`: Y +=.
     void bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy = 0,
               bool accumulate = false);
+    /// Same product with X in FP16 bits (the prompt path's activation form for the native projections): X is
+    /// converted to a BF16 activation image once and fed to bf16().  Used by canonical BF16 weights served in a
+    /// pack that has no native GGUF blocks.
+    void bf16_with_f16_act(const uint16_t* X_f16, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K,
+                           int64_t ldy = 0);
 
     /// Y = X . W^T with both in FP16 (bits).  `half_sums`: the sums in FP16 where oneMath takes the product (its
     /// half GEMM, then widened into Y), for products whose sums stay in FP16's range (inputs after a norm); else, and
@@ -242,7 +247,8 @@ private:
     bool external_ = false;
     uint16_t* tc_w_ = nullptr;   // bf16_through_f16's FP16 images of W and of a slice of X, grown on demand
     uint16_t* tc_x_ = nullptr;
-    int64_t tc_w_elems_ = 0, tc_x_elems_ = 0;
+    uint16_t* bf16_x_ = nullptr; // bf16_with_f16_act's converted activation rows, grown on demand
+    int64_t tc_w_elems_ = 0, tc_x_elems_ = 0, bf16_x_elems_ = 0;
     struct IqrActCache {
         const uint16_t* x = nullptr;
         int64_t T = 0;

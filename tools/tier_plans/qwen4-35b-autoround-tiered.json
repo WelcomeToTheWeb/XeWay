@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "name": "qwen4-35b-autoround-tiered-v1",
+  "description": "Matches Unsloth UD-Q4_K_XL's layer/role tiering in native formats: early gate/up keep AutoRound INT4 Q4_0; down projections and later layers use higher-precision tiers from the FP8/BF16 base source.",
+  "default": {"gate": "Q4_0", "up": "Q4_0", "down": "Q4_0"},
+  "layers": [
+    {"range": [0, 15], "down": "Q5_0"},
+    {"range": [16, 23], "down": "Q6_K"},
+    {"range": [24, 39], "gate": "Q5_0", "up": "Q5_0", "down": "Q6_K"}
+  ]
+}

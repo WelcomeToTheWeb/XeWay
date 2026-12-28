@@ -3,6 +3,33 @@
 Notable changes to XeWay by release. Measured numbers apply to the setup named on each line; see
 [MODELS.md](MODELS.md) for full benchmark tables and hardware details.
 
+## Unreleased — XeWay 2.0 preparation (2026-12-28)
+
+### Qwen3.8-Flash-Next XeWay Native AutoRound INT4/INT3/INT2 (staged, private)
+
+- **GGUF-free native pack pipeline:** `tools/autoround_qwen4_native.py` / `tools/autoround_qwen4_pack.py` read Intel's
+  `Intel/Qwen3.8-Flash-Next-W4A16-AutoRound` (rev `4c67bf68…`) own GPTQ g128 experts + BF16 dense/PLE/vision, write
+  `AutoRound4` experts (no requantization), Q8_0 dense/head and Q8_0 PLE from the same checkpoint, native `mtp-rt` and
+  `vision.safetensors`; INT3/INT2 tiers derive from the same checkpoint's own INT4 experts. No other model's weights or
+  PLE table are used.
+- **Tokenizer fix:** `make_tokenizer` promotes template protocol literals marked `special=false` (`<think>`, `</think>`,
+  `<tool_call>`, `<tool_response>` and closing tags) to CONTROL tokens so prompts use the checkpoint's own token IDs
+  instead of splitting them into byte pieces.
+- **Matched TUI wiring:** one XeWay Native entry per family (`qwen38-flash-next-autoround-native`: family
+  Qwen3.8-Flash-Next, model XeWay Native, quants INT4 INT3 INT2) with private prebuilt pack download and token auth.
+  Staged commits: INT4 `92f3c3ac8934a16d3faad9a24d60e38f7017e832` 127,149,168,097 B; INT3
+  `be01cd8ef0ddfdac92d460b3342557529f1e8be1` 113,937,110,727 B; INT2 `903266cbd555e5ac6c3c3b2b5ad2dc55b57a40d9`
+  98,837,616,321 B.  Qwen4 INT4/INT3/INT2 staged repos are wired prebuilt too (`Model-INTx-Autoround` rev `251c3f72…`,
+  INT3 rev `65c530d6…`, INT2 rev `c3d7c3f2…`).
+- **Qualification evidence (one B70 xe0, local SSD, 32K, dev engine `xe0.2.23-3`):** INT4 basic 5/5, INT3/INT2 basic
+  5/5 each and expert gate bytes exact; matched bench (parallel 2, prefill 4096, resident 52 GiB) native **38.2 c=1 /
+  40.9 c=2 tok/s** vs Unsloth `UD-Q4_K_XL` **29.6 / 30.5**; fixed quality probe **19/24 vs baseline 20/24** (q11
+  baseline timed out at 1200 s, counted not answered).  Evidence
+  `/home/webadmin/model-staging/autoround/qwen38-flash-next-w4a16-xeway/`; details
+  [`docs/QWEN38_AUTOROUND_NATIVE.md`](docs/QWEN38_AUTOROUND_NATIVE.md).
+- **Baseline MTP helper:** `engine/tools/mtp_rt_gguf.py` now accepts Unsloth MTP GGUF separate `hc_<g>_down.weight` /
+  `hc_<g>_inject.weight` tensors.
+
 ## 1.4.0 — 2026-12-23
 
 ### DeepSeek-V4.1-Flash-1214 support (text, 1M context, 1..N cards)

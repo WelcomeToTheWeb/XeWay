@@ -6,7 +6,6 @@
 #   tools/package/build.sh ubuntu26.04 free|cuda13.1|cuda12.4 [COMMIT]
 #   tools/package/build.sh fedora44    free|cuda13.4          [COMMIT]
 #   tools/package/build.sh fedora45    free|cuda13.5          [COMMIT]
-#   tools/package/build.sh windows     cuda12.4               [COMMIT]
 #   tools/package/build.sh ubuntu26.04|fedora44|fedora45 gui [COMMIT]
 #
 # XESTRATA_JOBS=N compiles N files at once in every build in the container (default: as many as the threads;
@@ -21,11 +20,6 @@
 #
 # gui builds the xestrata-gui package (the launcher's window for Linux, tools/package/gui.sh): one for every variant,
 # its NuGet packages kept in build/pkg-cache/<distro>/nuget.
-#
-# windows builds the Windows 7z in the same way, in Ubuntu 26.04's image (tools/package/windows.sh): all of it
-# cross-built on Linux, intel/llvm's SYCL runtime for Windows included.  Its downloads that do not change between builds
-# (the MSVC CRT and Windows SDK xwin fetches, NuGet's packages) are kept in build/pkg-cache/windows/; it shares the
-# Ubuntu packages' compiler cache.
 #
 # Kept between builds: the shared compiler cache named by XESTRATA_PKG_CCACHE_DIR (required; one host-side ccache
 # folder reused across host, package and cross builds, capped at XESTRATA_CCACHE_MAX, default 40G), from which a
@@ -43,7 +37,6 @@ usage() {
   echo "usage: $0 ubuntu26.04 free|cuda13.1|cuda12.4 [COMMIT]" >&2
   echo "       $0 fedora44 free|cuda13.4 [COMMIT]" >&2
   echo "       $0 fedora45 free|cuda13.5 [COMMIT]" >&2
-  echo "       $0 windows cuda12.4 [COMMIT]" >&2
   echo "       $0 ubuntu26.04|fedora44|fedora45 gui [COMMIT]" >&2
   exit 2
 }
@@ -57,12 +50,11 @@ case "$distro/$variant" in
   fedora44/free | fedora44/cuda13.4) ;;
   fedora45/free | fedora45/cuda13.5) ;;
   ubuntu26.04/gui | fedora44/gui | fedora45/gui) ;;
-  windows/cuda12.4) ;;
   *) usage ;;
 esac
 # the images as pulled on 2026-10-06 (Fedora 45 on 2026-11-18): a newer one is taken by changing these lines
 case "$distro" in
-  ubuntu26.04 | windows) image=docker.io/library/ubuntu@sha256:f144425ff09be612d6d9ad965196e9cdc23dae1f42110a8a11a3e9a8198759f7 ;;
+  ubuntu26.04) image=docker.io/library/ubuntu@sha256:f144425ff09be612d6d9ad965196e9cdc23dae1f42110a8a11a3e9a8198759f7 ;;
   fedora44) image=docker.io/library/fedora@sha256:43b29f65a41eb9c35e1cd5323e3bdf3b655c2357a9f4f1ff2f9c2798e5045d80 ;;
   fedora45) image=docker.io/library/fedora@sha256:53d138f25f6738257c78553d51369b662efc0e0eb1cd1556a2fe0ad5a115be88 ;;
 esac
@@ -93,9 +85,6 @@ case $pkg_cache_root in
 esac
 script=container.sh
 downloads=$pkg_cache_root/$distro
-if [ "$distro" = windows ]; then
-  script=windows.sh
-fi
 [ "$variant" = gui ] && script=gui.sh
 mkdir -p "$cache" "$downloads"
 

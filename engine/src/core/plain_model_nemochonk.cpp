@@ -4,6 +4,7 @@
 // generate run it: the model is core::NemoChonk (core/nemochonk.cpp), this file the serve loop's contract around it
 // (the sampler, the masks, the snapshots, and the MTP head's drafts checked in windows, as ERNIE's spec_step does).
 #include "strata/core/nemochonk.hpp"
+#include "strata/artifact/xeway_tensor_store.hpp"
 #include "nemochonk_snapshot.hpp"
 #include "strata/core/nemochonk_draft.hpp"
 #include "strata/core/plain_model.hpp"
@@ -184,11 +185,20 @@ bool PlainModel::load_nemochonk(std::string& err) {
             o.split = cut;
             for (size_t i = 0; i <= cut.size(); ++i) o.devices.push_back((int) i);
         }
-        if (opt_.spec > 1 && opt_.draft != "off") o.mtp = find_mtp(opt_.gguf, opt_.mtp_gguf);
-        if (!o.mtp.empty()) std::fprintf(stderr, "xestrata (nemochonk): the MTP head from %s\n", o.mtp.c_str());
-        if (!nc_->nc.load(*model_, spec_, o, err)) {
-            nc_.reset();
-            return false;
+        if (nc_store_ == nullptr) {
+            if (opt_.spec > 1 && opt_.draft != "off") o.mtp = find_mtp(opt_.gguf, opt_.mtp_gguf);
+            if (!o.mtp.empty()) std::fprintf(stderr, "xestrata (nemochonk): the MTP head from %s\n", o.mtp.c_str());
+            if (!nc_->nc.load(*model_, spec_, o, err)) {
+                nc_.reset();
+                return false;
+            }
+        } else {
+            if (opt_.spec > 1 && opt_.draft != "off" && opt_.mtp_gguf.empty())
+                std::fprintf(stderr, "xestrata (nemochonk): MTP head from the native pack\n");
+            if (!nc_->nc.load(*nc_store_, spec_, o, err)) {
+                nc_.reset();
+                return false;
+            }
         }
         nc_->slot_save.resize((size_t) slots);
         nc_->cur_slot = 0;

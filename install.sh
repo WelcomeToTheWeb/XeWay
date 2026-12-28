@@ -266,6 +266,7 @@ build_all() {
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_CXX_COMPILER="$INTEL_LLVM/bin/clang++" -DCMAKE_C_COMPILER="$INTEL_LLVM/bin/clang" \
             -DSTRATA_LICENSE=free -DSTRATA_CUDA_ARCHS= -DSTRATA_HIP_ARCHS= -DSTRATA_ONEMKL=OFF \
+            -DXEWAY_INTEL_ONLY=ON \
             -DSTRATA_ENABLE_XE=ON -DSTRATA_NATIVE_EXPERTS=ON -DSTRATA_BUILD_TESTS=OFF -DSTRATA_PORTABLE=ON \
             -DSTRATA_GGML_DIR="$ENGINE/third_party/main/llama.cpp" -DSTRATA_GEOMETRY="$g" \
             > "$bdir.configure.log" 2>&1 || { tail -30 "$bdir.configure.log"; die "configure failed (log: $bdir.configure.log)"; }
@@ -280,6 +281,7 @@ build_all() {
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_CXX_COMPILER="$INTEL_LLVM/bin/clang++" -DCMAKE_C_COMPILER="$INTEL_LLVM/bin/clang" \
             -DSTRATA_LICENSE=free -DSTRATA_CUDA_ARCHS= -DSTRATA_HIP_ARCHS= -DSTRATA_ONEMKL=OFF \
+            -DXEWAY_INTEL_ONLY=ON \
             -DSTRATA_ENABLE_XE=ON -DSTRATA_NATIVE_EXPERTS=ON -DSTRATA_BUILD_TESTS=OFF -DSTRATA_PORTABLE=ON \
             -DSTRATA_GGML_DIR="$ENGINE/third_party/main/llama.cpp" -DSTRATA_GEOMETRY="${g}_tp2" \
             > "$tpdir.configure.log" 2>&1 || { tail -30 "$tpdir.configure.log"; die "configure failed (log: $tpdir.configure.log)"; }

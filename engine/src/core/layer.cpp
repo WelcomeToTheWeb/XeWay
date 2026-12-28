@@ -62,7 +62,7 @@ uint64_t q8k_bytes(int64_t n) { return (uint64_t) (n / Q8K_ELEMS_PER_BLOCK) * Q8
 /// `s_gemv_q8k` takes the canonical-form attributes; a `WeightRef` carries them, and a tensor that is NOT
 /// quantized has none.  Returns false and names the tensor rather than building a form out of zeroes - which
 /// would decode every code as `0 + bias` and produce a perfectly finite wrong answer.
-bool sform_of(const WeightRef& r, strata::kernels::SForm& f, const std::string& name, std::string& err) {    if (r.iq) return true;    if (!r.quantized()) {        err = name + " is not a quantized tensor, so it has no S-form";        return false;    }    f.code_bits = r.code_bits;    f.code_bias = r.code_bias;    f.group_elems = r.group_elems;    f.codebook = r.codebook_iq4nl ? strata::kernels::Codebook::Iq4Nl : strata::kernels::Codebook::Affine;    f.has_offset = r.has_offset;    f.act_kind = r.act_kind;
+bool sform_of(const WeightRef& r, strata::kernels::SForm& f, const std::string& name, std::string& err) {    if (r.iq) return true;    if (r.native_data != nullptr) { f = strata::kernels::SForm{}; return true; }    if (!r.quantized()) {        err = name + " is not a quantized tensor, so it has no S-form";        return false;    }    f.code_bits = r.code_bits;    f.code_bias = r.code_bias;    f.group_elems = r.group_elems;    f.codebook = r.codebook_iq4nl ? strata::kernels::Codebook::Iq4Nl : strata::kernels::Codebook::Affine;    f.has_offset = r.has_offset;    f.act_kind = r.act_kind;
 // carried, not derived - see the note on `SForm::act_kind`
 return true;}
 /// The three canonical planes of a quantized tensor, located INSIDE the loaded region.
@@ -93,6 +93,7 @@ struct Planes {    const uint8_t* codes = nullptr;    const float* scales = null
 };
 bool plane_ptrs(const WeightRef& r, const std::string& name, Planes& out, std::string& err) {
 if (r.iq) return true;
+if (r.native_data != nullptr) { out = Planes{}; return true; }
 // S2, S4 AND S8 ALL SPLIT THE SAME WAY.  The plane LOCATION does not depend on the code width - the three
 // sizes come from the index and are checked against the tensor below - so the guard is here to catch a
 // tensor that is not quantized at all, not to pick a decoder.  WHICH KERNEL reads the planes is the
@@ -1372,6 +1373,24 @@ bool embed_table(const WeightTable& tables, const ModelGeometry& g, void* stream
         table.group_elems = strata::kernels::iqr::kBlockK;
         return true;
     }
+    // A native pack stores the token embedding as raw BF16 (engine form Bf16InF32, 2 bytes/element);
+    // the GPU embed kernel already reads BF16 as ggml type 30 (embed_type_supported).  Accept that
+    // form here rather than requiring a quantized S2/S4/S8 table or a separate GGUF --native shard.
+    if (w->kind == WeightKind::Bf16InF32) {
+        if (w->data == nullptr || w->ne0 <= 0 || w->ne1 <= 0 || w->ne0 != g.n_embd ||
+            (w->ne0 % 256) != 0 || w->bytes != (uint64_t) w->ne0 * (uint64_t) w->ne1 * 2 ||
+            w->elements != w->ne0 * w->ne1) {
+            err = "embed_rows: BF16 token_embd.weight has an invalid shape or byte count";
+            return false;
+        }
+        table = strata::kernels::EmbedTable{};
+        table.type = 30;   // ggml BF16, handled by embed_rows' dequantizer
+        table.rows = w->data;
+        table.row_bytes = (size_t) w->ne0 * 2;
+        table.n_rows = w->ne1;
+        table.n_embd = w->ne0;
+        return true;
+    }
     if (w->code_bits != 2 && w->code_bits != 4 && w->code_bits != 8) {
         err = "embed_rows: token_embd.weight is not an S2/S4/S8 tensor";
         return false;
@@ -1463,7 +1482,17 @@ bool lm_head(const WeightTable& tables, const ModelGeometry& g, const BlockBuffe
         return false;
     }
     if (!lm_head_mix(tables, g, bb, stream, err)) return false;
-    strata::kernels::quantize_q8_K(bb.mixed, bb.head_q8k, g.n_embd, stream);
+    // The canonical head has the activation contract its index row records: Q8_0 for legacy forms
+    // (including the native pack's Q8_0 head) and Q8_K for K-quants.  bb.head_q8k is large enough for
+    // both images (Q8_0 is 34/32 B a value, Q8_K 292/256 B).
+    if (wo->native_data != nullptr) {
+        // Native Q8_0/Native rows head (the XeWay native pack with --q8-dense): the native MMVQ path quantizes
+        // `bb.mixed` into the head's shared Q8_1 scratch itself.
+        return gemv_quantized(*wo, planes, form, nullptr, nullptr, logits,
+                              g.n_embd, wo->ne1, "output.weight", stream, err, bb.mixed);
+    }
+    if (wo->wants_q8k()) strata::kernels::quantize_q8_K(bb.mixed, bb.head_q8k, g.n_embd, stream);
+    else strata::kernels::quantize_q8_0(bb.mixed, bb.head_q8k, g.n_embd, stream);
     return gemv_quantized(*wo, planes, form, bb.head_q8k, bb.head_q8k, logits,
                           g.n_embd, wo->ne1, "output.weight", stream, err);
 }

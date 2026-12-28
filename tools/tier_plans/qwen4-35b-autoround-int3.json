@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "name": "qwen4-35b-autoround-int3-v1",
+  "description": "All 40 routed-expert layers in XeWay native AutoRound INT3 group-128 layout (AutoRound3).",
+  "default": {
+    "gate": "AutoRound3",
+    "up": "AutoRound3",
+    "down": "AutoRound3"
+  },
+  "layers": []
+}

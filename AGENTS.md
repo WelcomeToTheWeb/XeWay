@@ -4,10 +4,32 @@ SPDX-License-Identifier: MIT
 -->
 # XeWay: notes for coding agents
 
+## Intel-only support contract
+
+XeWay supports **Intel Arc GPUs only**: Alchemist (Xe1, Arc A-series) and Battlemage (Xe2, Arc B-series), on Linux.
+NVIDIA and AMD are out of scope: do not add compatibility promises, catalog entries, release gates, qualification
+runs, benchmark claims, or optimization work for them. Inherited vendor paths in `engine/` may remain as incidental
+upstream code, but they are not XeWay support and receive no release effort.
+
+The authoritative contract is [`docs/INTEL_SUPPORT_CONTRACT.md`](docs/INTEL_SUPPORT_CONTRACT.md). It defines:
+
+- the hardware matrix (both generations, single card through 8 cards, entry to 32 GB VRAM classes, measured vs.
+  host-tested vs. unmeasured labelling);
+- the two artifact tiers: **Tier A** Intel-native safetensors (AutoRound W4A16 / compressed-tensors, FP8), sidecar-first
+  through a pinned vLLM-XPU image; **Tier B** GGUF, supported and Intel-optimized;
+- the **local-storage rule**: benchmarks and qualifications must read model/PLE/expert artifacts from local storage,
+  never CIFS/SMB/NFS; a network-share run is a storage experiment, not a model comparison;
+- the required benchmark identity: machine, GPU generation, card count, VRAM, model/quant/revision, context,
+  concurrency, modality, layout, XeWay release, engine SHA-256, storage class, command, and evidence path.
+
+A model or feature does not become supported or catalog-advertised until it passes the normal capability/quality gates
+and records its supported hardware shapes honestly.
+
 ## Design for all hardware sizes (scale up and down)
 
-Do not scope XeWay, its features, or its models to this machine (`LOCAL.md`). Users run XeWay on both smaller setups
-(single card, smaller VRAM such as 12–24 GB, less system RAM) and larger setups (more cards, more VRAM, more RAM).
+Do not scope XeWay, its features, or its models to this machine (`LOCAL.md`). Within Intel Arc, users run XeWay on both
+smaller setups (single card, smaller VRAM such as 6–16 GB on Alchemist or 10–16 GB on Battlemage, less system RAM) and
+larger setups (more cards, more VRAM, more RAM). Support and test card scaling for **both Alchemist and Battlemage**.
 
 - **Never cap, drop, or omit a feature because this machine cannot run it.** This machine is a development and
   reference rig, not the ceiling or floor of what XeWay supports.
@@ -27,6 +49,9 @@ check all four against what runs now.
 
 | Source | Use it for |
 |---|---|
+| `docs/INTEL_SUPPORT_CONTRACT.md` | the Intel-only hardware, artifact-tier, storage, and evidence contract |
+| `docs/VLLM_XPU_SIDECAR_IMPLEMENTATION.md` | the Phase 2a vLLM-XPU sidecar backend, config shape, lifecycle and open qualification items |
+| `docs/XEWAY_NATIVE_ENGINE_IMPLEMENTATION.md` | Phase 2b: Intel-only engine profile, native AutoRound pack v1 format, and the C++ loader wiring plan |
 | `LOCAL.md` (this folder, not in git) | this machine: its cards, links, production config and the commands to start and stop it. Read it first. |
 | `build/README.md` (not in git) | the current state of this machine's studies, and the ideas already measured and settled |
 | `MODELS.md`, `README.md` | what XeWay runs and how fast it ran on the reference machine; each row names its setup |

@@ -20,6 +20,7 @@
 #include "strata/core/vision_glimmer.hpp"
 #include "strata/core/vision_loan.hpp"
 #include "strata/image/qi_gguf.hpp"
+#include "strata/image/safetensors.hpp"
 
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/artifact/rad_reader.hpp"
@@ -32,6 +33,7 @@
 #include "strata/kernels/image_attn.hpp"
 #include "strata/image/gpu_buf.hpp"
 #include "strata/platform/env.hpp"
+#include "strata/platform/mapped_file.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -39,6 +41,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <map>
+#include <sstream>
 #include <stdexcept>
 #include <unordered_map>
 
@@ -80,6 +85,93 @@ bool weight_type_ok(int type) {
 void put(void* d, const void* h, size_t bytes) {
     if (!gpu::copy(d, h, bytes))
         throw std::runtime_error(std::string("vision: copy: ") + gpu::last_error());
+}
+
+bool is_safetensors_file(const std::string& path) {
+    std::FILE* f = std::fopen(path.c_str(), "rb");
+    if (f == nullptr) return false;
+    uint64_t n = 0;
+    bool ok = std::fread(&n, 1, 8, f) == 8 && n > 0 && n <= (64ull << 20);
+    if (ok) {
+        int c = 0;
+        if (std::fseek(f, 8, SEEK_SET) != 0) ok = false;
+        else {
+            while ((c = std::fgetc(f)) != EOF && (c == ' ' || c == '\n' || c == '\r' || c == '\t')) {}
+            ok = c == '{';
+        }
+    }
+    std::fclose(f);
+    return ok;
+}
+
+// A native pack's vision store: `vision.bin` (tensors aligned, named by source name) and its sibling
+// `vision.txt` index (`# xeway native vision source index v1`, optional `# meta key value` rows).  Returns
+// whether `path` names such a store and fills the index and payload paths.
+bool xeway_vision_paths(const std::string& path, std::string& index_path, std::string& bin_path) {
+    auto ends_with = [](const std::string& s, const char* suffix) {
+        const size_t n = std::strlen(suffix);
+        return s.size() >= n && s.compare(s.size() - n, n, suffix) == 0;
+    };
+    if (ends_with(path, ".txt")) {
+        index_path = path;
+        bin_path = path.substr(0, path.size() - 4) + ".bin";
+    } else if (ends_with(path, ".bin")) {
+        bin_path = path;
+        index_path = path.substr(0, path.size() - 4) + ".txt";
+    } else {
+        return false;
+    }
+    std::ifstream f(index_path, std::ios::binary);
+    if (!f) return false;
+    std::string line;
+    while (std::getline(f, line)) {
+        if (line.empty()) continue;
+        if (line[0] != '#') return false;
+        if (line.find("xeway native vision source index v1") != std::string::npos) return true;
+        // Only comment lines can precede the banner; a short header must still find it.
+        if (line.size() > 1 && line.rfind("# xeway native vision", 0) == 0) return true;
+    }
+    return false;
+}
+
+// Source-name -> canonical Pixtral graph name (the names the GGUF mmproj loader and the encoder read).
+std::string pixtral_vision_canonical_name(const std::string& name, bool& known) {
+    known = true;
+    if (name == "vision_encoder.ln_pre.weight") return "v.pre_ln.weight";
+    if (name == "vision_encoder.patch_conv.weight") return "v.patch_embd.weight";
+    if (name == "pre_mm_projector_norm.weight") return "mm.input_norm.weight";
+    if (name == "patch_merger.merging_layer.weight") return "mm.patch_merger.weight";
+    if (name == "vision_language_adapter.w_in.weight") return "mm.1.weight";
+    if (name == "vision_language_adapter.w_out.weight") return "mm.2.weight";
+    if (name == "v.token_embd.img_break") return name;
+    static const std::string pfx = "vision_encoder.transformer.layers.";
+    if (name.rfind(pfx, 0) == 0) {
+        size_t pos = pfx.size();
+        size_t dot = name.find('.', pos);
+        if (dot != std::string::npos && dot > pos) {
+            const std::string idx = name.substr(pos, dot - pos);
+            const std::string rest = name.substr(dot + 1);
+            bool digits = !idx.empty();
+            for (char c : idx) if (!std::isdigit((unsigned char) c)) digits = false;
+            if (digits) {
+                static const std::map<std::string, const char*> tails = {
+                    {"attention.wq.weight", "attn_q.weight"},
+                    {"attention.wk.weight", "attn_k.weight"},
+                    {"attention.wv.weight", "attn_v.weight"},
+                    {"attention.wo.weight", "attn_out.weight"},
+                    {"attention_norm.weight", "ln1.weight"},
+                    {"ffn_norm.weight", "ln2.weight"},
+                    {"feed_forward.w1.weight", "ffn_gate.weight"},
+                    {"feed_forward.w2.weight", "ffn_down.weight"},
+                    {"feed_forward.w3.weight", "ffn_up.weight"},
+                };
+                const auto it = tails.find(rest);
+                if (it != tails.end()) return "v.blk." + idx + "." + it->second;
+            }
+        }
+    }
+    known = false;
+    return name;
 }
 
 bool is_strata_file(const std::string& path) {
@@ -549,6 +641,337 @@ bool Vision::read_strata(const std::string& path, std::string& err) {
     }
 }
 
+// Reads the native pack's `vision.safetensors`: the Qwen3-VL vision tower as a standard safetensors file with the
+// vision config in `__metadata__` (xeway.vision.*).  The tensor bytes are mapped in place while the ViT is built.
+bool Vision::read_safetensors(const std::string& path, std::string& err) {
+    try {
+        image::SafeTensors st(path);
+        platform::MappedFile map(path);
+        const uint64_t base = st.data_base();
+        if (base > map.size()) throw std::runtime_error("vision: " + path + ": header length past the file");
+        glimmer_weights_.reset();
+        glimmer_ = false;
+        glimmer_video_pool_ = 0;
+        glimmer_video_max_tokens_ = 0;
+        glimmer_rope_theta_ = 10000.f;
+        glimmer_patch0_ = {};
+        glimmer_patch1_ = {};
+        glimmer_fc3_ = {};
+        pixtral_ = false;
+        patch_merger_ = {};
+        img_break_.clear();
+        layers_.clear();
+        deepstack_.clear();
+        owned_f32_.clear();
+        const std::string proj = st.meta("xeway.vision.projector_type");
+        if (proj != "qwen3vl_merger")
+            throw std::runtime_error("vision: " + path + ": unsupported native vision projector '" + proj + "'");
+        auto meta_i = [&](const char* key, int64_t def) -> int64_t {
+            const std::string v = st.meta(key);
+            if (v.empty()) return def;
+            size_t pos = 0;
+            long long x = 0;
+            try { x = std::stoll(v, &pos); } catch (const std::exception&) { pos = 0; }
+            if (pos != v.size()) throw std::runtime_error(std::string("vision: bad metadata ") + key + "=" + v);
+            return (int64_t) x;
+        };
+        auto meta_f = [&](const char* key, float def) -> float {
+            const std::string v = st.meta(key);
+            if (v.empty()) return def;
+            char* end = nullptr;
+            const float x = std::strtof(v.c_str(), &end);
+            if (end == v.c_str() || *end != '\0')
+                throw std::runtime_error(std::string("vision: bad metadata ") + key + "=" + v);
+            return x;
+        };
+        C_ = meta_i("xeway.vision.embedding_length", 0);
+        heads_ = meta_i("xeway.vision.attention.head_count", 0);
+        ffn_ = meta_i("xeway.vision.feed_forward_length", 0);
+        const int64_t layers = meta_i("xeway.vision.block_count", 0);
+        out_dim_ = meta_i("xeway.vision.projection_dim", 0);
+        patch_ = meta_i("xeway.vision.patch_size", 16);
+        merge_ = meta_i("xeway.vision.spatial_merge_size", 2);
+        eps_ = meta_f("xeway.vision.attention.layer_norm_epsilon", 1e-6f);
+        const int64_t in_ch = meta_i("xeway.vision.in_channels", 3);
+        const int64_t temporal = meta_i("xeway.vision.temporal_patch_size", 2);
+        const int64_t num_pos = meta_i("xeway.vision.num_position_embeddings", 0);
+        if (C_ <= 0 || heads_ <= 0 || ffn_ <= 0 || layers <= 0 || out_dim_ <= 0 || patch_ <= 0 || merge_ <= 1 ||
+            num_pos <= 0 || in_ch != 3 || temporal != 2 || C_ % heads_ != 0)
+            throw std::runtime_error("vision: bad native vision metadata in " + path);
+        hd_ = C_ / heads_;
+        if (hd_ > 128 || hd_ % 4 != 0) throw std::runtime_error("vision: head size " + std::to_string(hd_));
+        has_cls_ = false;
+        neox_rope_ = true;
+        gelu_erf_mlp_ = false;
+        align_corners_ = true;
+        image_mean_ = {0.5f, 0.5f, 0.5f};
+        image_std_ = {0.5f, 0.5f, 0.5f};
+        grid_ = (int64_t) std::lround(std::sqrt((double) num_pos));
+        std::unordered_map<std::string, VitTensor> view;
+        for (const auto& [name, t] : st.tensors()) {
+            int type = -1;
+            if (t.dtype == "BF16") type = kTypeBF16;
+            else if (t.dtype == "F32") type = kTypeF32;
+            else if (t.dtype == "F16") type = kTypeF16;
+            else throw std::runtime_error("vision: " + path + ": unsupported dtype " + t.dtype + " for " + name);
+            if (t.end < t.begin || base > map.size() || t.end > map.size() - base)
+                throw std::runtime_error("vision: " + path + ": " + name + " is outside the file");
+            if (t.end - t.begin < elements(t.shape) * type_bytes(type))
+                throw std::runtime_error("vision: " + path + ": " + name + " is shorter than its shape");
+            view[name] = {type, t.shape, map.data() + base + t.begin};
+        }
+        build_qwen3vl_vit(view, layers, path);
+        return true;
+    } catch (const std::exception& e) {
+        err = e.what();
+        return false;
+    }
+}
+
+// Builds Pixtral/Mistral 5's RMSNorm ViT and learned patch merger from the native vision store's canonical tensors.
+// Unlike the Qwen3-VL native builder above, the source checkpoint's weights are already in standard [out][in]
+// safetensors order (the same orientation the GGUF mmproj loader's W uses) and its norms carry a weight only.
+void Vision::build_pixtral_vit(const std::unordered_map<std::string, VitTensor>& tensors, const std::string& path,
+                               int64_t layers) {
+    auto find = [&](const std::string& name) -> const VitTensor& {
+        const auto it = tensors.find(name);
+        if (it == tensors.end()) throw std::runtime_error("vision: missing tensor " + name + " in " + path);
+        return it->second;
+    };
+    auto get_f32 = [&](const std::string& name) -> std::vector<float> {
+        const VitTensor& vt = find(name);
+        if (!weight_type_ok(vt.type)) throw std::runtime_error("vision: bad dtype for " + name);
+        std::vector<float> out((size_t) elements(vt.shape));
+        for (size_t i = 0; i < out.size(); ++i) out[i] = weight_at(vt.data, vt.type, i);
+        return out;
+    };
+    auto s_rms = [&](const std::string& pfx) -> Norm {
+        const std::vector<float> w = get_f32(pfx + ".weight");
+        if ((int64_t) w.size() != C_) throw std::runtime_error("vision: " + pfx + " RMSNorm size mismatch");
+        return {upload_f32(w.data(), C_), nullptr};
+    };
+    auto s_lin = [&](const std::string& pfx, int64_t want_n, int64_t want_k) -> W {
+        const VitTensor& vt = find(pfx + ".weight");
+        if (vt.shape.size() != 2) throw std::runtime_error("vision: bad linear " + pfx);
+        const int64_t n = vt.shape[0], k = vt.shape[1];
+        if ((want_n > 0 && n != want_n) || (want_k > 0 && k != want_k))
+            throw std::runtime_error("vision: " + pfx + " shape " + std::to_string(n) + "x" +
+                                     std::to_string(k) + " does not match its metadata");
+        const std::vector<float> w = get_f32(pfx + ".weight");
+        const float* b = nullptr;
+        std::vector<float> bv;
+        if (tensors.find(pfx + ".bias") != tensors.end()) {
+            bv = get_f32(pfx + ".bias");
+            if ((int64_t) bv.size() != n) throw std::runtime_error("vision: " + pfx + ".bias size mismatch");
+            b = bv.data();
+        }
+        return linear_from_f32(n, k, w.data(), b);
+    };
+
+    const uint64_t pk = (uint64_t) (3 * patch_ * patch_);
+    const VitTensor& p0 = find("v.patch_embd.weight");
+    if (elements(p0.shape) != (uint64_t) C_ * pk)
+        throw std::runtime_error("vision: the patch embedding does not match its metadata");
+    if (!weight_type_ok(p0.type)) throw std::runtime_error("vision: bad patch embedding dtype");
+    std::vector<float> pw((size_t) (C_ * pk));
+    for (size_t i = 0; i < pw.size(); ++i) pw[i] = weight_at(p0.data, p0.type, i);
+    if (pool_) {
+        patch16_ = linear_from_f32(C_, (int64_t) pk, pw.data(), nullptr);
+    } else {
+        weight_bytes_ += (uint64_t) (C_ * pk) * 2;
+        if (!dry_) {
+            std::vector<uint16_t> h((size_t) (C_ * pk));
+            for (size_t i = 0; i < h.size(); ++i) h[i] = kernels::f16_from_f32(pw[i]);
+            patch_w_ = upload_f16_dev(h.data(), (int64_t) h.size());
+        }
+    }
+    pre_ln_ = s_rms("v.pre_ln");
+    for (int64_t i = 0; i < layers; ++i) {
+        const std::string p = "v.blk." + std::to_string(i) + ".";
+        Layer l;
+        l.ln1 = s_rms(p + "ln1");
+        l.ln2 = s_rms(p + "ln2");
+        const std::vector<float> q = get_f32(p + "attn_q.weight");
+        const std::vector<float> k = get_f32(p + "attn_k.weight");
+        const std::vector<float> v = get_f32(p + "attn_v.weight");
+        if ((int64_t) q.size() != C_ * C_ || (int64_t) k.size() != C_ * C_ || (int64_t) v.size() != C_ * C_)
+            throw std::runtime_error("vision: Pixtral QKV projection shape mismatch");
+        std::vector<float> qkv((size_t) (3 * C_ * C_));
+        std::copy(q.begin(), q.end(), qkv.begin());
+        std::copy(k.begin(), k.end(), qkv.begin() + (size_t) (C_ * C_));
+        std::copy(v.begin(), v.end(), qkv.begin() + (size_t) (2 * C_ * C_));
+        l.qkv = linear_from_f32(3 * C_, C_, qkv.data(), nullptr);
+        l.o = s_lin(p + "attn_out", C_, C_);
+        l.gate = s_lin(p + "ffn_gate", ffn_, C_);
+        l.up = s_lin(p + "ffn_up", ffn_, C_);
+        l.down = s_lin(p + "ffn_down", C_, ffn_);
+        layers_.push_back(std::move(l));
+    }
+    const int64_t merged = C_ * merge_ * merge_;
+    patch_merger_ = s_lin("mm.patch_merger", C_, merged);
+    final_.norm = s_rms("mm.input_norm");
+    final_.fc1 = s_lin("mm.1", out_dim_, C_);
+    final_.fc2 = s_lin("mm.2", out_dim_, out_dim_);
+    if (final_.fc2.n != out_dim_) throw std::runtime_error("vision: the merger's output size");
+    const std::vector<float> ib = get_f32("v.token_embd.img_break");
+    if ((int64_t) ib.size() != out_dim_) throw std::runtime_error("vision: img_break size mismatch");
+    img_break_ = ib;
+    weight_bytes_ += (uint64_t) out_dim_ * 4;
+}
+
+// Reads a native pack's `vision.bin` + `vision.txt` (source names mapped to the Pixtral graph's canonical names).
+bool Vision::read_xeway_vision(const std::string& path, std::string& err) {
+    try {
+        std::string index_path, bin_path;
+        if (!xeway_vision_paths(path, index_path, bin_path))
+            throw std::runtime_error("vision: " + path + " is not a xeway native vision store");
+        std::ifstream f(index_path, std::ios::binary);
+        if (!f) throw std::runtime_error("vision: cannot read " + index_path);
+        std::map<std::string, std::string> meta;
+        struct Row {
+            std::string name;
+            std::string dtype;
+            std::vector<int64_t> shape;
+            uint64_t off = 0, bytes = 0;
+        };
+        std::vector<Row> rows;
+        bool banner = false;
+        std::string line;
+        while (std::getline(f, line)) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (line.empty()) continue;
+            if (line[0] == '#') {
+                if (line.find("xeway native vision source index v1") != std::string::npos) banner = true;
+                std::istringstream cs(line.substr(1));
+                std::string word;
+                cs >> word;
+                if (word == "meta") {
+                    std::string key, value;
+                    if (cs >> key >> value) meta[key] = value;
+                }
+                continue;
+            }
+            if (!banner) throw std::runtime_error("vision: " + index_path + " has no xeway vision index banner");
+            std::istringstream is(line);
+            Row r;
+            std::string shape_s;
+            if (!(is >> r.name >> r.dtype >> shape_s >> r.off >> r.bytes))
+                throw std::runtime_error("vision: bad row in " + index_path + ": " + line);
+            size_t start = 0;
+            while (start <= shape_s.size()) {
+                const size_t comma = shape_s.find(',', start);
+                const std::string part = shape_s.substr(start, comma == std::string::npos ? std::string::npos : comma - start);
+                if (part.empty()) throw std::runtime_error("vision: bad shape in " + index_path + ": " + line);
+                r.shape.push_back(std::stoll(part));
+                if (comma == std::string::npos) break;
+                start = comma + 1;
+            }
+            rows.push_back(std::move(r));
+        }
+        if (!banner) throw std::runtime_error("vision: " + index_path + " has no xeway vision index banner");
+        auto need_meta = [&](const char* key) -> const std::string& {
+            const auto it = meta.find(key);
+            if (it == meta.end()) throw std::runtime_error(std::string("vision: missing metadata ") + key);
+            return it->second;
+        };
+        auto meta_i = [&](const char* key) -> int64_t {
+            const std::string& s = need_meta(key);
+            size_t pos = 0;
+            long long v = 0;
+            try { v = std::stoll(s, &pos); } catch (const std::exception&) { pos = 0; }
+            if (pos != s.size()) throw std::runtime_error(std::string("vision: bad metadata ") + key + "=" + s);
+            return (int64_t) v;
+        };
+        auto meta_f = [&](const char* key, float def) -> float {
+            const auto it = meta.find(key);
+            if (it == meta.end()) return def;
+            char* end = nullptr;
+            const float v = std::strtof(it->second.c_str(), &end);
+            if (end == it->second.c_str() || *end != '\0')
+                throw std::runtime_error(std::string("vision: bad metadata ") + key + "=" + it->second);
+            return v;
+        };
+        auto meta_arr3 = [&](const char* key) -> std::array<float, 3> {
+            const std::string& s = need_meta(key);
+            std::array<float, 3> out{};
+            size_t start = 0;
+            for (int i = 0; i < 3; ++i) {
+                const size_t comma = s.find(',', start);
+                const std::string part = s.substr(start, comma == std::string::npos ? std::string::npos : comma - start);
+                char* end = nullptr;
+                out[(size_t) i] = std::strtof(part.c_str(), &end);
+                if (part.empty() || end == part.c_str() || *end != '\0')
+                    throw std::runtime_error(std::string("vision: bad metadata ") + key + "=" + s);
+                if (i < 2 && comma == std::string::npos) throw std::runtime_error(std::string("vision: bad metadata ") + key);
+                start = comma + 1;
+            }
+            return out;
+        };
+        if (need_meta("projector_type") != "pixtral")
+            throw std::runtime_error("vision: " + path + ": unsupported native vision projector '" +
+                                     meta["projector_type"] + "'");
+        const int64_t layers = meta_i("block_count");
+        C_ = meta_i("embedding_length");
+        heads_ = meta_i("attention.head_count");
+        ffn_ = meta_i("feed_forward_length");
+        out_dim_ = meta_i("projection_dim");
+        patch_ = meta_i("patch_size");
+        merge_ = meta_i("spatial_merge_size");
+        image_longest_edge_ = meta_i("image_longest_edge");
+        eps_ = meta_f("attention.layer_norm_epsilon", 1e-5f);
+        rope_theta_ = meta_f("rope.freq_base", 10000.f);
+        image_mean_ = meta_arr3("image_mean");
+        image_std_ = meta_arr3("image_std");
+        if (C_ <= 0 || heads_ <= 0 || ffn_ <= 0 || layers <= 0 || out_dim_ <= 0 || patch_ <= 0 || merge_ <= 1 ||
+            image_longest_edge_ <= 0 || C_ % heads_ != 0)
+            throw std::runtime_error("vision: bad native vision metadata in " + index_path);
+        hd_ = C_ / heads_;
+        if (hd_ > 128 || hd_ % 4 != 0) throw std::runtime_error("vision: head size " + std::to_string(hd_));
+        glimmer_weights_.reset();
+        glimmer_ = false;
+        glimmer_video_pool_ = 0;
+        glimmer_video_max_tokens_ = 0;
+        glimmer_rope_theta_ = 10000.f;
+        glimmer_patch0_ = {};
+        glimmer_patch1_ = {};
+        glimmer_fc3_ = {};
+        pixtral_ = true;
+        has_cls_ = false;
+        neox_rope_ = false;
+        gelu_erf_mlp_ = false;
+        align_corners_ = true;
+        patch_merger_ = {};
+        img_break_.clear();
+        layers_.clear();
+        deepstack_.clear();
+        owned_f32_.clear();
+        platform::MappedFile map(bin_path);
+        std::unordered_map<std::string, VitTensor> view;
+        for (const Row& r : rows) {
+            int type = -1;
+            if (r.dtype == "BF16") type = kTypeBF16;
+            else if (r.dtype == "F32") type = kTypeF32;
+            else if (r.dtype == "F16") type = kTypeF16;
+            else throw std::runtime_error("vision: " + index_path + ": unsupported dtype " + r.dtype + " for " + r.name);
+            if (r.off > map.size() || r.bytes > map.size() - r.off)
+                throw std::runtime_error("vision: " + r.name + " is outside " + bin_path);
+            if (r.bytes < elements(r.shape) * type_bytes(type))
+                throw std::runtime_error("vision: " + r.name + " is shorter than its shape");
+            bool known = false;
+            const std::string canonical = pixtral_vision_canonical_name(r.name, known);
+            if (!known) continue;
+            if (view.find(canonical) != view.end())
+                throw std::runtime_error("vision: duplicate canonical tensor " + canonical);
+            view[canonical] = {type, r.shape, map.data() + r.off};
+        }
+        build_pixtral_vit(view, path, layers);
+        return true;
+    } catch (const std::exception& e) {
+        err = e.what();
+        return false;
+    }
+}
+
 // Reads YASAKANI's Inkling-2-Mini vision container (.yskn version 2 whose header says inkling2_vision): the published
 // BF16 model.visual.* tensors as they are, the same names and layout as the .strata shard's (the patch embedding
 // [C][patch * patch * 3] in (row, column, channel) order), read in place from the mapped file.
@@ -703,6 +1126,94 @@ void Vision::build_inkling_vit(const std::unordered_map<std::string, VitTensor>&
     final_ = {Norm{}, s_lin("model.visual.proj_in", false), s_lin("model.visual.proj_out", false)};
     if (final_.fc1.k != C_ * merge_ * merge_) throw std::runtime_error("vision: the merger's input size");
     if (final_.fc2.n != out_dim_) throw std::runtime_error("vision: the merger's output size");
+}
+
+// Qwen3-VL's ViT from the native vision safetensors' `v.*`/`mm.*` tensors (same names and shapes as the GGUF clip
+// mmproj's, in standard [out][in] safetensors order).
+void Vision::build_qwen3vl_vit(const std::unordered_map<std::string, VitTensor>& tensors, int64_t layers, const std::string& path) {
+    auto find = [&](const std::string& name) -> const VitTensor& {
+        const auto it = tensors.find(name);
+        if (it == tensors.end()) throw std::runtime_error("vision: missing tensor " + name + " in " + path);
+        return it->second;
+    };
+    auto get_f32 = [&](const std::string& name) -> std::vector<float> {
+        const VitTensor& vt = find(name);
+        if (!weight_type_ok(vt.type)) throw std::runtime_error("vision: bad dtype for " + name);
+        std::vector<float> out((size_t) elements(vt.shape));
+        for (size_t i = 0; i < out.size(); ++i) out[i] = weight_at(vt.data, vt.type, i);
+        return out;
+    };
+    auto s_norm = [&](const std::string& pfx) -> Norm {
+        const std::vector<float> w = get_f32(pfx + ".weight");
+        const std::vector<float> b = get_f32(pfx + ".bias");
+        if ((int64_t) w.size() != C_ || (int64_t) b.size() != C_)
+            throw std::runtime_error("vision: " + pfx + " norm size mismatch");
+        return {upload_f32(w.data(), C_), upload_f32(b.data(), C_)};
+    };
+    auto s_lin = [&](const std::string& pfx, int64_t want_n, int64_t want_k) -> W {
+        const VitTensor& vt = find(pfx + ".weight");
+        if (vt.shape.size() != 2) throw std::runtime_error("vision: bad linear " + pfx);
+        const int64_t n = vt.shape[0], k = vt.shape[1];
+        if ((want_n > 0 && n != want_n) || (want_k > 0 && k != want_k))
+            throw std::runtime_error("vision: " + pfx + " shape " + std::to_string(n) + "x" +
+                                     std::to_string(k) + " does not match the vision config");
+        const std::vector<float> w = get_f32(pfx + ".weight");
+        const std::vector<float> b = get_f32(pfx + ".bias");
+        if ((int64_t) b.size() != n) throw std::runtime_error("vision: " + pfx + ".bias size mismatch");
+        return linear_from_f32(n, k, w.data(), b.data());
+    };
+
+    const int64_t pk = 3 * patch_ * patch_;
+    const VitTensor& p0 = find("v.patch_embd.weight");
+    const VitTensor& p1 = find("v.patch_embd.weight.1");
+    if ((int64_t) elements(p0.shape) != C_ * pk || (int64_t) elements(p1.shape) != C_ * pk)
+        throw std::runtime_error("vision: the patch embedding does not match the header");
+    if (!weight_type_ok(p0.type) || !weight_type_ok(p1.type))
+        throw std::runtime_error("vision: bad patch embedding dtype");
+    auto patch_sum = [&](size_t i) -> float {
+        return weight_at(p0.data, p0.type, i) + weight_at(p1.data, p1.type, i);
+    };
+    if (pool_) {
+        std::vector<float> pw((size_t) (C_ * pk));
+        for (size_t i = 0; i < pw.size(); ++i) pw[i] = patch_sum(i);
+        const std::vector<float> pb = get_f32("v.patch_embd.bias");
+        if ((int64_t) pb.size() != C_) throw std::runtime_error("vision: patch bias size mismatch");
+        patch16_ = linear_from_f32(C_, pk, pw.data(), pb.data());
+    } else {
+        weight_bytes_ += (uint64_t) (C_ * pk) * 2 + (uint64_t) C_ * 4;
+        if (!dry_) {
+            std::vector<uint16_t> h((size_t) (C_ * pk));
+            for (size_t i = 0; i < h.size(); ++i) h[i] = kernels::f16_from_f32(patch_sum(i));
+            patch_w_ = upload_f16_dev(h.data(), (int64_t) h.size());
+            const std::vector<float> pb = get_f32("v.patch_embd.bias");
+            if ((int64_t) pb.size() != C_) throw std::runtime_error("vision: patch bias size mismatch");
+            patch_b_ = upload_f32_dev(pb.data(), C_);
+        }
+    }
+    const VitTensor& pe = find("v.position_embd.weight");
+    if ((int64_t) elements(pe.shape) < grid_ * grid_ * C_)
+        throw std::runtime_error("vision: the position embeddings are shorter than the header says");
+    pos_.resize((size_t) (grid_ * grid_ * C_));
+    for (size_t i = 0; i < pos_.size(); ++i) pos_[i] = weight_at(pe.data, pe.type, i);
+
+    for (int64_t i = 0; i < layers; ++i) {
+        const std::string p = "v.blk." + std::to_string(i) + ".";
+        Layer l;
+        l.ln1 = s_norm(p + "ln1");
+        l.ln2 = s_norm(p + "ln2");
+        l.qkv = s_lin(p + "attn_qkv", 3 * C_, C_);
+        l.o = s_lin(p + "attn_out", C_, C_);
+        l.up = s_lin(p + "ffn_up", ffn_, C_);
+        l.down = s_lin(p + "ffn_down", C_, ffn_);
+        const std::string ds = "v.deepstack." + std::to_string(i) + ".";
+        if (tensors.find(ds + "fc1.weight") != tensors.end()) {
+            l.deepstack = (int) deepstack_.size();
+            deepstack_.push_back({s_norm(ds + "norm"), s_lin(ds + "fc1", -1, -1), s_lin(ds + "fc2", -1, -1)});
+        }
+        layers_.push_back(l);
+    }
+    const int64_t hidden_out = C_ * merge_ * merge_;
+    final_ = {s_norm("v.post_ln"), s_lin("mm.0", hidden_out, hidden_out), s_lin("mm.2", out_dim_, hidden_out)};
 }
 
 // Reads the embedded ViT weights (`v.*`) and `vision_config.*` metadata from a .rad v2 container.
@@ -958,6 +1469,11 @@ bool Vision::read(const std::string& path, std::string& err) {
     if (is_strata_file(path)) return read_strata(path, err);
     if (is_yskn_file(path)) return read_yskn(path, err);
     if (rad::RadReader::probe(path)) return read_rad(path, err);
+    if (is_safetensors_file(path)) return read_safetensors(path, err);
+    {
+        std::string xv_index, xv_bin;
+        if (xeway_vision_paths(path, xv_index, xv_bin)) return read_xeway_vision(path, err);
+    }
     try {
         glimmer_weights_.reset();
         glimmer_ = false;

@@ -4,6 +4,10 @@ SPDX-License-Identifier: MIT
 -->
 # NemoChonk Nano (Mistral 5 Nano) capability and qualification record
 
+> 2026-12-27: Hy4-Flash and Qwen3.6-35B were removed from the catalog; NemoChonk Nano's dedicated XeStrata runner
+> remains.  The GGUF-free native-pack migration started with [NEMOCHONK_NATIVE_PACK.md](NEMOCHONK_NATIVE_PACK.md)
+> (this GGUF qualification record remains the active evidence until that pack passes its gates).
+
 Updated: 2026-12-22. This is the living implementation record required by `docs/MODEL_IMPLEMENTATION.md`. Status
 meanings are `PASS` (exact advertised configuration passes end to end on the frozen release with linked evidence),
 `PARTIAL` (some paths work, but the advertised capability is incomplete or has untested combinations), `FAIL` (required

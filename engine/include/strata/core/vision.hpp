@@ -133,8 +133,14 @@ private:
     bool read_strata(const std::string& path, std::string& err);
     bool read_yskn(const std::string& path, std::string& err);
     bool read_rad(const std::string& path, std::string& err);
+    bool read_safetensors(const std::string& path, std::string& err);
+    bool read_xeway_vision(const std::string& path, std::string& err);
+    void build_pixtral_vit(const std::unordered_map<std::string, VitTensor>& tensors, const std::string& path,
+                           int64_t layers);
     int64_t inkling_defaults();
     void build_inkling_vit(const std::unordered_map<std::string, VitTensor>& tensors, int64_t layers,
+                           const std::string& path);
+    void build_qwen3vl_vit(const std::unordered_map<std::string, VitTensor>& tensors, int64_t layers,
                            const std::string& path);
     W linear(const std::string& name);
     W linear_concat3(const std::string& a, const std::string& b, const std::string& c);

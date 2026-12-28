@@ -253,6 +253,9 @@ def card_counts(X, e: dict, n_cards: int) -> list[int]:
     """The card counts a family can run on, before a config exists."""
     if n_cards <= 0:
         return []
+    if e.get("backend") == getattr(X, "SIDECAR_BACKEND", "vllm-xpu") or e.get("sidecar_gpus"):
+        need = max(1, int(e.get("sidecar_gpus") or 1))
+        return list(range(need, n_cards + 1)) if n_cards >= need else []
     if e.get("memory_unknown"):
         return [1]
     if n_cards <= 1:
@@ -274,7 +277,18 @@ def quant_fit(X, e: dict, t: dict, host: dict) -> dict:
     """Whether quant `t` fits this host, and how best: {"sym", "style", "short", "words", "gpus", "ctx", "par"}.
     GPU before RAM, whatever the machine: tried on 1 card, 2, ... up to every card; the fewest cards that hold it all
     in VRAM win (the others stay free), else the count that leaves the least of it in RAM (every card, as a rule)."""
+    if t.get("planned"):
+        return {"sym": "part", "style": "mute", "short": "planned",
+                "words": t.get("about") or "planned", "gpus": 0, "ctx": 0, "par": 0}
     n_cards = host.get("cards", 0)
+    if e.get("backend") == getattr(X, "SIDECAR_BACKEND", "vllm-xpu") or e.get("sidecar_gpus"):
+        need = max(1, int(e.get("sidecar_gpus") or 1))
+        if n_cards < need:
+            return {"sym": "no", "style": "bad", "short": f"needs {need} cards",
+                    "words": f"requires {need} cards for the vLLM-XPU sidecar", "gpus": 0, "ctx": 0, "par": 0}
+        return {"sym": "ok", "style": "ok", "short": f"{need} cards",
+                "words": f"fits on {need} cards (vLLM-XPU sidecar; memory unmeasured)",
+                "gpus": need, "ctx": int(e.get("max_ctx") or 32768), "par": int(e.get("max_par") or 4)}
     if e.get("memory_unknown"):
         if n_cards < 1:
             return {"sym": "no", "style": "bad", "short": "no cards", "words": "no GPU available",
@@ -359,6 +373,8 @@ def quant_fit(X, e: dict, t: dict, host: dict) -> dict:
 
 
 def installed_state(t: dict) -> tuple[str, str]:
+    if t.get("planned"):
+        return "planned", "mute"
     if t.get("config"):
         return "installed", "ok"
     if t.get("installed"):
@@ -396,7 +412,8 @@ class Wizard:
                         "shared": False,
                         "ple": None, "extra": "", "options": {},
                         "vision": "off", "video": dict(getattr(X, "VIDEO_DEFAULT", {})),
-                        "images": None, "uncensored": True, "port": str(self.free_port()), "network": False,
+                        "images": None, "img_vram": None, "uncensored": True, "port": str(self.free_port()),
+                        "network": False,
                         "api_key": False, "key": "", "aliases": "", "save": True,
                         "name": self.preset_name or "", "start": True}
         self.had_images = False
@@ -464,7 +481,7 @@ class Wizard:
         if step == "vision":
             return f["vision"]
         if step == "images":
-            return f["images"] or "off"
+            return f["images"] + f" (vram {f.get('img_vram') or 'none'})" if f["images"] else "off"
         if step == "access":
             return f"{'network' if f['network'] else 'local'} :{f['port']}" + (" key" if f["api_key"] else "")
         if step == "review":
@@ -582,6 +599,7 @@ class Wizard:
             self.f["split_at"] = None
             self.f["vision"] = "images" if self.e.get("vision") else "off"
             self.f["images"] = None
+            self.f["img_vram"] = None
             self.had_images = False
         self.go(1)
 
@@ -613,7 +631,8 @@ class Wizard:
             "api_key": bool(p.get("api_key", key)), "key": key, "kv": p.get("kv") or X.arg_of(cfg, "--kv"),
             "extra": p.get("extra_args") if isinstance(p.get("extra_args"), str) else
             (cfg.get("xeway") or {}).get("extra_args", ""),
-            "images": (cfg.get("images") or {}).get("quant") or ("Q8_0" if cfg.get("images") else None)})
+            "images": (cfg.get("images") or {}).get("quant") or ("Q8_0" if cfg.get("images") else None),
+            "img_vram": X.image_vram_of(cfg) if cfg.get("images") and hasattr(X, "image_vram_of") else None})
         if self.f["api_key"] and not key:            # a preset that wants one, on a model that has none yet
             self.f["key"] = X.new_api_key()
         self.had_images = bool(cfg.get("images"))
@@ -1001,6 +1020,10 @@ class Wizard:
             out.append((f"Add image generation ({f['images']}, ~{IMAGE_GB.get(f['images'], 20)} GB)", "text"))
         elif not f["images"] and self.had_images:
             out.append(("Disable image generation (files kept)", "text"))
+        was_vram = X.image_vram_of(self.m["cfg"]) if self.m else "none"
+        if f["images"] and (not self.had_images or (f.get("img_vram") or "none") != was_vram):
+            out.append((f"Image model's VRAM {f.get('img_vram') or 'none'}, for every config with image generation",
+                        "text"))
         if f["save"]:
             out.append((f"Save preset presets/{f['name'] or '?'}.json", "text"))
         if f["start"]:

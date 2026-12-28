@@ -628,9 +628,13 @@ def models(app, cv, top, bottom, x0, cw) -> None:
         else:
             rows = []
             for t in sizes:
+                lab = max(8, min(14, ws[2] - 26))
+                if t.get("planned"):
+                    rows.append([(g.dash + " ", "mute"), (f"{clip(t['label'], lab):<{lab}}", "mute"),
+                                 (" planned", "mute"), ("  ", "mute"), (" planned", "mute")])
+                    continue
                 ft = app.fit_of(e, t)
                 inst_ = t.get("config") or t.get("installed")
-                lab = max(8, min(14, ws[2] - 26))
                 rows.append([(f"{sym(g, ft['sym'])} ", ft["style"]), (f"{clip(t['label'], lab):<{lab}}", "text"),
                              (f"{t['download'] / 1e9:5.0f} GB", "mute"),
                              (f" {g.on}" if inst_ else "  ", "ok" if t.get("config") else "warn"),
@@ -673,6 +677,13 @@ def model_detail(app, cv, y, bottom, x0, cw, grp, e, t) -> None:
             cv.put(y + 1 + i, x0, line, "text")
         cv.segs(y + 4, x0, feature_parts(app, e), cw)
         cv.put(y + 5, x0, f"huggingface.co/{e['repo']}   max context {X.fmt_ctx(e.get('max_ctx', 1048576))}", "mute")
+        return
+    if t.get("planned"):
+        cv.segs(y, x0, [(t["label"], "head"), (f"   {model_name(e, grp[1])}", "text"), ("   planned", "mute")], cw)
+        about = t.get("about", "")
+        if about:
+            cv.put(y + 1, x0, about, "mute", cw)
+        cv.segs(y + 4, x0, feature_parts(app, e), cw)
         return
     ft = app.fit_of(e, t)
     state, sst = M.installed_state(t)
@@ -1005,9 +1016,14 @@ def wiz_rows(app, wz) -> list[dict]:
             rows.append({"key": "retry", "label": f"{g.no} {q['err']}", "value": "Enter retries", "style": "bad",
                          "kind": "action", "help": "Could not reach Hugging Face."})
         for t in sizes:
+            about = t.get("about") or ""
+            if t.get("planned"):
+                rows.append({"key": ("planned", t["label"]), "label": f"{g.dash} {t['label']} (planned)",
+                             "value": "planned", "style": "mute", "kind": "info", "t": t,
+                             "help": about or "planned for a future native pack"})
+                continue
             ft = app.fit_of(wz.e, t)
             state, sst = M.installed_state(t)
-            about = t.get("about") or ""
             rows.append({"key": ("size", t["label"]), "label": f"{sym(g, ft['sym'])} {t['label']}",
                          "value": f"{t['download'] / 1e9:6.1f} GB  {ft['short']:<14} {state}", "style": ft["style"],
                          "kind": "choice", "t": t,
@@ -1109,7 +1125,16 @@ def wiz_rows(app, wz) -> list[dict]:
         rows += [
             {"key": "images", "label": "Image generation", "value": f"{g.left} {on or 'off'} {g.right}",
              "style": "text", "kind": "cycle",
-             "help": "Adds POST /v1/images/generations beside chat (reserves ~5.5 GiB VRAM)."},
+             "help": "Adds POST /v1/images/generations beside chat (what it keeps in VRAM is the choice below)."},
+            {"key": "img_vram", "label": "Image VRAM beside chat",
+             "value": f"{g.left} {f.get('img_vram') or 'none'} {g.right}",
+             "style": "text" if on else "mute", "kind": "cycle",
+             "help": "What the image model keeps in VRAM while the text model is loaded. none: an image job unloads "
+                     "the text model when the image does not fit beside it, then loads it again. streamed: the text "
+                     "model stays loaded and the image streams what does not fit from RAM (slower images, no "
+                     "reload). resident: the image model's need stays free on its card, out of the text model's "
+                     "expert cache (full-speed images). Applies to every config with image generation; the server "
+                     "reads it at its next start."},
             {"key": "uncensored", "label": "Uncensored build", "value": "yes" if f["uncensored"] else "no",
              "style": "text" if on else "mute", "kind": "toggle", "help": "Uncensored fine-tune or original build."},
             cont]
