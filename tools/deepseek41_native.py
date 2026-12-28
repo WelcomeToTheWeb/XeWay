@@ -414,6 +414,50 @@ class Shard:
 
 
 # ---------------------------------------------------------------------------------------------------- pack writer
+_DERIVED_CTX: dict = {}
+
+
+def _derived_worker_init(ctx: dict) -> None:
+    _DERIVED_CTX.clear()
+    _DERIVED_CTX.update(ctx)
+    _DERIVED_CTX["mm"] = np.memmap(ctx["base_file"], dtype=np.uint8, mode="r")
+    _DERIVED_CTX["out_fd"] = os.open(ctx["out_file"], os.O_RDWR)
+
+
+def _derived_worker_task(task):
+    l, e0 = task
+    C = _DERIVED_CTX
+    E, ff, hidden = C["E"], C["ff"], C["hidden"]
+    base_blob, base_gate, base_up, base_down = C["base_blob"], C["base_gate"], C["base_up"], C["base_down"]
+    new_blob, new_gate, new_up, new_down = C["new_blob"], C["new_gate"], C["new_up"], C["new_down"]
+    n = min(C["chunk"], E - e0)
+    base_layer = l * E * base_blob
+    gb = np.empty((n, base_gate), dtype=np.uint8)
+    ub = np.empty((n, base_up), dtype=np.uint8)
+    db = np.empty((n, base_down), dtype=np.uint8)
+    mm = C["mm"]
+    for j in range(n):
+        off = base_layer + (e0 + j) * base_blob
+        blob = np.asarray(mm[off: off + base_blob], dtype=np.uint8)
+        gb[j] = blob[:base_gate]
+        ub[j] = blob[base_gate:base_gate + base_up]
+        db[j] = blob[base_gate + base_up:]
+    qf = (autoround4_rows_from_f32 if C["tier"] == "INT4" else
+          (N.autoround3_rows if C["tier"] == "INT3" else N.autoround2_rows))
+    gate = qf(mxfp4_blocks_to_f32(gb.reshape(n * ff, -1), n * ff, hidden))
+    up = qf(mxfp4_blocks_to_f32(ub.reshape(n * ff, -1), n * ff, hidden))
+    down = qf(mxfp4_blocks_to_f32(db.reshape(n * hidden, -1), n * hidden, ff))
+    if gate.nbytes != n * new_gate or up.nbytes != n * new_up or down.nbytes != n * new_down:
+        raise RuntimeError(f"layer {l} experts {e0}..{e0 + n - 1}: quantized sizes disagree")
+    outb = np.empty((n, new_blob), dtype=np.uint8)
+    for j in range(n):
+        outb[j, :new_gate] = gate.reshape(-1)[j * new_gate:(j + 1) * new_gate]
+        outb[j, new_gate:new_gate + new_up] = up.reshape(-1)[j * new_up:(j + 1) * new_up]
+        outb[j, new_gate + new_up:] = down.reshape(-1)[j * new_down:(j + 1) * new_down]
+    os.pwrite(C["out_fd"], outb.tobytes(), (l * E + e0) * new_blob)
+    return l, e0
+
+
 class PackWriter:
     def __init__(self, ckpt: pathlib.Path | None, out_dir: pathlib.Path, *, hash_files: bool = True,
                  expert_tier: str = "MXFP4", repository: str = "", revision: str = "",
@@ -1066,62 +1110,38 @@ class PackWriter:
         self.ple_bytes = int((man.get("ple") or {}).get("bytes") or 0)
         self.tensors_total_bytes = int((man.get("tensor_store") or {}).get("bytes") or 0)
         experts_part = self.out / "experts.bin.part"
-        base_mm = np.memmap(base_experts, dtype=np.uint8, mode="r")
-        try:
-            if base_mm.size != self.n_layer * self.n_expert * self.base_blob_bytes:
-                raise ValueError(f"{base_experts}.size {base_mm.size} does not fit {self.n_layer} x {self.n_expert} x "
-                                 f"{self.base_blob_bytes}")
-            base_gate = self.ff * _row_bytes("MXFP4", self.hidden)
-            base_up = self.ff * _row_bytes("MXFP4", self.hidden)
-            base_down = self.hidden * _row_bytes("MXFP4", self.ff)
-            new_gate = self.ff * _row_bytes(self.expert_tier, self.hidden)
-            new_up = self.ff * _row_bytes(self.expert_tier, self.hidden)
-            new_down = self.hidden * _row_bytes(self.expert_tier, self.ff)
-            qf = autoround4_rows_from_f32 if self.expert_tier == "INT4" else (
-                N.autoround3_rows if self.expert_tier == "INT3" else N.autoround2_rows)
-            chunk = 8
-            with open(experts_part, "wb") as ef:
-                if hasattr(os, "posix_fallocate"):
-                    try:
-                        os.posix_fallocate(ef.fileno(), 0, self.expert_total_bytes)
-                    except OSError:
-                        ef.truncate(self.expert_total_bytes)
-                else:
+        with open(experts_part, "wb") as ef:
+            if hasattr(os, "posix_fallocate"):
+                try:
+                    os.posix_fallocate(ef.fileno(), 0, self.expert_total_bytes)
+                except OSError:
                     ef.truncate(self.expert_total_bytes)
-                for l in range(self.n_layer):
-                    base_layer = l * self.n_expert * self.base_blob_bytes
-                    new_layer = l * self.n_expert * self.blob_bytes
-                    for e0 in range(0, self.n_expert, chunk):
-                        n = min(chunk, self.n_expert - e0)
-                        gb = np.empty((n, base_gate), dtype=np.uint8)
-                        ub = np.empty((n, base_up), dtype=np.uint8)
-                        db = np.empty((n, base_down), dtype=np.uint8)
-                        for j in range(n):
-                            boff = base_layer + (e0 + j) * self.base_blob_bytes
-                            blob = np.asarray(base_mm[boff: boff + self.base_blob_bytes], dtype=np.uint8)
-                            gb[j] = blob[:base_gate]
-                            ub[j] = blob[base_gate:base_gate + base_up]
-                            db[j] = blob[base_gate + base_up:]
-                        gate = mxfp4_blocks_to_f32(gb.reshape(n * self.ff, -1), n * self.ff, self.hidden)
-                        up = mxfp4_blocks_to_f32(ub.reshape(n * self.ff, -1), n * self.ff, self.hidden)
-                        down = mxfp4_blocks_to_f32(db.reshape(n * self.hidden, -1), n * self.hidden, self.ff)
-                        qg = qf(gate)
-                        qu = qf(up)
-                        qd = qf(down)
-                        if qg.nbytes != n * new_gate or qu.nbytes != n * new_up or qd.nbytes != n * new_down:
-                            raise RuntimeError(f"layer {l} experts {e0}..{e0 + n - 1}: quantized sizes disagree")
-                        out = np.empty((n, self.blob_bytes), dtype=np.uint8)
-                        for j in range(n):
-                            out[j, :new_gate] = qg.reshape(-1)[j * new_gate:(j + 1) * new_gate]
-                            out[j, new_gate:new_gate + new_up] = qu.reshape(-1)[j * new_up:(j + 1) * new_up]
-                            out[j, new_gate + new_up:] = qd.reshape(-1)[j * new_down:(j + 1) * new_down]
-                        ef.seek(new_layer + e0 * self.blob_bytes)
-                        ef.write(out.tobytes())
-                    print(f"deepseek41-native: derived {self.expert_tier} experts layer {l} ({l + 1}/{self.n_layer})",
-                          flush=True)
-        finally:
-            del base_mm
-            gc.collect()
+            else:
+                ef.truncate(self.expert_total_bytes)
+        base_gate = self.ff * _row_bytes("MXFP4", self.hidden)
+        base_up = self.ff * _row_bytes("MXFP4", self.hidden)
+        base_down = self.hidden * _row_bytes("MXFP4", self.ff)
+        new_gate = self.ff * _row_bytes(self.expert_tier, self.hidden)
+        new_up = self.ff * _row_bytes(self.expert_tier, self.hidden)
+        new_down = self.hidden * _row_bytes(self.expert_tier, self.ff)
+        ctx = {
+            "base_file": str(base_experts), "out_file": str(experts_part), "chunk": 8,
+            "E": self.n_expert, "ff": self.ff, "hidden": self.hidden,
+            "base_blob": self.base_blob_bytes, "base_gate": base_gate, "base_up": base_up, "base_down": base_down,
+            "new_blob": self.blob_bytes, "new_gate": new_gate, "new_up": new_up, "new_down": new_down,
+            "tier": self.expert_tier,
+        }
+        tasks = [(l, e0) for l in range(self.n_layer) for e0 in range(0, self.n_expert, 8)]
+        import multiprocessing as mp
+        workers = max(1, min(8, (os.cpu_count() or 4) - 1))
+        chunks_per_layer = len(range(0, self.n_expert, 8))
+        done_per_layer = [0] * self.n_layer
+        with mp.get_context("fork").Pool(workers, initializer=_derived_worker_init, initargs=(ctx,)) as pool:
+            for l, e0 in pool.imap_unordered(_derived_worker_task, tasks, chunksize=1):
+                done_per_layer[l] += 1
+                if done_per_layer[l] == chunks_per_layer:
+                    print(f"deepseek41-native: derived {self.expert_tier} experts layer {l} "
+                          f"({sum(1 for x in done_per_layer if x)}/{self.n_layer})", flush=True)
         if self.hash_files:
             print(f"deepseek41-native: hashing derived experts.bin ...", flush=True)
             self.expert_sha256 = _sha256(experts_part)
