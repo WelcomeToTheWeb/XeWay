@@ -512,11 +512,36 @@ class Tokenizer:
 
     # -------------------------------------------------------------- Hugging Face's tokenizer.json
     @staticmethod
-    def _hf_regex(pre_tokenizer) -> str:
-        """The file's pre-tokenizer regex, out of the `Split` (or the `Sequence` that starts with one)."""
+    def _hf_patterns(pre_tokenizer):
+        """The file's pre-tokenizer regex(es): one `Split`'s, or a `Sequence`'s Splits applied in turn (with an
+        optional trailing ByteLevel, as DeepSeek/Hy's tokenizer.json carries: three Split steps then ByteLevel).
+        Returns a string or a tuple of strings."""
         pt = pre_tokenizer
-        while isinstance(pt, dict) and pt.get("type") == "Sequence":
-            pt = (pt.get("pretokenizers") or [None])[0]
+        if isinstance(pt, dict) and pt.get("type") == "Sequence":
+            parts = pt.get("pretokenizers") or []
+            splits = []
+            for i, part in enumerate(parts):
+                if isinstance(part, dict) and part.get("type") == "Split":
+                    splits.append(part)
+                elif isinstance(part, dict) and part.get("type") == "ByteLevel":
+                    if part.get("add_prefix_space") or part.get("use_regex"):
+                        raise ValueError("tokenizer.json has a ByteLevel split step with a prefix space or regex")
+                    if i != len(parts) - 1:
+                        raise ValueError("tokenizer.json's ByteLevel step is not last in its Sequence")
+                else:
+                    raise ValueError("tokenizer.json has an unknown pre-tokenizer step (got %r)" % (part,))
+            if not splits:
+                raise ValueError("tokenizer.json's Sequence has no Split pre-tokenizer")
+            pt = splits[0] if len(splits) == 1 else tuple(splits)
+        if isinstance(pt, tuple):
+            out = []
+            for item in pt:
+                pat = item.get("pattern")
+                regex_str = pat.get("Regex") if isinstance(pat, dict) else pat
+                if not isinstance(regex_str, str):
+                    raise ValueError("tokenizer.json's Split pre-tokenizer has no Regex: %r" % (pat,))
+                out.append(regex_str)
+            return tuple(out)
         if not isinstance(pt, dict) or pt.get("type") != "Split":
             raise ValueError("tokenizer.json has no Split pre-tokenizer (got %r)" % (pre_tokenizer,))
         pat = pt.get("pattern")
@@ -525,24 +550,33 @@ class Tokenizer:
             raise ValueError("tokenizer.json's Split pre-tokenizer has no Regex: %r" % (pat,))
         return regex_str
 
+    @staticmethod
+    def _hf_regex(pre_tokenizer) -> str:
+        """The file's pre-tokenizer regex, out of the `Split` (or the `Sequence` that starts with one)."""
+        pat = Tokenizer._hf_patterns(pre_tokenizer)
+        return pat if isinstance(pat, str) else " | ".join(pat)
+
     @classmethod
-    def _hf_pre(cls, regex_str: str, ignore_merges: bool) -> str:
+    def _hf_pre(cls, regex_str, ignore_merges: bool) -> str:
         """Which `pre` of PRE_TYPES the file's regex is: the shape whose pattern splits the probe strings the same
         way, preferring the one whose ignore_merges agrees with the file's (two shapes can share a pattern:
         `qwen2` and `hunyuanimage3` do, and they differ only in that).  Unknown is refused, as an unlisted `pre`
         is: pieces the model was not trained with give plausible tokens."""
         try:
-            theirs = regex.compile(regex_str)
+            theirs = compile_pre(regex_str) if not isinstance(regex_str, str) else regex.compile(regex_str)
         except regex.error as e:
             raise ValueError("tokenizer.json's pre-tokenizer regex does not compile: %s" % e)
         hits = []
         for name, (pattern, im, _where) in PRE_TYPES.items():
-            if im != ignore_merges or not isinstance(pattern, str):
+            if im != ignore_merges or not isinstance(pattern, (str, tuple)):
                 continue
+            if isinstance(pattern, tuple) and pattern and isinstance(pattern[0], tuple):
+                continue   # ERNIE5_SEQUENCE's (kind, pattern) steps, not a regex tuple
             if all(theirs.findall(s) == compile_pre(pattern).findall(s) for s in _PRE_PROBES):
                 hits.append(name)
         if not hits:
-            raise ValueError("tokenizer.json's pre-tokenizer is not a shape XeStrata knows (%s)" % regex_str[:80])
+            desc = regex_str if isinstance(regex_str, str) else " + ".join(regex_str)
+            raise ValueError("tokenizer.json's pre-tokenizer is not a shape XeStrata knows (%s)" % desc[:80])
         return sorted(hits)[0]
 
     @classmethod
@@ -652,7 +686,7 @@ class Tokenizer:
                 raise ValueError("%s: a ByteLevel pre-tokenizer with a prefix space or without its regex" % f)
             pre = "gpt2"
         else:
-            pre = cls._hf_pre(cls._hf_regex(pt), bool(model.get("ignore_merges")))
+            pre = cls._hf_pre(cls._hf_patterns(pt), bool(model.get("ignore_merges")))
         if model.get("dropout") not in (None, 0, 0.0):
             raise ValueError("%s: a BPE dropout of %r is not supported" % (f, model["dropout"]))
         if model.get("continuing_subword_prefix") or model.get("end_of_word_suffix"):
@@ -661,7 +695,10 @@ class Tokenizer:
         norm_type = None
         if norm is not None:
             norm_type = norm.get("type") if isinstance(norm, dict) else None
-            if norm_type != "NFC":
+            if norm_type == "Sequence" and isinstance(norm, dict) and not (norm.get("normalizers") or []):
+                norm_type = None   # an empty normalizer sequence: no normalization
+                norm = None
+            if norm is not None and norm_type != "NFC":
                 raise ValueError("%s: a normalizer (%s) is not applied here" % (f, norm_type))
         # Record eos/bos token IDs from adjacent config.json / tokenizer_config.json so serve's stop_token_ids()
         # recognizes model-specific stop tokens such as Suzume-1Bv0's `<eos>` (id 3).

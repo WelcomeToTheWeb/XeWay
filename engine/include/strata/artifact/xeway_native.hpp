@@ -31,6 +31,85 @@ inline bool is_xeway_native_pack_dir(const std::string& pack_dir) {
     return static_cast<bool>(f);
 }
 
+/// A read-only metadata view over `model.meta` with the same `get`/`find`/`number_array` surface that
+/// read_model_spec() uses on a GgufFile.  The plain architectures (hy_v4_flash, deepseek41) reuse the exact
+/// GGUF metadata readers and their validation instead of keeping a second copy of the shape rules.
+class XewayMetaView {
+public:
+    explicit XewayMetaView(const XewayMeta& m) {
+        auto mt = [](const std::string& k) -> MetaType {
+            if (k == "string") return MetaType::STRING;
+            if (k == "u8") return MetaType::U8;
+            if (k == "i8") return MetaType::I8;
+            if (k == "u16") return MetaType::U16;
+            if (k == "i16") return MetaType::I16;
+            if (k == "u32") return MetaType::U32;
+            if (k == "i32") return MetaType::I32;
+            if (k == "f32") return MetaType::F32;
+            if (k == "bool") return MetaType::BOOL;
+            if (k == "u64") return MetaType::U64;
+            if (k == "i64") return MetaType::I64;
+            if (k == "f64") return MetaType::F64;
+            return MetaType::U32;
+        };
+        auto scalar = [&](const std::string& k, const std::string& raw) -> MetaValue {
+            MetaValue v;
+            v.type = mt(k);
+            if (k == "string") {
+                v.s = raw;
+                return v;
+            }
+            char* end = nullptr;
+            errno = 0;
+            if (k == "f32" || k == "f64") {
+                const double d = std::strtod(raw.c_str(), &end);
+                v.f = k == "f32" ? (double) (float) d : d;
+                v.u = 0;
+            } else if (k == "bool") {
+                v.u = raw == "1" || raw == "true" ? 1 : 0;
+            } else if (k[0] == 'i') {
+                v.u = (uint64_t) (int64_t) std::strtoll(raw.c_str(), &end, 10);
+            } else {
+                v.u = (uint64_t) std::strtoull(raw.c_str(), &end, 10);
+            }
+            return v;
+        };
+        for (const auto& [key, kind] : m.kind) {
+            const std::string& raw = m.raw.at(key);
+            if (kind.rfind("array_", 0) == 0) {
+                MetaValue v;
+                v.type = MetaType::ARRAY;
+                const std::string ek = kind.substr(6);
+                v.elem = mt(ek);
+                const auto it = m.items.find(key);
+                if (it != m.items.end()) {
+                    v.count = it->second.size();
+                    v.items.reserve(it->second.size());
+                    for (const std::string& item : it->second) v.items.push_back(scalar(ek, item));
+                }
+                meta_[key] = std::move(v);
+            } else {
+                meta_[key] = scalar(kind, raw);
+            }
+        }
+    }
+    const MetaValue* get(const std::string& key) const {
+        const auto it = meta_.find(key);
+        return it == meta_.end() ? nullptr : &it->second;
+    }
+    const TensorInfo* find(const std::string&) const { return nullptr; }
+    std::vector<double> number_array(const std::string& key) const {
+        std::vector<double> out;
+        const MetaValue* v = get(key);
+        if (v == nullptr || v->type != MetaType::ARRAY) return out;
+        for (const MetaValue& e : v->items) out.push_back(e.num());
+        return out;
+    }
+
+private:
+    std::map<std::string, MetaValue> meta_;
+};
+
 /// NemoChonk's native model.meta carries the same keys as the GGUF `nemochonk.*` metadata that
 /// read_nemochonk() consumes.  This mirrors its geometry validation without constructing a GgufFile.
 inline bool read_nemochonk_spec_meta(const XewayMeta& m, ModelSpec& s, std::string& err) {
@@ -214,6 +293,14 @@ inline bool read_model_spec_meta(const XewayMeta& m, ModelSpec& s, std::string& 
         return false;
     }
     if (A == "nemochonk") return read_nemochonk_spec_meta(m, s, err);
+    if (A == "hy_v4_flash" || A == "deepseek41") {
+        XewayMetaView view(m);
+        if (!read_model_spec(view, s, err)) {
+            err = "xeway model.meta: " + err;
+            return false;
+        }
+        return true;
+    }
     if (A != "qwen4exp") {
         err = "xeway model.meta: architecture '" + A + "' is not supported by the native loader";
         return false;

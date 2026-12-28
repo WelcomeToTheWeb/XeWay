@@ -30,6 +30,21 @@ Notable changes to XeWay by release. Measured numbers apply to the setup named o
 - **Baseline MTP helper:** `engine/tools/mtp_rt_gguf.py` now accepts Unsloth MTP GGUF separate `hc_<g>_down.weight` /
   `hc_<g>_inject.weight` tensors.
 
+### Hy4.1-Flash XeWay Native pack (`xeway-native-plain-v1`, converter/catalog first)
+
+- **Native converter:** `tools/hy41flash_native.py` builds a GGUF-free pack from
+  `intel-ai/Hy4.1-flash-MXFP4-AutoRound` (rev `ef8237b5…`): lossless `kNativeMxfp4` regroup of the
+  checkpoint's own MXFP4 experts, derived `AutoRound4`/`AutoRound3`/`AutoRound2` expert tiers from the same
+  experts, Q8_0 dense/head, BF16 embedding and BF16 Engram table, and the checkpoint's `hy_v4` tokenizer.
+- **Native engine loading:** `WeightSource`/`XewayMetaView` route `hy_v4_flash` packs through
+  `read_model_spec` and the plain loader (`--native <pack>`, `--spec 0`), including native expert layout and
+  Engram table; `load_stage` supports the same native pack.
+- **Catalog/TUI:** one XeWay Native family entry (`hy41flash-autoround-native`) with MXFP4/INT4/INT3/INT2 tiles;
+  `xeway` accepts `xeway-native-plain-v1`, sizes resident memory from dense pool + experts, and writes plain
+  native configs; `tests/test_hy41flash_native.py` covers the synthetic conversion and exact MXFP4 regroup.
+  Real checkpoint build/staging and GPU qualification are pending; text pack only (vision/DFly draft absent).
+  Details: [`docs/HY41FLASH_NATIVE_PACK.md`](docs/HY41FLASH_NATIVE_PACK.md).
+
 ## 1.3.2 — 2026-12-26
 
 ### Hy4.1-Flash (220B A12B) full release support

@@ -28,6 +28,7 @@
 
 #include "strata/artifact/dequant.hpp"
 #include "strata/artifact/gguf_reader.hpp"
+#include "strata/artifact/xeway_tensor_store.hpp"
 #include "strata/core/runtime.hpp"
 #include "strata/core/on_device.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
@@ -120,7 +121,7 @@ constexpr int kF8E4M3 = 43;
 
 }  // namespace
 
-bool PlainModel::load_hblock(const GgufModel& m, int64_t l, HBlock& b, std::string& err, bool mtp) {
+bool PlainModel::load_hblock(const WeightSource& m, int64_t l, HBlock& b, std::string& err, bool mtp) {
     const ModelSpec& s = spec_;
     const uint64_t N = (uint64_t) s.n_embd, E = (uint64_t) s.n_expert;
     const int64_t H = b.heads, QL = s.q_lora_rank, R = s.kv_lora_rank, P = s.rope_dims, QK = s.key_length_mla,
@@ -194,7 +195,7 @@ bool PlainModel::load_hblock(const GgufModel& m, int64_t l, HBlock& b, std::stri
             return false;
         }
         b.eng_lookup.resize(RW);
-        std::memcpy(b.eng_lookup.data(), m.shard(at).tensor_data(*t), RW * 4);
+        std::memcpy(b.eng_lookup.data(), m.data(*t, at), RW * 4);
     }
     if (l < s.n_dense_lead) {
         if (!upload(m, p + "ffn_gate.weight", b.ffn_gate, err) || !upload(m, p + "ffn_up.weight", b.ffn_up, err) ||
@@ -258,20 +259,23 @@ bool PlainModel::load_hy4flash(std::string& err) {
     // Refuse unsupported ordinary projection types before any GPU allocation.  The trunk and the embedded NextN
     // block are separate decisions: a Q3_K/Q4_K_M trunk can be loaded with drafts off even when its blk.42 NextN
     // projections are BF16, but requesting that embedded block must fail explicitly rather than silently downgrade.
-    const GgufModel& m = *model_;
-    for (size_t shard = 0; shard < m.size(); ++shard) {
-        std::string type_err;
-        if (!check_hy4flash_projection_types(m.shard(shard), 0, L, type_err)) {
-            err = "plain model: " + type_err;
-            return false;
+    WeightSource ws = native_store_ != nullptr ? WeightSource(*native_store_) : WeightSource(*model_);
+    const GgufModel* gm = model_.get();
+    if (gm != nullptr) {
+        for (size_t shard = 0; shard < gm->size(); ++shard) {
+            std::string type_err;
+            if (!check_hy4flash_projection_types(gm->shard(shard), 0, L, type_err)) {
+                err = "plain model: " + type_err;
+                return false;
+            }
         }
     }
     const std::string eh = "blk." + std::to_string(L) + ".nextn.eh_proj.weight";
-    const bool embedded_mtp = opt_.spec >= 2 && opt_.mtp_gguf.empty() && m.find(eh) != nullptr;
+    const bool embedded_mtp = opt_.spec >= 2 && opt_.mtp_gguf.empty() && gm != nullptr && gm->find(eh) != nullptr;
     if (embedded_mtp) {
-        for (size_t shard = 0; shard < m.size(); ++shard) {
+        for (size_t shard = 0; shard < gm->size(); ++shard) {
             std::string type_err;
-            if (!check_hy4flash_projection_types(m.shard(shard), L, L + 1, type_err)) {
+            if (!check_hy4flash_projection_types(gm->shard(shard), L, L + 1, type_err)) {
                 err = "plain model: " + type_err +
                       " (embedded NextN); load only the text trunk with --draft off (--spec 0), or use a separately "
                       "qualified --mtp-gguf";
@@ -309,8 +313,8 @@ bool PlainModel::load_hy4flash(std::string& err) {
 
     {   // the embedding stays in the mapping: a token's row is dequantized on the host
         size_t at = 0;
-        const TensorInfo* t = m.find("token_embd.weight", &at);
-        if (t == nullptr || t->shape.size() != 2 || t->shape[0] != (uint64_t) N || !m.in_bounds(*t, at)) {
+        const TensorInfo* t = ws.find("token_embd.weight", &at);
+        if (t == nullptr || t->shape.size() != 2 || t->shape[0] != (uint64_t) N || !ws.in_bounds(*t, at)) {
             err = "plain model: token_embd.weight is missing or of another width";
             return false;
         }
@@ -318,7 +322,7 @@ bool PlainModel::load_hy4flash(std::string& err) {
         n_vocab_ = (int64_t) t->shape[1];
         emb_row_ = k::cpu::native_row_bytes(emb_type_, N);
         if (emb_row_ == 0) { err = "plain model: token_embd.weight's type has no host dequantizer"; return false; }
-        emb_ = m.shard(at).tensor_data(*t);
+        emb_ = ws.data(*t, at);
         // XeMaya: a copy in RAM (371 MB at Q8_0), one for every stage that reads it: in the mapping its pages went
         // out of the page cache beside the experts' and Engram's reads, and a prompt's rows came back one NVMe read a
         // token (stage 0's 3.9K-token prompt: 730 ms).  XEMAYA_HY4FLASH_EMB_RAM=0: the mapping, as before
@@ -340,10 +344,10 @@ bool PlainModel::load_hy4flash(std::string& err) {
         }
     }
     if (last()) {   // the head: the last stage's
-        if (!upload(m, "output.weight", head_, err) || !upload_f32(m, "output_norm.weight", (uint64_t) N, out_norm_, err) ||
-            !upload_f32(m, "output_hc_fn.weight", (uint64_t) (kHC * N * kHC), h_head_fn_, err) ||
-            !upload_f32(m, "output_hc_base.weight", kHC, h_head_base_, err) ||
-            !upload_f32(m, "output_hc_scale.weight", 1, h_head_scale_, err))
+        if (!upload(ws, "output.weight", head_, err) || !upload_f32(ws, "output_norm.weight", (uint64_t) N, out_norm_, err) ||
+            !upload_f32(ws, "output_hc_fn.weight", (uint64_t) (kHC * N * kHC), h_head_fn_, err) ||
+            !upload_f32(ws, "output_hc_base.weight", kHC, h_head_base_, err) ||
+            !upload_f32(ws, "output_hc_scale.weight", 1, h_head_scale_, err))
             return false;
         if (head_.n_in != N || head_.n_out != n_vocab_) {   // BF16 too (head_logits' bf16 path)
             err = "plain model: output.weight's shape or type";
@@ -359,11 +363,13 @@ bool PlainModel::load_hy4flash(std::string& err) {
         b.heads = s.heads[(size_t) l];
         b.eng = s.engram_index(l);
         if (l < lb_ || l >= le_) continue;
-        if (!load_hblock(m, l, b, err)) return false;
+        if (!load_hblock(ws, l, b, err)) return false;
         if (b.eng >= 0) h_eng_local_.push_back(l);
     }
-    if (!h_eng_local_.empty()) {   // the Engram tables: one tensor, read by row from the mapping (main shards or --ple-gguf)
-        const GgufModel* em = &m;
+    if (!h_eng_local_.empty()) {   // the Engram tables: one tensor, read by row from the mapping (main shards, native pack or --ple-gguf)
+        size_t at = 0;
+        const TensorInfo* t = nullptr;
+        const uint8_t* tab = nullptr;
         if (!opt_.ple_gguf.empty()) {
             try {
                 engram_model_ = std::make_unique<GgufModel>(GgufModel::open(opt_.ple_gguf));
@@ -371,16 +377,18 @@ bool PlainModel::load_hy4flash(std::string& err) {
                 err = std::string("plain model: --ple-gguf: ") + e.what();
                 return false;
             }
-            em = engram_model_.get();
+            t = engram_model_->find("per_layer_token_embd.weight", &at);
+            if (t != nullptr && engram_model_->in_bounds(*t, at)) tab = engram_model_->shard(at).tensor_data(*t);
+        } else {
+            t = ws.find("per_layer_token_embd.weight", &at);
+            if (t != nullptr && ws.in_bounds(*t, at)) tab = ws.data(*t, at);
         }
-        size_t at = 0;
-        const TensorInfo* t = em->find("per_layer_token_embd.weight", &at);
         bool shape_ok = t != nullptr && t->shape.size() >= 2 && t->shape[0] == (uint64_t) s.engram_head_dim;
         if (shape_ok) {
             for (size_t d = 2; d < t->shape.size(); ++d)
                 if (t->shape[d] != 1) shape_ok = false;
         }
-        if (!shape_ok || !em->in_bounds(*t, at)) {
+        if (!shape_ok || tab == nullptr) {
             err = "plain model: per_layer_token_embd.weight is missing or of another width";
             return false;
         }
@@ -388,7 +396,7 @@ bool PlainModel::load_hy4flash(std::string& err) {
         d_eng_row_ = d_eng_type_ == kF8E4M3 ? (size_t) s.engram_head_dim
                                             : k::cpu::native_row_bytes(d_eng_type_, s.engram_head_dim);
         if (d_eng_row_ == 0) { err = "plain model: the Engram table's type has no host dequantizer"; return false; }
-        d_eng_tab_ = em->shard(at).tensor_data(*t);
+        d_eng_tab_ = tab;
         d_eng_rows_n_ = t->shape[1];
 #if !defined(_WIN32)
         {   // XeMaya: the table (60 GB on Maya-M, more than the RAM) is read a 96-byte row at a time at random: a
@@ -425,8 +433,8 @@ bool PlainModel::load_hy4flash(std::string& err) {
             }
             if (mtp_model_->find(eh) == nullptr) { err = "plain model: --mtp-gguf holds no " + eh; return false; }
             mm = mtp_model_.get();
-        } else if (m.find(eh) != nullptr) {
-            mm = &m;
+        } else if (gm != nullptr && gm->find(eh) != nullptr) {
+            mm = gm;
         }
     }
     model_mtp_ = mm != nullptr;
@@ -441,7 +449,7 @@ bool PlainModel::load_hy4flash(std::string& err) {
         const TensorInfo* qb = mm->find("blk." + std::to_string(L) + ".attn_q_b.weight");
         b.heads = qb != nullptr && qb->shape.size() == 2 ? (int64_t) qb->shape[1] / QK : 0;
         if (b.heads <= 0 || b.heads > HM) { err = "plain model: the MTP block's heads"; return false; }
-        if (!load_hblock(*mm, L, b, err, true)) return false;
+        if (!load_hblock(WeightSource(*mm), L, b, err, true)) return false;
         n_snap_ = opt_.spec - 1;
         n_mtp_ = n_snap_;   // (XeWay: upstream's drafts() reads n_mtp_, XeMaya's read n_snap_)
     }

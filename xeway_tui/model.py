@@ -266,8 +266,8 @@ def card_counts(X, e: dict, n_cards: int) -> list[int]:
         return [1]
     if n_cards == 1:
         return [1]
-    if (e.get("artifact_bytes_fit") or e.get("arch") in ("qwen", "nemochonk", "hy4") or
-            (e.get("plain") and e.get("kind") == "gguf")):
+    if (e.get("artifact_bytes_fit") or e.get("arch") in ("qwen", "nemochonk", "hy4", "hy_v4_flash", "deepseek41") or
+            (e.get("plain") and e.get("kind") == "gguf") or (e.get("plain") and e.get("kind") == "native")):
         return list(range(1, n_cards + 1))
     return [1]
 

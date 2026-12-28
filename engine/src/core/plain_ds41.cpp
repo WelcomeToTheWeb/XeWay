@@ -76,7 +76,7 @@ void f32_rows(const float* x, int64_t n_in, const float* w, float* y, int64_t n_
 
 }  // namespace
 
-bool PlainModel::load_dblock(const GgufModel& m, int64_t l, DBlock& b, std::string& err) {
+bool PlainModel::load_dblock(const WeightSource& m, int64_t l, DBlock& b, std::string& err) {
     const ModelSpec& s = spec_;
     const uint64_t N = (uint64_t) s.n_embd, E = (uint64_t) s.n_expert;
     const int64_t H = s.n_head, D = s.key_length, QL = s.q_lora_rank, G = s.o_group_count, OL = s.o_lora_rank;

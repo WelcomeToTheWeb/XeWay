@@ -139,6 +139,24 @@
 #include <utility>
 
 namespace strata::core {
+// WeightSource: the GGUF shards or a native pack's tensors.bin/tensors.txt, with the same lookup surface.
+const TensorInfo* WeightSource::find(const std::string& name, size_t* shard) const {
+    if (native != nullptr) {
+        if (shard != nullptr) *shard = 0;
+        return native->find(name);
+    }
+    return gguf != nullptr ? gguf->find(name, shard) : nullptr;
+}
+bool WeightSource::in_bounds(const TensorInfo& t, size_t shard) const {
+    if (native != nullptr) return native->in_bounds(t, shard);
+    return gguf != nullptr && gguf->in_bounds(t, shard);
+}
+const uint8_t* WeightSource::data(const TensorInfo& t, size_t shard) const {
+    if (native != nullptr) return native->tensor_data(t);
+    return gguf != nullptr ? gguf->shard(shard).tensor_data(t) : nullptr;
+}
+size_t WeightSource::size() const { return native != nullptr ? 1 : (gguf != nullptr ? gguf->size() : 0); }
+
 namespace {
 
 namespace k = strata::kernels;
@@ -1344,7 +1362,7 @@ bool PlainModel::rad_scratch(std::string& err) {
 
 bool PlainModel::q8_in(const W& w) { return w.type != kBF16 && w.type != kF32 && w.yk == nullptr && w.iq == nullptr; }
 
-bool PlainModel::upload(const GgufModel& m, const std::string& name, W& w, std::string& err, bool f32, bool widen) {
+bool PlainModel::upload(const WeightSource& m, const std::string& name, W& w, std::string& err, bool f32, bool widen) {
     size_t at = 0;
     const TensorInfo* t = m.find(name, &at);
     if (t == nullptr && yskn_) {
@@ -1387,7 +1405,7 @@ bool PlainModel::upload(const GgufModel& m, const std::string& name, W& w, std::
     uint64_t rows = 1;
     for (size_t i = 1; i < t->shape.size(); ++i) rows *= t->shape[i];
     w.n_out = (int) rows;
-    const void* raw_src = m.shard(at).tensor_data(*t);
+    const void* raw_src = m.data(*t, at);
     const uint64_t raw_bytes = tensor_payload_bytes(*t);
     const void* src = raw_src;
     uint64_t bytes = raw_bytes;
@@ -1465,7 +1483,7 @@ const char* PlainModel::head_name() const {
     return model_->find("output.weight", &at) != nullptr ? "output.weight" : "token_embd.weight";
 }
 
-bool PlainModel::upload_f32(const GgufModel& m, const std::string& name, uint64_t elements, const float*& out,
+bool PlainModel::upload_f32(const WeightSource& m, const std::string& name, uint64_t elements, const float*& out,
                             std::string& err) {
     size_t at = 0;
     const TensorInfo* t = m.find(name, &at);
@@ -1476,7 +1494,7 @@ bool PlainModel::upload_f32(const GgufModel& m, const std::string& name, uint64_
         err = "plain model: " + name + " is missing, not F32, BF16 or Q8_0, or not " + std::to_string(elements) + " values";
         return false;
     }
-    const void* raw_src = m.shard(at).tensor_data(*t);
+    const void* raw_src = m.data(*t, at);
     const uint64_t raw_bytes = tensor_payload_bytes(*t);
     const void* src = raw_src;
     std::vector<float> wide;
@@ -2037,10 +2055,11 @@ bool PlainModel::load(const PlainOptions& opt, std::string& err) {
             return false;
         }
     } else if (strata::artifact::is_xeway_native_pack_dir(opt_.gguf)) {
+        std::unique_ptr<strata::artifact::NativeTensorStore> store;
         try {
-            nc_store_ = std::make_unique<strata::artifact::NativeTensorStore>(opt_.gguf);
+            store = std::make_unique<strata::artifact::NativeTensorStore>(opt_.gguf);
             if (Runtime::get().device().get_backend() == sycl::backend::ext_oneapi_level_zero)
-                nc_store_->drop_cache();
+                store->drop_cache();
             strata::artifact::XewayMeta xm;
             std::string merr;
             if (!strata::artifact::read_xeway_meta(opt_.gguf + "/model.meta", xm, merr) ||
@@ -2052,9 +2071,17 @@ bool PlainModel::load(const PlainOptions& opt, std::string& err) {
             err = std::string("plain model: ") + e.what();
             return false;
         }
-        if (spec_.arch == ModelArch::NemoChonk) return load_nemochonk(err);
-        err = "plain model: native pack architecture '" + spec_.arch_name + "' is not supported by the plain loader";
-        return false;
+        if (spec_.arch == ModelArch::NemoChonk) {
+            nc_store_ = std::move(store);
+            return load_nemochonk(err);
+        }
+        if (spec_.arch == ModelArch::Hy4Flash || spec_.arch == ModelArch::DeepSeek41) {
+            native_store_ = std::move(store);
+            // Fall through to the common setup (context, split, preflight) and load_arch, as the GGUF path does.
+        } else {
+            err = "plain model: native pack architecture '" + spec_.arch_name + "' is not supported by the plain loader";
+            return false;
+        }
     } else {
         // On Level Zero (xe) the device's allocations need free RAM beside them, and the file cache does not count as free
         // there: the model's files left in the cache by a program that read them just before refused the VRAM tier's
@@ -2317,6 +2344,28 @@ bool PlainModel::load_stage(const PlainOptions& opt, PlainModel* root, int64_t l
     const OnDevice on(dev_);
     if (strata::rad::RadReader::probe(opt_.gguf) || strata::rad::RadReader::probe_mix(opt_.gguf)) {
         if (!open_rad(err)) return false;
+        return load_arch(err);
+    }
+    if (strata::artifact::is_xeway_native_pack_dir(opt_.gguf)) {
+        try {
+            native_store_ = std::make_unique<strata::artifact::NativeTensorStore>(opt_.gguf);
+            if (Runtime::get().device().get_backend() == sycl::backend::ext_oneapi_level_zero)
+                native_store_->drop_cache();
+            strata::artifact::XewayMeta xm;
+            std::string merr;
+            if (!strata::artifact::read_xeway_meta(opt_.gguf + "/model.meta", xm, merr) ||
+                !strata::artifact::read_model_spec_meta(xm, spec_, merr)) {
+                err = "plain model: " + merr;
+                return false;
+            }
+        } catch (const std::exception& e) {
+            err = std::string("plain model: ") + e.what();
+            return false;
+        }
+        if (spec_.arch != ModelArch::Hy4Flash && spec_.arch != ModelArch::DeepSeek41) {
+            err = "plain model: native pack architecture '" + spec_.arch_name + "' is not supported by the stage loader";
+            return false;
+        }
         return load_arch(err);
     }
     try {
@@ -4943,6 +4992,16 @@ bool PlainModel::open_experts(std::string& err) {
     if (root_ == this) {
         if (st_dir_ != nullptr) {
             if (!build_safetensors_expert_layout(s, err)) return false;
+        } else if (native_store_ != nullptr) {
+            std::vector<int64_t> blocks;
+            for (int64_t l = 0; l < s.n_layer; ++l)
+                if (s.layer_routes(l)) blocks.push_back(l);
+            if (mtp_moe) blocks.push_back(s.n_layer);
+            if (!k::cpu::expert_layout_load(opt_.gguf, (int64_t) blocks.size(), E, err, exp_embd(), s.n_ff_exp))
+                return false;
+            auto lay_copy = k::cpu::expert_layout();
+            lay_copy.block = blocks;
+            k::cpu::expert_layout_set(lay_copy);
         } else {
             std::vector<int64_t> blocks;
             for (int64_t l = 0; l < s.n_layer; ++l)
@@ -5020,7 +5079,8 @@ bool PlainModel::open_experts(std::string& err) {
             auto arena = std::make_unique<ArenaExpertSource>();
             arena->set_gguf(opt_.gguf);
             strata::gpu::pin_reserve_take();   // the pinned buffers after the arena keep their room (gpu.hpp)
-            const bool arena_ok = arena->open(std::string(), L, E, /*threads=*/6, err, opt_.shared_arena);
+            const bool arena_ok = arena->open(native_store_ != nullptr ? opt_.gguf : std::string(), L, E, /*threads=*/6,
+                                              err, opt_.shared_arena);
             strata::gpu::pin_reserve_release_soft();
             if (!arena_ok) {
                 if (startup_retry_enabled()) {
@@ -5055,7 +5115,7 @@ bool PlainModel::open_experts(std::string& err) {
                 file->set_gguf(opt_.gguf);
                 if (const char* v = strata::env_get("FETCH_THREADS"))   // the prompt's read-ahead threads, as generate.cpp
                     if (const long n = std::strtol(v, nullptr, 10); n > 0) file->set_fetch_threads((int) std::min<long>(n, 256));
-                if (!file->open(std::string(), L, E, err)) return false;
+                if (!file->open(native_store_ != nullptr ? opt_.gguf : std::string(), L, E, err)) return false;
                 src_own_ = std::move(file);
             }
         }

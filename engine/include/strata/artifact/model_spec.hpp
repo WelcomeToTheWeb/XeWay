@@ -345,20 +345,24 @@ struct ModelSpec {
 
 namespace detail {
 
-inline const MetaValue* spec_get(const GgufFile& g, const std::string& arch, const char* key) {
+template <class G>
+inline const MetaValue* spec_get(const G& g, const std::string& arch, const char* key) {
     return g.get(arch + "." + key);
 }
-inline int64_t spec_int(const GgufFile& g, const std::string& arch, const char* key, int64_t dflt = 0) {
+template <class G>
+inline int64_t spec_int(const G& g, const std::string& arch, const char* key, int64_t dflt = 0) {
     const MetaValue* v = spec_get(g, arch, key);
     if (!v || !v->is_num()) return dflt;
     return (int64_t) v->u;
 }
-inline double spec_num(const GgufFile& g, const std::string& arch, const char* key, double dflt = 0) {
+template <class G>
+inline double spec_num(const G& g, const std::string& arch, const char* key, double dflt = 0) {
     const MetaValue* v = spec_get(g, arch, key);
     return v && v->is_num() ? v->num() : dflt;
 }
 /// A key written either as one number or as one number per layer (llama.cpp's get_key_or_arr).
-inline bool spec_per_layer(const GgufFile& g, const std::string& arch, const char* key, int64_t n,
+template <class G>
+inline bool spec_per_layer(const G& g, const std::string& arch, const char* key, int64_t n,
                            std::vector<double>& out) {
     out.clear();
     const MetaValue* v = spec_get(g, arch, key);
@@ -384,7 +388,8 @@ inline bool spec_per_layer(const GgufFile& g, const std::string& arch, const cha
 
 namespace detail {
 
-inline bool spec_uarr(const GgufFile& g, const std::string& arch, const char* key, std::vector<uint64_t>& out) {
+template <class G>
+inline bool spec_uarr(const G& g, const std::string& arch, const char* key, std::vector<uint64_t>& out) {
     out.clear();
     const MetaValue* v = spec_get(g, arch, key);
     if (!v || v->type != MetaType::ARRAY) return false;
@@ -394,11 +399,12 @@ inline bool spec_uarr(const GgufFile& g, const std::string& arch, const char* ke
 
 }  // namespace detail
 
-inline bool read_engram(const GgufFile& g, ModelSpec& s, std::string& err);
+template <class G> inline bool read_engram(const G& g, ModelSpec& s, std::string& err);
 
 /// DeepSeek-V4.1-Flash's own keys and their consistency, as llama.cpp's deepseek4.cpp and deepseek41.cpp check them
 /// (load_arch_hparams).  Called by read_model_spec after the common keys.
-inline bool read_deepseek41(const GgufFile& g, ModelSpec& s, std::string& err) {
+template <class G>
+inline bool read_deepseek41(const G& g, ModelSpec& s, std::string& err) {
     using namespace detail;
     const std::string& A = s.arch_name;
     const char* required[] = {"attention.q_lora_rank", "attention.sliding_window", "attention.output_group_count",
@@ -491,7 +497,8 @@ inline bool read_deepseek41(const GgufFile& g, ModelSpec& s, std::string& err) {
 
 /// XeMaya: Engram's keys (the PLE n-gram hash with one set of constants per Engram layer), shared by DeepSeek-V4.1-
 /// Flash and Hy4-flash; nothing when the file has no `ple.layers`.
-inline bool read_engram(const GgufFile& g, ModelSpec& s, std::string& err) {
+template <class G>
+inline bool read_engram(const G& g, ModelSpec& s, std::string& err) {
     using namespace detail;
     const std::string& A = s.arch_name;
     const int64_t n = s.n_layer;
@@ -651,7 +658,8 @@ inline bool read_ernie55_config_json(const std::string& cfg, ModelSpec& s, std::
 
 /// XeMaya: Hy4-flash's own keys and their consistency, as llama.cpp's hy-v4-flash.cpp (PR #32517) checks them
 /// (load_arch_hparams).  Called by read_model_spec after the common keys.
-inline bool read_hy4flash(const GgufFile& g, ModelSpec& s, std::string& err) {
+template <class G>
+inline bool read_hy4flash(const G& g, ModelSpec& s, std::string& err) {
     using namespace detail;
     const std::string& A = s.arch_name;
     const char* required[] = {"attention.q_lora_rank", "attention.kv_lora_rank", "attention.key_length_mla",
@@ -794,7 +802,8 @@ inline bool check_hy4flash_projection_types(const GgufFile& g, int64_t first_lay
 
 /// XeWay: NemoChonk (Mistral 5 Nano).  llama_model_nemochonk::load_arch_hparams's keys and checks (llama.cpp
 /// 80ca635e13fe), after read_model_spec's common part has read the layers, heads, SSM sizes and n_head_kv.
-inline bool read_nemochonk(const GgufFile& g, ModelSpec& s, int64_t n_all, std::string& err) {
+template <class G>
+inline bool read_nemochonk(const G& g, ModelSpec& s, int64_t n_all, std::string& err) {
     using namespace detail;
     const std::string& A = s.arch_name;
     const char* required[] = {"attention.layer_norm_epsilon", "attention.indexer.head_count",
@@ -885,7 +894,8 @@ inline bool read_nemochonk(const GgufFile& g, ModelSpec& s, int64_t n_all, std::
 
 /// Reads the shape of the model `g` holds (its first shard, which carries the metadata).  Returns false with a
 /// reason naming the key or value at fault.
-inline bool read_model_spec(const GgufFile& g, ModelSpec& s, std::string& err) {
+template <class G>
+inline bool read_model_spec(const G& g, ModelSpec& s, std::string& err) {
     using namespace detail;
     s = ModelSpec{};
     const MetaValue* a = g.get("general.architecture");

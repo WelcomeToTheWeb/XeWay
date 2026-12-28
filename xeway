@@ -2418,6 +2418,42 @@ CATALOG = [
          "base_revision": "8b1fcd46eae2d962c3ccdab0d1dc929990ac2a07",
          "checkpoint_bytes": 60447863241, "pack_bytes": 60272485278,
      }},
+    # ---- Hy4.1-Flash MXFP4 AutoRound in XeWay's own GGUF-free native pack: the checkpoint's 41 MoE layers keep
+    #      their own MXFP4 experts losslessly (kNativeMxfp4); INT4/INT3/INT2 tiers are derived from the same
+    #      checkpoint's own MXFP4 experts.  Dense projections Q8_0, head Q8_0, embedding BF16, Engram BF16 table.
+    #      Text pack (native Hy4 vision adapter pending).  Scale sizes below are updated from the built pack.
+    {"family": "hy41flash-autoround-native", "group": "hy41flash", "author": "XeWay Native",
+     "title": "Hy4.1-Flash XeWay Native", "arch": "hy_v4_flash", "serve_arch": "hy_v4_flash",
+     "kind": "native", "plain": True, "local": True, "local_kind": "native-pack",
+     "by": "XeWay Native pack with MXFP4 experts and derived INT4/INT3/INT2 tiers",
+     "engine": "(XeWay: hy_v4_flash runner)",
+     "about": "XeWay Native pack: MXFP4/INT4/INT3/INT2 routed experts from this checkpoint's own weights, Q8_0 dense/head, BF16 Engram, native tokenizer; text pack",
+     "source": "intel-ai/Hy4.1-flash-MXFP4-AutoRound",
+     "dir": "intel-Hy4.1-flash-MXFP4-AutoRound-native",
+     "id": "xeway-hy41flash-autoround-native", "tier": "MXFP4",
+     "ple": 0, "kv_token": 41500, "seq_gib": 0.02, "max_ctx": 1048576, "max_par": 1,
+     "vision": False, "match": "Hy4.1-flash-MXFP4-AutoRound-native", "license": "Tencent Hy License 1.0",
+     "quants": {
+         "MXFP4": "checkpoint MXFP4 experts (E2M1 + E8M0/32, 4.25 bpw) packed losslessly; Q8_0 dense/head, BF16 Engram",
+         "INT4": "AutoRound4 group-128 experts derived from this checkpoint's MXFP4 experts; Q8_0 dense/head, BF16 Engram",
+         "INT3": "AutoRound3 group-128 affine experts derived from this checkpoint's MXFP4 experts; Q8_0 dense/head, BF16 Engram",
+         "INT2": "AutoRound2 group-128 affine experts derived from this checkpoint's MXFP4 experts; Q8_0 dense/head, BF16 Engram"},
+     "native_pack": {
+         "repo": "intel-ai/Hy4.1-flash-MXFP4-AutoRound",
+         "revision": "ef8237b5816e966177ce025a6420dca28d3944fc",
+         "converter": "tools/hy41flash_native.py",
+         "checkpoint_bytes": 217870000000, "pack_bytes": 211000000000,
+         "tiers": {
+             "MXFP4": {"dir": "intel-Hy4.1-flash-MXFP4-AutoRound-native", "tier": "MXFP4",
+                       "checkpoint_bytes": 217870000000, "pack_bytes": 211000000000},
+             "INT4": {"dir": "intel-Hy4.1-flash-MXFP4-AutoRound-native-int4", "tier": "INT4",
+                      "checkpoint_bytes": 217870000000, "pack_bytes": 208000000000},
+             "INT3": {"dir": "intel-Hy4.1-flash-MXFP4-AutoRound-native-int3", "tier": "INT3",
+                      "checkpoint_bytes": 217870000000, "pack_bytes": 193000000000},
+             "INT2": {"dir": "intel-Hy4.1-flash-MXFP4-AutoRound-native-int2", "tier": "INT2",
+                      "checkpoint_bytes": 217870000000, "pack_bytes": 178000000000},
+         },
+     }},
     # ---- Hy4.1-Flash Unbound v1.0 (nokeep labs): uncensored Nokeep-Q / imatrix ladder (6 builds, all Q8_0 trunk
     #      projections, zero BF16 ordinary projections), standalone split IQ4_NL Engram table (33.2 GiB, streamed
     #      via --ple-gguf and fetched via "parts" so backbone bytes stay clean for VRAM/RAM fit), and full BF16 SigLIP2
@@ -3006,7 +3042,7 @@ def local_sizes(e: dict) -> list[dict]:
                 missing.append("xeway_model.json")
             if manifest is not None:
                 fmt = manifest.get("format")
-                if fmt not in ("xeway-native-auto-round-v1", "xeway-native-nemochonk-v1"):
+                if fmt not in ("xeway-native-auto-round-v1", "xeway-native-nemochonk-v1", "xeway-native-plain-v1"):
                     missing.append("xeway_model.json (not a supported native pack manifest)")
                 else:
                     for f in manifest.get("files") or []:
@@ -5759,6 +5795,15 @@ def fetch_native_pack(e: dict, t: dict, say=print, progress=None) -> str | None:
         if ap.get("base_repo"):
             cmd += ["--base-repository", str(ap["base_repo"]),
                     "--base-revision", str(ap.get("base_revision") or "")]
+    elif str(ap.get("converter") or "").endswith("hy41flash_native.py") or e.get("arch") == "hy_v4_flash":
+        cmd = [py, str(script), "--model", str(ckpt_dir), "--out", str(tmp_dir),
+               "--repository", repo, "--revision", str(rev or "")]
+        tier = t.get("tier") or e.get("tier") or "MXFP4"
+        if tier != "MXFP4":
+            cmd += ["--expert-tier", tier]
+            base = MODELS_DIR / str(e["dir"])
+            if base.is_dir() and (base / "xeway_model.json").is_file():
+                cmd += ["--reuse-pack", str(base)]
     else:
         cmd = [py, str(script), "--model", str(ckpt_dir), "--out", str(tmp_dir),
                "--q8-dense", "--mtp-experts", "q8_0", "--ple-format", "q8_0"]
@@ -7110,6 +7155,73 @@ def write_nemochonk_native_config(e: dict, t: dict, say=print) -> str | None:
     return new
 
 
+def write_plain_native_config(e: dict, t: dict, say=print) -> str | None:
+    """configs/<id>.json for a plain-model architecture's self-contained native pack (hy_v4_flash, deepseek41):
+    the plain-path engine reads the pack directory as --native, the tokenizer is copied beside the config."""
+    import shutil
+    rel = release_for(e)
+    g = e.get("geometry") or "flash_next"
+    if rel is None:
+        say(f"no release built for {g} under release/ (./install.sh builds it): no config written")
+        return None
+    pack = Path(t["dir"])
+    tok_src = pack / "tokenizer"
+    need_tok = [n for n in ("vocab.json", "merges.txt", "token_type.json", "tokenizer.json",
+                            "chat_template.jinja") if not (tok_src / n).is_file()]
+    if need_tok:
+        say(f"the native pack's tokenizer is incomplete ({', '.join(need_tok)} in {tok_src}): no config written")
+        return None
+    try:
+        manifest = json.loads((pack / "xeway_model.json").read_text())
+    except (OSError, ValueError) as ex:
+        say(f"the native pack manifest cannot be read ({ex}): no config written")
+        return None
+    if manifest.get("format") not in ("xeway-native-plain-v1", "xeway-native-auto-round-v1"):
+        say(f"the native pack manifest is {manifest.get('format')!r}, not a plain native pack: no config written")
+        return None
+    new = t["id"]
+    if running(new) is not None:
+        say(f"warning: {new} is a running server's config id here (shared state folder) - "
+            f"rename the new config before starting it")
+    args = ["--native", str(pack), "--max-context", "131072",
+            "--expert-cache", "auto", "--prefill", "4096", "--mmap-experts",
+            "--resident-budget-gib", "10", "--vram-reserve-mib", "512",
+            "--spec", "0", "--draft", "off",
+            "--conversation-cache-mib", "2048", "--conversation-cache-slots", "4",
+            "--conversation-cache-min-tokens", "4096",
+            "--conversation-save", str(STATE / f"conv-save-{new}"), "--conversation-save-mib", "8192"]
+    save = STATE / f"expert-profile-{new}.bin"
+    args += ["--expert-profile-save", str(save)]
+    prof = geometry_profile(rel, pack, save, new, say)
+    if prof is not None and e.get("arch") == "hy_v4_flash":
+        args += ["--expert-profile", str(prof)]
+    cfg = {"exe": str(engine_dir(rel, g) / "strata"), "args": args, "cwd": str(CONFIGS / new),
+           "tokenizer": str(CONFIGS / new / "tokenizer"), "model_name": new,
+           "log": str(STATE / f"{new}.engine.log"),
+           "sampling": {"temperature": 1.0, "top_p": 1.0}, "parallel": 1,
+           "xeway": {"description": f"{e['title']} {t['label']} (local native pack)",
+                     "family": e["family"], "port": 32124, "network": False,
+                     "server_env": {"STRATA_ADMIT_SHORT_FIRST": "0", "STRATA_YIELD_SHORT_FIRST": "1",
+                                    "STRATA_YIELDS_MAX": "2", "STRATA_YIELD_AFTER_S": "0",
+                                    "STRATA_ADMIT_FRESH": "1", "XESTRATA_YIELD_DRAIN": "1"},
+                     "hf": {"local": True, "tier": t["tier"], "sub": t["sub"], "path": str(pack)}}}
+    have = [p for p, _ in _intel_cards()]
+    if have:
+        cfg["gpu_pci"] = have[-1]
+    for w in storage_warnings(cfg):
+        say(w)
+    (CONFIGS / new).mkdir(parents=True, exist_ok=True)
+    if tok_src.is_dir() and not (CONFIGS / new / "tokenizer").exists():
+        shutil.copytree(tok_src, CONFIGS / new / "tokenizer")
+    path = CONFIGS / f"{new}.json"
+    if path.exists():
+        say(f"{path.name} exists: not overwritten")
+        return new
+    path.write_text(json.dumps(cfg, indent=2))
+    say(f"config: {path.name} - xeway start {new}")
+    return new
+
+
 def write_native_config(e: dict, t: dict, say=print) -> str | None:
     """configs/<id>.json for a self-contained native pack: the engine reads only --pack, with the pack's own native
     mtp-rt and vision.safetensors, its tokenizer copied beside the config.  Same defaults as the Qwen4 GGUF
@@ -7117,6 +7229,8 @@ def write_native_config(e: dict, t: dict, say=print) -> str | None:
     import shutil
     if e.get("arch") == "nemochonk":
         return write_nemochonk_native_config(e, t, say)
+    if e.get("arch") in ("hy_v4_flash", "deepseek41"):
+        return write_plain_native_config(e, t, say)
     rel = release_for(e)
     g = e.get("geometry") or "flash_next"
     if rel is None:
