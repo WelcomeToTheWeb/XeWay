@@ -599,7 +599,7 @@ bool iq_mmq_type_sums(int t) { return t == 7 || t == 12 || t == 13 || t == autor
 
 bool iq_mmq_type_ok(int t) {
     switch (t) {
-        case 2: case 6: case 7: case 8: case 10: case 11: case 12: case 13: case 14: case kNativeQ6KRows: case kNativeQ8Rows: case kNativeMxfp4: case kBih3Planes: case kBih3Code: case autoround4::kType: case autoround8::kType: case autoround3::kType: case autoround2::kType:
+        case 2: case 6: case 7: case 8: case 10: case 11: case 12: case 13: case 14: case kNativeQ6KRows: case kNativeQ8Rows: case kNativeMxfp4: case kBih3Planes: case kBih3Code: case autoround4::kType: case autoround_g64::kType: case autoround8::kType: case autoround3::kType: case autoround2::kType:
         case 16: case 17: case 18: case 19: case 20: case 21: case 22: case 23: case 29: case 40: case 42: case 142:
         case kStrataSk + 2: case kStrataSk + 3: case kStrataSk + 4: case kStrataSk + 5: case kStrataSk + 6:
         case kStrataSk + 8: case kStrataSkPaired + 2: case kStrataSkPaired + 3: case kStrataSkPaired + 4:
@@ -639,6 +639,7 @@ size_t iq_mmq_row_bytes(int t, int64_t cols) {
         case 8: return (size_t) (cols / Dec<8>::QK) * Dec<8>::BSZ;
         case 14: return (size_t) (cols / Dec<14>::QK) * Dec<14>::BSZ;
         case autoround4::kType: return (size_t) (cols / Dec<autoround4::kType>::QK) * Dec<autoround4::kType>::BSZ;
+        case autoround_g64::kType: return (size_t) (cols / Dec<autoround_g64::kType>::QK) * Dec<autoround_g64::kType>::BSZ;
         case autoround8::kType: return (size_t) (cols / Dec<autoround8::kType>::QK) * Dec<autoround8::kType>::BSZ;
         case autoround3::kType: return (size_t) (cols / Dec<autoround3::kType>::QK) * Dec<autoround3::kType>::BSZ;
         case autoround2::kType: return (size_t) (cols / Dec<autoround2::kType>::QK) * Dec<autoround2::kType>::BSZ;

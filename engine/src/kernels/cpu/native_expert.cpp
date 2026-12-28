@@ -17,6 +17,7 @@
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/nvfp4.hpp"
 #include "strata/kernels/autoround4.hpp"
+#include "strata/kernels/autoround_g64.hpp"
 #include "strata/kernels/mxfp4.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/autoround_tiers.hpp"
@@ -86,6 +87,56 @@ void ar4_rows_cpu(const uint8_t* rows, size_t row_bytes, int n, const void* cons
                 for (int s = 0; s < 4; ++s) {
                     const uint8_t* codes = blk + 16 * s;
                     const uint8_t* ab = a + (size_t) (b * 4 + s) * 34;
+                    const uint16_t ah = (uint16_t) (ab[0] | ((uint16_t) ab[1] << 8));
+                    const float da = strata::fp16_to_fp32(ah);
+                    const int8_t* q = reinterpret_cast<const int8_t*>(ab + 2);
+                    int sumi = 0;
+                    for (int j = 0; j < 16; ++j) {
+                        const uint8_t by = codes[j];
+                        sumi += ((int) (by & 0x0F) - 8) * (int) q[2 * j] +
+                                ((int) (by >> 4) - 8) * (int) q[2 * j + 1];
+                    }
+                    total += dw * da * (float) sumi;
+                }
+            }
+            out[t][r] = total;
+        }
+    }
+}
+
+// Native AutoRound W4A16 group-64 pre-rotated dense rows: 34 bytes per 64 values (32 packed code bytes + one fp16
+// scale), against Q8_0 activations.  The activation is already rotated by the caller (AutoRoundG64Rot128).
+bool is_ar64_native(int type) noexcept { return type == autoround_g64::kType; }
+
+void ar64_row_to_float(const uint8_t* row, float* dst, int64_t n) {
+    const size_t blocks = (size_t) n / autoround_g64::kGroup;
+    for (size_t b = 0; b < blocks; ++b) {
+        const uint8_t* blk = row + b * autoround_g64::kBlockBytes;
+        const uint16_t sh = (uint16_t) (blk[32] | ((uint16_t) blk[33] << 8));
+        const float d = strata::fp16_to_fp32(sh);
+        for (int j = 0; j < 32; ++j) {
+            const uint8_t by = blk[j];
+            dst[b * 64 + (size_t) 2 * j] = ((float) (by & 0x0F) - 8.0f) * d;
+            dst[b * 64 + (size_t) 2 * j + 1] = ((float) (by >> 4) - 8.0f) * d;
+        }
+    }
+}
+
+void ar64_rows_cpu(const uint8_t* rows, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,
+                   int r0, int r1) {
+    const int blocks = n / autoround_g64::kGroup;
+    for (int r = r0; r < r1; ++r) {
+        const uint8_t* row = rows + (size_t) r * row_bytes;
+        for (int t = 0; t < nt; ++t) {
+            const uint8_t* a = static_cast<const uint8_t*>(act[t]);
+            float total = 0.0f;
+            for (int b = 0; b < blocks; ++b) {
+                const uint8_t* blk = row + (size_t) b * autoround_g64::kBlockBytes;
+                const uint16_t sh = (uint16_t) (blk[32] | ((uint16_t) blk[33] << 8));
+                const float dw = strata::fp16_to_fp32(sh);
+                for (int s = 0; s < 2; ++s) {
+                    const uint8_t* codes = blk + 16 * s;
+                    const uint8_t* ab = a + (size_t) (b * 2 + s) * 34;
                     const uint16_t ah = (uint16_t) (ab[0] | ((uint16_t) ab[1] << 8));
                     const float da = strata::fp16_to_fp32(ah);
                     const int8_t* q = reinterpret_cast<const int8_t*>(ab + 2);
@@ -275,6 +326,7 @@ bool kq256_supported(int type) noexcept { return type == 10 || type == 11 || typ
 
 size_t native_row_bytes(int type, int64_t n) {
     if (type == autoround4::kType) return autoround4::row_bytes(n);
+    if (is_ar64_native(type)) return autoround_g64::row_bytes(n);
     if (is_mxfp4_native(type)) return (n > 0 && n % 256 == 0) ? (size_t) (n / 256) * sizeof(mxfp4::BlockX8) : 0;
     if (is_autoround_tier(type)) return ar_tier_row_bytes(type, n);
     if (type == 142) return (n > 0 && n % 128 == 0) ? (size_t) (n / 128) * 34 : 0;
@@ -284,7 +336,7 @@ size_t native_row_bytes(int type, int64_t n) {
 
 size_t native_vec_act_bytes(int type, int64_t n) {
     init_once();
-    if (is_autoround_tier(type) || is_mxfp4_native(type)) {
+    if (is_ar64_native(type) || is_autoround_tier(type) || is_mxfp4_native(type)) {
         if (native_row_bytes(type, n) == 0 || n <= 0 || n % 32) return 0;
         return native_row_bytes((int) GGML_TYPE_Q8_0, n);
     }
@@ -296,7 +348,7 @@ size_t native_vec_act_bytes(int type, int64_t n) {
 }
 
 void native_vec_quant(int type, const float* x, void* dst, int64_t n) {
-    if (is_autoround_tier(type) || is_mxfp4_native(type)) {
+    if (is_ar64_native(type) || is_autoround_tier(type) || is_mxfp4_native(type)) {
         traits((int) GGML_TYPE_Q8_0)->from_float(x, dst, n);
         return;
     }
@@ -309,11 +361,13 @@ void native_vec_quant(int type, const float* x, void* dst, int64_t n) {
 
 void native_vec_rows(int type, const uint8_t* rows, size_t row_bytes, int64_t n, int64_t r0, int64_t r1,
                      const void* act, float* y) {
-    if (type == autoround4::kType || is_autoround_tier(type) || is_mxfp4_native(type)) {
+    if (type == autoround4::kType || is_ar64_native(type) || is_autoround_tier(type) || is_mxfp4_native(type)) {
         float* out[1] = {y};
         const void* acts[1] = {act};
         if (type == autoround4::kType)
             ar4_rows_cpu(rows, row_bytes, (int) n, acts, 1, out, (int) r0, (int) r1);
+        else if (is_ar64_native(type))
+            ar64_rows_cpu(rows, row_bytes, (int) n, acts, 1, out, (int) r0, (int) r1);
         else if (is_mxfp4_native(type))
             mxfp4_rows_cpu(rows, row_bytes, (int) n, acts, 1, out, (int) r0, (int) r1);
         else
@@ -326,8 +380,9 @@ void native_vec_rows(int type, const uint8_t* rows, size_t row_bytes, int64_t n,
 
 bool native_row_to_float(int type, const void* src, float* dst, int64_t n) {
     if (native_row_bytes(type, n) == 0) return false;
-    if (type == autoround4::kType || is_autoround_tier(type) || is_mxfp4_native(type)) {
+    if (type == autoround4::kType || is_ar64_native(type) || is_autoround_tier(type) || is_mxfp4_native(type)) {
         if (type == autoround4::kType) ar4_row_to_float(static_cast<const uint8_t*>(src), dst, n);
+        else if (is_ar64_native(type)) ar64_row_to_float(static_cast<const uint8_t*>(src), dst, n);
         else if (is_mxfp4_native(type)) mxfp4_row_to_float(static_cast<const uint8_t*>(src), dst, n);
         else ar_tier_row_to_float(type, static_cast<const uint8_t*>(src), dst, n);
         return true;
@@ -354,12 +409,12 @@ bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt
     // The trellis types (Gyro, ggml types 144-149) are not in a ggml built from upstream (and an upstream ggml indexes its
     // type table by the id, so asking it about 144 reads past the table): their geometry and activation format (Q8_0)
     // are known here, and their rows run on tq_cpu.hpp.
-    const bool ar4_g = is_autoround_tier(gu_type) || is_mxfp4_native(gu_type);
-    const bool ar4_u = is_autoround_tier(up_type) || is_mxfp4_native(up_type);
-    const bool ar4_d = is_autoround_tier(d_type) || is_mxfp4_native(d_type);
+    const bool ar4_g = is_autoround_tier(gu_type) || is_mxfp4_native(gu_type) || is_ar64_native(gu_type);
+    const bool ar4_u = is_autoround_tier(up_type) || is_mxfp4_native(up_type) || is_ar64_native(up_type);
+    const bool ar4_d = is_autoround_tier(d_type) || is_mxfp4_native(d_type) || is_ar64_native(d_type);
     const bool tq_g = tq_supported(gu_type), tq_d = tq_supported(d_type);
     for (const int t : {gu_type, up_type, d_type})
-        if (!is_autoround_tier(t) && !is_mxfp4_native(t) && !tq_supported(t) &&
+        if (!is_autoround_tier(t) && !is_mxfp4_native(t) && !is_ar64_native(t) && !tq_supported(t) &&
             (t < 0 || t >= GGML_TYPE_COUNT)) {   // a damaged pack's number: past ggml's table
             err = "native experts: no ggml type " + std::to_string(t);
             return false;
@@ -397,6 +452,7 @@ bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt
         return false;
     }
     const auto tblock = [](int t) {
+        if (is_ar64_native(t)) return 64;
         if (is_autoround_tier(t)) return 128;
         if (is_mxfp4_native(t)) return 256;
         if (tq_supported(t)) return kTqBlock;
@@ -418,6 +474,7 @@ bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt
     f.has_gate = has_gate;
     const auto row_bytes_of = [](int t, int64_t n) -> size_t {
         if (t == autoround4::kType) return autoround4::row_bytes(n);
+        if (is_ar64_native(t)) return autoround_g64::row_bytes(n);
         if (is_mxfp4_native(t)) return (n > 0 && n % 256 == 0) ? (size_t) (n / 256) * sizeof(mxfp4::BlockX8) : 0;
         if (is_autoround_tier(t)) return ar_tier_row_bytes(t, n);
         if (tq_supported(t)) return (size_t) (n / kTqBlock) * tq_block_bytes(t);
@@ -655,8 +712,9 @@ void part_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void* 
         else kq256_rows(type, w, row_bytes, n, act, nt, out, r0, r1);
         return;
     }
-    if (type == autoround4::kType || is_autoround_tier(type) || is_mxfp4_native(type)) {
+    if (type == autoround4::kType || is_ar64_native(type) || is_autoround_tier(type) || is_mxfp4_native(type)) {
         if (type == autoround4::kType) ar4_rows_cpu(w, row_bytes, n, act, nt, out, r0, r1);
+        else if (is_ar64_native(type)) ar64_rows_cpu(w, row_bytes, n, act, nt, out, r0, r1);
         else if (is_mxfp4_native(type)) mxfp4_rows_cpu(w, row_bytes, n, act, nt, out, r0, r1);
         else ar_tier_rows_cpu(type, w, row_bytes, n, act, nt, out, r0, r1);
         return;
@@ -734,7 +792,8 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
         return;
     }
     if (native_mixed_gu(f) || is_autoround_tier(f.gu_type) || is_autoround_tier(f.up_type) ||
-        is_mxfp4_native(f.gu_type) || is_mxfp4_native(f.up_type)) {
+        is_mxfp4_native(f.gu_type) || is_mxfp4_native(f.up_type) ||
+        is_ar64_native(f.gu_type) || is_ar64_native(f.up_type)) {
         // gate and up of different types, or AutoRound's native group-128 rows: each part on its own, then SwiGLU
         thread_local float ub[MAXT][kNativeMaxFF];
         const int mt = native_gu_mt_min(f.gu_type);
@@ -828,9 +887,12 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
     }
 
     if (canon_layer(f)) { canon_down_rows(f, blob, hq, nt, out, r0, r1); return; }
-    if (f.d_type == autoround4::kType || is_autoround_tier(f.d_type) || is_mxfp4_native(f.d_type)) {
+    if (f.d_type == autoround4::kType || is_ar64_native(f.d_type) || is_autoround_tier(f.d_type) ||
+        is_mxfp4_native(f.d_type)) {
         if (f.d_type == autoround4::kType)
             ar4_rows_cpu(blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
+        else if (is_ar64_native(f.d_type))
+            ar64_rows_cpu(blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
         else if (is_mxfp4_native(f.d_type))
             mxfp4_rows_cpu(blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
         else

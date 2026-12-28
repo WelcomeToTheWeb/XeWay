@@ -505,9 +505,9 @@ GGUF-free native-pack migration: the geometry pin, storage plan, converter and t
 [`docs/NEMOCHONK_NATIVE_PACK.md`](docs/NEMOCHONK_NATIVE_PACK.md); the active AutoRound-first pack is
 `/home/webadmin/xeway-native-nemochonk-ar-g64-v1` (224 `AutoRoundG64Rot128` gated-delta linears, MXFP4 experts,
 exact BF16 elsewhere), with the earlier lossless MXFP4 pack archived on CIFS. The native engine loader is
-implemented and smoke-tested on two B70s (load-time AutoRound dequant/H128 de-rotation to Q8_0); direct int4 G64
-kernels and full qualification are next. The qualified GGUF families above remain the working NemoChonk route
-until the native pack passes its gates.
+implemented and smoke-tested on two B70s with direct int4 G64 MMVQ/MMQ/CPU kernels and H128 activation rotation
+(`ar64_parity` 0 failures); native serve/vision wiring and full qualification are next. The qualified GGUF
+families above remain the working NemoChonk route until the native pack passes its gates.
 
 – Vision ✓ (CPU reader and GPU Dynamic Vision Loan on all layouts, solo and concurrent) · – Video · – Image gen · ✓ MTP drafts (a 5.1 GB file by ox-ox, fetched with the model) · ✓ Batching (1–16 time-sliced slots via `--batch N`, with prefix reuse & RAM/disk conversation cache)
 

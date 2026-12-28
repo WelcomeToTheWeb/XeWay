@@ -208,16 +208,24 @@ python3 tools/nemochonk_native.py --model /home/webadmin/nemochonk-autoround-bas
     into `ModelSpec`; `nemochonk.cpp` now uses a `TensorModel` wrapper accepting either GGUF or the native store,
     with combined-pack MTP block 40 support; `PlainModel` opens native pack directories and `plain_generate.cpp`
     reads architecture/EOS/token metadata from the pack (`tekken.json`).
-  - For this loader milestone, `NcStage::mat_autoround_g64` dequantizes each `AutoRoundG64Rot128` linear
-    (`(code-8)*scale`), undoes the H128 block-Hadamard rotation on the host, and uploads it as the engine's
-    existing Q8_0 rows (narrow alpha/beta also get their F32 prompt copies), so the existing MMVQ/MMQ paths run
-    unchanged.  Direct int4 G64 MMVQ/MMQ/CPU kernels remain the next optimization step; the on-disk pack stays
-    the compact AutoRound layout.
+  - **Direct int4 G64 kernels (2026-12-27):** the load-time Q8_0 conversion for the 224 AutoRound linears was
+    removed. `NcStage::mat_autoround_g64` now uploads the packed `AutoRoundG64Rot128` blocks unchanged, and
+    `proj()` rotates the activation by normalized H128 (`hadamard_rows`) when `Mat::ar64_rot` is set.  Decode
+    runs through `AR64Traits` in `native_mmvq_kernels.hpp`/`native_mmvq.cpp` (1..8 columns, bit-exact 8-column
+    fallback for >8); prompt rows through `Dec<autoround_g64::kType>` and `STRATA_IQ_MMQ_TYPES_2` in
+    `iq_mmq_kernels.hpp`/`iq_mmq.cpp`; CPU fallbacks through `ar64_row_to_float`/`ar64_rows_cpu` in
+    `cpu/native_expert.cpp`.  Only narrow alpha/beta linears (96 rows total) retain a small F32 prompt copy.
+    New synthetic host/GPU parity test `src/kernels/ar64_parity.cpp` (`ar64_parity` target): CPU rows, MMVQ
+    1/3/8/16 columns, MMQ T=12 and H128 rotation all pass (0 failures).
   - Engine build (`/home/webadmin/XeWay/build/nemochonk-ar/xestrata-engine`, `XEWAY_INTEL_ONLY=ON`/free, Ninja)
     succeeded.  GPU smoke on `xe0+xe1` (`ONEAPI_DEVICE_SELECTOR=level_zero:0,1 --layer-split 21 --split-device 1
-    --max-context 4096 --tokens 1 --max-new 2`, `NC_WARMUP=0`, production untouched on `xe2:32124`) loaded the
-    native AutoRound pack and its MTP head in **109.8 s**, answered **`tokens: 1035,1032`** (exit 0), 0 errors.
-    The archived MXFP4 pack remains the fallback until AutoRound quality/performance gates pass.
+    --max-context 4096 --tokens 1 --max-new 2`, `NC_WARMUP=0`, production untouched on `xe2:32124`): direct
+    kernels loaded the native AutoRound pack + MTP head at **52.93 GiB** VRAM (previous load-time-Q8 path:
+    53.86 GiB, **−0.93 GiB**) and answered **`tokens: 1035,1032`** (same as the Q8 path; exit 0).  A second smoke
+    with 12 prompt tokens (the MMQ prompt path) answered **`tokens: 34`** in 0.33 s prompt time.  Load wall time
+    was 112.6–113.9 s, dominated by the remaining base BF16→Q8 dense conversion and MXFP4 expert regroup/upload,
+    not by AutoRound linears any more.  The archived MXFP4 pack remains the fallback until AutoRound
+    quality/performance gates pass.
 
 ## Planned phases / status
 
@@ -225,10 +233,10 @@ python3 tools/nemochonk_native.py --model /home/webadmin/nemochonk-autoround-bas
 2. **Define and build a GGUF-free pack** — DONE for the lossless MXFP4 fallback and **DONE for the real
    AutoRound-first pack** `/home/webadmin/xeway-native-nemochonk-ar-g64-v1` above.  Dense BF16 stays exact
    outside the 224 AutoRound linears; a Q8_0 dense option can follow.
-3. **Engine loader** — DONE for the full CLI load path (native store, `model.meta` parser, `PlainModel` native
-   branch, `NemoChonk` native/MTP load, `AutoRoundG64Rot128` dequant+de-rotation at load, `plain_generate`
-   metadata); direct int4 G64 MMVQ/MMQ/CPU kernels (and avoiding the load-time Q8_0 conversion), serve/vision
-   native wiring, and full qualification remain next.
+3. **Engine loader** — DONE for the full CLI load path and the direct int4 G64 path (native store, `model.meta`
+   parser, `PlainModel` native branch, `NemoChonk` native/MTP load, `AutoRoundG64Rot128` direct MMVQ/MMQ/CPU
+   kernels with H128 activation rotation, parity test; no Q8_0 conversion for AutoRound linears).  Native
+   serve/vision wiring and full AutoRound quality/performance qualification remain next.
 4. **Catalog/TUI** — add a `native_pack` source block (public base checkpoint) to the NemoChonk catalog family so
    `xeway get`/the TUI can download and pack automatically like Qwen4; keep GGUF families selectable as fallback
    until the native pack qualifies.

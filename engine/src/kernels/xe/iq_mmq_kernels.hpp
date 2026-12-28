@@ -11,6 +11,7 @@
 #include "strata/kernels/mxfp4.hpp"
 #include "strata/kernels/nvfp4.hpp"
 #include "strata/kernels/autoround4.hpp"
+#include "strata/kernels/autoround_g64.hpp"
 #include "strata/kernels/autoround_tiers.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/q8_act.hpp"
@@ -94,7 +95,7 @@ struct Product {
 // image alone.
 #define STRATA_IQ_MMQ_TYPES_0(X) X(16) X(17) X(18)
 #define STRATA_IQ_MMQ_TYPES_1(X) X(kIqMmqFx + 16) X(kIqMmqFx + 17) X(kIqMmqFx + 18)
-#define STRATA_IQ_MMQ_TYPES_2(X) X(2) X(8) X(6) X(autoround4::kType) X(autoround8::kType) X(autoround3::kType) X(autoround2::kType)
+#define STRATA_IQ_MMQ_TYPES_2(X) X(2) X(8) X(6) X(autoround4::kType) X(autoround_g64::kType) X(autoround8::kType) X(autoround3::kType) X(autoround2::kType)
 #define STRATA_IQ_MMQ_TYPES_3(X) X(7) X(10) X(11)
 #define STRATA_IQ_MMQ_TYPES_4(X) X(12) X(13) X(14)
 #define STRATA_IQ_MMQ_TYPES_5(X) X(kNativeQ6KRows) X(kNativeQ8Rows) X(kBih3Planes)
@@ -547,6 +548,31 @@ template<> struct Dec<autoround4::kType> {   // AutoRound W4A16 group-128: raw p
             r.v[2 * j + 1] = (p1 + 0x78787878u) ^ 0x80808080u;
         }
         const uint16_t sh = (uint16_t) (b[64] | ((uint16_t) b[65] << 8));
+        r.s0 = r.s1 = (float) sycl::bit_cast<sycl::half>(sh);
+        return r;
+    }
+};
+template<> struct Dec<autoround_g64::kType> {   // AutoRound W4A16 g64 pre-rotated dense: one scale per 64 values
+    static constexpr int QK = autoround_g64::kGroup, BSZ = autoround_g64::kBlockBytes;
+    static uint32_t spread16(uint32_t x) {
+        x &= 0xFFFFu;
+        x = (x | (x << 8)) & 0x00FF00FFu;
+        const uint32_t odd = x & 0x00F000F0u;
+        return ((x & 0xFF0FFF0Fu) | (odd << 4)) & 0xFFFFFFFFu;
+    }
+    static Sub get(const uint8_t* row, int sb, [[maybe_unused]] size_t row_bytes) {
+        const int block = sb / 2, sub = sb % 2;
+        const uint8_t* b = row + (size_t) block * autoround_g64::kBlockBytes;
+        const uint8_t* codes = b + 16 * sub;
+        Sub r;
+        for (int j = 0; j < 4; ++j) {
+            const uint32_t w = (uint32_t) get_int_b2(codes, j);
+            const uint32_t p0 = spread16(w), p1 = spread16(w >> 16);
+            r.v[2 * j] = (p0 + 0x78787878u) ^ 0x80808080u;
+            r.v[2 * j + 1] = (p1 + 0x78787878u) ^ 0x80808080u;
+        }
+        const uint16_t sh = (uint16_t) (b[autoround_g64::kScaleOff] |
+                                        ((uint16_t) b[autoround_g64::kScaleOff + 1] << 8));
         r.s0 = r.s1 = (float) sycl::bit_cast<sycl::half>(sh);
         return r;
     }

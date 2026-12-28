@@ -37,6 +37,7 @@
 // took 10 to 14 MiB of VRAM at the start from the expert cache, on the RTX 4070 and the B70).
 #pragma once
 
+#include "strata/kernels/autoround_g64.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 #include "strata/kernels/xe/streaming_load.hpp"
 #include "cuda_intrinsics.hpp"
@@ -92,6 +93,8 @@ struct Q40Block { half d; uint8_t qs[16]; };
 struct Q50Block { half d; uint8_t qh[4]; uint8_t qs[16]; };
 struct Q80Block { half d; int8_t qs[32]; };
 struct IQ4NLBlock { half d; uint8_t qs[16]; };
+// AutoRoundG64Rot128 dense block: 32 code bytes (64 nibbles) then one fp16 scale; value = (code - 8) * scale.
+struct AR64Block { uint8_t codes[32]; half d; };
 static_assert(sizeof(Q5KBlock) == 176 && alignof(Q5KBlock) == 4);
 static_assert(sizeof(Q81Block) == 36 && alignof(Q81Block) == 4);
 static_assert(sizeof(Q20Block) == 18 && alignof(Q20Block) == 2 && offsetof(Q20Block, qs) == 2);
@@ -115,6 +118,7 @@ static_assert(sizeof(Q50Block) == 22 && alignof(Q50Block) == 2 &&
               offsetof(Q50Block, qh) == 2 && offsetof(Q50Block, qs) == 6);
 static_assert(sizeof(Q80Block) == 34 && alignof(Q80Block) == 2 && offsetof(Q80Block, qs) == 2);
 static_assert(sizeof(IQ4NLBlock) == 18 && alignof(IQ4NLBlock) == 2 && offsetof(IQ4NLBlock, qs) == 2);
+static_assert(sizeof(AR64Block) == 34 && alignof(AR64Block) == 2 && offsetof(AR64Block, d) == 32);
 
 inline int dp4a(int a, int b, int c) { return xe::dp4a(a, b, c); }
 inline int byte_perm(uint32_t x, uint32_t y, uint32_t s) { return (int) xe::byte_perm(x, y, s); }
@@ -1317,6 +1321,41 @@ struct Q80RowTraits {
     static float apply(const W& r, const Q81Block* x, int iqs) { return apply_x(r, load_x(x, iqs)); }
 };
 using IQ4NLTraits = SmallTraits<IQ4NLBlock, 4>;
+// AutoRoundG64Rot128 dense rows: one 64-value group = 32 code bytes + fp16 scale; two lanes per block (each 32
+// values, one Q8_1 block), 8 centred int32 weight words like Q4_0.
+struct AR64Traits {
+    using Block = AR64Block;
+    static constexpr int DIV = 64, T = 2, KBY = 2, BPI = WARPS * WARP / 2;
+    static int kqs(int tid) { return tid % 2; }
+    struct W { int v[8]; float d; };
+    static uint32_t spread16(uint32_t x) {
+        x &= 0xFFFFu;
+        x = (x | (x << 8)) & 0x00FF00FFu;
+        const uint32_t odd = x & 0x00F000F0u;
+        return ((x & 0xFF0FFF0Fu) | (odd << 4)) & 0xFFFFFFFFu;
+    }
+    template <bool Stream = false>
+    static W load(const Block* w, int iqs) {
+        W r;
+        const uint8_t* codes = w->codes + (size_t) 16 * iqs;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const uint32_t word = (uint32_t) load_int_b2<Stream>(codes, j);
+            const uint32_t p0 = spread16(word), p1 = spread16(word >> 16);
+            r.v[2 * j] = (int) ((p0 + 0x78787878u) ^ 0x80808080u);
+            r.v[2 * j + 1] = (int) ((p1 + 0x78787878u) ^ 0x80808080u);
+        }
+        r.d = (float) xe::load_weight<Stream>(&w->d);
+        return r;
+    }
+    static float apply(const W& r, const Q81Block* x, int iqs) {
+        const Q81Block* b = x + iqs;
+        int sumi = 0;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) sumi = dp4a(r.v[j], load_int(b->qs, j), sumi);
+        return r.d * low(b->ds) * (float) sumi;
+    }
+};
 
 // the formats' numbers for mmvq_wide
 template <typename F> inline constexpr int kWideFmt = -1;

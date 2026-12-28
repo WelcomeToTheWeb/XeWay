@@ -55,6 +55,7 @@ struct Mat {
     const float* f32 = nullptr;      // a narrow matrix's F32 copy for a prompt's rows (f32_gemm_rows)
     int type = -1;
     int64_t n_in = 0, n_out = 0;
+    bool ar64_rot = false;   // AutoRoundG64Rot128: rotate the activation by H128 before the product
 };
 
 struct Layer {
@@ -227,6 +228,7 @@ struct NcStage {
     void* xq = nullptr;
     float *gq = nullptr, *gk = nullptr, *gv = nullptr, *qkv = nullptr, *mixed = nullptr, *beta = nullptr, *g = nullptr,
           *o = nullptr, *z = nullptr, *y = nullptr;
+    float* ar_in = nullptr;   // rotated activation rows for AutoRoundG64Rot128 linears (T * N floats)
     float *q = nullptr, *kk = nullptr, *vv = nullptr, *att = nullptr, *ik = nullptr, *xn = nullptr, *iq = nullptr,
           *iw = nullptr, *scores = nullptr;
     int32_t* sel = nullptr;
@@ -1017,10 +1019,10 @@ struct NcStage {
         return w.data != nullptr && prompt_copies(name, n_in, n_out, w, err) && q8_to_rows(w, err);
     }
 
-    // AutoRound W4A16 g64 pre-rotated dense linears (native type AutoRoundG64Rot128).  Load-time path: dequantize
-    // (code - 8) * scale, undo the block-Hadamard H128 rotation (W = W' R), and quantize to the engine's Q8_0 rows
-    // (the same form the BF16 dense tensors are uploaded in); the narrow alpha/beta matrices also get their F32
-    // prompt copy.  Direct int4 G64 MMVQ/MMQ kernels can replace this without changing the pack format.
+    // AutoRound W4A16 group-64 pre-rotated dense linears (native type AutoRoundG64Rot128).  The packed weights go
+    // to the GPU unchanged (native_mmvq / iq_mmq read the int4 G64 blocks directly) and the activation is rotated
+    // by the normalized block-Hadamard H128 in proj().  A narrow alpha/beta matrix also gets its F32 prompt copy
+    // (the 96 rows of the 32 GDP layers: a few MiB, dequantized and de-rotated once at load).
     static void hadamard128(float* v) {
         for (int len = 1; len < 128; len <<= 1)
             for (int i = 0; i < 128; i += 2 * len)
@@ -1033,7 +1035,7 @@ struct NcStage {
         for (int i = 0; i < 128; ++i) v[i] *= s;
     }
     bool mat_autoround_g64(const std::string& name, int64_t n_in, int64_t n_out, Mat& w, std::string& err) {
-        if (n_in <= 0 || n_in % 128 != 0 || n_out <= 0) {
+        if (n_in <= 0 || n_in % k::autoround_g64::kHadamardBlock != 0 || n_out <= 0) {
             err = "nemochonk: " + name + " AutoRoundG64Rot128 needs n_in % 128 == 0 and n_out > 0";
             return false;
         }
@@ -1046,50 +1048,37 @@ struct NcStage {
                   " AutoRoundG64Rot128 matrix";
             return false;
         }
-        const uint8_t* src = m.data(sh, *t);
-        const size_t out_row = ggml_row_size(GGML_TYPE_Q8_0, n_in);
-        const bool narrow = n_out % 16 != 0 && n_out <= 256;
-        std::vector<uint8_t> qb((size_t) n_out * out_row);
-        std::vector<float> f32buf;
-        if (narrow) f32buf.resize((size_t) n_in * (size_t) n_out);
-        const int nth = (int) std::clamp<unsigned>(std::thread::hardware_concurrency(), 1, 16);
-        std::vector<std::thread> th;
-        for (int i = 0; i < nth; ++i)
-            th.emplace_back([&, i] {
-                std::vector<float> row((size_t) n_in);
-                for (int64_t r = i; r < n_out; r += nth) {
-                    const uint8_t* srow = src + (size_t) r * in_row;
-                    for (int64_t g = 0; g < n_in / 64; ++g) {
-                        const uint8_t* blk = srow + (size_t) g * k::autoround_g64::kBlockBytes;
-                        uint16_t shb = (uint16_t) (blk[32] | ((uint16_t) blk[33] << 8));
-                        ggml_fp16_t hb;
-                        std::memcpy(&hb, &shb, 2);
-                        const float d = ggml_fp16_to_fp32(hb);
-                        for (int j = 0; j < 32; ++j) {
-                            const uint8_t by = blk[j];
-                            row[(size_t) g * 64 + (size_t) 2 * j] = ((float) (by & 0x0F) - 8.0f) * d;
-                            row[(size_t) g * 64 + (size_t) 2 * j + 1] = ((float) (by >> 4) - 8.0f) * d;
-                        }
-                    }
-                    for (int64_t b = 0; b < n_in; b += 128) hadamard128(row.data() + b);
-                    ggml_quantize_chunk(GGML_TYPE_Q8_0, row.data(), qb.data() + (size_t) r * out_row, 0, 1, n_in,
-                                        nullptr);
-                    if (narrow) std::memcpy(f32buf.data() + (size_t) r * n_in, row.data(), (size_t) n_in * 4);
-                }
-            });
-        for (auto& x : th) x.join();
-        uint8_t* d = dalloc<uint8_t>((int64_t) ((size_t) n_out * out_row), err);
-        if (d == nullptr || !put(d, qb.data(), qb.size(), err)) return false;
-        w.data = d;
-        w.type = GGML_TYPE_Q8_0;
+        w.type = k::autoround_g64::kType;
         w.n_in = n_in;
         w.n_out = n_out;
-        if (narrow) {
+        w.ar64_rot = true;
+        w.data = raw(name, t, err);
+        if (w.data == nullptr) return false;
+        if (n_out % 16 != 0 && n_out <= 256) {
+            const uint8_t* src = m.data(sh, *t);
+            std::vector<float> host((size_t) n_in * (size_t) n_out);
+            for (int64_t r = 0; r < n_out; ++r) {
+                const uint8_t* srow = src + (size_t) r * in_row;
+                float* row = host.data() + (size_t) r * (size_t) n_in;
+                for (int64_t g = 0; g < n_in / 64; ++g) {
+                    const uint8_t* blk = srow + (size_t) g * k::autoround_g64::kBlockBytes;
+                    uint16_t shb = (uint16_t) (blk[32] | ((uint16_t) blk[33] << 8));
+                    ggml_fp16_t hb;
+                    std::memcpy(&hb, &shb, 2);
+                    const float d = ggml_fp16_to_fp32(hb);
+                    for (int j = 0; j < 32; ++j) {
+                        const uint8_t by = blk[j];
+                        row[(size_t) g * 64 + (size_t) 2 * j] = ((float) (by & 0x0F) - 8.0f) * d;
+                        row[(size_t) g * 64 + (size_t) 2 * j + 1] = ((float) (by >> 4) - 8.0f) * d;
+                    }
+                }
+                for (int64_t b = 0; b < n_in; b += 128) hadamard128(row + b);
+            }
             float* f = dalloc<float>(n_in * n_out, err);
-            if (f == nullptr || !put(f, f32buf.data(), f32buf.size() * 4, err)) return false;
+            if (f == nullptr || !put(f, host.data(), host.size() * 4, err)) return false;
             w.f32 = f;
         }
-        return q8_to_rows(w, err);
+        return true;
     }
     bool kv_cells(Layer& b, std::string& err) {
         b.idx = (int) kc.size();
@@ -1363,7 +1352,8 @@ struct NcStage {
         if (opt.max_t < 1 || opt.max_t > opt.chunk) { err = "nemochonk: max_t must be 1..chunk"; return false; }
         // a chunk's buffers
         const int64_t T = opt.chunk, maxin = std::max({2 * N, Fmax, NH * HD, H * V});
-        if (!(x = dalloc<float>(T * N, err)) || !(st = dalloc<float>(T * N * 3, err)) || !(tmp = dalloc<float>(T * N, err)) ||
+        if (!(x = dalloc<float>(T * N, err)) || !(ar_in = dalloc<float>(T * N, err)) ||
+            !(st = dalloc<float>(T * N * 3, err)) || !(tmp = dalloc<float>(T * N, err)) ||
             !(cur = dalloc<float>(T * N, err)) || !(rt = dalloc<float>(T * N, err)) || !(upd = dalloc<float>(T * N, err)) ||
             !(aux = dalloc<float>(T * N, err)) || !(xq = dalloc<uint8_t>(T * maxin / 32 * 36, err)) ||
             !(gq = dalloc<float>(T * QW, err)) || !(gk = dalloc<float>(T * KW, err)) || !(gv = dalloc<float>(T * VW, err)) ||
@@ -1625,26 +1615,33 @@ struct NcStage {
     }
 
     void proj(const Mat& w, const float* in, float* out_, int64_t T) {
+        // AutoRoundG64Rot128 weights are stored pre-rotated (W' = W R); rotate the activation by R = H128 first,
+        // then the direct int4 G64 MMVQ/MMQ/F32 products below compute W x.
+        const float* xin = in;
+        if (w.ar64_rot) {
+            k::hadamard_rows(in, ar_in, T, w.n_in, k::autoround_g64::kHadamardBlock, nullptr, cs);
+            xin = ar_in;
+        }
         // a prompt's rows (wider than this run's decode window): the grouped MMQ (XMX) as one expert of T rows, each
         // weight row read once; a window's: the MMVQ, whose 9..16-row forms keep every column bit-identical to one row.
         // NC_PROMPT_MMVQ=1: the MMVQ always
         static const bool mmvq_only = std::getenv("NC_PROMPT_MMVQ") != nullptr;
         if (T > row_exact_rows() && w.f32 != nullptr) {
-            k::f32_gemm_rows(in, w.n_in, w.f32, out_, w.n_out, w.n_in, w.n_out, T, cs);
+            k::f32_gemm_rows(xin, w.n_in, w.f32, out_, w.n_out, w.n_in, w.n_out, T, cs);
             return;
         }
         if (T > row_exact_rows() && w.f16 != nullptr && xh != nullptr) {
-            k::nc_to_f16(in, xh, T * w.n_in, cs);
+            k::nc_to_f16(xin, xh, T * w.n_in, cs);
             k::xmx_gemm(k::XmxType::f16, xh, w.f16, out_, T, w.n_out, w.n_in, w.n_out, cs);
             return;
         }
         if (T > row_exact_rows() && !mmvq_only && pbounds != nullptr && w.n_out % 128 == 0 && w.n_in % 32 == 0 &&
             k::nc_mmq_type_ok(w.type)) {
-            k::nc_mmq_quantize(w.type, in, nullptr, xqm, w.n_in, T, cs);
+            k::nc_mmq_quantize(w.type, xin, nullptr, xqm, w.n_in, T, cs);
             k::nc_mmq_grouped(w.type, w.data, 0, w.n_out, w.n_in, 1, xqm, T, pbounds + 2 * T, T, iota, out_, cs);
             return;
         }
-        k::quantize_q8_1(in, xq, w.n_in, T, k::Q81Rule::Decode, cs);
+        k::quantize_q8_1(xin, xq, w.n_in, T, k::Q81Rule::Decode, cs);
         k::native_mmvq(w.type, w.data, xq, out_, (int) w.n_in, (int) w.n_out, (int) T, cs);
     }
 
