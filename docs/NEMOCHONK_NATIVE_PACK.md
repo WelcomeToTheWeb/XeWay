@@ -173,7 +173,9 @@ direction is **AutoRound first** (more work, better Intel fit):
 
 ### Real AutoRound pack built (2026-12-27)
 
-Output: `/home/webadmin/xeway-native-nemochonk-ar-g64-v1`, built with:
+Output: `/home/webadmin/.local/share/xestrata/models/intel-NemoChonk-Nano-95B-A7B-W4A16-AutoRound-native`
+(moved from `/home/webadmin/xeway-native-nemochonk-ar-g64-v1` into the XeWay models folder for the catalog/TUI),
+built with:
 
 ```bash
 python3 tools/nemochonk_native.py --model /home/webadmin/nemochonk-autoround-base \
@@ -184,7 +186,7 @@ python3 tools/nemochonk_native.py --model /home/webadmin/nemochonk-autoround-bas
   --base-revision 8b1fcd46eae2d962c3ccdab0d1dc929990ac2a07
 ```
 
-- Manifest `xeway_model.json` SHA-256 `b9c29d22fc4afb171ef513c366eb316e466aefb0b5500eaa3e25b5ab0389195b`,
+- Original build manifest `xeway_model.json` SHA-256 `b9c29d22fc4afb171ef513c366eb316e466aefb0b5500eaa3e25b5ab0389195b`,
   `total_bytes` 60,257,389,270: **1,075 text/MTP tensors** in `tensors.bin` (56,884,532,544 B, SHA-256
   `b2b8e731efd0d9189509aadb46ac16161164b67c08090e2cac9ac86d6254c760`) = 487 BF16, 306 F32, **224
   `AutoRoundG64Rot128` linears** (1,047,822,336 B, 32 GDP blocks × 7 projections, 0.976 GiB) and 58 MXFP4 expert
@@ -193,6 +195,18 @@ python3 tools/nemochonk_native.py --model /home/webadmin/nemochonk-autoround-bas
   (1,777 B, SHA-256 `1217a1f4873e2e30a2f2a7bfd9ef01f378b89a0b49a3e1dd66e7af1192337a50`), `tensors.txt`
   (61,583 B, SHA-256 `8bf74b98f6bc7476b86d2ed2c08e2309e427d3f6e80d616c07edcb329534b5eb`), `tokenizer/tekken.json`
   and `LICENSE.md`.
+- **Native serve/vision refresh (2026-12-27, same text tensors bytes):** the pack's auxiliary files were completed for
+  the native runtime now wired in the engine:
+  - `vision.txt` now carries the Pixtral config as `# meta` rows and appends the derived `v.token_embd.img_break`
+    F32 vector (3,072 values = the text `tok_embeddings.weight` row 12, the `[IMG_BREAK]` token id), giving 277
+    tensors; `vision.bin` is 3,339,243,520 B (`1e2f262290e11659f1ce609d11c41151586ab8fb813bc16334d1c3fc02ecf82c`),
+    `vision.txt` 25,289 B (`b00db79f4bd82b3972eb87915762d45c2544e7f0d681146f539deb0320a7bad5`).
+  - `tokenizer/` is converted from `tekken.json` by `strata_tokenizer.py --tekken` into `vocab.json`,
+    `merges.txt`, `token_type.json`, `tokenizer.json` and the Mistral 5 `chat_template.jinja`, beside the source
+    `tekken.json`; `vocab.json`, `merges.txt`, `token_type.json`, `tokenizer.json` and the template are byte-identical
+    to the qualified NemoChonk GGUF tokenizer (`pre` = `tekken-num3`, 532,391 merges, bos/eos 1/2).
+  - Refreshed manifest `xeway_model.json` SHA-256
+    `fa4fe85c2d46d1f0590917ba75623deb8c2110a9db203e4fb462ddcd15af3273`, `total_bytes` 60,272,485,278.
 - Pre-build parity against the archived base-derived MXFP4 pack: unquantized raw tensors (`attention_norm`,
   dense `ffn.ffn.w1`, `*`-layer `attention.wq`, `mtp_linear`), vision `ln_pre` and `blk.3` expert 0 bytes are
   **byte-exact**; AutoRound `w_decay`/`wq` dequantized + H128-rotated match the base BF16 at cosine **0.9955**
@@ -226,6 +240,37 @@ python3 tools/nemochonk_native.py --model /home/webadmin/nemochonk-autoround-bas
     was 112.6–113.9 s, dominated by the remaining base BF16→Q8 dense conversion and MXFP4 expert regroup/upload,
     not by AutoRound linears any more.  The archived MXFP4 pack remains the fallback until AutoRound
     quality/performance gates pass.
+  - **Native tokenizer + Pixtral vision + serve lifecycle wired (2026-12-27):**
+    - `engine/tools/strata_tokenizer.py` gained `Tokenizer.from_tekken()` and `--tekken`; it turns the checkpoint's
+      `tekken.json` into the same BPE files as the qualified GGUF tokenizer (exact merge/vocab parity) and falls back
+      to the Mistral 5 chat template fixture.  `tools/nemochonk_native.py` now writes that converted tokenizer and
+      the derived `img_break` vector + Pixtral `# meta` rows into `vision.txt` on every build.
+    - `engine/src/core/vision.cpp` gained `read_xeway_vision()` / `build_pixtral_vit()`: `Vision::open`,
+      `open_cpu` and `open_staged` load `vision.bin` + `vision.txt` directly (source tensor names mapped to the
+      Pixtral graph, BF16/F32 weights, RMSNorm norms, optional biases), with zero format conversion in the pack.
+      Tiny native-store CPU and GPU smokes passed (`OK 1 1 1`), and the real 30-layer native vision store's CPU
+      embeddings on a 56×56 image match the qualified `mmproj-BF16.gguf` **byte-for-byte** (5 rows, mean cosine
+      1.0, max abs 0.0) via `xestrata-vision`.
+    - Full server lifecycle smoke through `engine/serve/server.py` (dev build engine/vision, `xe0+xe1` layer split
+      21, `--max-context 4096`, `--spec 2`, dynamic vision loan, production untouched on `xe2:32124`): server ready
+      in 129 s, `/v1/models` reports `text,image`, greedy text reply `90.9 tok/s` with MTP drafts `3/4 accepted`,
+      and an OpenAI image request encoded through the native Pixtral store (prompt `36` tokens including image
+      rows, reply `96.5 tok/s`) — zero errors.
+    - Catalog/TUI: `nemochonk-autoround-native` catalog variant added (`native_pack` block pointing at the pinned
+      AutoRound checkpoint, `converter: tools/nemochonk_native.py`, `config_file: params.json`); `xeway` recognizes
+      plain-path `--native <pack-dir>`, validates the new manifest, and `write_nemochonk_native_config()` writes a
+      scalable 1..N-card layer-split config with the native tokenizer copied beside it and the dynamic vision
+      section.  Tests: `tests/test_native_variant.py` (11 tests) and `tests/test_nemochonk_native.py` (9 tests).
+    - **Slot-mode draft metrics (web page):** NemoChonk runs `parallel: N` through the `BGEN`/`BDONE` time-sliced
+      slot protocol, whose `BDONE` line previously carried no MTP counters, so the server/web metrics showed zero
+      drafts kept.  `plain_generate.cpp` now tracks per-slot offered/accepted/evaluated MTP drafts (resetting them on
+      each admission) and appends them to `BDONE` as `BDONE <slot> <n> <finish> <ms> <accepted> <offered>
+      <evaluated>`; `serve/server.py::_apply_bdone` reads them into the request's timings/history/totals (older
+      5-field lines stay compatible; `engine/serve/test_request_accounting.py` covers both).  Verified on the new
+      engine build: a 128-token slot-mode request reported `timings.draft_n=136`, `draft_n_accepted=59`, and
+      `/metrics` totals/history showed `136/59` (the baseline arm's new-binary bench cells likewise report
+      440–508 offered / 257–291 accepted).
+    - Qualification against the local comparator and final evidence are recorded in the Phase 5 section below.
 
 ## Planned phases / status
 
@@ -235,14 +280,71 @@ python3 tools/nemochonk_native.py --model /home/webadmin/nemochonk-autoround-bas
    outside the 224 AutoRound linears; a Q8_0 dense option can follow.
 3. **Engine loader** — DONE for the full CLI load path and the direct int4 G64 path (native store, `model.meta`
    parser, `PlainModel` native branch, `NemoChonk` native/MTP load, `AutoRoundG64Rot128` direct MMVQ/MMQ/CPU
-   kernels with H128 activation rotation, parity test; no Q8_0 conversion for AutoRound linears).  Native
-   serve/vision wiring and full AutoRound quality/performance qualification remain next.
-4. **Catalog/TUI** — add a `native_pack` source block (public base checkpoint) to the NemoChonk catalog family so
-   `xeway get`/the TUI can download and pack automatically like Qwen4; keep GGUF families selectable as fallback
-   until the native pack qualifies.
-5. **Qualification** — run the existing NemoChonk Phase 4 parity/quality/vision/slot/offload gates against the
-   native pack on the frozen release; update `docs/NEMOCHONK_IMPLEMENTATION.md`, `MODELS.md` and the model card only
-   with measured evidence.
+   kernels with H128 activation rotation, parity test; no Q8_0 conversion for AutoRound linears), and DONE for
+   native serve/vision wiring (Tekken->tokenizer conversion, `vision.bin`/`vision.txt` Pixtral reader for
+   CPU/GPU/staged, serve text+image smoke).
+4. **Catalog/TUI** — DONE: `nemochonk-autoround-native` native-pack variant, generic native-pack fetch/converter
+   dispatch, plain-path `--native` pack-dir recognition and scalable NemoChonk config writer; GGUF families stay
+   selectable as fallback.
+5. **Qualification** — local comparator qualification, real-pack vision/tokenizer parity and slot draft telemetry are
+   recorded below.  Full Phase 4 matrix on a frozen release (including 4/6/8-card and Alchemist/smaller-VRAM shapes)
+   remains tracked as unmeasured until those shapes are tested.
 
-No catalog entry is switched to the native pack until phases 1–5 pass; the existing GGUF catalog entries remain
-the working NemoChonk route.
+The existing GGUF catalog entries remain the working default route; the native-pack catalog entry is selectable
+once its local qualification evidence is recorded (below) and a release contains the new engine/vision binaries.
+
+## Local qualification and serve evidence (2026-12-27)
+
+Machine: 2× Intel Arc Pro B70 32 GB, 91.7 GiB RAM.  Both arms ran the branch-built engine
+`/home/webadmin/XeWay/build/nemochonk-ar/xestrata-engine` (final rebuilt SHA-256
+`9fe728ecec97143d51d0e9cf8315567d71d11aca9bf3cc1c25cec4b8337873b0`; qualification bench/quality started on the
+prior build `d1744286…` before the `BDONE` draft-counter fix) and `xestrata-vision` SHA-256
+`f7968556626dc0e7ad2548e980c5d80fc14bf31b5d75ade6690de7ce0b3395c2`, on `xe0+xe1` (`layer-split 21`,
+`--split-device 0000:07:00.0`, `--max-context 131072`, `parallel: 2`, `--spec 3`, `--conversation-cache-mib 2048
+--conversation-cache-slots 4`, `--vram-reserve-mib 512`, dynamic vision loan on the native arm), with production
+left serving on `xe2:32124` (`xeway status` ready throughout).  All weights/evidence were read from local NVMe:
+pack `/home/webadmin/.local/share/xestrata/models/intel-NemoChonk-Nano-95B-A7B-W4A16-AutoRound-native` (manifest
+SHA-256 `fa4fe85c2d46d1f0590917ba75623deb8c2110a9db203e4fb462ddcd15af3273`), comparator
+`/home/webadmin/.local/share/xestrata/models/nokeepai-Mistral-5-Nano-95B-A7B-Unbound-MXFP4_MOE` (a different
+fine-tune, used only as a render/throughput comparator, not a same-weights quality baseline).  Evidence:
+`/home/webadmin/XeWay/build/nemochonk-ar-qual/` (`summary.json`, `fixverify/result.json`, logs, raw JSON/JSONL).
+
+**Tokenizer / vision parity:** the converted `tokenizer/` files are byte-identical to the qualified GGUF tokenizer
+(`pre=tekken-num3`, 262,144 vocab, 532,391 merges); the native `vision.bin`/`vision.txt` Pixtral store produces
+byte-identical embeddings to the qualified `mmproj-BF16.gguf` on CPU for a 56×56 image (5 rows, mean cosine 1.0,
+max abs 0.0).  Tiny-store CPU and GPU smokes passed as well.
+
+**Correctness / lifecycle (native arm):**
+- Server ready in 132.1 s; `/health` `ok`, `images: true`, thinking levels `low/high/max`.
+- Basic 7/7: `391` greedy repeat twice, SSE stream `1..10`, strict JSON schema (`Reykjavik`/`139875`), Anthropic
+  `/v1/messages` (`4`), needles at 8K (7,915 prompt tokens) and 32K (31,434 prompt tokens) exact codes.
+- Tools 40/40 (20 weather + 20 add_numbers, exact names/arguments), 16.7 s; comparator also 40/40 (19.3 s).
+- Vision: single red image `red`; corrected multi-image (`red, blue.`) and concurrent text+image (`64` and `Red`)
+  PASS (the first 64/16 max-token probes were too short for low-effort thinking and were rerun with 512 tokens).
+- 120K needle with the qual-style filler: HTTP 200, 117,668 prompt tokens, exact `QX-120000-DELTA`; prompt read
+  53.9 s (2,181.2 tok/s, draft 10/8 accepted).  The earlier `needle_bench.py` 120K probe (different haystack,
+  `max_tokens=40`) missed its code word and is not used as a failure of the loader.
+- Slot-mode draft telemetry (`BDONE` fix): 128-token request reported `draft_n=136`, `draft_n_accepted=59`; `/metrics`
+  totals/history showed `136/59`.  `engine/serve/test_request_accounting.py` has a unit test for 8-field `BDONE` and
+  legacy 5-field compatibility.
+
+**Fixed quality probe (24 questions: 12 greedy + 12 sampled, max_tokens 24576):** native AutoRound **21/24** (greedy
+10/12, sampled 11/12; failures `q9`, `q11`, `s9`; 1,417.0 s).  The Unbound comparator's quality probe was stopped
+after the first question because it is a different fine-tune; no same-weights quality claim is made from it.  The
+same-base MXFP4 archived pack remains the future quality reference once local storage permits restoring it.
+
+**Throughput (4 writing prompts × 512 tokens, thinking off, temp 0, no cache reuse, 2 repeats/cell):**
+
+| Arm | c=1 median tok/s | c=2 median tok/s | Per-chat decode c=1 / c=2 |
+|---|---:|---:|---:|
+| AutoRound native (MTP via block 40) | 77.8 (76.2, 79.4) | 80.2 (80.0, 80.4) | 81.2 / 41.9 |
+| Unbound MXFP4 GGUF comparator (different fine-tune) | 80.8 (80.6, 81.0) | 82.6 (82.2, 82.9) | 83.2 / 42.4 |
+
+Delta is −3.7% / −2.9% (single-run reference machine, different fine-tune comparator; no speed claim).  The native
+arm's benchmark predates the `BDONE` reporting fix, so its old `timings.draft_n` fields were 0 despite the engine log
+showing `MTP head from the native pack` / `2 draft(s) a window`; the post-fix verification request above reports the
+real draft counts.
+
+**Still unmeasured:** full Phase 4 frozen-release matrix for the native pack (4/6/8-card pairs, Alchemist/smaller
+VRAM shapes, long multi-slot soak, and same-base quality vs the archived MXFP4 pack).  The native catalog variant is
+implemented and local-qualified at this level but remains an optional local variant; GGUF stays the default.

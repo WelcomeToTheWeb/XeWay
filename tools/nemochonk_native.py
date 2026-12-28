@@ -26,9 +26,9 @@ Output directory (``--out``):
   model.meta          text key/type/value metadata (same keys as the ``nemochonk`` GGUF metadata)
   tensors.bin         canonical tensor payloads, aligned to 64 bytes
   tensors.txt         tensor index: name type shape offset bytes
-  vision.bin          raw source vision tensors (BF16/F32), when the checkpoint has them
-  vision.txt          vision tensor index: name dtype shape offset bytes
-  tokenizer/tekken.json  tokenizer source copied when present
+  vision.bin          raw source vision tensors (BF16/F32) + derived img_break, when the checkpoint has them
+  vision.txt          vision tensor index with Pixtral comment metadata: name dtype shape offset bytes
+  tokenizer/          tekken.json source plus converted vocab/merges/type/chat template
   LICENSE.md          source license copied when present
 
 No GGUF weight or metadata shard is written.
@@ -62,10 +62,15 @@ import numpy as np
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
+sys.path.insert(0, str(ROOT / "engine" / "tools"))
 import autoround_qwen4_pack as A  # noqa: E402
+import strata_tokenizer as ST  # noqa: E402
 
 FORMAT = "xeway-native-nemochonk-v1"
 TENSOR_INDEX_FORMAT = "xeway-tensor-index-v1"
+VISION_INDEX_FORMAT = "xeway-native-vision-v1"
+PIXTRAL_IMAGE_MEAN = (0.48145467042922974, 0.45782750844955444, 0.40821072459220886)
+PIXTRAL_IMAGE_STD = (0.2686295509338379, 0.2613025903701782, 0.27577710151672363)
 ALIGN = 64
 BLOCK_RE = re.compile(r"[M*][-E]?")
 EXPERT_RE = re.compile(r"^layers\.(\d+)\.experts\.(\d+)\.(w1|w2)\.(weight|weight_scale)$")
@@ -501,6 +506,20 @@ def build_targets(ckpt: A.SourceCheckpoint, geom: Geometry, params: dict,
             continue
         raise ValueError(f"unmapped NemoChonk source tensor {name}")
 
+    # Pixtral's learned row-break embedding (v.token_embd.img_break in the qualified GGUF mmproj): the text token
+    # embedding row of the image-break token ([IMG_BREAK], token id 12 in Mistral 5's Tekken vocabulary).
+    if vision:
+        ve = params.get("vision_encoder") or {}
+        break_id = int(ve.get("image_break_token_id", 12))
+        if ckpt.has("tok_embeddings.weight"):
+            _, tdt, tshape, _, _ = source("tok_embeddings.weight")
+            if tdt not in ("BF16", "F16", "F32") or len(tshape) != 2:
+                raise ValueError(f"tok_embeddings.weight: unexpected {tdt} {tshape}")
+            if break_id < 0 or break_id >= int(tshape[0]):
+                raise ValueError(f"image_break_token_id {break_id} outside tok_embeddings rows {tshape[0]}")
+            vision.append({"name": "v.token_embd.img_break", "dtype": "F32", "shape": [int(tshape[1])],
+                           "source": ("row", "tok_embeddings.weight", break_id), "source_dtype": tdt})
+
     # Fused ssm_conv1d for every M block from q/k/v conv1d.
     for bid, parts in sorted(conv_needed.items()):
         if set(parts) != {"q_conv1d", "k_conv1d", "v_conv1d"}:
@@ -805,6 +824,78 @@ def _sha256(path: pathlib.Path) -> str:
     return h.hexdigest()
 
 
+def _vision_config_meta(params: dict, vision_specs: list[dict]) -> dict:
+    """The Pixtral vision config written as vision.txt comment metadata and the manifest's vision block."""
+    ve = params.get("vision_encoder")
+    if not isinstance(ve, dict) or not ve:
+        raise ValueError("params.json has vision tensors but no vision_encoder block")
+    out_spec = next((v for v in vision_specs if v["name"] == "vision_language_adapter.w_out.weight"), None)
+    out_dim = int(out_spec["shape"][0]) if out_spec else int(params["dim"])
+    layers = int(ve["num_hidden_layers"])
+    hidden = int(ve["hidden_size"])
+    ffn = int(ve["intermediate_size"])
+    heads = int(ve["num_attention_heads"])
+    patch = int(ve["patch_size"])
+    merge = int(ve["spatial_merge_size"])
+    longest = int(ve.get("max_image_size") or ve.get("image_size") or 0)
+    if patch <= 0 or merge <= 1 or longest <= 0:
+        raise ValueError("vision_encoder: invalid patch/merge/image size")
+    meta = {
+        "projector_type": "pixtral",
+        "block_count": str(layers),
+        "embedding_length": str(hidden),
+        "feed_forward_length": str(ffn),
+        "projection_dim": str(out_dim),
+        "attention.head_count": str(heads),
+        "attention.layer_norm_epsilon": repr(1e-5),
+        "patch_size": str(patch),
+        "spatial_merge_size": str(merge),
+        "image_longest_edge": str(longest),
+        "rope.freq_base": repr(float(ve.get("rope_theta", 10000.0))),
+        "image_mean": ",".join(repr(x) for x in PIXTRAL_IMAGE_MEAN),
+        "image_std": ",".join(repr(x) for x in PIXTRAL_IMAGE_STD),
+    }
+    # The canonical Pixtral tensors the native engine reads (plus the derived row-break embedding).
+    need = {"vision_encoder.ln_pre.weight", "vision_encoder.patch_conv.weight",
+            "patch_merger.merging_layer.weight", "pre_mm_projector_norm.weight",
+            "vision_language_adapter.w_in.weight", "vision_language_adapter.w_out.weight",
+            "v.token_embd.img_break"}
+    for i in range(layers):
+        pfx = f"vision_encoder.transformer.layers.{i}."
+        need.update({pfx + "attention.wq.weight", pfx + "attention.wk.weight", pfx + "attention.wv.weight",
+                     pfx + "attention.wo.weight", pfx + "attention_norm.weight", pfx + "ffn_norm.weight",
+                     pfx + "feed_forward.w1.weight", pfx + "feed_forward.w2.weight",
+                     pfx + "feed_forward.w3.weight"})
+    have = {v["name"] for v in vision_specs}
+    missing = sorted(need - have)
+    if missing:
+        raise ValueError("vision store is missing tensors: " + ", ".join(missing[:12]))
+    return meta
+
+
+def write_tokenizer_dir(model_dir: pathlib.Path, out_dir: pathlib.Path) -> dict:
+    """Convert the source checkpoint's tekken.json into the tokenizer directory the server and engine read.
+
+    Writes the byte-level BPE files (vocab.json, merges.txt, token_type.json, tokenizer.json) plus the model's chat
+    template, and keeps tekken.json beside them (the engine's token/EOS metadata reader).  Returns the manifest block.
+    """
+    src = model_dir / "tekken.json"
+    if not src.is_file():
+        return {"status": "absent"}
+    tok_dir = out_dir / "tokenizer"
+    tok_dir.mkdir(parents=True, exist_ok=True)
+    tk = ST.Tokenizer.from_tekken(src)
+    tpl_path = ROOT / "engine" / "serve" / "fixtures" / "nemochonk" / "chat_template.jinja"
+    tpl = tpl_path.read_text(encoding="utf-8") if tpl_path.is_file() else None
+    ST.write_bpe(tk, tok_dir, tpl)
+    shutil.copyfile(src, tok_dir / "tekken.json")
+    files = ["chat_template.jinja", "merges.txt", "tekken.json", "token_type.json", "tokenizer.json", "vocab.json"]
+    files = [n for n in files if (tok_dir / n).is_file()]
+    return {"status": "ready", "format": "xeway-native-tokenizer-v1", "dir": "tokenizer",
+            "source": "tekken.json", "pre": tk.pre, "vocab_size": len(tk.tokens),
+            "merges": len(tk.ranks), "files": files}
+
+
 def build_native_pack(model_dir: pathlib.Path, out_dir: pathlib.Path, *,
                       repository: str = "mistralai/NemoChonk-Nano-95B-A7B-Preview",
                       revision: str = "", base_repository: str = "", base_revision: str = "",
@@ -855,15 +946,18 @@ def build_native_pack(model_dir: pathlib.Path, out_dir: pathlib.Path, *,
         for t in targets:
             f.write(f"{t.name} {t.dtype} {t.index_shape()} {t.offset} {t.nbytes}\n")
 
-    # Vision store (raw source tensors for the later native vision wiring).
+    # Vision store: raw source tensors + the derived row-break embedding, with Pixtral config as comment metadata.
     vision_meta = {"status": "absent", "tensors": 0, "bytes": 0}
-    vision_blob = b""
     if include_vision and vision_specs:
+        vcfg = _vision_config_meta(params, vision_specs)
         voff = 0
         for v in vision_specs:
-            _, dt, shape, o0, o1 = ckpt.where[v["name"]]
-            v["nbytes"] = o1 - o0
-            v["offset"] = voff
+            if isinstance(v.get("source"), tuple) and v["source"][0] == "row":
+                _, _, tshape, _, _ = ckpt.where[v["source"][1]]
+                v["nbytes"] = int(tshape[1]) * 4
+            else:
+                _, _, _, o0, o1 = ckpt.where[v["source"]]
+                v["nbytes"] = o1 - o0
             voff = (voff + ALIGN - 1) // ALIGN * ALIGN
             v["offset"] = voff
             voff += v["nbytes"]
@@ -874,26 +968,40 @@ def build_native_pack(model_dir: pathlib.Path, out_dir: pathlib.Path, *,
         vmm = np.memmap(vpath, dtype=np.uint8, mode="r+")
         try:
             for v in vision_specs:
-                vmm[v["offset"]:v["offset"] + v["nbytes"]] = ckpt.raw_view(v["name"])
+                if isinstance(v.get("source"), tuple) and v["source"][0] == "row":
+                    _, tname, row = v["source"]
+                    _, tdt, tshape, o0, _ = ckpt.where[tname]
+                    raw = ckpt.raw_view(tname)[row * int(tshape[1]) * _source_itemsize(tdt):
+                                               (row + 1) * int(tshape[1]) * _source_itemsize(tdt)]
+                    dst = _f32(raw, tdt)
+                    if dst.size != v["nbytes"] // 4:
+                        raise ValueError(f"{v['name']}: row width mismatch")
+                    vmm[v["offset"]:v["offset"] + v["nbytes"]] = dst.astype("<f4").view(np.uint8)
+                else:
+                    vmm[v["offset"]:v["offset"] + v["nbytes"]] = ckpt.raw_view(v["source"])
         finally:
             del vmm
         with open(out_dir / "vision.txt", "w", encoding="utf-8", newline="\n") as f:
             f.write("# xeway native vision source index v1 -- generated by tools/nemochonk_native.py\n")
+            for key in sorted(vcfg):
+                f.write(f"# meta {key} {vcfg[key]}\n")
             f.write(f"# align {ALIGN} file vision.bin total_bytes {vision_total} tensors {len(vision_specs)}\n")
             f.write("# name dtype shape offset bytes\n")
             for v in vision_specs:
                 f.write(f"{v['name']} {v['dtype']} {','.join(str(x) for x in v['shape'])} "
                         f"{v['offset']} {v['nbytes']}\n")
-        vision_meta = {"status": "raw-source", "file": "vision.bin", "index": "vision.txt",
-                       "tensors": len(vision_specs), "bytes": vision_total}
+        vision_meta = {"status": "ready", "format": VISION_INDEX_FORMAT, "projector_type": "pixtral",
+                       "source": "raw-source", "file": "vision.bin", "index": "vision.txt",
+                       "tensors": len(vision_specs), "bytes": vision_total,
+                       "blocks": int(vcfg["block_count"]), "projection_dim": int(vcfg["projection_dim"]),
+                       "image_longest_edge": int(vcfg["image_longest_edge"]),
+                       "image_token_id": int((params.get("vision_encoder") or {}).get("image_token_id", 10)),
+                       "image_break_token_id": int((params.get("vision_encoder") or {}).get(
+                           "image_break_token_id", 12)),
+                       "image_end_token_id": int((params.get("vision_encoder") or {}).get("image_end_token_id", 13))}
 
-    # Tokenizer source copy.
-    tokenizer_meta = {"status": "absent"}
-    if (model_dir / "tekken.json").is_file():
-        tok_dir = out_dir / "tokenizer"
-        tok_dir.mkdir(exist_ok=True)
-        shutil.copyfile(model_dir / "tekken.json", tok_dir / "tekken.json")
-        tokenizer_meta = {"status": "raw-source", "dir": "tokenizer", "files": ["tekken.json"]}
+    # Tokenizer: tekken.json converted to the tokenizer directory the engine and server read.
+    tokenizer_meta = write_tokenizer_dir(model_dir, out_dir)
     if (model_dir / "LICENSE.md").is_file():
         shutil.copyfile(model_dir / "LICENSE.md", out_dir / "LICENSE.md")
 
@@ -974,7 +1082,8 @@ def build_native_pack(model_dir: pathlib.Path, out_dir: pathlib.Path, *,
             "autoround": "AutoRoundG64Rot128: 34 B per 64 values (32 code bytes + fp16 scale), value=(code-8)*scale"
                          if ar_targets else "none in source",
             "mtp": "MTP layer in blk.40.* of the same tensor store; experts MXFP4",
-            "vision": "raw source vision tensors in vision.bin; native vision runtime mapping pending",
+            "vision": ("raw source vision tensors + derived row-break vector in vision.bin/vision.txt; "
+                       "native Pixtral runtime mapping"),
         },
         "autoround": autoround_meta,
         "metadata_file": "model.meta",
@@ -1009,8 +1118,9 @@ def build_native_pack(model_dir: pathlib.Path, out_dir: pathlib.Path, *,
     for extra in ("vision.bin", "vision.txt"):
         if (out_dir / extra).is_file():
             file_paths.append(out_dir / extra)
-    if (out_dir / "tokenizer" / "tekken.json").is_file():
-        file_paths.append(out_dir / "tokenizer" / "tekken.json")
+    tok_dir = out_dir / "tokenizer"
+    if tok_dir.is_dir():
+        file_paths.extend(sorted(p for p in tok_dir.iterdir() if p.is_file()))
     if (out_dir / "LICENSE.md").is_file():
         file_paths.append(out_dir / "LICENSE.md")
     for p in file_paths:

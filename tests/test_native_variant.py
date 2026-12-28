@@ -57,6 +57,46 @@ def build_native_pack(out: Path, *, dense: int = 1000, experts: int = 2000, ple:
     return manifest
 
 
+def build_nemochonk_native_pack(out: Path, *, dense: int = 3000, experts: int = 2000) -> dict:
+    out.mkdir(parents=True, exist_ok=True)
+    files = {
+        "model.meta": b"general.architecture string nemochonk\n",
+        "tensors.txt": b"# index\n",
+        "tensors.bin": b"t" * (dense + experts),
+        "vision.bin": b"v" * 32,
+        "vision.txt": b"# xeway native vision source index v1\n",
+        "tokenizer/vocab.json": b"{}\n",
+        "tokenizer/merges.txt": b"\n",
+        "tokenizer/token_type.json": b"[]\n",
+        "tokenizer/tokenizer.json": b"{}\n",
+        "tokenizer/chat_template.jinja": b"{{ messages }}\n",
+        "LICENSE.md": b"license\n",
+    }
+    for rel, data in files.items():
+        p = out / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(data)
+    manifest = {
+        "format": "xeway-native-nemochonk-v1",
+        "version": 1,
+        "architecture": "nemochonk",
+        "geometry": {"trunk_blocks": 40, "mtp_blocks": 1, "pack_blocks": 41},
+        "config": {"num_hidden_layers": 72, "hidden_size": 3072},
+        "tensor_store": {"file": "tensors.bin", "index": "tensors.txt", "tensors": 10,
+                         "bytes": dense + experts},
+        "experts": {"format": "MXFP4", "bytes": experts},
+        "mtp": {"status": "ready", "block": 40},
+        "vision": {"status": "ready", "format": "xeway-native-vision-v1", "projector_type": "pixtral",
+                   "file": "vision.bin", "index": "vision.txt", "tensors": 277},
+        "tokenizer": {"status": "ready", "dir": "tokenizer", "pre": "tekken-num3",
+                      "files": ["chat_template.jinja", "merges.txt", "token_type.json", "tokenizer.json",
+                                "vocab.json"]},
+        "files": [{"path": rel, "bytes": len(data)} for rel, data in files.items()],
+    }
+    (out / "xeway_model.json").write_text(json.dumps(manifest, indent=2) + "\n")
+    return manifest
+
+
 class NativeVariant(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -289,6 +329,172 @@ class NativeVariant(unittest.TestCase):
         self.assertEqual(m["cfg"]["vision"]["mode"], "dynamic")
         self.assertEqual(m["cfg"]["vision"]["mmproj"], str(self.pack / "vision.safetensors"))
         self.assertIn("--vision", m["cfg"]["args"])
+
+
+class NemoChonkNativeVariant(unittest.TestCase):
+    FAMILY = "nemochonk-autoround-native"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.models, self.configs, self.state = self.root / "models", self.root / "configs", self.root / "state"
+        for d in (self.models, self.configs, self.state):
+            d.mkdir()
+        def fake_models():
+            out = []
+            for f in sorted(self.configs.glob("*.json")):
+                try:
+                    cfg = json.loads(f.read_text())
+                except (OSError, ValueError) as ex:
+                    out.append({"id": f.stem, "path": f, "error": str(ex), "cfg": {}})
+                else:
+                    out.append({"id": f.stem, "path": f, "error": None, "cfg": cfg})
+            return out
+        for name, val in (("MODELS_DIR", self.models), ("CONFIGS", self.configs), ("STATE", self.state),
+                          ("models", fake_models)):
+            p = mock.patch.object(X, name, val)
+            p.start()
+            self.addCleanup(p.stop)
+        self.e = X.variant(self.FAMILY)
+        self.pack = self.models / self.e["dir"]
+
+    def make_release(self) -> Path:
+        rel = self.root / "release" / "xeway-nemochonk-test"
+        (rel / "engine").mkdir(parents=True)
+        (rel / "engine" / "strata").write_bytes(b"E")
+        (rel / "engine" / "xestrata-vision").write_bytes(b"V")
+        (rel / "BUILDINFO").write_text("release: xeway-nemochonk-test\ngeometry: flash_next\n"
+                                       "features: nemochonk nemochonk-vision\n")
+        return rel
+
+    def test_catalog_and_ready_pack_detection(self):
+        e = self.e
+        self.assertEqual(e["arch"], "nemochonk")
+        self.assertEqual(e["title"], "NemoChonk Nano 95B-A7B XeWay Native AutoRound")
+        self.assertEqual(e["tier"], "W4A16")
+        self.assertEqual(e["native_pack"]["repo"], "urakozz/NemoChonk-Nano-95B-A7B-Preview-W4A16-g64-AutoRound")
+        self.assertEqual(e["native_pack"]["revision"], "0014ce4321ab80f8347e16149e6bddeae0a8c6de")
+        self.assertEqual(e["native_pack"]["config_file"], "params.json")
+        self.assertEqual(e["native_pack"]["converter"], "tools/nemochonk_native.py")
+        self.assertEqual(X.native_pack_estimate(e), (60447863241, 60272485278))
+        sizes = X.hf_sizes(e)
+        self.assertEqual(len(sizes), 1)
+        self.assertFalse(sizes[0]["installed"])
+        self.assertIn("xeway_model.json", sizes[0]["local_missing"])
+        build_nemochonk_native_pack(self.pack)
+        t = X.hf_sizes(e)[0]
+        self.assertTrue(t["installed"])
+        self.assertEqual(t["local_missing"], [])
+        self.assertEqual(t["resident"], 5000)
+        self.assertEqual(t["mmproj"], self.pack / "vision.bin")
+        self.assertIs(X.family_of({"id": "m", "cfg": {"args": ["--native", str(self.pack)], "xeway": {}}}), e)
+        self.assertEqual(X.native_pack_dir({"args": ["--native", str(self.pack)]}), self.pack)
+        self.assertEqual(X.model_dir_of({"args": ["--native", str(self.pack)]}), self.pack)
+        self.assertEqual(X.model_layers({"args": ["--native", str(self.pack)]}), 40)
+        need = X.model_need({"id": t["id"], "cfg": {"args": ["--native", str(self.pack)],
+                                                     "xeway": {"family": self.FAMILY}}})
+        self.assertEqual(need["resident"], 5000)
+        self.assertEqual(need["download"], t["download"])
+
+    def test_fetch_writes_scalable_plain_path_config(self):
+        build_nemochonk_native_pack(self.pack)
+        rel = self.make_release()
+        t = X.hf_sizes(self.e)[0]
+        host = {"cards": 3, "vram": 3 * 31 * GiB, "ram": 96 * GiB, "card_vram": 31 * GiB,
+                "vram_use": 3 * 29.5 * GiB, "ram_use": 80 * GiB}
+        cards = [("0000:03:00.0", "a"), ("0000:07:00.0", "b"), ("0000:0d:00.0", "c")]
+        with mock.patch.object(X, "release_for", lambda e: rel), \
+                mock.patch.object(X, "host_memory", lambda cards=None: host), \
+                mock.patch.object(X, "_intel_cards", lambda: cards):
+            self.assertEqual(X.fetch(self.e, t, say=lambda s: None), t["id"])
+        cfg = json.loads((self.configs / f"{t['id']}.json").read_text())
+        a = cfg["args"]
+        self.assertEqual(cfg["exe"], str(rel / "engine" / "strata"))
+        self.assertEqual(X.arg_of(cfg, "--native"), str(self.pack))
+        self.assertNotIn("--pack", a)
+        self.assertNotIn("--mtp-gguf", a)
+        self.assertEqual(X.arg_of(cfg, "--spec"), "3")
+        self.assertEqual(X.arg_of(cfg, "--max-context"), "131072")
+        self.assertEqual(X.arg_of(cfg, "--layer-split"), "13,27")
+        self.assertEqual(X.arg_of(cfg, "--split-device"), "0000:07:00.0,0000:0d:00.0")
+        self.assertEqual(cfg["layer_split"], "13,27")
+        self.assertEqual(cfg["gpu_pci"], "0000:03:00.0")
+        self.assertEqual(cfg["env"], {"ONEAPI_DEVICE_SELECTOR": "level_zero:0,1,2"})
+        self.assertIn("--vision", a)
+        self.assertEqual(cfg["vision"]["mode"], "dynamic")
+        self.assertEqual(cfg["vision"]["mmproj"], str(self.pack / "vision.bin"))
+        self.assertEqual(cfg["vision"]["model"], str(self.pack / "xeway_model.json"))
+        self.assertEqual(cfg["vision"]["exe"], str(rel / "engine" / "xestrata-vision"))
+        self.assertEqual(cfg["vision"]["max_tokens"], 2116)
+        self.assertEqual(cfg["xeway"]["family"], self.FAMILY)
+        self.assertEqual(cfg["xeway"]["port"], 32123)
+        self.assertTrue((self.configs / t["id"] / "tokenizer" / "vocab.json").is_file())
+        self.assertTrue((self.configs / t["id"] / "tokenizer" / "chat_template.jinja").is_file())
+
+    def test_one_card_config_has_no_layer_split(self):
+        build_nemochonk_native_pack(self.pack)
+        rel = self.make_release()
+        t = X.hf_sizes(self.e)[0]
+        with mock.patch.object(X, "release_for", lambda e: rel), \
+                mock.patch.object(X, "_intel_cards", lambda: [("0000:03:00.0", "a")]):
+            self.assertEqual(X.fetch(self.e, t, say=lambda s: None), t["id"])
+        cfg = json.loads((self.configs / f"{t['id']}.json").read_text())
+        self.assertNotIn("--layer-split", cfg["args"])
+        self.assertNotIn("--split-device", cfg["args"])
+        self.assertNotIn("layer_split", cfg)
+        self.assertEqual(cfg["gpu_pci"], "0000:03:00.0")
+        self.assertNotIn("env", cfg)
+
+    def test_autopack_downloads_and_invokes_nemochonk_converter(self):
+        e = self.e
+        ap = e["native_pack"]
+        ckpt = self.models / ap["dir"]
+        ckpt.mkdir()
+        (ckpt / "params.json").write_text("{}")
+        (ckpt / "consolidated-00001-of-00001.safetensors").write_bytes(b"S")
+        here = self.root / "prefix"
+        (here / "tools").mkdir(parents=True)
+        script = here / "tools" / "nemochonk_native.py"
+        script.write_text(
+            "import argparse, json, pathlib\n"
+            "p = argparse.ArgumentParser(); p.add_argument('--model'); p.add_argument('--out')\n"
+            "p.add_argument('--repository'); p.add_argument('--revision')\n"
+            "p.add_argument('--base-repository', default=''); p.add_argument('--base-revision', default='')\n"
+            "a = p.parse_args(); out = pathlib.Path(a.out); out.mkdir(parents=True, exist_ok=True)\n"
+            "files = {'model.meta': b'm', 'tensors.txt': b'i', 'tensors.bin': b'T', 'vision.bin': b'V',\n"
+            "         'vision.txt': b'v', 'tokenizer/vocab.json': b'{}', 'tokenizer/merges.txt': b'\\n',\n"
+            "         'tokenizer/token_type.json': b'[]', 'tokenizer/tokenizer.json': b'{}',\n"
+            "         'tokenizer/chat_template.jinja': b'{{}}'}\n"
+            "for n, d in files.items(): p=out/n; p.parent.mkdir(parents=True, exist_ok=True); p.write_bytes(d)\n"
+            "(out / 'xeway_model.json').write_text(json.dumps({'format': 'xeway-native-nemochonk-v1',\n"
+            "  'architecture': 'nemochonk', 'geometry': {'trunk_blocks': 40},\n"
+            "  'config': {'num_hidden_layers': 72}, 'tensor_store': {'bytes': 1},\n"
+            "  'experts': {'bytes': 0}, 'vision': {'status': 'ready', 'file': 'vision.bin', 'index': 'vision.txt'},\n"
+            "  'files': [{'path': n, 'bytes': len(d)} for n, d in files.items()]}))\n"
+            "pathlib.Path(str(out) + '.args.json').write_text(json.dumps(vars(a)))\n")
+        rel = here / "release" / "xeway-test"
+        (rel / "engine").mkdir(parents=True)
+        (rel / "engine" / "strata").write_bytes(b"E")
+        (rel / "engine" / "xestrata-vision").write_bytes(b"V")
+        (rel / "BUILDINFO").write_text("release: xeway-test\ngeometry: flash_next\nfeatures: nemochonk nemochonk-vision\n")
+        fake_list = [{"type": "file", "path": "params.json", "size": 2},
+                     {"type": "file", "path": "consolidated-00001-of-00001.safetensors", "size": 1}]
+        said = []
+        with mock.patch.object(X, "HERE", here), mock.patch.object(X, "hf_files", return_value=fake_list), \
+                mock.patch.object(X, "disk_free", return_value=10 ** 12), \
+                mock.patch.object(X, "release_for", lambda ev: rel), \
+                mock.patch.object(X, "write_native_config", return_value="nc") as w:
+            t = X.hf_sizes(e)[0]
+            self.assertEqual(X.fetch(e, t, say=said.append), "nc", said)
+            w.assert_called_once()
+            args = json.loads(next(self.models.glob("*.args.json")).read_text())
+            self.assertEqual(args["model"], str(ckpt))
+            self.assertTrue(args["out"].endswith(".new"))
+            self.assertEqual(args["repository"], e["native_pack"]["repo"])
+            self.assertEqual(args["revision"], e["native_pack"]["revision"])
+            self.assertEqual(args["base_repository"], e["native_pack"]["base_repo"])
+            self.assertEqual(args["base_revision"], e["native_pack"]["base_revision"])
 
 
 if __name__ == "__main__":

@@ -503,11 +503,14 @@ whose BUILDINFO features list `nemochonk` (1.2.0 on) and `nemochonk-vision` for 
 
 GGUF-free native-pack migration: the geometry pin, storage plan, converter and two real packs are recorded in
 [`docs/NEMOCHONK_NATIVE_PACK.md`](docs/NEMOCHONK_NATIVE_PACK.md); the active AutoRound-first pack is
-`/home/webadmin/xeway-native-nemochonk-ar-g64-v1` (224 `AutoRoundG64Rot128` gated-delta linears, MXFP4 experts,
-exact BF16 elsewhere), with the earlier lossless MXFP4 pack archived on CIFS. The native engine loader is
-implemented and smoke-tested on two B70s with direct int4 G64 MMVQ/MMQ/CPU kernels and H128 activation rotation
-(`ar64_parity` 0 failures); native serve/vision wiring and full qualification are next. The qualified GGUF
-families above remain the working NemoChonk route until the native pack passes its gates.
+`/home/webadmin/.local/share/xestrata/models/intel-NemoChonk-Nano-95B-A7B-W4A16-AutoRound-native` (224
+`AutoRoundG64Rot128` gated-delta linears, MXFP4 experts, exact BF16 elsewhere, combined MTP block 40, native
+Pixtral `vision.bin`/`vision.txt` matching the qualified GGUF vision output byte-for-byte, and the `tekken.json`
+source converted into the same tokenizer files as the qualified GGUF), with the earlier lossless MXFP4 pack archived
+on CIFS. The native engine loader, direct int4 G64 MMVQ/MMQ/CPU kernels (`ar64_parity` 0 failures), `--serve` text
+and image lifecycle, and the `nemochonk-autoround-native` catalog/TUI writer are implemented and host-tested; the
+pack is selectable as a local native variant, while the qualified GGUF families above remain the default
+NemoChonk route until a frozen-release full-matrix qualification is recorded.
 
 – Vision ✓ (CPU reader and GPU Dynamic Vision Loan on all layouts, solo and concurrent) · – Video · – Image gen · ✓ MTP drafts (a 5.1 GB file by ox-ox, fetched with the model) · ✓ Batching (1–16 time-sliced slots via `--batch N`, with prefix reuse & RAM/disk conversation cache)
 

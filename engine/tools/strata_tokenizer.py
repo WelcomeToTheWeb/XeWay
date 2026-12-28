@@ -18,6 +18,7 @@ emoji (4-byte), combining marks, whitespace runs, and C0 control bytes.
 """
 from __future__ import annotations
 
+import base64
 import bisect
 import json
 import pathlib
@@ -543,6 +544,69 @@ class Tokenizer:
         if not hits:
             raise ValueError("tokenizer.json's pre-tokenizer is not a shape XeStrata knows (%s)" % regex_str[:80])
         return sorted(hits)[0]
+
+    @classmethod
+    def from_tekken(cls, path) -> "Tokenizer":
+        """Mistral's Tekken `tekken.json` (the NemoChonk / Mistral 5 source checkpoints ship one, no GGUF and no
+        tokenizer.json): special tokens first (ranks 0..N-1, CONTROL), then the mergeable vocabulary in rank order
+        with its bytes mapped through GPT-2's byte alphabet, and the merge list derived from the vocabulary the way
+        llama.cpp's gguf-py MistralVocab.extract_vocab_merges_from_model does (a token's rank is its merge priority;
+        each token's splits into two earlier tokens, lowest pair ranks first).  The result is byte-for-byte the
+        tokenizer the qualified Mistral-5 GGUF carries."""
+        f = pathlib.Path(path)
+        if f.is_dir():
+            f = f / "tekken.json"
+        j = json.loads(f.read_text(encoding="utf-8"))
+        cfg = j.get("config") or {}
+        vocab_size = int(cfg.get("num_vocab_tokens") or cfg.get("default_vocab_size") or 0)
+        specials = sorted(j.get("special_tokens") or [], key=lambda e: int(e["rank"]))
+        normal = sorted(j.get("vocab") or [], key=lambda e: int(e["rank"]))
+        if [int(e["rank"]) for e in specials] != list(range(len(specials))):
+            raise ValueError("%s: special token ranks are not 0..N-1" % f)
+        if [int(e["rank"]) for e in normal] != list(range(len(normal))):
+            raise ValueError("%s: vocabulary ranks are not 0..N-1" % f)
+        if vocab_size and len(specials) + len(normal) != vocab_size:
+            raise ValueError("%s: %d special + %d normal tokens != vocab size %d"
+                             % (f, len(specials), len(normal), vocab_size))
+        enc = bytes_to_unicode()
+        raw = [base64.b64decode(e["token_bytes"]) for e in normal]
+        tokens = [str(e["token_str"]) for e in specials] + [
+            "".join(enc[b] for b in tok) for tok in raw]
+        types = [3] * len(specials) + [1] * len(normal)
+        # The merge list: for each vocabulary token rank >= 256, all splits into two earlier tokens (both sides in
+        # the vocabulary, concatenation this token), sorted by the two sides' ranks; then stably by the merged rank.
+        mergeable = {tok: rank for rank, tok in enumerate(raw)}
+        pairs: list[tuple[bytes, bytes, int]] = []
+        for rank, tok in enumerate(raw):
+            if rank < 256:
+                continue
+            local = []
+            for cut in range(1, len(tok)):
+                left, right = tok[:cut], tok[cut:]
+                if left in mergeable and right in mergeable and (left + right) in mergeable:
+                    local.append((left, right, rank))
+            if not local:
+                raise ValueError("%s: token at rank %d has no merge split" % (f, rank))
+            local.sort(key=lambda x: (mergeable[x[0]], mergeable[x[1]]))
+            pairs.extend(local)
+        pairs.sort(key=lambda x: x[2])
+        merges = ["".join(enc[b] for b in left) + " " + "".join(enc[b] for b in right)
+                  for left, right, _ in pairs]
+        pattern = str(cfg.get("pattern") or "")
+        if pattern == TEKKEN_NUM3_PATTERN:
+            pre = "tekken-num3"
+        elif pattern == TEKKEN_PATTERN:
+            pre = "tekken"
+        elif pattern:
+            pre = cls._hf_pre(pattern, True)
+        else:
+            raise ValueError("%s: no pre-tokenizer pattern in config" % f)
+        by_name = {str(e["token_str"]): int(e["rank"]) for e in specials}
+        special_ids: dict[str, int] = {}
+        for name, key in (("<s>", "bos"), ("</s>", "eos"), ("<unk>", "unknown"), ("<pad>", "padding")):
+            if name in by_name:
+                special_ids["tokenizer.ggml.%s_token_id" % key] = by_name[name]
+        return cls(tokens, merges, types, pre, special_ids)
 
     @classmethod
     def from_hf(cls, path) -> "Tokenizer":
@@ -1150,13 +1214,24 @@ def main() -> int:
     src.add_argument("--gguf")
     src.add_argument("--tokenizer-json", help="Hugging Face's tokenizer.json (a model without a GGUF: Inkling-2-Mini's "
                                               ".strata), with --chat-template")
-    ap.add_argument("--chat-template", help="the chat template beside --tokenizer-json")
+    src.add_argument("--tekken", help="Mistral Tekken tekken.json (NemoChonk/Mistral 5 source checkpoints), with "
+                                      "--chat-template when the checkpoint carries no template")
+    ap.add_argument("--chat-template", help="the chat template beside --tokenizer-json/--tekken")
     ap.add_argument("--out", required=True)
     ap.add_argument("--check", action="store_true", help="round-trip a corpus and report")
     args = ap.parse_args()
     if args.tokenizer_json:
         tpl = pathlib.Path(args.chat_template).read_text(encoding="utf-8") if args.chat_template else None
         cfg = write_bpe(Tokenizer.from_hf(args.tokenizer_json), pathlib.Path(args.out) / "tokenizer", tpl)
+    elif args.tekken:
+        tpl = pathlib.Path(args.chat_template).read_text(encoding="utf-8") if args.chat_template else None
+        if tpl is None:
+            # The NemoChonk/Mistral 5 source checkpoint has no chat template; use the model's template (tools
+            # extract's fallback for a NemoChonk GGUF without one).
+            fix = pathlib.Path(__file__).resolve().parent.parent / "serve" / "fixtures" / "nemochonk" / "chat_template.jinja"
+            if fix.is_file():
+                tpl = fix.read_text(encoding="utf-8")
+        cfg = write_bpe(Tokenizer.from_tekken(args.tekken), pathlib.Path(args.out) / "tokenizer", tpl)
     else:
         cfg = extract(args.gguf, args.out)
     if cfg["model"] == "t5":
@@ -1170,7 +1245,12 @@ def main() -> int:
     print("tokenizer/: vocab %d, merges %d, pre %s, specials %s"
           % (cfg["vocab_size"], cfg["n_merges"], cfg["pre"], cfg["special_ids"]))
     if args.check:
-        tk = Tokenizer.from_hf(args.tokenizer_json) if args.tokenizer_json else Tokenizer.from_gguf(args.gguf)
+        if args.tokenizer_json:
+            tk = Tokenizer.from_hf(args.tokenizer_json)
+        elif args.tekken:
+            tk = Tokenizer.from_tekken(args.tekken)
+        else:
+            tk = Tokenizer.from_gguf(args.gguf)
         corpus = ["", "Hello, world!", "  leading and trailing  ", "a\n\n\nb",
                   "def f(x):\n\treturn x  # comment\n", "\u4f60\u597d\uff0c\u4e16\u754c",
                   "\u0645\u0631\u062d\u0628\u0627",

@@ -3,6 +3,7 @@
 """Host-only tests for tools/nemochonk_native.py (no GPU, no model download)."""
 from __future__ import annotations
 
+import base64
 import json
 import struct
 import sys
@@ -51,6 +52,21 @@ def _u8(shape, raw: bytes) -> tuple[str, list[int], bytes]:
     return "U8", list(shape), raw
 
 
+def _tiny_tekken() -> dict:
+    """A minimal valid Tekken JSON: 4 special tokens and the 256 byte tokens plus one 2-byte merge."""
+    specials = [{"rank": i, "token_str": s, "is_control": True}
+                for i, s in enumerate(("<unk>", "<s>", "</s>", "<pad>"))]
+    normal = [{"rank": b, "token_bytes": base64.b64encode(bytes([b])).decode(), "token_str": chr(b)}
+              for b in range(256)]
+    normal.append({"rank": 256, "token_bytes": base64.b64encode(b"aa").decode(), "token_str": "aa"})
+    return {
+        "config": {"pattern": N.ST.TEKKEN_NUM3_PATTERN,
+                   "num_vocab_tokens": len(specials) + len(normal)},
+        "vocab": normal,
+        "special_tokens": specials,
+    }
+
+
 def _tiny_params(n_experts: int = 2) -> dict:
     return {
         "dim": 32,
@@ -86,6 +102,14 @@ def _tiny_params(n_experts: int = 2) -> dict:
         "squared_relu_tanh_clamp_scale": 16.0,
         "hybrid_layer_pattern": "M-*E",
         "mtp": {"n_layers": 1, "is_moe": True, "norm_strategy": "megatron"},
+        "vision_encoder": {
+            "image_token_id": 1, "image_break_token_id": 2, "image_end_token_id": 3,
+            "hidden_size": 32, "intermediate_size": 64, "num_hidden_layers": 1,
+            "num_attention_heads": 4, "spatial_merge_size": 2, "patch_size": 2,
+            "image_size": 16, "max_image_size": 16, "num_channels": 3,
+            "rope_theta": 10000.0, "adapter_bias": False,
+            "projector_gelu_tanh_approximate": True,
+        },
     }
 
 
@@ -238,10 +262,26 @@ def _tiny_tensors(params: dict, quantize_gdp: bool = False) -> dict[str, tuple[s
     # add_attention_moe with prefix writes mtp_layers.0.* for attention/ffn/expert part.
     add_attention_moe("mtp_layers.0.", None, connections=False)
 
-    # Raw vision tensors stay in the separate vision store.
-    T["vision_encoder.ln_pre.weight"] = _bf16([N], 1.0)
-    T["patch_merger.merging_layer.weight"] = _bf16([N, N], 0.5)
-    T["pre_mm_projector_norm.weight"] = _bf16([N], 1.0)
+    # Complete tiny Pixtral vision tower for the native vision store.
+    ve = params["vision_encoder"]
+    vh = ve["hidden_size"]; vf = ve["intermediate_size"]; vp = ve["patch_size"]; vm = ve["spatial_merge_size"]
+    T["vision_encoder.ln_pre.weight"] = _bf16([vh], 1.0)
+    T["vision_encoder.patch_conv.weight"] = _bf16([vh, 3, vp, vp], 0.25)
+    T["patch_merger.merging_layer.weight"] = _bf16([vh, vh * vm * vm], 0.5)
+    T["pre_mm_projector_norm.weight"] = _bf16([vh], 1.0)
+    T["vision_language_adapter.w_in.weight"] = _bf16([N, vh], 0.3)
+    T["vision_language_adapter.w_out.weight"] = _bf16([N, N], 0.4)
+    for i in range(ve["num_hidden_layers"]):
+        lp = f"vision_encoder.transformer.layers.{i}."
+        T[lp + "attention.wq.weight"] = _bf16([vh, vh], 0.1)
+        T[lp + "attention.wk.weight"] = _bf16([vh, vh], 0.2)
+        T[lp + "attention.wv.weight"] = _bf16([vh, vh], 0.3)
+        T[lp + "attention.wo.weight"] = _bf16([vh, vh], 0.4)
+        T[lp + "attention_norm.weight"] = _bf16([vh], 1.0)
+        T[lp + "ffn_norm.weight"] = _bf16([vh], 1.0)
+        T[lp + "feed_forward.w1.weight"] = _bf16([vf, vh], 0.5)
+        T[lp + "feed_forward.w2.weight"] = _bf16([vh, vf], 0.6)
+        T[lp + "feed_forward.w3.weight"] = _bf16([vf, vh], 0.7)
     return T
 
 
@@ -254,11 +294,28 @@ class NemoChonkNativeTest(unittest.TestCase):
         self.model.mkdir()
         (self.model / "params.json").write_text(json.dumps(self.params), encoding="utf-8")
         _write_safetensors(self.model / "consolidated-00001-of-00001.safetensors", _tiny_tensors(self.params))
-        (self.model / "tekken.json").write_text("{}", encoding="utf-8")
+        (self.model / "tekken.json").write_text(json.dumps(_tiny_tekken()), encoding="utf-8")
         (self.model / "LICENSE.md").write_text("license\n", encoding="utf-8")
 
     def tearDown(self):
         self._tmp.cleanup()
+
+    def test_tekken_json_converts_to_the_qualified_tokenizer(self):
+        tk = N.ST.Tokenizer.from_tekken(self.model / "tekken.json")
+        self.assertEqual(tk.pre, "tekken-num3")
+        self.assertEqual(len(tk.tokens), 4 + 257)
+        self.assertEqual(tk.tokens[:4], ["<unk>", "<s>", "</s>", "<pad>"])
+        self.assertEqual(tk.special_ids["tokenizer.ggml.bos_token_id"], 1)
+        self.assertEqual(tk.special_ids["tokenizer.ggml.eos_token_id"], 2)
+        self.assertEqual(tk.special_ids["tokenizer.ggml.padding_token_id"], 3)
+        # the 256 byte alphabet then the "aa" merge; merges derived by rank (byte pair + the 2-byte token)
+        self.assertEqual(tk.ids["aa"], 4 + 256)
+        self.assertEqual(tk.token_bytes(4 + ord("a")), b"a")
+        self.assertEqual(tk.decode([4 + 256]), "aa")
+        self.assertIn(("a", "a"), tk.ranks)
+        ids = tk.encode("aa", parse_special=False)
+        self.assertEqual(ids, [4 + 256])
+        self.assertEqual(tk.decode(ids), "aa")
 
     def test_geometry_pins_72_positions_to_40_blocks_and_mtp(self):
         base = {
@@ -338,8 +395,13 @@ class NemoChonkNativeTest(unittest.TestCase):
         self.assertEqual(manifest["geometry"]["pack_blocks"], 3)
         self.assertEqual(manifest["geometry"]["source_layer_to_block"], [0, 0, 1, 1])
         self.assertEqual(manifest["experts"]["layers"], 2)   # block 1 and MTP block 2
-        self.assertEqual(manifest["tokenizer"]["status"], "raw-source")
-        self.assertEqual(manifest["vision"]["status"], "raw-source")
+        self.assertEqual(manifest["tokenizer"]["status"], "ready")
+        self.assertEqual(manifest["tokenizer"]["pre"], "tekken-num3")
+        self.assertTrue((out / "tokenizer" / "vocab.json").is_file())
+        self.assertTrue((out / "tokenizer" / "merges.txt").is_file())
+        self.assertTrue((out / "tokenizer" / "chat_template.jinja").is_file())
+        self.assertEqual(manifest["vision"]["status"], "ready")
+        self.assertEqual(manifest["vision"]["projector_type"], "pixtral")
         self.assertEqual(manifest["skipped_qscale_tensors"], 1)
         self.assertFalse(any(p.suffix == ".gguf" for p in out.iterdir()))
 
@@ -413,12 +475,21 @@ class NemoChonkNativeTest(unittest.TestCase):
                                             [24, 4], self.params), dtype="<u2")
         self.assertEqual(np.frombuffer(conv, dtype="<u2").tobytes(), np.concatenate([q, k, v]).tobytes())
 
-        # vision store raw bytes survive
-        vrows = [line.split() for line in (out / "vision.txt").read_text().splitlines()
-                 if line and not line.startswith("#")]
-        self.assertEqual({r[0] for r in vrows},
-                         {"vision_encoder.ln_pre.weight", "patch_merger.merging_layer.weight",
-                          "pre_mm_projector_norm.weight"})
+        # vision store raw bytes survive; img_break is the image-break token's text embedding row as F32
+        vtext = (out / "vision.txt").read_text().splitlines()
+        self.assertIn("# meta projector_type pixtral", vtext)
+        self.assertIn("# meta block_count 1", vtext)
+        vrows = [line.split() for line in vtext if line and not line.startswith("#")]
+        vnames = {r[0] for r in vrows}
+        self.assertIn("vision_encoder.ln_pre.weight", vnames)
+        self.assertIn("patch_merger.merging_layer.weight", vnames)
+        self.assertIn("pre_mm_projector_norm.weight", vnames)
+        self.assertIn("v.token_embd.img_break", vnames)
+        ib = next(r for r in vrows if r[0] == "v.token_embd.img_break")
+        vblob = np.memmap(out / "vision.bin", dtype=np.uint8, mode="r")
+        got_ib = np.frombuffer(vblob[int(ib[3]):int(ib[3]) + int(ib[4])], dtype="<f4")
+        want_ib = np.full([32], 0.25, dtype="<f4")
+        self.assertTrue(np.array_equal(got_ib, want_ib))
 
     def _make_autoround_model(self) -> tuple[Path, dict]:
         d = self.tmp / "armodel"

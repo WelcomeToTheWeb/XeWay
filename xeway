@@ -2013,6 +2013,38 @@ CATALOG = [
                   "{\"method\":\"mtp\",\"num_speculative_tokens\":2,\"index_share_for_mtp_iteration\":true}",
                   "--reasoning-parser", "qwen4", "--enable-auto-tool-choice", "--tool-call-parser", "qwen4"],
      }},
+    # NemoChonk Nano AutoRound W4A16 in XeWay's own GGUF-free native pack (2026-12-27): 224 gated-delta
+    # linears (32 GDP blocks x 7 projections) in AutoRoundG64Rot128 (4.25 bpw, runtime H128 input rotation),
+    # routed experts stay lossless MXFP4 (BlockX8), other dense tensors exact BF16/F32, combined MTP block 40,
+    # native Pixtral vision (vision.bin/vision.txt + converted tekken tokenizer).  Local-only until the native
+    # quality/performance qualification is recorded; the GGUF families stay selectable as the fallback route.
+    {"family": "nemochonk-autoround-native", "group": "nemochonk", "author": "XeWay Native",
+     "title": "NemoChonk Nano 95B-A7B XeWay Native AutoRound", "arch": "nemochonk",
+     "kind": "native", "local": True, "local_kind": "native-pack",
+     "by": "XeWay Native pack with AutoRound W4A16 gated-delta linears",
+     "engine": "(XeWay: nemochonk runner)",
+     "about": "XeWay Native pack: AutoRound W4A16 g64 rotated GDP linears, MXFP4 routed experts, exact BF16/F32 dense, native Pixtral vision and MTP; qualification pending",
+     "source": "urakozz/NemoChonk-Nano-95B-A7B-Preview-W4A16-g64-AutoRound",
+     "dir": "intel-NemoChonk-Nano-95B-A7B-W4A16-AutoRound-native",
+     "id": "xeway-nemochonk-autoround-native", "tier": "W4A16",
+     "ple": 0, "kv_token": 11520, "scores_token": 2048, "seq_gib": 0.118,
+     "fixed_gib": 5.8, "layers": 40, "spill_dense_gib": 5.3, "needs": "nemochonk", "split_at": 21,
+     "vision": True, "mmproj": {"path": "vision.bin"},
+     "vision_cfg": {"gpu": False, "max_tokens": 2116, "min_tokens": 0},
+     "match": "NemoChonk-Nano-95B-A7B-W4A16-AutoRound-native",
+     "license": "mistral-5-ecosystem-open-weight-license",
+     "resident_bytes": 56884532544, "size_bytes": 60272485278,
+     "quants": {"W4A16": "AutoRound W4A16 g64 rotated GDP linears (4.25 bpw), MXFP4 routed experts, exact BF16/F32 dense, native Pixtral vision/MTP; qualification pending"},
+     "native_pack": {
+         "repo": "urakozz/NemoChonk-Nano-95B-A7B-Preview-W4A16-g64-AutoRound",
+         "revision": "0014ce4321ab80f8347e16149e6bddeae0a8c6de",
+         "dir": "NemoChonk-Nano-95B-A7B-Preview-W4A16-g64-AutoRound",
+         "converter": "tools/nemochonk_native.py",
+         "config_file": "params.json",
+         "base_repo": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+         "base_revision": "8b1fcd46eae2d962c3ccdab0d1dc929990ac2a07",
+         "checkpoint_bytes": 60447863241, "pack_bytes": 60272485278,
+     }},
     # ---- NemoChonk Nano (Mistral 5 Nano, llama.cpp's `nemochonk`): 40 layers (8 NoPE MQA + 32 GDP, 28 latent MoE),
     #      scalable across 1..N cards (all-VRAM or NC_SPILL host-RAM routed experts) and 1..16 slots (--batch N), with
     #      Pixtral 1.7B image input (mmproj-BF16.gguf) and ox-ox's BF16 MTP head.  Phase 1 memory model: 11,520 B/tok/slot
@@ -2233,19 +2265,24 @@ def arg_of(cfg: dict, flag: str) -> str | None:
 
 
 def native_pack_dir(cfg: dict | None) -> Path | None:
-    """The self-contained native pack a config runs (its --pack holds xeway_model.json), else None."""
-    pack = arg_of(cfg or {}, "--pack")
-    if not pack:
-        return None
-    p = Path(pack)
-    return p if (p / "xeway_model.json").is_file() else None
+    """The self-contained native pack a config runs (its --pack or plain-path --native is a directory holding
+    xeway_model.json), else None."""
+    for flag in ("--pack", "--native"):
+        pack = arg_of(cfg or {}, flag)
+        if not pack:
+            continue
+        p = Path(pack)
+        if p.is_dir() and (p / "xeway_model.json").is_file():
+            return p
+    return None
 
 
 def model_dir_of(cfg: dict | None) -> Path | None:
-    """The installed model folder a config's arguments name (GGUF --native's folder, else a native pack's --pack)."""
+    """The installed model folder a config's arguments name (a native pack's directory, else a GGUF's folder)."""
     native = arg_of(cfg or {}, "--native")
     if native:
-        return Path(native).parent
+        p = Path(native)
+        return p if p.is_dir() and (p / "xeway_model.json").is_file() else p.parent
     return native_pack_dir(cfg)
 
 
@@ -2332,12 +2369,20 @@ def local_config_for(out_dir: Path) -> str | None:
             continue
         base = undo_layout(cfg)
         native = arg_of(base, "--native")
-        if native and Path(native).parent == out_dir:
-            return m["id"]
+        if native:
+            np_ = Path(native)
+            if (np_ if np_.is_dir() else np_.parent) == out_dir:
+                return m["id"]
         pack = arg_of(base, "--pack")
         if pack and (Path(pack) / "xeway_model.json").is_file():
             try:
                 if Path(pack).resolve() == out_dir.resolve():
+                    return m["id"]
+            except OSError:
+                pass
+        if arg_of(base, "--native"):
+            try:
+                if Path(native).resolve() == out_dir.resolve():
                     return m["id"]
             except OSError:
                 pass
@@ -2361,8 +2406,9 @@ def local_sizes(e: dict) -> list[dict]:
             manifest = None
             missing.append("xeway_model.json")
         if manifest is not None:
-            if manifest.get("format") != "xeway-native-auto-round-v1":
-                missing.append("xeway_model.json (not a xeway-native-auto-round-v1 manifest)")
+            fmt = manifest.get("format")
+            if fmt not in ("xeway-native-auto-round-v1", "xeway-native-nemochonk-v1"):
+                missing.append("xeway_model.json (not a supported native pack manifest)")
             else:
                 for f in manifest.get("files") or []:
                     rel, size = str(f.get("path") or ""), int(f.get("bytes") or 0)
@@ -2372,9 +2418,13 @@ def local_sizes(e: dict) -> list[dict]:
                     total += size
                 dense = manifest.get("dense") or {}
                 experts = manifest.get("experts") or {}
-                dense_bytes = int(dense.get("pool_bytes") or 0)
                 experts_bytes = int(experts.get("bytes") or 0)
-                resident = dense_bytes + experts_bytes or resident
+                if fmt == "xeway-native-nemochonk-v1":
+                    resident = int((manifest.get("tensor_store") or {}).get("bytes") or 0) or resident
+                    dense_bytes = max(0, resident - experts_bytes)
+                else:
+                    dense_bytes = int(dense.get("pool_bytes") or 0)
+                    resident = dense_bytes + experts_bytes or resident
                 if manifest_path.is_file():
                     total += manifest_path.stat().st_size
                     files.append({"path": manifest_path.name, "name": manifest_path.name, "i": 1,
@@ -2555,7 +2605,10 @@ def model_need(m: dict) -> dict | None:
         dense = man.get("dense") or {}
         experts = man.get("experts") or {}
         ple = man.get("ple") or {}
-        resident = int(dense.get("pool_bytes") or 0) + int(experts.get("bytes") or 0)
+        if man.get("format") == "xeway-native-nemochonk-v1":
+            resident = int((man.get("tensor_store") or {}).get("bytes") or 0)
+        else:
+            resident = int(dense.get("pool_bytes") or 0) + int(experts.get("bytes") or 0)
         if not resident:
             resident = int(e.get("resident_bytes") or 0)
         ple_b = int(ple.get("bytes") or 0)
@@ -3662,8 +3715,9 @@ def native_pack_files(e: dict) -> tuple[list[dict], int]:
         sha = lfs.get("oid") or None
         files.append({"path": path, "name": path.rsplit("/", 1)[-1], "size": size, "sha256": sha})
         total += size
-    if not any(x["path"] == "config.json" for x in files):
-        raise ValueError(f"{repo}: config.json is not in the file list")
+    cfg_file = str(ap.get("config_file") or "config.json")
+    if not any(x["path"] == cfg_file for x in files):
+        raise ValueError(f"{repo}: {cfg_file} is not in the file list")
     return files, total
 
 
@@ -3684,7 +3738,7 @@ def fetch_native_pack(e: dict, t: dict, say=print, progress=None) -> str | None:
         say(f"no release built for {e.get('geometry') or 'flash_next'} under release/ (./install.sh builds it): "
             "nothing downloaded")
         return None
-    script = HERE / "tools" / "autoround_qwen4_native.py"
+    script = HERE / str(ap.get("converter") or "tools/autoround_qwen4_native.py")
     if not script.is_file():
         say(f"the native packer is missing from this install: {script}")
         return None
@@ -3770,16 +3824,23 @@ def fetch_native_pack(e: dict, t: dict, say=print, progress=None) -> str | None:
     if tmp_dir.exists():
         shutil.rmtree(tmp_dir)
     py = rel / ".venv/bin/python"
-    cmd = [str(py if py.exists() else Path(sys.executable)), str(script),
-           "--model", str(ckpt_dir), "--out", str(tmp_dir),
-           "--q8-dense", "--mtp-experts", "q8_0", "--ple-format", "q8_0"]
-    plan = ap.get("tier_plan") or ap.get("plan")
-    if plan:
-        pp = Path(str(plan))
-        if not pp.is_absolute():
-            pp = HERE / pp
-        if pp.is_file():
-            cmd += ["--expert-tiers", str(pp)]
+    py = str(py if py.exists() else Path(sys.executable))
+    if e.get("arch") == "nemochonk" or str(ap.get("converter") or "").endswith("nemochonk_native.py"):
+        cmd = [py, str(script), "--model", str(ckpt_dir), "--out", str(tmp_dir),
+               "--repository", repo, "--revision", str(rev or "")]
+        if ap.get("base_repo"):
+            cmd += ["--base-repository", str(ap["base_repo"]),
+                    "--base-revision", str(ap.get("base_revision") or "")]
+    else:
+        cmd = [py, str(script), "--model", str(ckpt_dir), "--out", str(tmp_dir),
+               "--q8-dense", "--mtp-experts", "q8_0", "--ple-format", "q8_0"]
+        plan = ap.get("tier_plan") or ap.get("plan")
+        if plan:
+            pp = Path(str(plan))
+            if not pp.is_absolute():
+                pp = HERE / pp
+            if pp.is_file():
+                cmd += ["--expert-tiers", str(pp)]
     env = dict(os.environ)
     env["XEWAY_SOURCE_REPO"] = repo
     env["XEWAY_SOURCE_REVISION"] = str(rev or "unpinned")
@@ -4375,11 +4436,97 @@ def write_vllm_config(e: dict, t: dict, say=print) -> str | None:
     return new
 
 
+def write_nemochonk_native_config(e: dict, t: dict, say=print) -> str | None:
+    """configs/<id>.json for NemoChonk's GGUF-free native pack: the plain-path engine reads the pack directory as
+    --native (its combined MTP block lives in the same tensor store), the converted tokenizer is copied beside the
+    config, and the native vision store runs as the engine's Dynamic Vision Loan.  Scales to 1..N of this host's
+    cards with a layer split; the family's fit/settings code can change context, concurrency and cards later."""
+    import shutil
+    rel = release_for(e)
+    g = e.get("geometry") or "flash_next"
+    if rel is None:
+        say(f"no release under release/ lists NemoChonk for {e['title']}: no config written")
+        return None
+    pack = Path(t["dir"])
+    tok_src = pack / "tokenizer"
+    need_tok = [n for n in ("vocab.json", "merges.txt", "token_type.json", "tokenizer.json",
+                            "chat_template.jinja") if not (tok_src / n).is_file()]
+    if need_tok:
+        say(f"the native pack's tokenizer is incomplete ({', '.join(need_tok)} in {tok_src}): no config written")
+        return None
+    try:
+        manifest = json.loads((pack / "xeway_model.json").read_text())
+    except (OSError, ValueError) as ex:
+        say(f"the native pack manifest cannot be read ({ex}): no config written")
+        return None
+    if manifest.get("format") != "xeway-native-nemochonk-v1":
+        say(f"the native pack manifest is {manifest.get('format')!r}, not xeway-native-nemochonk-v1: no config written")
+        return None
+    new = t["id"]
+    if running(new) is not None:
+        say(f"warning: {new} is a running server's config id here (shared state folder) - "
+            f"rename the new config before starting it")
+    args = ["--native", str(pack), "--max-context", "131072", "--spec", "3",
+            "--conversation-cache-mib", "2048", "--conversation-cache-slots", "4"]
+    have = [p for p, _ in _intel_cards()]
+    env: dict[str, str] = {}
+    cfg: dict = {}
+    if have:
+        cards = have if len(have) >= 2 else have[:1]
+        if len(cards) >= 2:
+            points = nemochonk_default_split(e, len(cards))
+            split = split_words(points)
+            args += ["--layer-split", split, "--split-device", ",".join(cards[1:])]
+            cfg["layer_split"] = split
+            env["ONEAPI_DEVICE_SELECTOR"] = "level_zero:" + ",".join(str(have.index(c)) for c in cards)
+        cfg["gpu_pci"] = cards[0]
+    vis = manifest.get("vision") or {}
+    mm = pack / str(vis.get("file") or "vision.bin")
+    if vis.get("status") == "ready":
+        idx = pack / str(vis.get("index") or "vision.txt")
+        if not mm.is_file() or not idx.is_file():
+            say(f"the native pack's vision store is missing ({mm} / {idx}): no config written")
+            return None
+        own = engine_dir(rel, g) / "xestrata-vision"
+        vreader = own if own.is_file() else vision_exe()
+        vcfg = {"mode": "dynamic", "exe": str(vreader or own), "mmproj": str(mm),
+                "model": str(pack / "xeway_model.json"), "gpu": False, "max_tokens": 2116, "min_tokens": 0}
+        vcfg.update({k: v for k, v in (e.get("vision_cfg") or {}).items()
+                     if k in ("max_tokens", "min_tokens")})
+        cfg["vision"] = vcfg
+        args.append("--vision")
+    cfg.update({
+        "exe": str(engine_dir(rel, g) / "strata"), "args": args, "cwd": str(CONFIGS / new),
+        "tokenizer": str(CONFIGS / new / "tokenizer"), "model_name": new,
+        "log": str(STATE / f"{new}.engine.log"),
+        "sampling": {"temperature": 0.7, "top_p": 0.95}, "parallel": 2,
+        "xeway": {"description": f"{e['title']} {t['label']} (local native pack)",
+                  "family": e["family"], "port": 32123, "network": False,
+                  "hf": {"local": True, "tier": t["tier"], "sub": t["sub"], "path": str(pack)}},
+    })
+    if env:
+        cfg["env"] = env
+    for w in storage_warnings(cfg):
+        say(w)
+    (CONFIGS / new).mkdir(parents=True, exist_ok=True)
+    if tok_src.is_dir() and not (CONFIGS / new / "tokenizer").exists():
+        shutil.copytree(tok_src, CONFIGS / new / "tokenizer")
+    path = CONFIGS / f"{new}.json"
+    if path.exists():
+        say(f"{path.name} exists: not overwritten")
+        return new
+    path.write_text(json.dumps(cfg, indent=2))
+    say(f"config: {path.name} - xeway start {new}")
+    return new
+
+
 def write_native_config(e: dict, t: dict, say=print) -> str | None:
     """configs/<id>.json for a self-contained native pack: the engine reads only --pack, with the pack's own native
     mtp-rt and vision.safetensors, its tokenizer copied beside the config.  Same defaults as the Qwen4 GGUF
     families (one card, 128K x 2, MTP drafts, pictures), with --ple-io direct for the pack's raw PLE table."""
     import shutil
+    if e.get("arch") == "nemochonk":
+        return write_nemochonk_native_config(e, t, say)
     rel = release_for(e)
     g = e.get("geometry") or "flash_next"
     if rel is None:
@@ -5401,7 +5548,11 @@ def model_layers(cfg: dict) -> int | None:
     pack = native_pack_dir(cfg)
     if pack is not None:
         try:
-            return int(json.loads((pack / "xeway_model.json").read_text())["config"]["num_hidden_layers"])
+            man = json.loads((pack / "xeway_model.json").read_text())
+            if man.get("format") == "xeway-native-nemochonk-v1":
+                return int((man.get("geometry") or {}).get("trunk_blocks") or
+                           (man.get("config") or {})["num_hidden_layers"])
+            return int(man["config"]["num_hidden_layers"])
         except (OSError, ValueError, KeyError, TypeError):
             return None
     gguf = arg_of(cfg, "--native")

@@ -568,14 +568,17 @@ native family no longer sets `no_helper`).
    local/planned until calibrated checkpoints and gates; when pushed they go in subfolders of the INTx repo.
 6. **Other models / NemoChonk Nano:** Hy4-Flash and Qwen3.6-35B families are removed from the catalog.  NemoChonk
    Nano already has a dedicated XeStrata native runner and qualified GGUF catalog families; the GGUF-free native-pack
-   migration has pinned the base revision/72->40(+MTP) geometry, resolved local storage, and pivoted to an
-   AutoRound-first pack: `/home/webadmin/xeway-native-nemochonk-ar-g64-v1` (224 `AutoRoundG64Rot128` GDP linears,
-   lossless MXFP4 experts, exact BF16 elsewhere) built with `tools/nemochonk_native.py`; the earlier lossless
-   MXFP4 pack is archived on CIFS.  The native engine loader is implemented and GPU-smoke-tested on `xe0+xe1`
-   (native tensor store, `model.meta` parser, MTP block 40, direct int4 G64 MMVQ/MMQ/CPU kernels with H128
-   activation rotation; `ar64_parity` 0 failures); native serve/vision wiring and full qualification remain next.
-   See
-   [NEMOCHONK_NATIVE_PACK.md](NEMOCHONK_NATIVE_PACK.md).  GGUF remains the working catalog route until that pack
-   passes its gates.
+   migration pinned the base revision/72->40(+MTP) geometry, resolved local storage, and built the AutoRound-first
+   pack at `/home/webadmin/.local/share/xestrata/models/intel-NemoChonk-Nano-95B-A7B-W4A16-AutoRound-native` (224
+   `AutoRoundG64Rot128` GDP linears, lossless MXFP4 experts, exact BF16 elsewhere, combined MTP block 40, native
+   Pixtral `vision.bin`/`vision.txt`, converted `tekken.json` tokenizer) with `tools/nemochonk_native.py`; the
+   earlier lossless MXFP4 pack is archived on CIFS.  The native engine loader, direct int4 G64 MMVQ/MMQ/CPU kernels
+   (H128 activation rotation; `ar64_parity` 0 failures), `--serve` text+image lifecycle, native vision reader
+   (CPU/GPU/staged; output matches the qualified GGUF mmproj byte-for-byte), and the `nemochonk-autoround-native`
+   catalog/TUI config writer are implemented, and the local comparator qualification (21/24 fixed quality, tools
+   40/40, text/vision/120K needle, 77.8/80.2 tok/s against 80.8/82.6 different-fine-tune GGUF, exact tokenizer/vision
+   parity) plus slot-mode `BDONE` draft telemetry is recorded.  See
+   [NEMOCHONK_NATIVE_PACK.md](NEMOCHONK_NATIVE_PACK.md) for the evidence and remaining full-matrix/frozen-release
+   items; GGUF remains the default catalog route until those are recorded.
 
 Local-storage rule still applies to any GPU run.

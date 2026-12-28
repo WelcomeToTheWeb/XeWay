@@ -1446,6 +1446,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
         int64_t reply0 = 0;            // where its reply began in `ids` (the penalty window's start)
         int64_t prompt_len = 0;        // NemoChonk: prompt length of the turn held in this slot (for park vs next-turn)
         bool no_mtp = false;           // NemoChonk: draft=off, no MTP head, or active grammar
+        int64_t draft_accepted = 0, draft_offered = 0, draft_evaluated = 0;   // this slot's MTP counters (BDONE)
         bool req_ckpt = true;          // NemoChonk: ckpt=1 allows parking & disk save; ckpt=0 stays transient on slot
         std::unique_ptr<strata::core::Grammar> grammar;
         std::vector<uint32_t> grammar_row;
@@ -1462,8 +1463,9 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
         s.active = s.stop = false;
         s.held = true;
         if (s.grammar) s.grammar->stop();
-        std::printf("BDONE %d %lld %s %.1f\n", (int) b, (long long) s.produced, why,
-                    std::chrono::duration<double, std::milli>(Clock::now() - s.t0).count());
+        std::printf("BDONE %d %lld %s %.1f %lld %lld %lld\n", (int) b, (long long) s.produced, why,
+                    std::chrono::duration<double, std::milli>(Clock::now() - s.t0).count(),
+                    (long long) s.draft_accepted, (long long) s.draft_offered, (long long) s.draft_evaluated);
     };
     // --batch-groups (batch_groups.hpp, Qwen3.8-Flash-Next's rule): with a layer split the slots in groups pipelined
     // through the stages, each stage on another group at once (pipe_step); their windows carry no drafts, so
@@ -1550,8 +1552,12 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
             const int64_t step_lim = std::min<int64_t>(left, (g_on || s.no_mtp) ? 1 : opt.max_t);
             std::vector<int32_t> out((size_t) std::max<int64_t>(1, step_lim));
             int n_emit = 0;
+            const int64_t acc0 = model.spec_accepted(), off0 = model.spec_drafted(), ev0 = model.spec_evaluated();
             if (!model.spec_step(eos, step_lim, out.data(), n_emit, nullptr, berr))
                 return false;
+            s.draft_accepted += model.spec_accepted() - acc0;
+            s.draft_offered += model.spec_drafted() - off0;
+            s.draft_evaluated += model.spec_evaluated() - ev0;
             if (n_emit <= 0) {
                 berr = "nemochonk slot " + std::to_string(b) + " made no decode progress";
                 return false;
@@ -1637,7 +1643,10 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
             if (two) {
                 // the draft's row stays in the state when it was the token taken and the slot read it (it did not end
                 // there); else the slot's recurrent states go back to its first row's
+                bs[b].draft_offered += 1;
+                if (going) bs[b].draft_evaluated += 1;
                 if (going && outs[i] == d) {
+                    bs[b].draft_accepted += 1;
                     going = take(b, outs[i + 1]);
                     kept = 2;
                 } else if (!model.slot_rollback((int) b, berr)) {
@@ -2716,6 +2725,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
             sl.reply0 = reply0;
             sl.prompt_len = (!req_ckpt && keep_ckpt) ? prev_prompt_len : n;
             sl.no_mtp = no_mtp;
+            sl.draft_accepted = sl.draft_offered = sl.draft_evaluated = 0;
             sl.req_ckpt = keep_ckpt;
             sl.ids = std::move(ids);
             sl.keys = std::move(keys);
