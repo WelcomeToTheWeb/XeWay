@@ -107,7 +107,10 @@ mapping, a tiny valid DeepSeek tokenizer and two Engram layers' worth of test da
 `python3 -m unittest tests/test_deepseek41_native.py` passes. A host C++ test compiles the branch
 headers, parses the synthetic `model.meta` into `ModelSpec` (`deepseek41`, 40-layer/Engram fields)
 and validates `NativeTensorStore` accepts `MXFP8Rows` and its byte count. The DeepSeek engine binary
-is also built on this branch; real-weight GPU qualification is still pending.
+is also built on this branch; a one-token GPU prompt with the synthetic native pack loaded, ran both
+layers and the head, and returned a token id (the FP16 prompt fallback routes custom native expert
+formats through the iq dequant kernels; the int8 element-wise prompt path is used where the GPU
+finds it faster). Real-weight qualification is still pending.
 
 ## Open items
 
