@@ -81,10 +81,9 @@
     xeway recommend [ID]  context and concurrency for this host's VRAM + RAM
     xeway families        the families and their variations: repositories, sizes, vision, context, concurrency,
                            licence, what is installed here
-    xeway sizes [FAMILY]  the sizes on Hugging Face - a family (qwen38, hy4, inkling, sensenova, qwen36) or a variation
-                           (swift, davidau-turbo, qwen-gsq, unsloth, huihui-unsloth, huihui-swift, hy4-maya, inkling-qsa,
-                           inkling, sensenova-loop-qsa, qwen36-heretic, qwen36, qwen36-apex) - and what
-                           fits here
+    xeway sizes [FAMILY]  the sizes on Hugging Face - a family (qwen38, inkling, sensenova, nemochonk, qwen4) or a variation
+                           (swift, davidau-turbo, qwen-gsq, unsloth, huihui-unsloth, huihui-swift, inkling-qsa,
+                           inkling, sensenova-loop-qsa) - and what fits here
     xeway get FAMILY SIZE download one (resumable, sha256-checked), prepare it (its pack where the family needs one,
                            its tokenizer, its vision encoder and drafter) and write its config
     xeway updates [--hash] whether the Hub has changed the files of each installed model since they were downloaded
@@ -1716,11 +1715,6 @@ KV_SHARE_MAX = 0.30       # past this the KV eats the expert cache noticeably
 # (size, sha256) artifact XeWay means, overriding the Hub's mutable listing.  "memory_unknown" means fit() and
 # recommend() must say the figures are unmeasured, not treat missing KV/overhead values as zero.  A drafter with
 # "drafter_needs" is fetched and configured only on a release listing that separate BUILDINFO feature.
-# Qwen3.6's flags past --native/--max-context (setup.py 9575-9600).  --mmap-experts: never a page-locked copy of the
-# experts in RAM (all are in VRAM, and another server needs the RAM); the conversation cache is set, as by default it
-# takes its size from the free RAM.
-QWEN36_ARGS = ["--mmap-experts", "--draft", "auto", "--spec", "auto", "--conversation-cache-mib", "1024",
-               "--ram-reserve-mib", "4096"]
 ENGINE_DATA = HERE / "engine/data"       # expert-profile-qwen36.bin, draft_vocab.bin (the engine source's data files)
 GLIMMER_REPO = "unsloth/Muse-Glimmer-1.5-30B-GGUF"
 GLIMMER_MAIN = "Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf"
@@ -2019,22 +2013,6 @@ CATALOG = [
                   "{\"method\":\"mtp\",\"num_speculative_tokens\":2,\"index_share_for_mtp_iteration\":true}",
                   "--reasoning-parser", "qwen4", "--enable-auto-tool-choice", "--tool-call-parser", "qwen4"],
      }},
-    # ---- Hy4-Flash (Project Maya): XeWay's own path (the engine's hy_v4 kernels; the Maya quants are peasantsmith's)
-    {"family": "hy4-maya", "group": "hy4", "author": "peasantsmith",
-     "title": "Hy4-Flash Maya (peasantsmith)", "arch": "hy4", "kind": "gguf",
-     "by": "peasantsmith's Maya quantizations of Hy4-Flash", "engine": "(XeWay: hy_v4 kernels)",
-     "about": "text only, MTP drafts, single chat at a time",
-     "repo": "peasantsmith/Hy4-Flash-Maya-GGUF",
-     "pattern": r"^(?P<sub>Maya-[A-Z]+)/Hy4-Flash-(?P=sub)-(?P<tier>[A-Za-z0-9_]+)-(?P<i>\d{5})-of-(?P<n>\d{5})\.gguf$",
-     "dir": "peasantsmith-Hy4-Flash-{sub}", "pack": None, "pack_args": [],
-     "id": "xeway-hy4-{sl}", "ple": "last", "kv_token": 16.9e3, "seq_gib": 0.02, "max_ctx": 1048576, "max_par": 1,
-     # its MTP draft block is the repository's mtp/ file, one for every size (saved as .gguf); the sizes' own
-     # .dfly2 files are another drafter (hy_v4_flash_dfly, a 5-layer block) the engine does not read
-     "vision": False, "match": "Hy4-Flash-Maya", "drafter": "Hy4-Flash-mtp-BF16.gguf",
-     "drafter_path": "mtp/Hy4-Flash-mtp-BF16.gguf_file",
-     # a smaller requantized copy of the block beside the model, when there is one, is what the config names
-     "drafter_local": ["Hy4-Flash-mtp-Q8e5.gguf", "Hy4-Flash-mtp-Q8_0.gguf"],
-     "quants": {"Maya-XS": "IQ2_XXS", "Maya-S": "IQ2_S", "Maya-M": "IQ3_XXS", "Maya-L": "IQ4_XS"}},
     # ---- NemoChonk Nano (Mistral 5 Nano, llama.cpp's `nemochonk`): 40 layers (8 NoPE MQA + 32 GDP, 28 latent MoE),
     #      scalable across 1..N cards (all-VRAM or NC_SPILL host-RAM routed experts) and 1..16 slots (--batch N), with
     #      Pixtral 1.7B image input (mmproj-BF16.gguf) and ox-ox's BF16 MTP head.  Phase 1 memory model: 11,520 B/tok/slot
@@ -2191,61 +2169,15 @@ CATALOG = [
      "quants": {"Q4_K_M": "4-bit with QSA indexers", "Q5_K_M": "5-bit", "Q8_0": "8-bit", "BF16": "unquantized"},
      "mmproj": {"repo": "sensenova/SenseNova-Loop-9B-GGUF", "path": "mmproj-SenseNova-Loop-9B-F16.gguf",
                 "size": 918165984, "sha256": "1bb6afd085020f555b3dca73b6d2139f3a7b28455228b0f07285d0f0ebc61481"}},
-    # ---- Qwen3.6-35B-A3B (arch qwen35moe, the engine's plain path; setup.py 1685-1733): one GGUF, no pack, its MTP
-    #      layer drafts.  One card that holds every expert ("one_card"); experts are never copied into page-locked RAM.
-    #      With --vision this path takes one request at a time (plain_model.cpp: no batch slots), so a new config
-    #      keeps its picture reader aside ("vision_aside"): xeway set ID vision images turns it on.
-    {"family": "qwen36-heretic", "author": "llmfan46 (heretic)",
-     "title": "Qwen3.6-35B-A3B heretic (llmfan46)", "by": "llmfan46, MTP layer kept",
-     "engine": "qwen36-uncensored", "group": "qwen36", "arch": "qwen35moe", "kind": "gguf", "plain": True,
-     "one_card": True, "data": True, "solo": True, "ple": 0, "kv_token": 23244, "seq_gib": 0.06, "max_ctx": 262144,
-     "max_par": 4, "vision": True, "vision_aside": True, "pack": None, "pack_args": [], "tokenizer": "gguf",
-     "license": "Apache-2.0", "args": QWEN36_ARGS,
-     "about": "uncensored fine-tune with MTP drafts; vision",
-     "repo": "llmfan46/Qwen3.6-35B-A3B-uncensored-heretic-Native-MTP-Preserved-GGUF",
-     "pattern": r"^Qwen3\.6-35B-A3B-uncensored-heretic-Native-MTP-Preserved-(?P<tier>Q\d[A-Z0-9_]*|BF16)\.gguf$",
-     "dir": "llmfan46-Qwen3.6-35B-A3B-heretic-MTP-{tier}", "id": "xeway-qwen36-heretic-{tl}",
-     "match": "llmfan46-Qwen3.6-35B-A3B",
-     "mmproj": {"repo": "llmfan46/Qwen3.6-35B-A3B-uncensored-heretic-Native-MTP-Preserved-GGUF",
-                "path": "Qwen3.6-35B-A3B-uncensored-heretic-Native-MTP-Preserved-mmproj-BF16.gguf"},
-     "quants": {"Q4_K_M": "4-bit", "Q5_K_M": "5-bit", "Q6_K": "6-bit"}},
-    {"family": "qwen36", "author": "Unsloth",
-     "title": "Qwen3.6-35B-A3B (Unsloth)", "by": "Qwen; GGUFs with the MTP layer by Unsloth",
-     "engine": "qwen36", "group": "qwen36", "arch": "qwen35moe", "kind": "gguf", "plain": True,
-     "one_card": True, "data": True, "solo": True, "ple": 0, "kv_token": 23244, "seq_gib": 0.06, "max_ctx": 262144,
-     "max_par": 4, "vision": True, "vision_aside": True, "pack": None, "pack_args": [], "tokenizer": "gguf",
-     "license": "Apache-2.0", "args": QWEN36_ARGS,
-     "about": "base model with MTP drafts; vision",
-     "repo": "unsloth/Qwen3.6-35B-A3B-MTP-GGUF",
-     "pattern": r"^Qwen3\.6-35B-A3B-(?P<tier>UD-Q4_K_XL|UD-Q6_K_XL|Q8_0)\.gguf$",
-     "dir": "unsloth-Qwen3.6-35B-A3B-MTP-{tier}", "id": "xeway-qwen36-{tl}", "match": "unsloth-Qwen3.6-35B-A3B",
-     "mmproj": {"repo": "unsloth/Qwen3.6-35B-A3B-MTP-GGUF", "path": "mmproj-BF16.gguf"},
-     "quants": {"UD-Q4_K_XL": "4-bit dynamic quant", "UD-Q6_K_XL": "6-bit", "Q8_0": "8-bit"}},
-    {"family": "qwen36-apex", "author": "SC117 (APEX)",
-     "title": "Qwen3.6-35B-A3B heretic (APEX by SC117)", "by": "llmfan46; APEX GGUFs by SC117",
-     "engine": "qwen36-uncensored", "group": "qwen36", "arch": "qwen35moe", "kind": "gguf", "plain": True,
-     "one_card": True, "data": True, "solo": True, "ple": 0, "kv_token": 23244, "seq_gib": 0.06, "max_ctx": 262144,
-     "max_par": 4, "vision": True, "vision_aside": True, "pack": None, "pack_args": [], "tokenizer": "gguf",
-     "license": "Apache-2.0", "args": QWEN36_ARGS,
-     "about": "heretic fine-tune in APEX mixed precision with MTP drafts; vision",
-     "repo": "SC117/Qwen3.6-35B-A3B-uncensored-heretic-Native-MTP-Preserved-APEX-GGUF",
-     "pattern": r"^Qwen3\.6-35B-A3B-uncensored-heretic-Native-MTP-Preserved-APEX-I-(?P<tier>[A-Za-z]+)\.gguf$",
-     "dir": "SC117-Qwen3.6-35B-A3B-heretic-APEX-I-{tier}", "id": "xeway-qwen36-apex-{tl}",
-     "match": "SC117-Qwen3.6-35B-A3B",
-     "mmproj": {"repo": "SC117/Qwen3.6-35B-A3B-uncensored-heretic-Native-MTP-Preserved-APEX-GGUF",
-                "path": "mmproj-Qwen3.6-35B-A3B-uncensored-heretic-Native-MTP-Preserved-APEX-F16.gguf"},
-     "quants": {"MINI": "2- and 3-bit", "Compact": "3- and 4-bit",
-                "Quality": "mixed 4- to 6-bit", "Balanced": "5- and 6-bit"}},
+
 ]
 # The wizard's first screen: the families, in the order the engine's own ladder puts them (setup.py's FIRST_CHOICE,
 # 1911-1928: Inkling's step, SenseNova's, then the Qwen3.8 line; Hy4 is XeWay's).
 GROUPS = [("qwen38", "Qwen3.8-Flash-Next", "512-expert MoE, MTP drafts, vision"),
-          ("hy4", "Hy4-Flash", "large MoE, MTP drafts, text only"),
           ("nemochonk", "NemoChonk", "95B (7B active) MoE, Pixtral vision, MTP drafts, 1..N cards, up to 16 slots"),
           ("glimmer", "Glimmer 1.5", "30B multimodal, vision and video"),
           ("inkling", "Inkling-2-Mini", "1.8B active of 128 experts, 32K context, text only"),
           ("sensenova", "SenseNova-Loop-9B", "9B dense, 512K context, vision"),
-          ("qwen36", "Qwen3.6-35B-A3B", "35B (3B active) MoE, MTP drafts, vision, up to 256K"),
           ("qwen4", "Qwen4-35B-A3B", "35B (3B active) MoE, MTP drafts, vision and video, up to 1M")]
 
 

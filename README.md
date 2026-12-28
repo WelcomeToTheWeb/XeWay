@@ -81,7 +81,7 @@ terminal UI.
 | --- | --- |
 | **GPU** | An Intel Arc GPU only: Alchemist (Arc A-series, such as A770 / A750 / A380) or Battlemage (Arc B-series, such as Arc Pro B70 / B60, Arc B580 / B570). 32 GB cards run everything in [MODELS.md](MODELS.md); smaller cards run the smaller models, using RAM for experts that do not fit. |
 | **CPU** | x86-64 with AVX2 |
-| **RAM** | 32 GB for the one-card models (Qwen4-35B-A3B, Qwen3.6-35B-A3B); 48–64 GB for Qwen3.8 Flash-Next; 96 GB to run two models at once |
+| **RAM** | 32 GB for the one-card models (Qwen4-35B-A3B); 48–64 GB for Qwen3.8 Flash-Next; 96 GB to run two models at once |
 | **Disk** | About 10 GB for XeWay and its compiler, plus the models (6–94 GB each; local SSD/NVMe required for qualification and strongly recommended for serving) |
 | **System** | Linux with glibc 2.38+ (Ubuntu 24.04+, Fedora 40+), the `xe` or `i915` driver, Intel's compute runtime (Level Zero), Python 3.10+ |
 | **Optional** | `ffmpeg` (video input); Docker for the vLLM-XPU sidecar and the [monitoring stack](#monitoring) |
@@ -130,7 +130,7 @@ xeway
 
 Press **n** for a new setup. It walks you through each choice, one step at a time:
 
-1. **Family**: the architecture (Qwen4-35B-A3B, Qwen 3.8 Flash-Next, Qwen3.6, Hy4-Flash, NemoChonk, Muse Glimmer 1.5 (experimental), Inkling, SenseNova, GLM-5.3-Flash).
+1. **Family**: the architecture (Qwen4-35B-A3B, Qwen 3.8 Flash-Next, NemoChonk, Muse Glimmer 1.5 (experimental), Inkling, SenseNova, GLM-5.3-Flash).
 2. **Model**: whose build of it (Unsloth, Swift 1.5, AtomicChat, huihui-ai, ISTA-DASLab, ...). Names drop the family prefix, leaving the maker or fine-tune.
 3. **Quant**: every size on Hugging Face, each marked **✓ fits**, **~ RAM** (runs, partly from RAM) or
    **✗ too big** for your machine.

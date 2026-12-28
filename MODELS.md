@@ -44,9 +44,7 @@ and VRAM sizes. NVIDIA and AMD are out of scope. See the
 | Family | Engine | Cards | RAM | Decode, 1 chat | Prefill | Vision | Max context |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | [Qwen4-35B-A3B](#qwen4-35b-a3b) | `engine-qwen4_35b_a3b/` | 1 | 32 GB+ | 118–128 tok/s (MTP) | 3,273 tok/s | images + video | 1M |
-| [Qwen3.6-35B-A3B](#qwen36-35b-a3b) | `engine/` | 1 | 32 GB+ | 116–118 sampled, 178–189 greedy | 2,680–2,885 tok/s | images | 256K |
 | [Qwen3.8 Flash-Next](#qwen38-flash-next) | `engine/` | 1–2 | 48–64 GB | 71–94 tok/s (MTP) | 1,567–1,700 tok/s | images + video* | 256K |
-| [Hy4-Flash (Maya)](#hy4-flash-maya) | `engine/` | 2 | 64 GB+ | 41–44 tok/s | 644–669 tok/s | — | 1M |
 | [NemoChonk Nano](#nemochonk-nano) | `engine/` (1.2.0+) | 2 | 16 GB+ | 79–93 tok/s (MTP; +5–13% in 1.3.0) | 2,146–2,929 tok/s | — | 128K |
 | [Muse Glimmer 1.5](#muse-glimmer-15-experimental) (experimental) | `engine/` (1.3.0, BUILDINFO `glimmer`) | 1–2 | 32 GB+ | 31–35 tok/s base, 36–48 tok/s (DFlash2) | 1,370–1,510 tok/s (19K–125K) | images + video (GPU/dynamic) | 128K verified (1M metadata) |
 | [Inkling-2-Mini](#inkling-2-mini) | `engine/` | 1 | 16 GB+ | 26–29 tok/s | 150–171 tok/s | — | 32K |
@@ -343,76 +341,6 @@ The capability record behind these rows, with its requalification evidence and t
 at the long boundary, live video and image generation, the non-tensor layouts on the current release), is in
 `docs/QWEN4_35B_A3B_IMPLEMENTATION.md`.
 
-## Qwen3.6-35B-A3B
-
-35B parameters with 3B active per token, on XeStrata's plain engine path, on one card. It uses the GGUF's own MTP
-layer for drafts. Most variations are uncensored ("heretic").
-
-### Qwen3.6-35B-A3B heretic (llmfan46)
-
-`qwen36-heretic` · by llmfan46, MTP layer kept · [huggingface.co/llmfan46/Qwen3.6-35B-A3B-uncensored-heretic-Native-MTP-Preserved-GGUF](https://huggingface.co/llmfan46/Qwen3.6-35B-A3B-uncensored-heretic-Native-MTP-Preserved-GGUF) · Apache-2.0
-
-35B, 3B active; refusals reduced (Heretic + MPOA), so check what it writes; MTP drafts.
-
-✓ Vision · – Video · – Image gen · ✓ MTP drafts · ✓ Batching
-
-| Quant | Download | In memory | 1 card | 2 cards | Notes |
-| --- | ---: | ---: | --- | --- | --- |
-| Q3_K_M | 17.3 GB | 16.1 GiB | ✓ 200K × 1 | ✓ 128K × 3 | untested size |
-| Q3_K_L | 18.7 GB | 17.4 GiB | ✓ 200K × 1 | ✓ 128K × 3 | untested size |
-| Q4_K_S | 20.4 GB | 19.0 GiB | ✓ 200K × 1 | ✓ 128K × 3 | untested size |
-| Q4_K_M | 21.8 GB | 20.3 GiB | ✓ 200K × 1 | ✓ 128K × 3 | 4-bit: 20.3 GiB, room for longer contexts |
-| Q5_K_S | 24.6 GB | 22.9 GiB | ✓ 200K × 1 | ✓ 128K × 3 | untested size |
-| Q5_K_M | 25.4 GB | 23.6 GiB | ✓ 200K × 1 | ✓ 128K × 3 | 5-bit: 23.6 GiB |
-| Q6_K | 29.3 GB | 27.3 GiB | ~ 200K × 1 | ✓ 128K × 3 | 6-bit: 27.3 GiB, little room left on one 32 GB card |
-| Q8_0 | 37.8 GB | 35.2 GiB | ~ 200K × 1 | ✓ 128K × 3 | untested size |
-| BF16 | 71.1 GB | 66.2 GiB | ~ 200K × 1 | ~ 128K × 3 | untested size |
-
-### Qwen3.6-35B-A3B (Unsloth)
-
-`qwen36` · by Qwen; GGUFs with the MTP layer by Unsloth · [huggingface.co/unsloth/Qwen3.6-35B-A3B-MTP-GGUF](https://huggingface.co/unsloth/Qwen3.6-35B-A3B-MTP-GGUF) · Apache-2.0
-
-35B, 3B active, the original model; MTP drafts.
-
-✓ Vision · – Video · – Image gen · ✓ MTP drafts · ✓ Batching
-
-| Quant | Download | In memory | 1 card | 2 cards | Notes |
-| --- | ---: | ---: | --- | --- | --- |
-| UD-Q4_K_XL | 22.9 GB | 21.3 GiB | ✓ 200K × 1 | ✓ 128K × 3 | 4-bit (Unsloth Dynamic), the engine's tested size: 21.3 GiB |
-| UD-Q6_K_XL | 32.6 GB | 30.4 GiB | ~ 200K × 1 | ✓ 128K × 3 | 6-bit: 30.4 GiB |
-| Q8_0 | 37.8 GB | 35.2 GiB | ~ 200K × 1 | ✓ 128K × 3 | 8-bit: 35.2 GiB |
-
-### Qwen3.6-35B-A3B heretic (APEX by SC117)
-
-`qwen36-apex` · by llmfan46; APEX GGUFs by SC117 · [huggingface.co/SC117/Qwen3.6-35B-A3B-uncensored-heretic-Native-MTP-Preserved-APEX-GGUF](https://huggingface.co/SC117/Qwen3.6-35B-A3B-uncensored-heretic-Native-MTP-Preserved-APEX-GGUF) · Apache-2.0
-
-Llmfan46's heretic model in APEX mixed precision; check what it writes; MTP drafts.
-
-✓ Vision · – Video · – Image gen · ✓ MTP drafts · ✓ Batching
-
-| Quant | Download | In memory | 1 card | 2 cards | Notes |
-| --- | ---: | ---: | --- | --- | --- |
-| MINI | 14.3 GB | 13.3 GiB | ✓ 200K × 1 | ✓ 128K × 3 | 2 and 3 bits: 13.3 GiB |
-| Compact | 17.0 GB | 15.8 GiB | ✓ 200K × 1 | ✓ 128K × 3 | 3 and 4 bits: 15.9 GiB |
-| Quality | 23.5 GB | 21.9 GiB | ✓ 200K × 1 | ✓ 128K × 3 | mixed 4 to 6 bits, the best by its authors' numbers: 21.9 GiB |
-| Balanced | 26.0 GB | 24.2 GiB | ~ 200K × 1 | ✓ 128K × 3 | 5 and 6 bits: 24.2 GiB |
-
-**Needs:** one 32 GB card for the sizes up to about 26 GiB: the experts stay in VRAM and are read from the file
-(`--mmap-experts`), so RAM use is small (16 GB works, 32 GB is comfortable). A bigger size keeps the experts one card
-cannot hold in RAM (`--resident-experts`), or splits its layers over two cards (the *layer split* layout).
-
-**Measured** (heretic):
-
-| Setup | Decode | Prefill |
-| --- | --- | --- |
-| Q5_K_M, 32K × 2, FP16 KV, alone | greedy 178–189 tok/s · sampled 116–118 tok/s | 2,777 tok/s (24.6K prompt) |
-| Q5_K_M, two chats at once | 94–96 tok/s each, 168–188 in total | — |
-| Q5_K_M, 64K × 2, Q8 KV | greedy 142–165 · sampled 114–115 · after a 25K prompt 121 | 2,876 tok/s (25K) · 2,680 tok/s (57K) |
-| Q4_K_M, 221K × 2, Q8 KV | 400-token replies with both chats full | 1,700 tok/s (224.5K prompt in ~133 s) |
-| Q4_K_M, 110K × 4, Q8 KV | 147 greedy alone · 4 short chats 44–59 each, 155 in total | 2,430 tok/s (111K prompt in 46 s) |
-
-Recall (finding planted codes in long prompts) was 3 of 3 in every long-context run. Tool calls: 9 of 9 correct.
-
 ## Qwen3.8 Flash-Next
 
 The large one: a 512-expert MoE whose files are 66–94 GB. The experts that do not fit in VRAM live in RAM, and the
@@ -551,31 +479,6 @@ default for new configs since 1.1.4): it measures each card's speed, free memory
 B70 on a PCIe x4 link, UD-Q3_K_XL at 256K ran fastest at 28 (the engine's choice) against the old fixed 24: decode
 about 12% faster, long prompts 36% faster, short turns 25% faster. The best split moves with the quant, the context
 and the link, so a number measured on another machine is not a default.
-
-## Hy4-Flash (Maya)
-
-A large MoE on XeStrata's plain path, quantized by peasantsmith (Project Maya). It answers one chat at a time: its
-weights do not fit in VRAM, so the engine runs it with no parallel slots.
-
-### Hy4-Flash Maya (peasantsmith)
-
-`hy4-maya` · by peasantsmith's Maya quantizations of Hy4-Flash · [huggingface.co/peasantsmith/Hy4-Flash-Maya-GGUF](https://huggingface.co/peasantsmith/Hy4-Flash-Maya-GGUF)
-
-Text only (no vision tower); its MTP drafter is the sub-variant's file; Strata offers no batch slots for it, so concurrency above 1 is untested.
-
-– Vision · – Video · – Image gen · ✓ MTP drafts · – Batching
-
-| Quant | Download | In memory | 2 cards | Notes |
-| --- | ---: | ---: | --- | --- |
-| Maya-XS IQ2_XXS | 108.1 GB | 41.7 GiB | ✓ 512K × 1 | IQ2_XXS, 44.8 + 63.4 GB |
-| Maya-S IQ2_S | 116.3 GB | 49.3 GiB | ✓ 512K × 1 | IQ2_S, 53.0 + 63.4 GB |
-| Maya-M IQ3_XXS | 131.8 GB | 63.7 GiB | ~ 512K × 1 | IQ3_XXS, 68.4 + 63.4 GB |
-| Maya-L IQ4_XS | 152.9 GB | 83.4 GiB | ~ 512K × 1 | IQ4_XS, 89.5 + 63.4 GB |
-
-**Needs:** two 32 GB cards and 64 GB or more of RAM.
-
-**Measured** (Maya-M, 2 cards, MTP drafter Q8, `--spec 3`): layer split 23 gave prefill 652–669 tok/s and decode
-41 tok/s; split 24 gave 644 tok/s and 44 tok/s. A 2-hour soak test served 384 requests with no failures.
 
 ## NemoChonk Nano
 
