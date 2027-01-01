@@ -25,9 +25,14 @@ Version **2.0.0** · Linux · **Intel Arc only** (Battlemage & Alchemist) ·
 
 ## Why XeWay
 
-- **XeWay Native packs (GGUF-free) + GGUF support.** Run Intel AutoRound native packs (**MXFP4**, **INT4**, **INT3**,
-  **INT2**) directly on Intel Arc — no GGUF conversion required — alongside full support for GGUF quants from
-  Unsloth, AtomicChat, AngelSlim, UkisAI, and more.
+- **Quality over speed — by default.** Anything that trades answer quality or numerical accuracy for speed or memory is
+  **opt-in and never enabled by default**. Every speed/quality trade-off is explicitly labeled in the setup wizard and
+  Review screen (`same answers`, `same quality`, or `less accurate`, with `↔ / ⚡` markers) so you always know when
+  you are giving up quality for speed. Default speedups — speculative decoding, VRAM/RAM expert tiering, shared-pass
+  overlap, batched sampling, and multi-GPU execution — speed up inference without silently degrading output quality.
+- **XeWay Native packs (GGUF-free) + GGUF support.** Run Intel AutoRound native packs (**MXFP4** default, plus opt-in
+  smaller **INT4**, **INT3**, and **INT2** tiers) directly on Intel Arc — no GGUF conversion required — alongside full
+  support for GGUF quants from Unsloth, AtomicChat, AngelSlim, UkisAI, and more.
 - **Big MoE models on desktop & workstation Arc cards.** Models from 6 GB up to 500+ GB run smoothly by caching hot
   experts in VRAM and streaming cold experts from RAM or local NVMe while the GPU stays busy.
 - **Scales across 1 to 8 Intel Arc GPUs.** Run one model per card, replicate across cards, split layers across cards,

@@ -42,6 +42,14 @@ larger setups (more cards, more VRAM, more RAM). Support and test card scaling f
   this machine, still build the general, scalable path, cover it with unit/headless/mock tests where possible, and
   record clearly which shapes were measured on hardware vs. verified only by code and unit tests.
 
+## Quality over speed
+
+Quality always comes before speed. Any feature, kernel, quantization tier, KV-cache setting, or engine switch that
+sacrifices output quality or numerical accuracy for speed or memory **must be opt-in and never enabled by default**.
+Whenever a user selects a lossy option, make the trade-off unmistakable in CLI output, TUI Engine Options (`less
+accurate`), and the Review step (`↔ / ⚡` trade-off badges) so the user always knows they are trading quality for
+speed.
+
 ## Which documents to trust for numbers
 
 A measured number belongs to one machine, one quant, one context and one release. Before you quote or reuse one,
