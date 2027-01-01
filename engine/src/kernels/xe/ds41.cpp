@@ -43,7 +43,7 @@ inline uint32_t fkey(float v) {
 }  // namespace
 
 void ds41_router(const float* logits, const float* bias, int n_tokens, int n_expert, int k, bool norm, float scale,
-                 int32_t* ids, float* weights, void* stream) {
+                 int32_t* ids, float* weights, void* stream, const float* bias_vl, const int32_t* vl_mask) {
     if (n_tokens <= 0) return;
     if (n_expert <= 0 || k <= 0 || k > WARP || k > n_expert)
         throw core::DeviceError("ds41_router: " + std::to_string(k) + " of " + std::to_string(n_expert) +
@@ -53,13 +53,14 @@ void ds41_router(const float* logits, const float* bias, int n_tokens, int n_exp
             const sycl::sub_group sg = it.get_sub_group();
             const int t = (int) it.get_group(0), lane = (int) sg.get_local_linear_id();
             const float* l = logits + (size_t) t * n_expert;
+            const float* tb = (bias_vl != nullptr && vl_mask != nullptr && vl_mask[t] != 0) ? bias_vl : bias;
             float pv = INFINITY, mine = 0.0f;
             int pi = -1;
             for (int i = 0; i < k; ++i) {
                 float bv = -INFINITY;
                 int bi = n_expert;
                 for (int e = lane; e < n_expert; e += WARP) {
-                    const float v = sycl::sqrt(softplus(l[e])) + bias[e];
+                    const float v = sycl::sqrt(softplus(l[e])) + tb[e];
                     if ((v < pv || (v == pv && e > pi)) && (v > bv || (v == bv && e < bi))) { bv = v; bi = e; }
                 }
                 for (int off = WARP / 2; off > 0; off >>= 1) {
@@ -113,6 +114,20 @@ void ds41_hc_collapse(const float* x, const float* pre, float* y, int64_t n_embd
         y[i[0]] = p[0] * xt[0] + p[1] * xt[N] + p[2] * xt[2 * N] + p[3] * xt[3 * N];
     });
     sync_if_needed(stream, event, "ds41_hc_collapse");
+}
+
+void ds41_hc_mean(const float* x, float* out, int64_t n_embd, int64_t n_tokens, int64_t out_stride, int64_t out_off,
+                  void* stream) {
+    if (n_tokens <= 0 || n_embd <= 0) return;
+    if (out_stride < out_off + n_embd)
+        throw core::DeviceError("ds41_hc_mean: invalid stride/offset");
+    const int64_t N = n_embd, total = n_tokens * n_embd;
+    const auto event = queue_for(stream).parallel_for(sycl::range<1>((size_t) total), [=](sycl::id<1> i) {
+        const int64_t t = (int64_t) i[0] / N, d = (int64_t) i[0] % N;
+        const float* xt = x + t * HC * N + d;
+        out[t * out_stride + out_off + d] = 0.25f * (xt[0] + xt[N] + xt[2 * N] + xt[3 * N]);
+    });
+    sync_if_needed(stream, event, "ds41_hc_mean");
 }
 
 void ds41_compress(const float* v, const float* s, const float* w, float eps, float* out, int64_t n_blocks,
@@ -183,7 +198,7 @@ void ds41_block_pos(const int32_t* pos, int ratio, int32_t* block_pos, int32_t* 
 }
 
 void ds41_compress_stream(const float* v, const float* s, float* state, const int32_t* pos, const float* w, float eps,
-                          int ratio, int64_t dim, int64_t n_tokens, float* out, void* stream) {
+                          int ratio, int64_t dim, int64_t n_tokens, float* out, void* stream, float* state_hist) {
     if (n_tokens <= 0) return;
     if (ratio < 1 || ratio > 8 || dim <= 0 || (ratio > 1 && (!s || !state)))
         throw core::DeviceError("ds41_compress_stream: ratio " + std::to_string(ratio) +
@@ -228,6 +243,32 @@ void ds41_compress_stream(const float* v, const float* s, float* state, const in
     });
     sync_if_needed(stream, event, "ds41_compress_stream");
     if (ratio == 1) return;
+    if (state_hist != nullptr) {
+        const int64_t rm1 = ratio - 1;
+        const auto snap = queue_for(stream).parallel_for(
+            sycl::range<1>((size_t) (n_tokens * rm1 * dim)), [=](sycl::id<1> i) {
+                const int64_t flat = (int64_t) i[0];
+                const int64_t d = flat % dim;
+                const int64_t tj = flat / dim;
+                const int64_t t = tj / rm1, j = tj % rm1;
+                const int64_t open = (pos[t] + 1) % ratio;
+                const int64_t dst = ((t * rm1 + j) * 2) * dim + d;
+                if (j >= open) {
+                    state_hist[dst] = state[(j * 2) * dim + d];
+                    state_hist[dst + dim] = state[(j * 2 + 1) * dim + d];
+                    return;
+                }
+                const int64_t back = open - 1 - j;
+                if (back <= t) {
+                    state_hist[dst] = v[(t - back) * dim + d];
+                    state_hist[dst + dim] = s[(t - back) * dim + d];
+                } else {
+                    state_hist[dst] = state[(j * 2) * dim + d];
+                    state_hist[dst + dim] = state[(j * 2 + 1) * dim + d];
+                }
+            });
+        sync_if_needed(stream, snap, "ds41_compress_stream (hist)");
+    }
     // the block left open after the window: its rows of this window into the state (the earlier ones are there)
     const auto keep = queue_for(stream).parallel_for(sycl::range<1>((size_t) ((ratio - 1) * dim)), [=](sycl::id<1> i) {
         const int64_t j = (int64_t) i[0] / dim, d = (int64_t) i[0] % dim;

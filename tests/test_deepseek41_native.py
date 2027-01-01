@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import errno
 import json
+import os
 import pathlib
 import shutil
 import struct
@@ -257,17 +258,134 @@ class DeepSeek41NativeTests(unittest.TestCase):
             scale = np.asarray(mm[base + sa:base + sb]).reshape(rows, cols // 32)
             parts.append(D.N.mxfp4_packed_to_blocks(packed, scale).tobytes())
         self.assertEqual(blob.tobytes(), b"".join(parts))
-        # derived tiers
-        for tier, fmt_name, type_id in (("INT4", "AutoRound4", 0x58530006),
-                                        ("INT3", "AutoRound3", 0x58530008),
-                                        ("INT2", "AutoRound2", 0x58530009)):
+        # derived tiers: INT4 stays uniform (CLI legacy compat), INT3/INT2 are mixed-precision
+        dout4 = self.root / "pack-int4"
+        dm4 = D.build_derived(out, dout4, expert_tier="INT4", hash_files=False)
+        self.assertEqual(dm4["experts"]["format"], "INT4")
+        self.assertEqual(dm4["experts"]["engine_format"], "AutoRound4")
+        self.assertEqual(dm4["experts"]["type_id"], 0x58530006)
+        self.assertTrue((dout4 / "tensors.bin").is_symlink())
+        self.assertEqual(dm4["experts"]["bytes"], 2 * 2 * dm4["experts"]["blob_bytes"])
+
+        base_exp = (out / "experts.bin").read_bytes()
+        base_blob = man["experts"]["blob_bytes"]
+        base_gu = 256 * D._row_bytes("MXFP4", 256) * 2
+        for tier, fmt_name, type_id, down_fmt in (
+                ("INT3", "AutoRound3", 0x58530008, "Mxfp4"),
+                ("INT2", "AutoRound2", 0x58530009, "AutoRound3")):
             dout = self.root / f"pack-{tier.lower()}"
             dm = D.build_derived(out, dout, expert_tier=tier, hash_files=False)
             self.assertEqual(dm["experts"]["format"], tier)
-            self.assertEqual(dm["experts"]["engine_format"], fmt_name)
+            self.assertEqual(dm["experts"]["engine_format"], "mixed")
+            self.assertEqual(dm["experts"]["primary_format"], fmt_name)
             self.assertEqual(dm["experts"]["type_id"], type_id)
+            self.assertIn(fmt_name, dm["experts"]["formats"])
+            self.assertIn(down_fmt, dm["experts"]["formats"])
+            self.assertEqual(dm["derived_from"]["experts_format"], "MXFP4")
             self.assertTrue((dout / "tensors.bin").is_symlink())
-            self.assertEqual(dm["experts"]["bytes"], 2 * 2 * dm["experts"]["blob_bytes"])
+            self.assertEqual(dm["experts"]["bytes"], (dout / "experts.bin").stat().st_size)
+            if tier == "INT3":
+                # Protected down_proj on critical layers 0 and 1 must be byte-exact to base MXFP4
+                d_exp = (dout / "experts.bin").read_bytes()
+                int3_gu = 256 * D._row_bytes("INT3", 256) * 2
+                int3_blob = dm["experts"]["blob_bytes"]
+                for l in range(2):
+                    for e in range(2):
+                        b_off = (l * 2 + e) * base_blob
+                        d_off = (l * 2 + e) * int3_blob
+                        self.assertEqual(d_exp[d_off + int3_gu:d_off + int3_blob],
+                                         base_exp[b_off + base_gu:b_off + base_blob])
+
+    def test_mixed_precision_boundary_and_critical_protection(self):
+        # Full 40-layer DeepSeek-V4.1 geometry role counts and exact Playbook byte totals
+        moe40 = list(range(40))
+        crit40 = {1, 2, 8, 14, 20, 24, 28, 32, 36, 37, 38, 39}
+        for tier, want_bytes, want_roles in (
+            ("MXFP4", 288777830400, {"Mxfp4": 120}),
+            ("INT3", 232720957440, {"Mxfp4": 21, "AutoRound3": 99}),
+            ("INT2", 164773232640, {"AutoRound3": 21, "AutoRound2": 99}),
+        ):
+            specs, stats, total = D._plan_layer_specs(tier, 40, 384, 5120, 2304, crit40)
+            self.assertEqual(total, want_bytes)
+            self.assertEqual({k: v["roles"] for k, v in stats.items()}, want_roles)
+            if tier == "INT3":
+                for b in (0, 1, 38, 39):
+                    self.assertEqual((specs[b]["gu_tier"], specs[b]["d_tier"]), ("MXFP4", "MXFP4"))
+                for b in (2, 8, 14, 20, 24, 28, 32, 36, 37):
+                    self.assertEqual((specs[b]["gu_tier"], specs[b]["d_tier"]), ("INT3", "MXFP4"))
+                for b in (3, 15, 25, 35):
+                    self.assertEqual((specs[b]["gu_tier"], specs[b]["d_tier"]), ("INT3", "INT3"))
+            elif tier == "INT2":
+                for b in (0, 1, 38, 39):
+                    self.assertEqual((specs[b]["gu_tier"], specs[b]["d_tier"]), ("INT3", "INT3"))
+                for b in (2, 8, 14, 20, 24, 28, 32, 36, 37):
+                    self.assertEqual((specs[b]["gu_tier"], specs[b]["d_tier"]), ("INT2", "INT3"))
+                for b in (3, 15, 25, 35):
+                    self.assertEqual((specs[b]["gu_tier"], specs[b]["d_tier"]), ("INT2", "INT2"))
+        # Verify mixed-layer layout offsets on 8-layer pack via synthetic base pack
+        base = self.root / "base8"
+        base.mkdir()
+        meta_lines = [
+            "general.architecture string deepseek41",
+            "deepseek41.block_count u32 8",
+            "deepseek41.attention.kv_source_layers array_u32 2",
+            "deepseek41.attention.indexer.source_layers array_u32 2,4",
+            "deepseek41.ple.layers array_u32 1",
+            "deepseek41.dspark.target_layers array_u32 6,7",
+        ]
+        (base / "model.meta").write_text("\n".join(meta_lines) + "\n")
+        (base / "tensors.txt").write_text("# index\n")
+        (base / "tensors.bin").write_bytes(b"T" * 64)
+        (base / "tokenizer").mkdir()
+        (base / "tokenizer/tokenizer.json").write_text("{}")
+        N, ff, E = 256, 256, 2
+        blob4 = ff * D._row_bytes("MXFP4", N) * 2 + N * D._row_bytes("MXFP4", ff)
+        rng = np.random.default_rng(7)
+        blocks = rng.integers(0, 256, size=(8 * E * (blob4 // 136), 136), dtype=np.uint8)
+        blocks[:, :8] = rng.integers(124, 130, size=(blocks.shape[0], 8), dtype=np.uint8)
+        exp_raw = blocks.tobytes()
+        (base / "experts.bin").write_bytes(exp_raw)
+        (base / "xeway_model.json").write_text(json.dumps({
+            "format": "xeway-native-plain-v1", "architecture": "deepseek41",
+            "geometry": {"num_hidden_layers": 8, "n_routed_experts": E, "hidden_size": N,
+                         "moe_intermediate_size": ff, "vocab_size": 8},
+            "dense": {"pool_bytes": 64, "tensors": 1},
+            "tensor_store": {"bytes": 64, "tensors": 1},
+            "experts": {"format": "MXFP4", "layers": 8, "experts_per_layer": E,
+                        "bytes": len(exp_raw), "blob_bytes": blob4},
+            "ple": {"rows": 0, "bytes": 0, "format": "MXFP8Rows"},
+            "files": [{"path": "tensors.bin", "bytes": 64}],
+        }))
+        out3 = self.root / "derived8-int3"
+        m3 = D.build_derived(base, out3, expert_tier="INT3", hash_files=False)
+        self.assertEqual(m3["experts"]["engine_format"], "mixed")
+        self.assertGreater(m3["experts"]["blob_bytes"], m3["experts"]["min_blob_bytes"])
+        lay_lines = [l for l in (out3 / "native_experts.txt").read_text().splitlines() if l and not l.startswith("#")]
+        self.assertEqual(len(lay_lines), 8)
+        d3 = (out3 / "experts.bin").read_bytes()
+        off_check = 0
+        for line in lay_lines:
+            l_i, gu_t, d_t, off_i, bl_i = [int(x) for x in line.split()]
+            self.assertEqual(off_i, off_check)
+            off_check += E * bl_i
+            if l_i in (0, 1, 6, 7):
+                # Boundary layers copied verbatim from base MXFP4
+                self.assertEqual((gu_t, d_t), (0x58530005, 0x58530005))
+                self.assertEqual(d3[off_i:off_i + E * bl_i], exp_raw[l_i * E * blob4:(l_i + 1) * E * blob4])
+            elif l_i in (2, 4):
+                self.assertEqual((gu_t, d_t), (0x58530008, 0x58530005))
+            else:
+                self.assertEqual((gu_t, d_t), (0x58530008, 0x58530008))
+        self.assertEqual(off_check, len(d3))
+
+    def test_embed_format_q8_0_option(self):
+        out = self.root / "pack-q8-embed"
+        man = D.build_pack(self.ckpt, out, hash_files=False, embed_format="Q8_0")
+        recs = {line.split()[0]: line.split() for line in (out / "tensors.txt").read_text().splitlines()
+                if line and not line.startswith("#")}
+        self.assertEqual(recs["token_embd.weight"][1], "Q8_0")
+        self.assertEqual(int(recs["token_embd.weight"][4]), 8 * (256 // 32) * 34)
+        self.assertIn("embedding Q8_0", man["quantization"]["dense"])
 
     def test_derived_pack_copies_shared_files_when_symlinks_are_unsupported(self):
         self.info = make_checkpoint(self.ckpt)
@@ -302,6 +420,185 @@ class DeepSeek41NativeTests(unittest.TestCase):
         want = D._mxfp4_decode(packed, scales)
         got = D.mxfp4_blocks_to_f32(D.N.mxfp4_packed_to_blocks(packed, scales), 2, 768)
         self.assertTrue(np.array_equal(want, got))
+
+    def test_attach_vision_and_preserve_on_derived(self):
+        vckpt = self.root / "vckpt"
+        vckpt.mkdir()
+        N = 256
+        rng = np.random.default_rng(9)
+        bf16 = lambda sh: (rng.normal(0, 0.02, size=sh).astype(np.float32).view(np.uint32) >> 16).astype("<u2").tobytes()
+        f32 = lambda sh: rng.normal(0, 0.02, size=sh).astype(np.float32).tobytes()
+        cfg = {
+            "text_config": {"hidden_size": N, "num_hidden_layers": 2},
+            "vision_config": {
+                "vision_n_layers": 1, "vision_dim": 64, "vision_n_heads": 4, "vision_inter_dim": 128,
+                "vision_patch_size": 14, "vision_downsample_ratio": 3, "vision_max_n_token": 1024,
+                "vision_min_pixels": 295936, "vision_rope_theta": 10000.0, "image_token_id": 129264,
+            },
+        }
+        (vckpt / "config.json").write_text(json.dumps(cfg))
+        items = [
+            ("vision.patch_embed.proj.weight", "BF16", [64, 588], bf16([64, 588])),
+            ("vision.patch_embed.proj.bias", "BF16", [64], bf16([64])),
+            ("vision.blocks.0.norm1.weight", "BF16", [64], bf16([64])),
+            ("vision.blocks.0.attn.wqkv.weight", "BF16", [192, 64], bf16([192, 64])),
+            ("vision.blocks.0.attn.wqkv.bias", "BF16", [192], bf16([192])),
+            ("vision.blocks.0.attn.wo.weight", "BF16", [64, 64], bf16([64, 64])),
+            ("vision.blocks.0.attn.wo.bias", "BF16", [64], bf16([64])),
+            ("vision.blocks.0.norm2.weight", "BF16", [64], bf16([64])),
+            ("vision.blocks.0.mlp.w1.weight", "BF16", [256, 64], bf16([256, 64])),
+            ("vision.blocks.0.mlp.w2.weight", "BF16", [64, 128], bf16([64, 128])),
+            ("vision.norm.weight", "BF16", [64], bf16([64])),
+            ("aligner.w1.weight", "BF16", [N, 64 * 9], bf16([N, 64 * 9])),
+            ("aligner.w1.bias", "BF16", [N], bf16([N])),
+            ("aligner.w2.weight", "BF16", [N, N], bf16([N, N])),
+            ("aligner.w2.bias", "BF16", [N], bf16([N])),
+            ("image_start", "BF16", [N], bf16([N])),
+            ("image_end", "BF16", [N], bf16([N])),
+            ("image_newline", "BF16", [N], bf16([N])),
+            ("layers.0.ffn.gate.bias_vl", "F32", [2], f32([2])),
+            ("layers.1.ffn.gate.bias_vl", "F32", [2], f32([2])),
+        ]
+        write_shard(vckpt / "model-00001-of-00001.safetensors", items)
+        (vckpt / "model.safetensors.index.json").write_text(json.dumps({
+            "metadata": {}, "weight_map": {k: "model-00001-of-00001.safetensors" for k, *_ in items}
+        }))
+        out = self.root / "pack-vis"
+        D.build_pack(self.ckpt, out, hash_files=False)
+        man = D.attach_vision(out, model_dir=vckpt, hash_files=True)
+        self.assertEqual(man["vision"]["status"], "ready")
+        self.assertEqual(man["vision"]["projector_type"], "deepseek4v")
+        self.assertEqual(man["vision"]["vl_bias_layers"], 2)
+        self.assertEqual(man["vision"]["tensors"], 18)
+        vtxt = (out / "vision.txt").read_text(encoding="utf-8")
+        self.assertIn("# meta projector_type deepseek4v", vtxt)
+        self.assertIn("layers.0.ffn.gate.bias_vl F32 2 ", vtxt)
+        # Derived INT3 pack preserves vision.bin, vision.txt, and manifest vision metadata
+        out3 = self.root / "pack-vis-int3"
+        dm = D.build_derived(out, out3, expert_tier="INT3", hash_files=True)
+        self.assertEqual(dm["vision"]["status"], "ready")
+        self.assertEqual(dm["vision"]["projector_type"], "deepseek4v")
+        self.assertTrue((out3 / "vision.bin").exists())
+        self.assertTrue((out3 / "vision.txt").exists())
+        self.assertIn("vision.bin", {f["path"] for f in dm["files"]})
+
+    def test_attach_dspark_and_preserve_on_derived(self):
+        dckpt = self.root / "dckpt"
+        dckpt.mkdir()
+        N, ff, E_d, vocab = 256, 256, 2, 8
+        rng = np.random.default_rng(19)
+        bf16 = lambda sh: (rng.normal(0, 0.02, size=sh).astype(np.float32).view(np.uint32) >> 16).astype("<u2").tobytes()
+        f32 = lambda sh: rng.normal(0, 0.02, size=sh).astype(np.float32).tobytes()
+        f8 = lambda sh: rng.integers(0, 0x7E, size=sh, dtype=np.uint8).tobytes()
+        sc = lambda sh: rng.integers(125, 130, size=sh, dtype=np.uint8).tobytes()
+        cfg = json.loads((self.ckpt / "config.json").read_text(encoding="utf-8"))
+        cfg["text_config"].update({
+            "num_nextn_predict_layers": 2, "dspark_block_size": 3, "dspark_noise_token_id": 2,
+            "dspark_target_layer_ids": [0, 1], "dspark_markov_rank": 32,
+            "dspark_n_routed_experts": E_d, "dspark_num_experts_per_tok": 1,
+        })
+        (dckpt / "config.json").write_text(json.dumps(cfg))
+        items = [
+            ("mtp.0.main_proj.weight", "F8_E4M3", [N, 2 * N], f8([N, 2 * N])),
+            ("mtp.0.main_proj.weight_scale", "U8", [N, (2 * N) // 32], sc([N, (2 * N) // 32])),
+            ("mtp.0.main_norm.weight", "BF16", [N], bf16([N])),
+        ]
+        hc = 4
+        mix = (2 + hc) * hc
+        for m in range(2):
+            p = f"mtp.{m}."
+            items += [
+                (p + "attn_norm.weight", "BF16", [N], bf16([N])),
+                (p + "ffn_norm.weight", "BF16", [N], bf16([N])),
+                (p + "hc_attn_fn", "F32", [mix, hc * N], f32([mix, hc * N])),
+                (p + "hc_attn_base", "F32", [mix], f32([mix])),
+                (p + "hc_attn_scale", "F32", [3], f32([3])),
+                (p + "hc_ffn_fn", "F32", [mix, hc * N], f32([mix, hc * N])),
+                (p + "hc_ffn_base", "F32", [mix], f32([mix])),
+                (p + "hc_ffn_scale", "F32", [3], f32([3])),
+                (p + "attn.wq_a.weight", "F8_E4M3", [64, N], f8([64, N])),
+                (p + "attn.wq_a.weight_scale", "U8", [64, N // 32], sc([64, N // 32])),
+                (p + "attn.wq_b.weight", "F8_E4M3", [256, 64], f8([256, 64])),
+                (p + "attn.wq_b.weight_scale", "U8", [256, 2], sc([256, 2])),
+                (p + "attn.wkv.weight", "F8_E4M3", [64, N], f8([64, N])),
+                (p + "attn.wkv.weight_scale", "U8", [64, N // 32], sc([64, N // 32])),
+                (p + "attn.wo_a.weight", "F8_E4M3", [64, 128], f8([64, 128])),
+                (p + "attn.wo_a.weight_scale", "U8", [64, 4], sc([64, 4])),
+                (p + "attn.wo_b.weight", "F8_E4M3", [N, 64], f8([N, 64])),
+                (p + "attn.wo_b.weight_scale", "U8", [N, 2], sc([N, 2])),
+                (p + "attn.q_norm.weight", "BF16", [64], bf16([64])),
+                (p + "attn.kv_norm.weight", "BF16", [64], bf16([64])),
+                (p + "attn.attn_sink", "F32", [4], f32([4])),
+                (p + "ffn.gate.weight", "BF16", [E_d, N], bf16([E_d, N])),
+                (p + "ffn.gate.bias", "F32", [E_d], f32([E_d])),
+                (p + "ffn.shared_experts.w1.weight", "F8_E4M3", [ff, N], f8([ff, N])),
+                (p + "ffn.shared_experts.w1.weight_scale", "U8", [ff, N // 32], sc([ff, N // 32])),
+                (p + "ffn.shared_experts.w3.weight", "F8_E4M3", [ff, N], f8([ff, N])),
+                (p + "ffn.shared_experts.w3.weight_scale", "U8", [ff, N // 32], sc([ff, N // 32])),
+                (p + "ffn.shared_experts.w2.weight", "F8_E4M3", [N, ff], f8([N, ff])),
+                (p + "ffn.shared_experts.w2.weight_scale", "U8", [N, ff // 32], sc([N, ff // 32])),
+            ]
+            for e in range(E_d):
+                for role, r_o, c_i in (("w1", ff, N), ("w3", ff, N), ("w2", N, ff)):
+                    items.append((p + f"ffn.experts.{e}.{role}.weight_packed", "U8", [r_o, c_i // 2],
+                                  rng.integers(0, 256, size=[r_o, c_i // 2], dtype=np.uint8).tobytes()))
+                    items.append((p + f"ffn.experts.{e}.{role}.weight_scale", "U8", [r_o, c_i // 32],
+                                  sc([r_o, c_i // 32])))
+        items += [
+            ("mtp.1.norm.weight", "BF16", [N], bf16([N])),
+            ("mtp.1.markov_head.embed.weight", "BF16", [vocab, 32], bf16([vocab, 32])),
+            ("mtp.1.markov_head.head.weight", "BF16", [vocab, 32], bf16([vocab, 32])),
+            ("mtp.1.confidence_head.proj.weight", "BF16", [1, N + 32], bf16([1, N + 32])),
+        ]
+        write_shard(dckpt / "model-00001-of-00001.safetensors", items)
+        (dckpt / "model.safetensors.index.json").write_text(json.dumps({
+            "metadata": {}, "weight_map": {k: "model-00001-of-00001.safetensors" for k, *_ in items}
+        }))
+        out = self.root / "pack-ds"
+        D.build_pack(self.ckpt, out, hash_files=False)
+        man = D.attach_dspark(out, model_dir=dckpt, hash_files=True)
+        self.assertEqual(man["dspark"]["status"], "ready")
+        self.assertEqual(man["dspark"]["format"], "xeway-dspark-native-v1")
+        self.assertEqual(man["dspark"]["layers"], 2)
+        self.assertEqual(man["dspark"]["experts_format"], "MXFP4")
+        self.assertTrue((out / "dspark" / "config.txt").is_file())
+        self.assertTrue((out / "dspark" / "experts.bin").is_file())
+        # Derived INT2 pack preserves protected lossless MXFP4 dspark/ sidecar
+        out2 = self.root / "pack-ds-int2"
+        dm = D.build_derived(out, out2, expert_tier="INT2", hash_files=True)
+        self.assertEqual(dm["dspark"]["status"], "ready")
+        self.assertEqual(dm["dspark"]["experts_format"], "MXFP4")
+        self.assertTrue((out2 / "dspark" / "experts.bin").exists())
+        self.assertIn("dspark/experts.bin", {f["path"] for f in dm["files"]})
+
+    def test_fast_c_derive_matches_numpy_fallback(self):
+        base = self.root / "pack-base-parity"
+        D.build_pack(self.ckpt, base, hash_files=False)
+        for tier in ("INT3", "INT2"):
+            prev_env = os.environ.get("DS41_NO_FAST_C")
+            try:
+                D._FAST_QUANT_LIB = False
+                os.environ.pop("DS41_NO_FAST_C", None)
+                out_c = self.root / f"pack-parity-{tier}-c"
+                D.build_derived(base, out_c, expert_tier=tier, hash_files=False)
+                D._FAST_QUANT_LIB = False
+                os.environ["DS41_NO_FAST_C"] = "1"
+                out_py = self.root / f"pack-parity-{tier}-py"
+                D.build_derived(base, out_py, expert_tier=tier, hash_files=False)
+            finally:
+                D._FAST_QUANT_LIB = False
+                if prev_env is None:
+                    os.environ.pop("DS41_NO_FAST_C", None)
+                else:
+                    os.environ["DS41_NO_FAST_C"] = prev_env
+            bc = (out_c / "experts.bin").read_bytes()
+            bp = (out_py / "experts.bin").read_bytes()
+            self.assertEqual(len(bc), len(bp))
+            self.assertEqual((out_c / "native_experts.txt").read_text(encoding="utf-8"),
+                             (out_py / "native_experts.txt").read_text(encoding="utf-8"))
+            diff_bytes = sum(1 for a, b in zip(bc, bp) if a != b)
+            # Allow rare 1-ULP MSE-tie differences across thousands of 128-element groups
+            self.assertLess(diff_bytes, max(64, len(bc) // 2000), f"{tier} C vs NumPy diverged: {diff_bytes}/{len(bc)}")
 
 
 if __name__ == "__main__":

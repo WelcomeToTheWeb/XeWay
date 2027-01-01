@@ -99,6 +99,10 @@ public:
     bool pixtral() const { return pixtral_; }
     /// Hy4.1-Flash (hy_v4_flash) vision encoder (CPU, GPU, Dynamic Vision Loan).
     bool hy4() const { return hy4_; }
+    /// DeepSeek-V4.1-Flash (deepseek4v) vision encoder (CPU, GPU, Dynamic Vision Loan).
+    bool ds41() const { return ds41_; }
+    int64_t min_pixels() const { return min_pixels_; }
+    int64_t max_image_tokens() const { return max_image_tokens_; }
     int64_t image_longest_edge() const { return image_longest_edge_; }
     const std::array<float, 3>& image_mean() const { return image_mean_; }
     const std::array<float, 3>& image_std() const { return image_std_; }
@@ -142,6 +146,8 @@ private:
                            int64_t layers);
     void build_hy4_vit(const std::unordered_map<std::string, VitTensor>& tensors, const std::string& path,
                        int64_t layers);
+    void build_ds41_vit(const std::unordered_map<std::string, VitTensor>& tensors, const std::string& path,
+                        int64_t layers);
     int64_t inkling_defaults();
     void build_inkling_vit(const std::unordered_map<std::string, VitTensor>& tensors, int64_t layers,
                            const std::string& path);
@@ -160,6 +166,8 @@ private:
                 std::vector<float>& pos) const;
     void pixtral_layout(const float* rgb, int64_t width, int64_t height, std::vector<float>& patches,
                         std::vector<int32_t>& yx) const;
+    void ds41_layout(const float* rgb, int64_t width, int64_t height, std::vector<float>& patches,
+                     std::vector<int32_t>& yx) const;
     VisionOut encode_cpu(const float* rgb, int64_t width, int64_t height);
     VisionOut encode_glimmer_pair(const float* first_rgb, const float* second_rgb, int64_t width, int64_t height,
                                   bool video);
@@ -167,6 +175,8 @@ private:
                                  bool video);
     VisionOut encode_pixtral_cpu(const float* rgb, int64_t width, int64_t height);
     VisionOut encode_pixtral_gpu(const float* rgb, int64_t width, int64_t height);
+    VisionOut encode_ds41_cpu(const float* rgb, int64_t width, int64_t height);
+    VisionOut encode_ds41_gpu(const float* rgb, int64_t width, int64_t height);
     void product(const uint16_t* x16, const W& w, float* y, int64_t T);
     void product_cpu(const float* x, const W& w, float* y, int64_t T);
     void grow(int64_t patches);
@@ -216,6 +226,9 @@ private:
     std::array<float, 3> image_mean_{0.5f, 0.5f, 0.5f}, image_std_{0.5f, 0.5f, 0.5f};
     bool pixtral_ = false;
     bool hy4_ = false;
+    bool ds41_ = false;
+    int64_t min_pixels_ = 295936;
+    int64_t max_image_tokens_ = 1024;
     bool has_cls_ = false;
     bool neox_rope_ = true;
     bool gelu_erf_mlp_ = false;
@@ -229,7 +242,9 @@ private:
     std::vector<Layer> layers_;
     Merger final_;
     W patch_merger_;                   // Pixtral's learned 2 x 2 merger, between final_.norm and final_.fc1
-    std::vector<float> img_break_;     // Pixtral's [IMG_BREAK] text-embedding row
+    std::vector<float> img_break_;     // Pixtral's [IMG_BREAK] / Hy4's & DS4.1's image_newline row
+    std::vector<float> img_start_;     // DeepSeek-V4.1's image_start sentinel row
+    std::vector<float> img_end_;       // DeepSeek-V4.1's image_end sentinel row
     std::vector<Merger> deepstack_;
     // working buffers
     int64_t cap_ = 0;

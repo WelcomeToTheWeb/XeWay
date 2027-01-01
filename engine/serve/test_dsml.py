@@ -287,5 +287,38 @@ class OverHttp(unittest.TestCase):
         self.assertEqual((msg["stop_reason"], uses[0]["name"], uses[0]["input"]), ("tool_use", "get_weather", {"city": "Zagreb", "days": 3}))
 
 
+class DeepSeekVisionServe(unittest.TestCase):
+    """DeepSeek-V4.1 bare `<｜deepseek_image｜>` marker detection, literal escaping, and token expansion."""
+
+    def test_image_markers_and_bare_placeholder_expansion(self):
+        from serve.server import ByteTokenizer, MockEngine, Service
+
+        class DsTok(ByteTokenizer):
+            SPECIALS = ByteTokenizer.SPECIALS + ["<｜deepseek_image｜>"]
+
+        class FakeVision:
+            splice = None
+            elastic = False
+
+            def reader_kind(self):
+                return "cpu"
+
+            def encode_all(self, images, cancel=None, details=None, max_new_tokens=None):
+                return [(Path(f"/tmp/fake_{i}.sve"), 7) for i in range(len(images))]
+
+        tok = DsTok()
+        pad_id = tok.encode("<｜deepseek_image｜>", parse_special=True)[0]
+        svc = Service(MockEngine(tok, "ok", max_context=4096), tok, ChatTemplate(TEMPLATE), vision=FakeVision())
+        self.assertEqual(svc._image_markers(), ("<｜deepseek_image｜>", ""))
+        # User text containing the literal image token alongside a real image must escape the literal and expand only the real image
+        msgs = [{"role": "user", "content": [
+            {"type": "image", "source": "data:image/png;base64,iVBORw0KGgo="},
+            {"type": "text", "text": "Literal <｜deepseek_image｜> in text."},
+        ]}]
+        _m, ids, _enc_ids, encoded = svc.prompt_ids(msgs, tools=None, kwargs={"enable_thinking": False})
+        self.assertEqual(len(encoded), 1)
+        self.assertEqual(ids.count(pad_id), 7)
+
+
 if __name__ == "__main__":
     unittest.main()

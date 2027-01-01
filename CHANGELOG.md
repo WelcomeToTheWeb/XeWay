@@ -18,8 +18,25 @@ Notable changes to XeWay by release. Measured numbers apply to the setup named o
 
 - **Consolidated MXFP4-default native catalog (`xeway`):** Unified XeWay Native entries across all 5 families with
   **MXFP4** as the default tier (`qwen4-35b-autoround-native`, `qwen38-flash-next-autoround-native`,
-  `hy41flash-autoround-native`: **MXFP4 / INT3 / INT2**; `nemochonk-autoround-native`, `ds41-autoround-native`:
-  **MXFP4 / INT4 / INT3 / INT2**), retiring duplicate pre-consolidation Qwen4 GGUF/vLLM/separate-MXFP4 catalog entries.
+  `hy41flash-autoround-native`, `ds41-autoround-native`, `nemochonk-autoround-native`: **MXFP4 / INT3 / INT2** per
+  the Intel Quantization Playbook), retiring duplicate pre-consolidation Qwen4 GGUF/vLLM/separate-MXFP4 catalog entries
+  and double-quantized RTN `INT4` tiers on MXFP4-source models.
+- **DeepSeek-V4.1-Flash-1214 Full XeWay Native Integration (`deepseek41`, `deepseek41-vision`, `deepseek41-dspark`):**
+  - Added Playbook-aligned mixed-precision MSE-clipped `INT3` (`3.425 bpw`, 454.17 GB) and `INT2` (`2.425 bpw`,
+    386.22 GB) derivation with a fused C/OpenMP F16C fast-path in `tools/deepseek41_native.py` (with automatic
+    pure-NumPy fallback), native 32-layer `deepseek4v` vision tower (`vision.{bin,txt}`, 0.97 GB, `--attach-vision`,
+    1.000000 synthetic cosine parity, VL `bias_vl` routing + `DEAD` Engram masking), and 3-layer lossless-MXFP4 DSpark
+    speculative drafter (`dspark/`, 7.94 GB, `--attach-dspark`, CPU expert-pool evaluation, exact `d_cstate_` rollback
+    snapshots).
+  - Fixed 3-card prefill watchdog stalls (`plain_prompt_ds41.cpp`), 1D-RoPE vision `set_positions()` (`plain_model.cpp`),
+    `d_dkeep_` 4-float alignment (`plain_ds41.cpp`), and DSML literal added-token decoding (`engine/tools/strata_tokenizer.py`,
+    token `128825` `｜DSML｜`).
+  - Qualified on 3× Intel Arc Pro B70 (32 GB each, local NVMe, 32K ctx, `engine SHA-256 1938ad8a…`, record
+    `engine/data/records/ds41-native-qual-2027-01-01.json`): `MXFP4` 3.65–3.67 tok/s (`draft=off`), 80.0% DSpark
+    acceptance (`exact=True` greedy parity), Vision `"The square is red and the number inside it is 42."` (1.27 s CPU
+    encode), DSML `get_weather(city="Tokyo")`; mixed `INT3` 2.39 tok/s (78.3% DSpark acc); mixed `INT2` 3.85 tok/s
+    (97.1% DSpark acc). Published all three tiers with Basalt HF model cards and updated cards across all other
+    `XeWay/*` Hugging Face repositories.
 - **Native `MXFP4X4` BlockX4 format (`0x5853000C`):** Added 128-value (68 B) MXFP4 block support across `gguf_reader`,
   `xeway_tensor_store`, GPU `iq_kernels`/`iq_mmq`, and CPU fallback for expert shapes divisible by 128 but not 256
   (such as Qwen3.8-Flash-Next `down_proj` width 640).
@@ -129,21 +146,27 @@ Notable changes to XeWay by release. Measured numbers apply to the setup named o
   qualification remains open; text pack only (vision absent).
   Details: [`docs/HY41FLASH_NATIVE_PACK.md`](docs/HY41FLASH_NATIVE_PACK.md).
 
-### DeepSeek-V4.1-Flash-1214 XeWay Native pack (`xeway-native-plain-v1`, converter/catalog first)
+### DeepSeek-V4.1-Flash-1214 XeWay Native pack (`xeway-native-plain-v1`, Playbook-aligned)
 
 - **Native converter:** `tools/deepseek41_native.py` builds a GGUF-free pack from
   `intel-ai/DeepSeek-V4.1-Flash-1214-MXFP4-AutoRound` (rev `e54d252f…`): lossless `kNativeMxfp4` regroup of the
-  checkpoint's own 40×384 MXFP4 experts, derived `AutoRound4`/`AutoRound3`/`AutoRound2` tiers from the base pack
-  (`--from-pack`, no source required), Q8_0 dense/head, BF16 embedding, Engram tables as the new `MXFP8Rows`
-  row type, `joyai-llm` tokenizer export and computed Engram token map. Streams source shards
-  (`--stream-shards --delete-shards`) so the 510 GB source and ~500 GB pack need not coexist.
+  checkpoint's own 40×384 MXFP4 experts, sensitivity-aware mixed-precision MSE-clipped `INT3`/`INT2` tiers from
+  the base pack (`--from-pack`, protecting boundary layers `blk.0, 1, 38, 39` and interior indexer/KV/Engram/DSpark
+  `down_proj` roles; legacy CLI `--expert-tier INT4` kept out of the catalog), Q8_0 dense/head, BF16 embedding
+  (optional `--embed-format Q8_0`), Engram tables as the `MXFP8Rows` row type, `joyai-llm` tokenizer export and
+  computed Engram token map. Streams source shards (`--stream-shards --delete-shards`) so the 510 GB source and
+  ~500 GB pack need not coexist.
 - **Native engine loading:** `WeightSource`/`XewayMetaView` route `deepseek41` packs through
   `read_model_spec`/`read_deepseek41` and the plain loader; `MXFP8Rows` (`0x5853000B`, E8M0 scale + 32 E4M3
-  codes per 32 values) is registered in the GGUF type geometry, native tensor store and CPU row decoder.
-- **Catalog/TUI:** one XeWay Native family entry (`ds41-autoround-native`) with MXFP4/INT4/INT3/INT2 tiles,
-  `spill_experts` dense/expert split in `model_need()`, streaming local build/derived-tier fetch path, and
-  `tests/test_deepseek41_native.py` synthetic conversion/exactness/streaming tests. Real checkpoint staging and
-  GPU qualification are pending; text trunk only (vision/DSpark absent).
+  codes per 32 values) is registered in the GGUF type geometry, native tensor store and CPU row decoder;
+  `plain_prompt_ds41.cpp` now emits per-layer `progress_tick()` and chunk `progress_beat()` heartbeats for slow
+  file-tier prompts.
+- **Catalog/TUI:** one XeWay Native family entry (`ds41-autoround-native`) with Playbook **MXFP4 / INT3 / INT2**
+  tiles (double-quantized `INT4` dropped; top-level `prebuilt_repo` leak onto derived tiers fixed), `spill_experts`
+  dense/expert split in `model_need()`, conversation-cache/save and expert-profile config defaults, streaming local
+  build/derived-tier fetch path, and `tests/test_deepseek41_native.py` / `tests/test_deepseek41_native_config.py`
+  tests. `MXFP4` is staged publicly (`3baf8add…`, 1–2× B70 smoke PASS); mixed `INT3`/`INT2` Hub staging,
+  model cards, and full GPU qualification remain pending; text trunk only (vision/DSpark absent).
   Details: [`docs/DEEPSEEK41_NATIVE_PACK.md`](docs/DEEPSEEK41_NATIVE_PACK.md).
 
 ## 1.4.0 — 2026-12-23

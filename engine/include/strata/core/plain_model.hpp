@@ -717,7 +717,7 @@ public:
     int drafts() const {
         if (ernie_) return ernie_drafts();
         if (nc_) return nc_drafts();
-        return loop_ ? loop_drafts() : ((tail().has_mtp_ || tail().hy4df_enabled()) ? tail().n_mtp_ : 0);
+        return loop_ ? loop_drafts() : ((tail().has_mtp_ || tail().hy4df_enabled() || tail().dspark_enabled()) ? tail().n_mtp_ : 0);
     }
     /// The resolved rope scaling of the full-attention layers (the file's and the options' meet, load_qwen): the
     /// startup summary reads it.  A GLM-5.3-Flash (nope MLA) keeps the identity (its rotation is none).
@@ -781,7 +781,9 @@ public:
     }
     /// XeMaya: the drafts serve sampled requests too (Hy4-flash: a greedy draft accepted while the window's sampled
     /// token equals it is exact speculative sampling)
-    bool drafts_sampled() const { return tail().hy_ && (tail().has_mtp_ || tail().hy4df_enabled()); }
+    bool drafts_sampled() const {
+        return (tail().hy_ && (tail().has_mtp_ || tail().hy4df_enabled())) || tail().dspark_enabled();
+    }
     /// XeMaya, Hy4-flash: after a prompt window of T tokens at `pos` (forward), the MTP layer over the same positions
     /// (its own cells: the drafts then see the whole prompt); a no-op without drafts
     bool mtp_prompt(const int32_t* tokens, int T, int64_t pos, std::string& err);
@@ -1707,6 +1709,8 @@ private:
         int32_t* h_meta = nullptr;         ///< pinned host: stage_ds41's records, T ints each
         float* h_eng = nullptr;            ///< pinned host: per Engram layer of the stage, T rows of table rows
         float* h_one = nullptr;            ///< pinned host: (1, 0, 0, 0) a token
+        float *h_dkeep = nullptr, *d_dkeep = nullptr;   ///< DS4.1 Engram keep mask (0 on image tokens, 1 on text)
+        int32_t *h_dvl = nullptr, *d_dvl = nullptr;     ///< DS4.1 VL routing mask (1 on image tokens, 0 on text)
         // XeMaya: Hy4-flash's (plain_prompt_hy4flash.cpp); the streams and mixes are GLM's g_hs .. g_y (g_mixes holds
         // hy4flash_hc_mix_split's parts), the low-rank, indexer and Engram rows DeepSeek's and GLM's, the rest here.
         // h_q / h_voT, h_qn / h_latT and h_absT / h_att share their bytes (one before the attention, the other after)
@@ -1940,7 +1944,7 @@ private:
         W eng_kv;
         const float* eng_gate = nullptr;
         W ffn_gate, ffn_up, ffn_down;                    ///< the shared expert
-        const float *router = nullptr, *router_b = nullptr;
+        const float *router = nullptr, *router_b = nullptr, *router_b_vl = nullptr;
         float clamp = 0.0f;
     };
     bool ds_ = false;
@@ -1997,8 +2001,8 @@ private:
     /// The state a sequence carries beyond the rows of its tokens (the rings, the open blocks): save_recurrent's
     std::vector<StatePart> ds41_recurrent_parts() const;
     // per-sequence state (device), per layer of this stage: the raw KV ring; a KV-source layer's open block
-    // (ds41_compress_stream's state) and compressed cache
-    std::vector<float*> d_raw_, d_cstate_, d_comp_;
+    // (ds41_compress_stream's state), its per-step verify rollback history, and compressed cache
+    std::vector<float*> d_raw_, d_cstate_, d_cstate_hist_, d_comp_;
     std::vector<int64_t> d_rows_;                 ///< a KV-source layer's compressed rows (the cache's capacity)
     int64_t d_ring_ = 0, d_score_stride_ = 0, d_blk_stride_ = 0;
     std::vector<int64_t> d_ratios_;               ///< the distinct ratios above 0, at most kDsRatios
@@ -2007,7 +2011,9 @@ private:
     /// position; the candidate blocks visible.  d_meta_ is its device copy
     int32_t *h_dmeta_ = nullptr, *m_dmeta_ = nullptr, *d_meta_ = nullptr;
     int32_t *h_dtok_ = nullptr, *m_dtok_ = nullptr;   ///< mapped: the sequence's tokens (Engram's n-grams)
-    float *h_deng_ = nullptr, *m_deng_ = nullptr;     ///< mapped: per Engram layer of this stage, max_t rows of table rows
+    float *h_deng_ = nullptr, *m_deng_ = nullptr;
+    float *h_dkeep_ = nullptr, *m_dkeep_ = nullptr, *d_dkeep_ = nullptr;
+    int32_t *h_dvl_ = nullptr, *m_dvl_ = nullptr, *d_dvl_ = nullptr;     ///< mapped: per Engram layer of this stage, max_t rows of table rows
     float *h_done_ = nullptr, *m_done_ = nullptr;     ///< mapped: (1, 0, 0, 0) a token: layer 0 reads stream 0
     std::vector<int64_t> d_eng_local_;                ///< the stage's Engram layers
     int d_eng_type_ = -1;
@@ -2024,6 +2030,57 @@ private:
           *d_scores_ = nullptr, *d_bmax_ = nullptr, *d_att_ = nullptr, *d_attT_ = nullptr, *d_oaT_ = nullptr,
           *d_oa_ = nullptr, *d_engr_ = nullptr, *d_engkv_ = nullptr;
     int32_t *d_ids_ = nullptr, *d_cnt_ = nullptr, *d_cand_ = nullptr, *d_ncand_ = nullptr;
+
+    /// DeepSeek-V4.1 DSpark drafter (mtp.0..2 sidecar under <pack>/dspark/): 3 MoE layers (128 lossless MXFP4 experts
+    /// evaluated on the CPU expert pool, 0 VRAM for draft experts), sliding-window KV cache (128), Markov rank-256 head
+    /// and scalar confidence head proposing block_size=5 parallel tokens per step.
+    struct DsSparkLayer {
+        const float *attn_norm = nullptr, *ffn_norm = nullptr;
+        const float *hc_attn_fn = nullptr, *hc_attn_base = nullptr, *hc_attn_scale = nullptr;
+        const float *hc_ffn_fn = nullptr, *hc_ffn_base = nullptr, *hc_ffn_scale = nullptr;
+        const float *q_a_norm = nullptr, *kv_norm = nullptr, *sinks = nullptr;
+        const float *router = nullptr, *router_b = nullptr;
+        W q_a, q_b, kv, o_a, o_b, ffn_gate, ffn_up, ffn_down;
+        float* win_kv = nullptr;   ///< [win][D] F32 sliding-window KV cache of trunk main_x
+    };
+    struct DsSpark {
+        bool active = false;
+        int layers = 0, block_size = 0, max_drafts = 0, noise_id = 128799, markov_rank = 256;
+        int n_expert = 128, n_used = 3, win = 128, n_targets = 0, hc_iters = 20;
+        int64_t ff = 2304, tap_cap = 0;
+        float rms_eps = 1e-20f, hc_eps = 1e-6f, rope_theta = 10000.0f, route_scale = 1.5f, swiglu_limit = 10.0f;
+        bool norm_topk = true;
+        std::vector<int> target_layers;
+        std::vector<DsSparkLayer> lw;
+        W main_proj, markov_head;
+        const float *main_norm = nullptr, *final_norm = nullptr;
+        std::vector<float> conf_w, noise_emb;
+        std::unique_ptr<strata::artifact::NativeTensorStore> store;
+        std::unique_ptr<strata::platform::MappedFile> exp_map;
+        const uint8_t* markov_emb = nullptr;
+        int markov_emb_type = -1;
+        size_t markov_emb_row = 0, exp_blob_bytes = 0;
+        strata::kernels::cpu::NativeFmt exp_fmt;
+        // Device scratch buffers (all tiny: <16 MB total for B=5 + 128-row seed)
+        float *tap_h = nullptr, *seed_tap = nullptr, *seed_x = nullptr, *seed_kv = nullptr;
+        int32_t *seed_pos = nullptr;
+        float *emb = nullptr, *hs = nullptr, *mixes = nullptr, *post = nullptr, *comb = nullptr;
+        float *pre[3] = {nullptr, nullptr, nullptr};
+        float *y = nullptr, *hn = nullptr, *qa = nullptr, *qr = nullptr, *q = nullptr;
+        float *kvr = nullptr, *kv = nullptr, *kv_cat = nullptr, *att = nullptr, *attT = nullptr;
+        float *oaT = nullptr, *oa = nullptr, *mix = nullptr, *ffg = nullptr, *ffu = nullptr;
+        float *shared = nullptr, *rlog = nullptr, *w = nullptr, *moe = nullptr, *x_out = nullptr;
+        float *base_logits = nullptr, *m_emb_d = nullptr, *m_delta = nullptr;
+        int32_t *pos = nullptr, *neg1 = nullptr, *attn_ids = nullptr, *attn_cnt = nullptr, *eids = nullptr;
+        uint8_t* xq = nullptr;
+        std::vector<float> host_emb, host_hn, host_w, host_moe, host_x, host_m_emb, host_logits, host_slots;
+        std::vector<int32_t> host_eids;
+    };
+    DsSpark dspark_;
+    bool load_dspark(std::string& err);
+    bool ds41_dspark_seed(const float* tap_dev, int64_t pos0, int64_t n_tok, strata::gpu::Stream cs, std::string& err);
+    bool ds41_dspark_draft(int32_t anchor, int64_t pos, std::string& err);
+    bool dspark_enabled() const { return ds_ && dspark_.active; }
 
     // XeMaya: Hy4-flash (hy_v4_flash), plain_hy4flash.cpp
     struct HBlock {

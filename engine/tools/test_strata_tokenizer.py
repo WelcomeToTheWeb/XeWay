@@ -398,6 +398,15 @@ class ByteCache(unittest.TestCase):
         with ThreadPoolExecutor(len(texts)) as pool:
             self.assertEqual(list(pool.map(decode, texts)), texts)
 
+    def test_literal_added_token_with_non_byte_unicode(self):
+        # DeepSeek-V4.1 marks literal added tokens like `｜DSML｜` and `<｜deepseek_image｜>` as token_type=1
+        # (non-special), even though they contain full-width Unicode outside GPT-2's byte-level alphabet.
+        tokens = [ST.BYTE_TO_UNICODE[b] for b in range(256)] + ["｜DSML｜", "<｜deepseek_image｜>"]
+        types = [1] * len(tokens)
+        t = ST.Tokenizer(tokens, [], token_types=types)
+        self.assertEqual(t.token_bytes(256), "｜DSML｜".encode("utf-8"))
+        self.assertEqual(t.decode([256, 257], errors="strict"), "｜DSML｜<｜deepseek_image｜>")
+
 
 if __name__ == "__main__":
     unittest.main()

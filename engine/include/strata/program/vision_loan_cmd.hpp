@@ -154,6 +154,23 @@ inline void handle_enc_command(const std::string& line, strata::core::Vision& vi
                 }
                 continue;
             }
+            if (vision_dyn.ds41()) {
+                try {
+                    const int64_t max_tok = eff_max > 0 ? std::min(eff_max, vision_dyn.max_image_tokens())
+                                                        : vision_dyn.max_image_tokens();
+                    const strata::core::vision_prep::Size sz = strata::core::vision_prep::ds41_size(
+                        w, h, patch, vision_dyn.merge(), vision_dyn.min_pixels(), max_tok);
+                    const int64_t patches = (sz.w / patch) * (sz.h / patch);
+                    max_patches = std::max(max_patches, patches);
+                    prepped.push_back({out_path, sz,
+                                       strata::core::vision_prep::ds41_picture_planes(rgba, w, h, sz),
+                                       {}, false, t0});
+                } catch (const std::exception& ex) {
+                    fail = ex.what();
+                    break;
+                }
+                continue;
+            }
             if (vision_dyn.pixtral()) {
                 try {
                     const int64_t max_tok = eff_max > 0 ? eff_max

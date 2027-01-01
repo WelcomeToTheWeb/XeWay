@@ -7478,13 +7478,18 @@ class Service:
             self.debug_log.request({k: v for k, v in rec.items() if not k.startswith("_")})
 
     def _image_markers(self) -> tuple[str, str]:
-        """Return (image_pad_token, vision_start_token) for the active template/tokenizer."""
+        """Return (image_pad_token, vision_start_token) for the active template/tokenizer.
+        An empty vision_start_token means the template emits a bare image placeholder token (DeepSeek-V4.1)."""
         if getattr(self.template, "think_end_glued", False):
             for sfx in ("", ":opensource", ":6124c78e"):
                 pad_s = f"<｜hy_image▁pad{sfx}｜>"
                 start_s = f"<｜hy_image▁start{sfx}｜>"
                 if len(self.tok.encode(pad_s, parse_special=True)) == 1 and len(self.tok.encode(start_s, parse_special=True)) == 1:
                     return pad_s, start_s
+        if getattr(self.template, "call_form", "") == "dsml":
+            ds_pad = "<｜deepseek_image｜>"
+            if len(self.tok.encode(ds_pad, parse_special=True)) == 1:
+                return ds_pad, ""
         return IMAGE_PAD, VISION_START
 
     def debug_prompt(self, ids, keys) -> None:
@@ -8226,7 +8231,7 @@ class Service:
             elif not getattr(self, "glimmer", False):
                 pad_tok_str, start_tok_str = self._image_markers()
                 pad = self.tok.encode(pad_tok_str, parse_special=True)[0]
-                start = self.tok.encode(start_tok_str, parse_special=True)[0]
+                start = self.tok.encode(start_tok_str, parse_special=True)[0] if start_tok_str else None
 
             # Extract video frames and download image URLs outside the FIFO so slow ffmpeg/network I/O never stalls
             # other requests waiting on the GPU.
@@ -8345,7 +8350,7 @@ class Service:
             literal = self.tok.encode(pad_tok_str, parse_special=False)
             out, k = [], 0
             for j, t in enumerate(ids):
-                if t == pad and j > 0 and ids[j - 1] == start:
+                if t == pad and (start is None or (j > 0 and ids[j - 1] == start)):
                     # more pairs than images: text parts that cut both markers apart (the literal marks keep whole
                     # ones text)
                     if k == len(encoded):
@@ -12359,7 +12364,8 @@ def make_handler(svc: Service):
                 # the web app's own files (serve/web): styles, script, icon sprite - same origin, no CDN
                 name = path[len("/web/"):]
                 types = {".css": "text/css; charset=utf-8", ".js": "text/javascript; charset=utf-8",
-                         ".svg": "image/svg+xml", ".png": "image/png"}
+                         ".svg": "image/svg+xml", ".png": "image/png",
+                         ".jpg": "image/jpeg", ".webp": "image/webp"}
                 f = ROOT / "serve" / "web" / name
                 ext = os.path.splitext(name)[1]
                 if "/" in name or "\\" in name or ext not in types or not f.is_file():

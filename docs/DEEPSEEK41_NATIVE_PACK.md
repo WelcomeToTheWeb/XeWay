@@ -26,17 +26,29 @@ Source mapping and quantization:
 - **Experts, MXFP4 (default, lossless):** source `layers.N.ffn.experts.E.w{1,2,3}` compressed-tensors
   MXFP4 pairs (`weight_packed` U8 + E8M0 `weight_scale` per 32) are regrouped into `kNativeMxfp4`
   (`BlockX8`, type `0x58530005`) with w1=gate, w3=up, w2=down, no re-quantization.
-- **Derived INT4 / INT3 / INT2 (`--from-pack`):** built directly from an existing MXFP4 pack's
-  `experts.bin` (decoded from `BlockX8` to float32, then written as `AutoRound4`
-  `0x58530006`, `AutoRound3` `0x58530008` or `AutoRound2` `0x58530009`). The derived pack symlinks
-  the base `tensors.bin`/`tensors.txt`/`model.meta` and copies the tokenizer, so it needs no source
-  checkpoint and no duplicate Engram or dense store. On filesystems that do not support symlinks it
-  falls back to a hardlink or copy of those shared files; the manifest keeps the base SHA-256 for
-  those unchanged files.
+- **Derived mixed INT3 / INT2 (`--from-pack`, Playbook-aligned):** built directly from an existing
+  MXFP4 pack's `experts.bin` using sensitivity-aware mixed precision (`expert_role_tier()`) and
+  vectorized MSE-optimal clipped affine quantization (`tools/autoround_qwen4_native.py`):
+  - **Mixed `INT3`** (`3.425 bpw` avg, `232,720,957,440 B` experts): the 4 boundary layers
+    (`blk.0, 1, 38, 39`) and `down_proj` on the 9 interior critical layers
+    (`blk.2, 8, 14, 20, 24, 28, 32, 36, 37` — all KV sources, lightning indexers, Engram layer 14,
+    and DSpark target 37; `21/120` roles = `17.5%`) stay in **lossless `MXFP4`** (verbatim byte
+    carry-over); the remaining `99` roles use MSE-clipped `AutoRound3` (`0x58530008`).
+  - **Mixed `INT2`** (`2.425 bpw` avg, `164,773,232,640 B` experts): the same `21` protected roles
+    use MSE-clipped `AutoRound3`; the remaining `99` roles use MSE-clipped `AutoRound2` (`0x58530009`).
+  - `--expert-tier INT4` (`AutoRound4`, `0x58530006`) remains available for CLI compatibility only
+    and is **not** offered in the catalog (Playbook Rule #1 forbids double-quantized MXFP4 → RTN INT4).
+  The derived pack symlinks the base `tensors.bin`/`tensors.txt`/`model.meta` and copies the
+  tokenizer, so it needs no source checkpoint and no duplicate Engram or dense store. On filesystems
+  that do not support symlinks it falls back to a hardlink or copy of those shared files; the
+  manifest keeps the base SHA-256 for those unchanged files and records `engine_format: "mixed"`,
+  `primary_format`, per-format `formats`, `min_blob_bytes`, and `derived_from`.
 - **Dense:** MXFP8 projections (`F8_E4M3` + row-wise U8 E8M0 `weight_scale` per 32) are decoded and
   quantized to Q8_0 (or kept exact F32 for the indexer query projection); BF16 sources stay
-  BF16/F32 as the loader expects; the BF16 embedding stays BF16 and the head is Q8_0; the Engram
-  gate is the exact F32 product of `engram.q_weight` and `engram.k_weight`.
+  BF16/F32 as the loader expects; `token_embd.weight` stays BF16 by default (keeping byte-exact
+  compatibility with the staged 212.5 GB `tensors.bin`; `--embed-format Q8_0` is supported for
+  new source builds, saving 0.62 GB); the head is Q8_0; the Engram gate is the exact F32 product
+  of `engram.q_weight` and `engram.k_weight`.
 - **Engram tables:** each layer's `engram.embed.weight` (`F8_E4M3`, [rows, 256]) and
   `engram.embed.scale` (`F8_E8M0`, [rows, 8]) are repacked per 32 values as `MXFP8Rows` (33 bytes:
   one E8M0 scale then 32 E4M3 codes). The two layers (`1`, `14`) are concatenated in order; their
@@ -47,9 +59,16 @@ Source mapping and quantization:
   type, maps added tokens and vocabulary tokens to the compressed Engram token ids (the computed
   compressed vocabulary count is checked against `engram_compressed_vocab_size=99092`) and records
   BOS/EOS/padding ids.
-- **Excluded from the trunk pack:** `mtp.*` (the separate DSpark drafter), `vision.*` / `aligner.*` /
-  `image_*` (vision tower/aligner) and the vision-only `ffn.gate.bias_vl`; the manifest records
-  `dspark.status = absent` and `vision.status = absent`. No tensor of another model is used.
+- **Native Vision Sidecar (`--attach-vision`, `E3`):** `vision.bin` + `vision.txt` (`xeway-native-vision-v1`,
+  `projector_type=deepseek4v`, 970.6 MB, 266 ViT/aligner/sentinel tensors + 40 per-layer `layers.L.ffn.gate.bias_vl`
+  VL routing biases). Extracted from `--model` or directly via HTTP Range requests from HF (~0.97 GB instead of
+  downloading the 510 GB checkpoint) without rewriting `tensors.bin` or `experts.bin`, and preserved automatically by
+  `--from-pack`.
+- **Native DSpark Drafter Sidecar (`--attach-dspark`, `E4`):** `dspark/{config.txt,tensors.bin,tensors.txt,experts.bin}`
+  (`xeway-dspark-native-v1`, ~7.91 GB total: 3 MTP layers, block size 5, Markov rank-256 head, scalar confidence head,
+  Q8_0 dense projections, BF16 host-table `markov_embed`, and 3×128 routed draft experts protected in **lossless
+  `MXFP4` `BlockX8`** per Playbook Rule #4, evaluated on the CPU expert pool with 0 extra VRAM for draft experts).
+  Extracted from `--model` or via HTTP Range requests across the 3 MTP shards (~7.95 GB) and preserved by `--from-pack`.
 
 Streaming build:
 
@@ -59,8 +78,8 @@ python3 tools/deepseek41_native.py \
   --repository intel-ai/DeepSeek-V4.1-Flash-1214-MXFP4-AutoRound \
   --revision e54d252f14cb0022f0b1bf67885e1fc403309cfa \
   --stream-shards --delete-shards
-# derived tier from the MXFP4 base pack (no source checkpoint)
-python3 tools/deepseek41_native.py --from-pack <pack-dir> --out <pack-int4> --expert-tier INT4
+# derived mixed tier from the MXFP4 base pack (no source checkpoint)
+python3 tools/deepseek41_native.py --from-pack <pack-dir> --out <pack-int3> --expert-tier INT3
 ```
 
 `--stream-shards` waits for shard files to appear in sorted filename order while a downloader feeds
@@ -86,7 +105,26 @@ with `--stream-shards --delete-shards` and deleted each source shard after its t
   revision `3baf8adde2083f10ca18f20168d1e1115ea3cece` (all 11 manifest files plus `xeway_model.json`
   were verified against the local manifest sizes and LFS SHA-256 values).
 
-### Real-weight qualification on `xeway-2.0.0` (2026-12-28)
+### Real-weight qualification on `xeway-2.0.0` (2027-01-01, local NVMe — supersedes 2026-12-28 SATA smoke)
+
+- **Machine:** `llmway` (3× Intel Arc Pro B70 32 GB, Xe2 Battlemage, 91.7 GiB RAM, Ubuntu Linux), **local NVMe** (`/home/webadmin/.local/share/xestrata/models`).
+- **Release & Engine:** `xeway-2.0.0`, `/home/webadmin/XeWay/release/xeway-2.0.0/engine/strata` (`xestrata xe0.2.23-3`, SHA-256 `1938ad8a06ff7e442996c413bfff3e5da4c287f327685e3b30449f463b88b1b0`, features include `deepseek41`, `deepseek41-engram`, `deepseek41-vision`, `deepseek41-dspark`).
+- **Evidence:** [`engine/data/records/ds41-native-qual-2027-01-01.json`](../engine/data/records/ds41-native-qual-2027-01-01.json).
+- **Layout:** 3× Arc Pro B70 (`--layer-split 13,26 --split-device 1,2 --max-context 32768 --mmap-experts --expert-cache auto --vram-reserve-mib 512`), `c=1`, greedy (`temp=0`).
+
+| Tier / Pack | Pack Size | Load (3× B70) | Prefill (TTFT) | Decode (`draft=off`) | Decode (DSpark `spec=6, min-p 0.50`) | DSpark Accept | Capabilities Verified |
+|---|---:|---:|---:|---:|---:|---:|---|
+| **`MXFP4`** (lossless) | 510.22 GB | 79.9 s | 9.04 s (17 tok text); 32.51 s (184 tok vision, 1,274 ms CPU encode) | **3.65–3.67 tok/s** | 3.03 tok/s (code) / 1.98 tok/s (parity `min-p 0`) | **80.0%** (`36/45`, code) / 71.4% (`5/7`, cap) | **PASS:** 3-card watchdog fix; synthetic + real 748B greedy parity (`exact=True`); Vision (`"The square is red and the number inside it is 42."`); DSML tool call (`get_weather(city="Tokyo")`) |
+| **`INT3`** (Playbook mixed) | 454.17 GB | 151.4 s | 7.63 s (17 tok) | **2.39 tok/s** (code) / 2.08 tok/s (cap) | 1.58 tok/s (code) | **78.3%** (`36/46`, code) | **PASS:** coherent text & Python Fibonacci; lossless MXFP4 DSpark sidecar active |
+| **`INT2`** (Playbook mixed) | 386.22 GB | 114.2 s | 3.60 s (17 tok) | **3.85 tok/s** (code) / 3.84 tok/s (cap) | 3.18 tok/s (code) | **97.1%** (`33/34`, code) | **PASS:** coherent text & clean iterative Fibonacci; lossless MXFP4 DSpark sidecar active |
+
+**Key findings from the 2027-01-01 qualification window:**
+1. **3-card watchdog fix verified (`PASS`):** per-layer `progress_tick()` / `progress_beat()` in `plain_prompt_ds41.cpp` completely resolved the 2026-12-28 3-card `watchdog_stall` across all three tiers (`MXFP4`, `INT3`, `INT2`).
+2. **DSpark exactness & SSD-spill trade-off:** both synthetic GPU rollback parity (`ratio=2` compressor `d_cstate_` snapshots across odd & even prompts, 24/24 tokens) and real 748B `MXFP4` greedy parity (`draft=off` vs `draft=mtp spec=6 spec_min_p=0`) matched bit-for-bit (`exact=True`), reaching **78.3%–97.1%** acceptance on real prompts and cutting NVMe read bytes per token by ~30% (`2,980` vs `4,255 MB/tok` on `MXFP4`). On 3× 32 GB cards where routed experts still spill to NVMe, `draft=off` remained slightly faster in tok/s than `spec=6` because verifying 6 rows activates more unique cold SSD experts per step; DSpark pays off most when experts stay VRAM/RAM-resident (4–8 cards or larger RAM).
+3. **Native Vision (`E3`) & DSML Tool Calling (`E6`) verified end to end:** CPU `xestrata-vision` encoded a 336×336 test image in `1,274 ms` (`184` tokens), `GENI` on 3× B70 `MXFP4` answered `"The square is red and the number inside it is 42."`, and a live weather prompt emitted a valid `<｜DSML｜ calls>` invocation parsed by `serve/dsml.py` into `('get_weather', {'city': 'Tokyo'})` (also surfacing and fixing a `strata_tokenizer.py` decode `KeyError` on DeepSeek's literal `｜DSML｜` added token `128825`).
+4. **Still unmeasured:** 24-question fixed quality probe, long-context needle at 131K–1M, multi-turn `/v1/chat/completions` soak, and Alchemist / smaller-VRAM hardware shapes.
+
+#### Earlier 2026-12-28 SATA SSD smoke run (historical, superseded above)
 
 Engine: `/home/webadmin/XeWay/release/xeway-2.0.0/engine/strata`, SHA-256
 `eca3a8c996320470f65995455311b831c5d407b62088924165425da8ebe78dd4` (`main` commit `69f3227740e5`,
@@ -125,12 +163,17 @@ recorded yet.
 
 One XeWay Native family entry (`ds41-autoround-native`, group `ds41`) has `author: "XeWay Native"`,
 `kind: "native"`, `local: true`, `local_kind: "native-pack"`, `tier: "MXFP4"` and `quants`
-`MXFP4`, `INT4`, `INT3`, `INT2`; existing Unsloth/ISTA/AtomicChat GGUF entries are unchanged.
+`MXFP4`, `INT3`, `INT2` (double-quantized `INT4` removed per [INTEL_QUANTIZATION_PLAYBOOK.md](INTEL_QUANTIZATION_PLAYBOOK.md)
+Rule #1); existing Unsloth/ISTA/AtomicChat GGUF entries are unchanged.
 `model_need()` splits `dense.pool_bytes` from `experts.bytes` for `spill_experts` families so the
-planner/tier estimate treats dense weights as VRAM-resident and experts as VRAM/RAM/SSD. The local
-fetch path streams the checkpoint shards through the converter with `--stream-shards
---delete-shards`, gates disk use on `pack + one source shard + headroom`, and builds derived tiers
-from the base pack. TUI card counts include `deepseek41` and plain native families.
+planner/tier estimate treats dense weights as VRAM-resident and experts as VRAM/RAM/SSD. Prebuilt
+Hub pins are scoped per tier (`native_pack.tiers["MXFP4"]` only until `INT3`/`INT2` are rebuilt
+under the Playbook and staged) so derived tiers never inherit the base repo. Generated configs
+include `--mmap-experts`, `--expert-cache auto`, `--vram-reserve-mib 512`, `--conversation-cache-*`,
+`--conversation-save`, `--expert-profile-save`, and `--expert-usage`. The local fetch path streams
+the checkpoint shards through the converter with `--stream-shards --delete-shards`, gates disk use
+on `pack + one source shard + headroom`, and builds derived tiers from the base pack. TUI card
+counts include `deepseek41` and plain native families.
 
 ## Tests
 
@@ -154,12 +197,31 @@ layers and the head, and returned a token id (the FP16 prompt fallback routes cu
 formats through the iq dequant kernels; the int8 element-wise prompt path is used where the GPU
 finds it faster). Real-weight qualification is still pending.
 
-## Open items
+## Playbook audit & upgrade (2027-01-01)
 
-- Derived INT4/INT3/INT2 tier builds and Hub staging are in progress; catalog pins and byte sizes
-  are updated when each real manifest is verified.
-- 3-card prompt-path `watchdog_stall` (GPU copy; exit 3) is open; 1- and 2-card MXFP4 smoke runs
-  passed. No real-weight run of the derived tiers, fixed quality probe, long-context needle or
-  Alchemist/smaller-VRAM shape is recorded yet.
-- DeepSeek-V4.1 vision projector and DSpark drafter in the native pack.
-- Any throughput/quality numbers await real-weight measurement on Intel Arc.
+Audited `tools/deepseek41_native.py`, the `ds41-autoround-native` catalog entry, `plain_prompt_ds41.cpp`,
+and the staged Hugging Face repositories against [INTEL_QUANTIZATION_PLAYBOOK.md](INTEL_QUANTIZATION_PLAYBOOK.md):
+
+- **Converter (`tools/deepseek41_native.py`):** upgraded to sensitivity-aware mixed-precision MSE-clipped
+  `INT3` (21 lossless `MXFP4` + 99 MSE-`AutoRound3` roles = `232,720,957,440 B` experts) and `INT2`
+  (21 MSE-`AutoRound3` + 99 MSE-`AutoRound2` roles = `164,773,232,640 B` experts), per-layer `xs1`
+  layouts, verbatim `MXFP4` carry-over on protected roles, Playbook manifest `formats`/`primary_format`/
+  `min_blob_bytes`/`derived_from`, and optional `--embed-format Q8_0`.
+- **Catalog & fetch (`xeway`):** removed double-quantized `INT4` tile (Playbook Rule #1); fixed a bug
+  where top-level `native_pack.prebuilt_repo` caused `INT3`/`INT2` fetches to download the `MXFP4` repo
+  instead of deriving; updated `INT3`/`INT2` `pack_bytes` to the mixed-precision totals; wired
+  `--vram-reserve-mib 512`, conversation cache/save, and `--expert-profile-save` into
+  `write_plain_native_config`.
+- **Engine (`plain_prompt_ds41.cpp`):** added per-layer `progress_tick()` and chunk `progress_beat()`
+  heartbeats (matching `plain_prompt_hy4flash.cpp`) so slow file-tier prompts are not misclassified as
+  stalled layers by the serve watchdog (awaiting frozen release rebuild + 3-card re-test).
+- **Published Hugging Face repositories (2027-01-01 — all public, Playbook-compliant, Basalt cards, native Vision + lossless MXFP4 DSpark included):**
+  - `XeWay/DeepSeek-V4.1-Flash-1214-AutoRound-Native-MXFP4` (`public`, rev `3686043b0827aa0b4961a05eacd503cbae4cb3fc`, `510,223,507,524 B` = 510.22 GB, 20 files).
+  - `XeWay/DeepSeek-V4.1-Flash-1214-AutoRound-Native-INT3` (`public`, rev `a2d2fef8aba13b77af26c8f918d8e81256945654`, `454,166,635,455 B` = 454.17 GB, 20 files — mixed `3.425 bpw` avg: 21 lossless `MXFP4` + 99 MSE-clipped `AutoRound3` roles).
+  - `XeWay/DeepSeek-V4.1-Flash-1214-AutoRound-Native-INT2` (`public`, rev `0595e2ab472070979bde725dc686016cb60b2774`, `386,218,910,640 B` = 386.22 GB, 20 files — mixed `2.425 bpw` avg: 21 MSE-clipped `AutoRound3` + 99 MSE-clipped `AutoRound2` roles; replaces earlier private uniform-RTN build).
+
+## Open items (remaining after 2027-01-01 GPU qualification)
+
+- Fixed 24-question quality probe, long-context needle (131K–1M), multi-turn HTTP `/v1/chat/completions` soak, and Alchemist / smaller-VRAM (12–24 GB) hardware qualification runs.
+- Multi-chat batching (`E5`, currently `max_par: 1`) and INT8 KV cache (`E7`, currently FP16 6,400 B/tok).
+- DSpark adaptive window / SSD-residency auto-gating so NVMe-spilling 1–3 card setups avoid unnecessary verify fan-out while VRAM/RAM-resident 4–8 card setups automatically run full DSpark `spec=6`.

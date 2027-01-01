@@ -21,9 +21,11 @@ namespace strata::kernels {
 /// The sqrt-softplus router (build_moe_ffn, gating SQRT_SOFTPLUS with exp_probs_b): p = sqrt(softplus(logits)),
 /// softplus(x) = x above 20 else log(1 + exp(x)); the k experts with the largest p + bias (ties to the lower index);
 /// weights p of those, divided by (their sum + 1e-20) when `norm` (DeepSeek-V4.1's model.py), times `scale`.
+/// When `bias_vl` and `vl_mask` (int32[T], nonzero for image-span tokens) are given, image tokens use `bias_vl`.
 /// logits [T][E] (F32 accumulated), bias [E]; ids, weights [T][k].  k <= 32.
 void ds41_router(const float* logits, const float* bias, int n_tokens, int n_expert, int k, bool norm, float scale,
-                 int32_t* ids, float* weights, void* stream);
+                 int32_t* ids, float* weights, void* stream, const float* bias_vl = nullptr,
+                 const int32_t* vl_mask = nullptr);
 
 /// The pre-mix of the mHC streams (build_hc_mixes' `pre`): pre[t][s] = sigmoid(mix[s] scale[0] / rms(x[t]) + base[s])
 /// + hc_eps, rms over the token's 4N stream values (eps `rms_eps`).  DeepSeek-V4.1 applies it one sub-layer later
@@ -33,6 +35,11 @@ void ds41_hc_pre_weights(const float* x, const float* mixes, const float* scale,
 
 /// y[t][d] = sum_s pre[t][s] x[t][s][d] (build_hc_pre with given weights).  x [T][4][N], pre [T][4], y [T][N].
 void ds41_hc_collapse(const float* x, const float* pre, float* y, int64_t n_embd, int64_t n_tokens, void* stream);
+
+/// Mean across the four mHC streams into a strided tap buffer (DSpark target layer taps, model.py `h.mean(dim=2)`):
+/// out[t * out_stride + out_off + d] = 0.25 * sum_{s=0..3} x[(t * 4 + s) * n_embd + d].
+void ds41_hc_mean(const float* x, float* out, int64_t n_embd, int64_t n_tokens, int64_t out_stride, int64_t out_off,
+                  void* stream);
 
 /// The KV compressor of one block of `ratio` positions (build_attention41): c[d] = sum_j v[j][d] softmax_j(s[j][d]),
 /// then RMSNorm with weight `w` (eps `eps`).  v, s [B][ratio][D] (the block's rows of the compressor's kv and gate
@@ -133,8 +140,11 @@ void ds41_block_pos(const int32_t* pos, int ratio, int32_t* block_pos, int32_t* 
 /// rows of the block left open after the window.  v, s [T][D] (the compressor's kv and gate projections; s null for
 /// ratio 1); state [ratio - 1][2][D] (kv row, gate row of the open block's positions, in order; unused for ratio 1);
 /// out [T][D].  ratio <= 8.
+/// When `state_hist` is non-null (size `n_tokens * (ratio - 1) * 2 * dim` floats), snapshots the exact post-step open-
+/// block state after each token t in [0, n_tokens) before advancing `state`, so speculative verify rollback is exact.
 void ds41_compress_stream(const float* v, const float* s, float* state, const int32_t* pos, const float* w, float eps,
-                          int ratio, int64_t dim, int64_t n_tokens, float* out, void* stream);
+                          int ratio, int64_t dim, int64_t n_tokens, float* out, void* stream,
+                          float* state_hist = nullptr);
 
 /// The closed blocks' rows into the compressed cache: for a token with (pos + 1) % ratio == 0, row
 /// (pos + 1) / ratio - 1 of comp [rows][D + Di] = [lat[t] | ik[t]] (a row past `rows` is not written).

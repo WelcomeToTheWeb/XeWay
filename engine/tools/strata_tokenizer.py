@@ -967,12 +967,11 @@ class Tokenizer:
             for ch in self.tokens[i]:
                 v = UNICODE_TO_BYTE.get(ch)
                 if v is None:
-                    # XeMaya: a control or user-defined token is its text as written (llama.cpp's token_to_piece):
-                    # Hy4-flash's `<｜hy_end｜>` has full-width bars, which no byte maps to
-                    if self.token_types is not None and i < len(self.token_types) and self.token_types[i] in (3, 4):
-                        raw = bytearray(self.tokens[i].encode("utf-8"))
-                        break
-                    raise KeyError("token %d contains a character outside the byte alphabet: %r" % (i, ch))
+                    # XeMaya/XeWay: control, user-defined, and literal added tokens (e.g. Hy4-flash `<｜hy_end｜>`,
+                    # DeepSeek-V4.1 `｜DSML｜` / `<｜User｜>` / `<｜deepseek_image｜>`) carry raw Unicode outside the
+                    # GPT-2 byte alphabet and decode directly as UTF-8 (matching HF ByteLevel & llama.cpp).
+                    raw = bytearray(self.tokens[i].encode("utf-8"))
+                    break
                 raw.append(v)
             b = cache[i] = bytes(raw)
         return b

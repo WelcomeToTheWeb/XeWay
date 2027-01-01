@@ -169,11 +169,11 @@ void qi_pixtral_merge16(const float* x, int64_t gh, int64_t gw, int64_t merge, i
     finish(stream, e, "qi_pixtral_merge16");
 }
 
-void qi_gelu_erf16(const float* x, int64_t n, uint16_t* y16, void* stream) {
+void qi_gelu_erf16(const float* x, int64_t n, uint16_t* y16, void* stream, bool bf16) {
     if (n <= 0) return;
     const auto e = queue_for(stream).parallel_for(sycl::range<1>((size_t) n), [=](sycl::id<1> i) {
         const float v = x[i];
-        y16[i] = hf_sat(gelu_erf(v));
+        y16[i] = pack16(gelu_erf(v), bf16);
     });
     finish(stream, e, "qi_gelu_erf16");
 }

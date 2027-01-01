@@ -1681,6 +1681,11 @@ bool PlainModel::record_mtp_hy4flash(int T, strata::gpu::Stream cs, std::string&
 
 bool PlainModel::mtp_prompt(const int32_t* tokens, int T, int64_t pos, std::string& err) {
     PlainModel& t = tail();
+    if (t.dspark_enabled()) {
+        if (T < 1) return true;
+        const OnDevice on(t.dev_);
+        return t.ds41_dspark_seed(t.dspark_.tap_h, pos, T, t.cs_, err);
+    }
     if (!t.hy_ || !t.has_mtp_ || t.n_snap_ < 1 || T < 1) return true;
     const OnDevice on(t.dev_);
     const int64_t N = t.spec_.n_embd;

@@ -46,7 +46,7 @@ and VRAM sizes. NVIDIA and AMD are out of scope. See the
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | [Qwen4-35B-A3B](#qwen4-35b-a3b) | `engine-qwen4_35b_a3b/` | 1 | 32 GB+ | 118–128 tok/s (MTP) | 3,273 tok/s | images + video | 1M |
 | [Qwen3.8 Flash-Next](#qwen38-flash-next) | `engine/` | 1–2 | 48–64 GB | 71–94 tok/s (MTP) | 1,567–1,700 tok/s | images + video* | 256K |
-| [DeepSeek-V4.1-Flash-1214](#deepseek-v41-flash-1214) | `engine/` (2.0.0+ native; GGUF 1.4.0+) | 1–N (1–2 measured) | 32 GB+ | smoke 0.37 tok/s (1–2× B70, SSD-streamed) | smoke TTFT 38–48 s (18 tok) | — (engine gap) | 1M |
+| [DeepSeek-V4.1-Flash-1214](#deepseek-v41-flash-1214) | `engine/` (2.0.0+ native; GGUF 1.4.0+) | 1–N (1–3 measured) | 32–96 GB+ | 3.65–3.85 tok/s (3× B70 NVMe, MXFP4/INT2); 2.39 tok/s (INT3) | TTFT 3.6–9.0 s (17 tok, 3× B70 NVMe) | images (Native `deepseek41-vision`) | 1M |
 | [Hy4.1-Flash (AngelSlim)](#hy41-flash-angelslim) | `engine/` (`xeway-1.3.2-hy41`, BUILDINFO `hy4flash`, `hy4flash-mtp`) | 1–3+ (dynamic 1..N fit) | 64–96 GB+ | 23–26 tok/s (3× B70 MTP; up to 43 tok/s warm); 20–22 tok/s base | 321–397 tok/s (3× B70); 40–98 tok/s (2× B70) | blocked: no pinned projector (image gen ✓) | 128K verified (1M metadata) |
 | [NemoChonk Nano](#nemochonk-nano) | `engine/` (1.2.0+) | 2 | 16 GB+ | 79–93 tok/s (MTP; +5–13% in 1.3.0) | 2,146–2,929 tok/s | — | 128K |
 | [Muse Glimmer 1.5](#muse-glimmer-15-experimental) (experimental) | `engine/` (1.3.0, BUILDINFO `glimmer`) | 1–2 | 32 GB+ | 31–35 tok/s base, 36–48 tok/s (DFlash2) | 1,370–1,510 tok/s (19K–125K) | images + video (GPU/dynamic) | 128K verified (1M metadata) |
@@ -447,17 +447,34 @@ tier, in RAM, or in the file itself, which is what `--mmap-experts` is for. So e
 how fast depends on how many of its experts are in RAM rather than read from the SSD. The Engram table (60–366 GiB)
 never needs VRAM or RAM: it is a lookup, one row a token.
 
-✓ Text · ✗ Vision (engine gap) · ✗ Drafts (engine gap) · ✗ Batching: **one chat at a time**
+✓ Text · ✓ Vision (XeWay Native `deepseek41-vision`) · ✓ DSpark drafts (XeWay Native `deepseek41-dspark`) · ✓ DSML tool calls · ✗ Batching: **one chat at a time**
 
-Three limits are the engine's, not the model's, and each has a ticket in
-[docs/DEEPSEEK_V41_FLASH_1214_IMPLEMENTATION.md](docs/DEEPSEEK_V41_FLASH_1214_IMPLEMENTATION.md): pictures
-(`plain_generate.cpp`'s `--vision` allowlist does not name `deepseek41`, though every repository ships a 0.97 GB
-projector), the DSpark draft (8.5 GB a copy; no `--draft` value takes it), and more than one chat (the block has no
-batch slots). The GGUF families below have not been run on this machine yet — the smallest GGUF build is 217 GB — so
-their figures are artifact sizes and the engine's own allocation, not measurements. A GGUF-free **XeWay Native**
-pack (`ds41-autoround-native`, MXFP4 with derived INT4/INT3/INT2 tiers) is built and staged; its MXFP4 base tier
-loaded and answered a short prompt on 1 and 2 Arc Pro B70 cards (smoke only, 0.37 tok/s with most experts streamed
-from the SSD), while the 3-card prompt path hits an engine GPU-copy watchdog stall and remains open/unqualified.
+On **XeWay Native (`ds41-autoround-native`)**, native 32-layer `deepseek4v` vision (`vision.{bin,txt}`, 0.97 GB), the
+3-layer lossless-MXFP4 DSpark drafter (`dspark/`, 7.94 GB), and DSML tool calling are implemented and GPU-qualified on
+3× Intel Arc Pro B70 (local NVMe, `xeway-2.0.0`, engine SHA-256 `1938ad8a06ff7e44…`, record
+`engine/data/records/ds41-native-qual-2027-01-01.json`): `MXFP4` decoded at **3.65–3.67 tok/s** (`draft=off`; **80.0%**
+DSpark acceptance, bit-exact greedy parity, Vision `"The square is red and the number inside it is 42."`, DSML
+`get_weather(city="Tokyo")`), Playbook mixed `INT3` at **2.39 tok/s** (**78.3%** DSpark acceptance), and Playbook
+mixed `INT2` at **3.85 tok/s** (**97.1%** DSpark acceptance). Remaining open limits are batching (`max_par: 1`, `E5`),
+FP16-only KV (`E7`), GGUF `mmproj`/DSpark loading, and longer-context / Alchemist qualification runs (tracked in
+[docs/DEEPSEEK_V41_FLASH_1214_IMPLEMENTATION.md](docs/DEEPSEEK_V41_FLASH_1214_IMPLEMENTATION.md)).
+
+### DeepSeek-V4.1-Flash-1214 XeWay Native (AutoRound, Playbook-aligned)
+
+`ds41-autoround-native` · XeWay Native pack (`xeway-native-plain-v1`) · source: `intel-ai/DeepSeek-V4.1-Flash-1214-MXFP4-AutoRound` (rev `e54d252f…`) · MIT
+
+One self-contained GGUF-free native pack per tier (`xeway_model.json`, `model.meta`, `tensors.bin` with Q8_0 dense/head
+and streamed `MXFP8Rows` Engram, `experts.bin` + `native_experts.txt`, native `joyai-llm` tokenizer, 0.97 GB native
+`deepseek4v` vision sidecar, and 7.94 GB lossless-MXFP4 DSpark drafter sidecar). Double-quantized `INT4` is omitted per
+[`docs/INTEL_QUANTIZATION_PLAYBOOK.md`](docs/INTEL_QUANTIZATION_PLAYBOOK.md):
+
+| Quant | Download | Dense / Engram / Experts | Hub Repository | 3× Arc Pro B70 (32K, local NVMe, `xeway-2.0.0`) |
+| --- | ---: | --- | --- | --- |
+| MXFP4 (default) | 510.22 GB | 9.1 / 188.8 / 268.9 GiB | [`XeWay/DeepSeek-V4.1-Flash-1214-AutoRound-Native-MXFP4`](https://huggingface.co/XeWay/DeepSeek-V4.1-Flash-1214-AutoRound-Native-MXFP4) (`3686043b…`) | Load 79.9 s; **3.65–3.67 tok/s** (`draft=off`); DSpark 80.0% acc (`exact=True`); Vision + DSML PASS |
+| INT3 | 454.17 GB | 9.1 / 188.8 / 216.7 GiB | [`XeWay/DeepSeek-V4.1-Flash-1214-AutoRound-Native-INT3`](https://huggingface.co/XeWay/DeepSeek-V4.1-Flash-1214-AutoRound-Native-INT3) (`a2d2fef8…`) | Load 151.4 s; **2.39 tok/s** (`draft=off`); DSpark 78.3% acc; mixed MSE-clipped `3.425 bpw` avg |
+| INT2 | 386.22 GB | 9.1 / 188.8 / 153.5 GiB | [`XeWay/DeepSeek-V4.1-Flash-1214-AutoRound-Native-INT2`](https://huggingface.co/XeWay/DeepSeek-V4.1-Flash-1214-AutoRound-Native-INT2) (`0595e2ab…`) | Load 114.2 s; **3.85 tok/s** (`draft=off`); DSpark 97.1% acc; mixed MSE-clipped `2.425 bpw` avg |
+
+Details: [`docs/DEEPSEEK41_NATIVE_PACK.md`](docs/DEEPSEEK41_NATIVE_PACK.md).
 
 ### DeepSeek-V4.1-Flash-1214 (Unsloth UD)
 

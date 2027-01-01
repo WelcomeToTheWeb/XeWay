@@ -675,27 +675,25 @@ class NemoChonkNativeVariant(unittest.TestCase):
         self.assertEqual(e["arch"], "nemochonk")
         self.assertEqual(e["title"], "NemoChonk Nano 95B-A7B XeWay Native AutoRound")
         self.assertEqual(e["tier"], "MXFP4")
-        self.assertEqual(list(e["quants"]), ["MXFP4", "INT4", "INT3", "INT2"])
+        self.assertEqual(list(e["quants"]), ["MXFP4", "INT3", "INT2"])
         ap = e["native_pack"]
         self.assertEqual(ap["repo"], "urakozz/NemoChonk-Nano-95B-A7B-Preview-W4A16-g64-AutoRound")
         self.assertEqual(ap["revision"], "0014ce4321ab80f8347e16149e6bddeae0a8c6de")
         self.assertEqual(ap["config_file"], "params.json")
         self.assertEqual(ap["converter"], "tools/nemochonk_native.py")
         self.assertEqual(ap["tiers"]["MXFP4"]["dir"], "intel-NemoChonk-Nano-95B-A7B-W4A16-AutoRound-native-mxfp4")
-        self.assertEqual(ap["tiers"]["INT4"]["dir"], "intel-NemoChonk-Nano-95B-A7B-W4A16-AutoRound-native")
         self.assertEqual(ap["tiers"]["INT3"]["dir"], "intel-NemoChonk-Nano-95B-A7B-AutoRound-native-int3")
         self.assertEqual(ap["tiers"]["INT2"]["dir"], "intel-NemoChonk-Nano-95B-A7B-AutoRound-native-int2")
         self.assertTrue(ap["tiers"]["MXFP4"]["prebuilt_repo"].endswith("-MXFP4"))
-        self.assertTrue(ap["tiers"]["INT4"]["prebuilt_repo"].endswith("-INT4"))
         self.assertTrue(ap["tiers"]["INT3"]["prebuilt_repo"].endswith("-INT3"))
         self.assertTrue(ap["tiers"]["INT2"]["prebuilt_repo"].endswith("-INT2"))
-        for tier in ("MXFP4", "INT4", "INT3", "INT2"):
+        for tier in ("MXFP4", "INT3", "INT2"):
             self.assertEqual(len(ap["tiers"][tier]["prebuilt_revision"]), 40)
         self.assertEqual(X.native_pack_estimate(e), (60447863241, ap["pack_bytes"]))
         sizes = X.hf_sizes(e)
-        self.assertEqual([t["tier"] for t in sizes], ["MXFP4", "INT4", "INT3", "INT2"])
+        self.assertEqual([t["tier"] for t in sizes], ["MXFP4", "INT3", "INT2"])
         self.assertEqual([t["id"] for t in sizes],
-                         ["xeway-nemochonk-autoround-native", "xeway-nemochonk-autoround-native-int4",
+                         ["xeway-nemochonk-autoround-native",
                           "xeway-nemochonk-autoround-native-int3", "xeway-nemochonk-autoround-native-int2"])
         for t in sizes:
             self.assertFalse(t["installed"])

@@ -224,6 +224,49 @@ std::string hy4_vision_canonical_name(const std::string& name, bool& known) {
     return name;
 }
 
+// Source-name -> canonical DeepSeek-V4.1-Flash (deepseek4v) vision graph name.
+// Ignores optional VL routing biases (layers.*.ffn.gate.bias_vl), which PlainModel::load_ds41 reads directly.
+std::string ds41_vision_canonical_name(const std::string& name, bool& known) {
+    known = true;
+    if (name == "vision.patch_embed.proj.weight") return "v.patch_embd.weight";
+    if (name == "vision.patch_embed.proj.bias") return "v.patch_embd.bias";
+    if (name == "vision.norm.weight") return "v.post_ln.weight";
+    if (name == "aligner.w1.weight") return "mm.1.weight";
+    if (name == "aligner.w1.bias") return "mm.1.bias";
+    if (name == "aligner.w2.weight") return "mm.2.weight";
+    if (name == "aligner.w2.bias") return "mm.2.bias";
+    if (name == "image_start") return "v.token_embd.img_start";
+    if (name == "image_end") return "v.token_embd.img_end";
+    if (name == "image_newline") return "v.image_newline";
+    static const std::string pfx = "vision.blocks.";
+    if (name.rfind(pfx, 0) == 0) {
+        size_t pos = pfx.size();
+        size_t dot = name.find('.', pos);
+        if (dot != std::string::npos && dot > pos) {
+            const std::string idx = name.substr(pos, dot - pos);
+            const std::string rest = name.substr(dot + 1);
+            bool digits = !idx.empty();
+            for (char c : idx) if (!std::isdigit((unsigned char) c)) digits = false;
+            if (digits) {
+                static const std::map<std::string, const char*> tails = {
+                    {"norm1.weight", "ln1.weight"},
+                    {"norm2.weight", "ln2.weight"},
+                    {"attn.wqkv.weight", "attn_qkv.weight"},
+                    {"attn.wqkv.bias", "attn_qkv.bias"},
+                    {"attn.wo.weight", "attn_out.weight"},
+                    {"attn.wo.bias", "attn_out.bias"},
+                    {"mlp.w1.weight", "ffn_gate_up.weight"},
+                    {"mlp.w2.weight", "ffn_down.weight"},
+                };
+                const auto it = tails.find(rest);
+                if (it != tails.end()) return "v.blk." + idx + "." + it->second;
+            }
+        }
+    }
+    known = false;
+    return name;
+}
+
 bool is_strata_file(const std::string& path) {
     std::FILE* f = std::fopen(path.c_str(), "rb");
     if (f == nullptr) return false;
@@ -1034,6 +1077,112 @@ void Vision::build_hy4_vit(const std::unordered_map<std::string, VitTensor>& ten
     weight_bytes_ += (uint64_t) out_dim_ * 4;
 }
 
+// DeepSeek-V4.1-Flash (deepseek4v) ViT + 3x3 aligner from canonical native-vision tensors:
+// 32 RMSNorm + NeoX 2D-RoPE + SwiGLU blocks, final RMSNorm, 3x3 zero-padded unfold + GELU(erf) 2-layer aligner,
+// and learned reading-order sentinels (image_start, image_newline, image_end).
+void Vision::build_ds41_vit(const std::unordered_map<std::string, VitTensor>& tensors, const std::string& path,
+                            int64_t layers) {
+    if (C_ <= 0 || heads_ <= 0 || patch_ <= 0 || merge_ <= 1) throw std::runtime_error("vision: bad shape in " + path);
+    hd_ = C_ / heads_;
+    if (hd_ > 128 || hd_ % 4 != 0) throw std::runtime_error("vision: head size " + std::to_string(hd_));
+    ds41_ = true;
+    pixtral_ = false;
+    hy4_ = false;
+    has_cls_ = false;
+    neox_rope_ = true;
+    gelu_erf_mlp_ = true;
+    align_corners_ = false;
+
+    auto find = [&](const std::string& name) -> const VitTensor& {
+        const auto it = tensors.find(name);
+        if (it == tensors.end()) throw std::runtime_error("vision: missing tensor " + name + " in " + path);
+        return it->second;
+    };
+    auto get_f32 = [&](const std::string& name) -> std::vector<float> {
+        const VitTensor& vt = find(name);
+        if (!weight_type_ok(vt.type)) throw std::runtime_error("vision: bad dtype for " + name);
+        std::vector<float> out((size_t) elements(vt.shape));
+        for (size_t i = 0; i < out.size(); ++i) out[i] = weight_at(vt.data, vt.type, i);
+        return out;
+    };
+    auto s_rms = [&](const std::string& pfx) -> Norm {
+        const std::vector<float> w = get_f32(pfx + ".weight");
+        if ((int64_t) w.size() != C_) throw std::runtime_error("vision: " + pfx + " RMSNorm size mismatch");
+        return {upload_f32(w.data(), C_), nullptr};
+    };
+    auto s_lin = [&](const std::string& pfx, int64_t want_n, int64_t want_k, bool as_bf16 = true) -> W {
+        const VitTensor& vt = find(pfx + ".weight");
+        if (vt.shape.size() != 2) throw std::runtime_error("vision: bad linear " + pfx);
+        const int64_t n = vt.shape[0], k = vt.shape[1];
+        if ((want_n > 0 && n != want_n) || (want_k > 0 && k != want_k))
+            throw std::runtime_error("vision: " + pfx + " shape " + std::to_string(n) + "x" +
+                                     std::to_string(k) + " does not match its metadata");
+        const std::vector<float> w = get_f32(pfx + ".weight");
+        const float* b = nullptr;
+        std::vector<float> bv;
+        if (tensors.find(pfx + ".bias") != tensors.end()) {
+            bv = get_f32(pfx + ".bias");
+            if ((int64_t) bv.size() != n) throw std::runtime_error("vision: " + pfx + ".bias size mismatch");
+            b = bv.data();
+        }
+        return linear_from_f32(n, k, w.data(), b, as_bf16);
+    };
+
+    const int64_t pk = 3 * patch_ * patch_;
+    const std::vector<float> pw = get_f32("v.patch_embd.weight");
+    const std::vector<float> pb = get_f32("v.patch_embd.bias");
+    if ((int64_t) pw.size() != C_ * pk || (int64_t) pb.size() != C_)
+        throw std::runtime_error("vision: ds41 patch_embed shape mismatch");
+    if (pool_) {
+        patch16_ = linear_from_f32(C_, pk, pw.data(), pb.data());
+    } else {
+        weight_bytes_ += (uint64_t) (C_ * pk) * 2;
+        if (!dry_) {
+            std::vector<uint16_t> h((size_t) (C_ * pk));
+            for (size_t i = 0; i < h.size(); ++i) h[i] = kernels::bf16_from_f32(pw[i]);
+            patch_w_ = upload_f16_dev(h.data(), (int64_t) h.size());
+            patch_b_ = upload_f32(pb.data(), C_);
+        } else {
+            weight_bytes_ += (uint64_t) C_ * 4;
+        }
+    }
+    pre_ln_ = {};
+    layers_.clear();
+    layers_.reserve((size_t) layers);
+    for (int64_t i = 0; i < layers; ++i) {
+        const std::string p = "v.blk." + std::to_string(i) + ".";
+        Layer l;
+        l.ln1 = s_rms(p + "ln1");
+        l.ln2 = s_rms(p + "ln2");
+        l.qkv = s_lin(p + "attn_qkv", 3 * C_, C_, /*as_bf16=*/true);
+        l.o = s_lin(p + "attn_out", C_, C_, /*as_bf16=*/false);
+        if (tensors.find(p + "ffn_gate_up.weight") != tensors.end()) {
+            const std::vector<float> w1 = get_f32(p + "ffn_gate_up.weight");
+            if ((int64_t) w1.size() != 2 * ffn_ * C_)
+                throw std::runtime_error("vision: " + p + "ffn_gate_up size mismatch");
+            l.gate = linear_from_f32(ffn_, C_, w1.data(), nullptr, /*as_bf16=*/true);
+            l.up = linear_from_f32(ffn_, C_, w1.data() + (size_t) (ffn_ * C_), nullptr, /*as_bf16=*/true);
+        } else {
+            l.gate = s_lin(p + "ffn_gate", ffn_, C_, /*as_bf16=*/true);
+            l.up = s_lin(p + "ffn_up", ffn_, C_, /*as_bf16=*/true);
+        }
+        l.down = s_lin(p + "ffn_down", C_, ffn_, /*as_bf16=*/true);
+        layers_.push_back(std::move(l));
+    }
+    const int64_t merged = C_ * merge_ * merge_;
+    final_.norm = s_rms("v.post_ln");
+    final_.fc1 = s_lin("mm.1", out_dim_, merged, /*as_bf16=*/true);
+    final_.fc2 = s_lin("mm.2", out_dim_, out_dim_, /*as_bf16=*/true);
+    if (final_.fc2.n != out_dim_) throw std::runtime_error("vision: the aligner's output size");
+    img_start_ = get_f32("v.token_embd.img_start");
+    img_end_ = get_f32("v.token_embd.img_end");
+    img_break_ = get_f32("v.image_newline");
+    if ((int64_t) img_start_.size() != out_dim_ || (int64_t) img_end_.size() != out_dim_ ||
+        (int64_t) img_break_.size() != out_dim_)
+        throw std::runtime_error("vision: ds41 sentinel embedding size mismatch");
+    weight_bytes_ += (uint64_t) (3 * out_dim_) * 4;
+}
+
 // Reads a native pack's `vision.bin` + `vision.txt` (source names mapped to the Pixtral graph's canonical names).
 bool Vision::read_xeway_vision(const std::string& path, std::string& err) {
     try {
@@ -1125,7 +1274,8 @@ bool Vision::read_xeway_vision(const std::string& path, std::string& err) {
         const std::string projector = need_meta("projector_type");
         const bool is_pixtral = projector == "pixtral";
         const bool is_hy4 = projector == "hy_v4_flash";
-        if (!is_pixtral && !is_hy4)
+        const bool is_ds41 = projector == "deepseek4v";
+        if (!is_pixtral && !is_hy4 && !is_ds41)
             throw std::runtime_error("vision: " + path + ": unsupported native vision projector '" +
                                      projector + "'");
         const int64_t layers = meta_i("block_count");
@@ -1135,15 +1285,21 @@ bool Vision::read_xeway_vision(const std::string& path, std::string& err) {
         out_dim_ = meta_i("projection_dim");
         patch_ = meta_i("patch_size");
         merge_ = meta_i("spatial_merge_size");
-        image_longest_edge_ = meta_i("image_longest_edge");
-        eps_ = meta_f("attention.layer_norm_epsilon", 1e-5f);
+        image_longest_edge_ = is_ds41 ? (meta.count("image_longest_edge") ? meta_i("image_longest_edge") : 0)
+                                      : meta_i("image_longest_edge");
+        eps_ = meta_f("attention.layer_norm_epsilon", is_ds41 ? 1e-6f : 1e-5f);
         rope_theta_ = meta_f("rope.freq_base", 10000.f);
+        min_pixels_ = meta.count("min_pixels") ? meta_i("min_pixels") : 295936;
+        max_image_tokens_ = meta.count("max_image_tokens") ? meta_i("max_image_tokens") : 1024;
         if (is_pixtral) {
             image_mean_ = meta_arr3("image_mean");
             image_std_ = meta_arr3("image_std");
+        } else if (is_ds41) {
+            image_mean_ = {0.5f, 0.5f, 0.5f};
+            image_std_ = {0.5f, 0.5f, 0.5f};
         }
         if (C_ <= 0 || heads_ <= 0 || ffn_ <= 0 || layers <= 0 || out_dim_ <= 0 || patch_ <= 0 || merge_ <= 1 ||
-            image_longest_edge_ <= 0 || C_ % heads_ != 0)
+            (!is_ds41 && image_longest_edge_ <= 0) || C_ % heads_ != 0)
             throw std::runtime_error("vision: bad native vision metadata in " + index_path);
         hd_ = C_ / heads_;
         if (hd_ > 128 || hd_ % 4 != 0) throw std::runtime_error("vision: head size " + std::to_string(hd_));
@@ -1157,12 +1313,15 @@ bool Vision::read_xeway_vision(const std::string& path, std::string& err) {
         glimmer_fc3_ = {};
         pixtral_ = is_pixtral;
         hy4_ = is_hy4;
+        ds41_ = is_ds41;
         has_cls_ = false;
-        neox_rope_ = is_hy4;
-        gelu_erf_mlp_ = false;
+        neox_rope_ = is_hy4 || is_ds41;
+        gelu_erf_mlp_ = is_ds41;
         align_corners_ = is_pixtral;
         patch_merger_ = {};
         img_break_.clear();
+        img_start_.clear();
+        img_end_.clear();
         layers_.clear();
         deepstack_.clear();
         owned_f32_.clear();
@@ -1179,14 +1338,16 @@ bool Vision::read_xeway_vision(const std::string& path, std::string& err) {
             if (r.bytes < elements(r.shape) * type_bytes(type))
                 throw std::runtime_error("vision: " + r.name + " is shorter than its shape");
             bool known = false;
-            const std::string canonical = is_hy4 ? hy4_vision_canonical_name(r.name, known)
-                                                 : pixtral_vision_canonical_name(r.name, known);
+            const std::string canonical = is_hy4  ? hy4_vision_canonical_name(r.name, known)
+                                        : is_ds41 ? ds41_vision_canonical_name(r.name, known)
+                                                  : pixtral_vision_canonical_name(r.name, known);
             if (!known) continue;
             if (view.find(canonical) != view.end())
                 throw std::runtime_error("vision: duplicate canonical tensor " + canonical);
             view[canonical] = {type, r.shape, map.data() + r.off};
         }
         if (is_hy4) build_hy4_vit(view, path, layers);
+        else if (is_ds41) build_ds41_vit(view, path, layers);
         else build_pixtral_vit(view, path, layers);
         return true;
     } catch (const std::exception& e) {
@@ -1708,9 +1869,11 @@ bool Vision::read(const std::string& path, std::string& err) {
         glimmer_fc3_ = {};
         pixtral_ = false;
         hy4_ = false;
+        ds41_ = false;
         img_break_.clear();
+        img_start_.clear();
+        img_end_.clear();
         patch_merger_ = {};
-        img_break_.clear();
         g_ = std::make_unique<GgufFile>(path);
         const MetaValue* pt = g_->get("clip.vision.projector_type");
         if (pt != nullptr && pt->type == MetaType::STRING && pt->s == "muse-glimmer-1.5") {
@@ -1980,9 +2143,11 @@ bool Vision::read(const std::string& path, std::string& err) {
 
 uint64_t Vision::scratch_bytes(int64_t patches) const {
     const int64_t T = has_cls_ ? patches + 1 : patches, TP = image::qi_attn_rows(T), wide = std::max(3 * C_, ffn_);
-    const int64_t rows = std::max<int64_t>(1, T / std::max<int64_t>(1, merge_ * merge_));
+    const int64_t rows = ds41_
+        ? std::max<int64_t>(1, (T + merge_ - 1) / std::max<int64_t>(1, merge_))
+        : std::max<int64_t>(1, T / std::max<int64_t>(1, merge_ * merge_));
     const int64_t y_elems = std::max(T * wide, rows * std::max({out_dim_, glimmer_fc3_.n, patch_merger_.n}));
-    const int64_t big_elems = std::max({T * heads_ * 128, pixtral_ ? T * ffn_ : 0,
+    const int64_t big_elems = std::max({T * heads_ * 128, (pixtral_ || ds41_) ? T * ffn_ : 0,
                                         rows * std::max(final_.fc1.n, final_.fc2.n)});
     const int64_t h16_elems = std::max(T * std::max({C_, ffn_, 3 * patch_ * patch_}),
                                        rows * std::max({final_.fc1.k, final_.fc1.n, final_.fc2.n, patch_merger_.k}));
@@ -1997,10 +2162,12 @@ std::vector<uint64_t> Vision::staged_block_sizes(int64_t patches) const {
     for (const auto& c : staged_chunks_) out.push_back((uint64_t) c.size());
     const int64_t S = has_cls_ ? patches + 1 : patches;
     const int64_t TP = image::qi_attn_rows(S);
-    const int64_t rows = std::max<int64_t>(1, S / std::max<int64_t>(1, merge_ * merge_));
+    const int64_t rows = ds41_
+        ? std::max<int64_t>(1, (S + merge_ - 1) / std::max<int64_t>(1, merge_))
+        : std::max<int64_t>(1, S / std::max<int64_t>(1, merge_ * merge_));
     const int64_t y_elems = std::max(S * std::max(3 * C_, ffn_),
                                      rows * std::max({out_dim_, glimmer_fc3_.n, patch_merger_.n}));
-    const int64_t big_elems = std::max({S * heads_ * 128, pixtral_ ? S * ffn_ : 0,
+    const int64_t big_elems = std::max({S * heads_ * 128, (pixtral_ || ds41_) ? S * ffn_ : 0,
                                         rows * std::max(final_.fc1.n, final_.fc2.n)});
     const int64_t h16_elems = std::max(S * std::max({C_, ffn_, 3 * patch_ * patch_}),
                                        rows * std::max({final_.fc1.k, final_.fc1.n, final_.fc2.n, patch_merger_.k}));
@@ -2115,10 +2282,12 @@ void Vision::grow(int64_t patches) {
     if (patches <= cap_) return;
     drop_scratch();
     const int64_t T = patches, TP = image::qi_attn_rows(T);
-    const int64_t rows = std::max<int64_t>(1, T / std::max<int64_t>(1, merge_ * merge_));
+    const int64_t rows = ds41_
+        ? std::max<int64_t>(1, (T + merge_ - 1) / std::max<int64_t>(1, merge_))
+        : std::max<int64_t>(1, T / std::max<int64_t>(1, merge_ * merge_));
     const int64_t y_elems = std::max(T * std::max(3 * C_, ffn_),
                                      rows * std::max({out_dim_, glimmer_fc3_.n, patch_merger_.n}));
-    const int64_t big_elems = std::max({T * heads_ * 128, pixtral_ ? T * ffn_ : 0,
+    const int64_t big_elems = std::max({T * heads_ * 128, (pixtral_ || ds41_) ? T * ffn_ : 0,
                                         rows * std::max(final_.fc1.n, final_.fc2.n)});
     const int64_t h16_elems = std::max(T * std::max({C_, ffn_, 3 * patch_ * patch_}),
                                        rows * std::max({final_.fc1.k, final_.fc1.n, final_.fc2.n, patch_merger_.k}));
@@ -2475,6 +2644,127 @@ void Vision::pixtral_layout(const float* rgb, int64_t width, int64_t height, std
         }
 }
 
+void Vision::ds41_layout(const float* rgb, int64_t width, int64_t height, std::vector<float>& patches,
+                         std::vector<int32_t>& yx) const {
+    if (width <= 0 || height <= 0 || width % patch_ != 0 || height % patch_ != 0)
+        throw std::invalid_argument("vision: DeepSeek-V4.1 image sides must be positive multiples of " +
+                                    std::to_string(patch_));
+    const int64_t ph = height / patch_, pw = width / patch_, T = ph * pw, pk = 3 * patch_ * patch_;
+    patches.resize((size_t) (T * pk));
+    yx.resize((size_t) (2 * T));
+    int64_t t = 0;
+    for (int64_t py = 0; py < ph; ++py)
+        for (int64_t px = 0; px < pw; ++px, ++t) {
+            float* row = patches.data() + (size_t) t * pk;
+            for (int64_t c = 0; c < 3; ++c)
+                for (int64_t ky = 0; ky < patch_; ++ky)
+                    for (int64_t kx = 0; kx < patch_; ++kx)
+                        row[(c * patch_ + ky) * patch_ + kx] =
+                            rgb[(c * height + py * patch_ + ky) * width + px * patch_ + kx];
+            yx[(size_t) (2 * t)] = (int32_t) py;
+            yx[(size_t) (2 * t + 1)] = (int32_t) px;
+        }
+}
+
+VisionOut Vision::encode_ds41_gpu(const float* rgb, int64_t width, int64_t height) {
+    std::vector<float> pf;
+    std::vector<int32_t> yx;
+    ds41_layout(rgb, width, height, pf, yx);
+    const int64_t ph = height / patch_, pw = width / patch_, T = ph * pw, S = T, pk = 3 * patch_ * patch_;
+    if (staged_) {
+        if (!attached_ || S > cap_)
+            throw std::runtime_error("vision: dynamic encoder is not attached for " + std::to_string(S) + " patches");
+    } else {
+        grow(S);
+    }
+    const int64_t TP = image::qi_attn_rows(S);
+    if (TP > S) {
+        const size_t pad_off = (size_t) (S * heads_ * 128);
+        const size_t pad_bytes = (size_t) ((TP - S) * heads_ * 128) * sizeof(uint16_t);
+        if (!gpu::memset_async(q16_ + pad_off, 0, pad_bytes, s_) ||
+            !gpu::memset_async(k16_ + pad_off, 0, pad_bytes, s_) ||
+            !gpu::memset_async(v16_ + pad_off, 0, pad_bytes, s_))
+            throw std::runtime_error(std::string("vision: qkv tail zero: ") + gpu::last_error());
+    }
+    std::vector<uint16_t> patches(pf.size());
+    for (size_t i = 0; i < pf.size(); ++i) patches[i] = kernels::bf16_from_f32(pf[i]);
+    put(h16_, patches.data(), patches.size() * 2);
+    put(yx_, yx.data(), yx.size() * 4);
+    gemm_.bf16(h16_, patch_w_, x_, T, C_, pk);
+    if (patch_b_ != nullptr) image::qi_bias_add(x_, patch_b_, T, C_, s_);
+
+    const float q_scale = std::sqrt(128.f / (float) hd_);
+    const char* i8_env = strata::env_get("IMAGE_ATTN_I8");
+    const bool allow_i8 = !staged_ || (i8_env != nullptr && std::strcmp(i8_env, "1") == 0);
+    for (const Layer& l : layers_) {
+        image::qi_rms_norm16(x_, l.ln1.w, S, C_, eps_, h16_, s_, /*bf16=*/true);
+        product(h16_, l.qkv, y_, S);
+        image::qi_vit_qkv_rope16(y_, yx_, S, heads_, hd_, rope_theta_, q_scale, q16_, k16_, v16_, s_, /*neox=*/true,
+                                 1.0f);
+        image::qi_attention(q16_, k16_, v16_, S, heads_, 128, 0, a16_, s_, nullptr, 0, allow_i8);
+        image::qi_unpad_heads16(a16_, S, heads_, hd_, o16_, s_);
+        product(o16_, l.o, y_, S);
+        image::qi_axpy(x_, y_, 1.f, S * C_, s_);
+        image::qi_rms_norm16(x_, l.ln2.w, S, C_, eps_, h16_, s_, /*bf16=*/true);
+        product(h16_, l.gate, big_, S);
+        product(h16_, l.up, y_, S);
+        image::qi_swiglu16(big_, y_, S * ffn_, h16_, s_, /*bf16=*/true);
+        product(h16_, l.down, y_, S);
+        image::qi_axpy(x_, y_, 1.f, S * C_, s_);
+    }
+
+    image::qi_rms_norm_f32(x_, final_.norm.w, S, C_, eps_, x_, s_);
+    std::vector<float> host_x((size_t) (S * C_));
+    if (!gpu::stream_sync(s_) || !gpu::copy(host_x.data(), x_, host_x.size() * 4))
+        throw std::runtime_error(std::string("vision: copy ds41 vit out: ") + gpu::last_error());
+
+    // Aligner: right/bottom zero-pad to multiple of merge_, then unfold [gh*gw, C * merge * merge] in [c, dy, dx].
+    const int64_t gh = (ph + merge_ - 1) / merge_, gw = (pw + merge_ - 1) / merge_;
+    const int64_t rows = gh * gw, mm = merge_ * merge_, in_dim = C_ * mm;
+    std::vector<uint16_t> unf((size_t) (rows * in_dim), 0);
+    for (int64_t y = 0; y < gh; ++y)
+        for (int64_t x = 0; x < gw; ++x) {
+            uint16_t* dst = unf.data() + (size_t) ((y * gw + x) * in_dim);
+            for (int64_t c = 0; c < C_; ++c)
+                for (int64_t dy = 0; dy < merge_; ++dy) {
+                    const int64_t py = y * merge_ + dy;
+                    if (py >= ph) continue;
+                    for (int64_t dx = 0; dx < merge_; ++dx) {
+                        const int64_t px = x * merge_ + dx;
+                        if (px >= pw) continue;
+                        dst[(size_t) ((c * merge_ + dy) * merge_ + dx)] =
+                            kernels::bf16_from_f32(host_x[(size_t) ((py * pw + px) * C_ + c)]);
+                    }
+                }
+        }
+    put(h16_, unf.data(), unf.size() * 2);
+    product(h16_, final_.fc1, big_, rows);
+    image::qi_gelu_erf16(big_, rows * final_.fc1.n, h16_, s_, /*bf16=*/true);
+    product(h16_, final_.fc2, y_, rows);
+    std::vector<float> merged((size_t) (rows * out_dim_));
+    if (!gpu::stream_sync(s_) || !gpu::copy(merged.data(), y_, merged.size() * 4))
+        throw std::runtime_error(std::string("vision: copy ds41 aligner: ") + gpu::last_error());
+
+    VisionOut out;
+    out.dim = out_dim_;
+    out.image_grid_h = gh;
+    out.image_grid_w = gw;
+    out.rows = gh * (gw + 1) + 2;
+    out.grid_h = 1;
+    out.grid_w = out.rows;
+    out.main.resize((size_t) (out.rows * out_dim_));
+    int64_t o = 0;
+    std::memcpy(out.main.data() + (size_t) (o++) * out_dim_, img_start_.data(), (size_t) out_dim_ * 4);
+    for (int64_t y = 0; y < gh; ++y) {
+        std::memcpy(out.main.data() + (size_t) o * out_dim_,
+                    merged.data() + (size_t) (y * gw) * out_dim_, (size_t) (gw * out_dim_) * 4);
+        o += gw;
+        std::memcpy(out.main.data() + (size_t) (o++) * out_dim_, img_break_.data(), (size_t) out_dim_ * 4);
+    }
+    std::memcpy(out.main.data() + (size_t) (o++) * out_dim_, img_end_.data(), (size_t) out_dim_ * 4);
+    return out;
+}
+
 VisionOut Vision::encode_pixtral_gpu(const float* rgb, int64_t width, int64_t height) {
     std::vector<float> pf;
     std::vector<int32_t> yx;
@@ -2560,6 +2850,7 @@ VisionOut Vision::encode(const float* rgb, int64_t width, int64_t height) {
     if (glimmer_) return encode_pair(rgb, rgb, width, height, false);
     if (pool_) return encode_cpu(rgb, width, height);
     if (pixtral_) return encode_pixtral_gpu(rgb, width, height);
+    if (ds41_) return encode_ds41_gpu(rgb, width, height);
     std::vector<float> pf;
     std::vector<int32_t> yx;
     std::vector<float> pos;
@@ -2740,8 +3031,81 @@ VisionOut Vision::encode_pixtral_cpu(const float* rgb, int64_t width, int64_t he
     return out;
 }
 
+VisionOut Vision::encode_ds41_cpu(const float* rgb, int64_t width, int64_t height) {
+    namespace kc = kernels::cpu;
+    const kc::ScopedThreadPin pin(host_cpu_);
+    std::vector<float> patches;
+    std::vector<int32_t> yx;
+    ds41_layout(rgb, width, height, patches, yx);
+    const int64_t ph = height / patch_, pw = width / patch_, T = ph * pw, S = T;
+    cx_.resize((size_t) (S * C_));
+    ch_.resize((size_t) (S * std::max(C_, ffn_)));
+    cy_.resize((size_t) (S * std::max(3 * C_, ffn_)));
+    cbig_.resize((size_t) (S * std::max(C_, ffn_)));
+    product_cpu(patches.data(), patch16_, cx_.data(), T);
+    std::vector<float> cos, sin;
+    kc::vision_rope_table(yx.data(), S, hd_, rope_theta_, cos, sin, 1.0f);
+    for (const Layer& l : layers_) {
+        kc::vision_rms_norm(*pool_, cx_.data(), S, C_, l.ln1.w, eps_, ch_.data());
+        product_cpu(ch_.data(), l.qkv, cy_.data(), S);
+        attn_.run(*pool_, cy_.data(), S, heads_, hd_, cos, sin, ch_.data(), i8_ ? &isa_ : nullptr, /*neox=*/true);
+        product_cpu(ch_.data(), l.o, cy_.data(), S);
+        kc::vision_add(*pool_, cx_.data(), cy_.data(), S * C_);
+        kc::vision_rms_norm(*pool_, cx_.data(), S, C_, l.ln2.w, eps_, ch_.data());
+        product_cpu(ch_.data(), l.gate, cbig_.data(), S);
+        product_cpu(ch_.data(), l.up, cy_.data(), S);
+        kc::vision_swiglu(*pool_, cbig_.data(), cy_.data(), S * ffn_);
+        product_cpu(cbig_.data(), l.down, cy_.data(), S);
+        kc::vision_add(*pool_, cx_.data(), cy_.data(), S * C_);
+    }
+
+    const int64_t gh = (ph + merge_ - 1) / merge_, gw = (pw + merge_ - 1) / merge_;
+    const int64_t rows = gh * gw, mm = merge_ * merge_, in_dim = C_ * mm;
+    kc::vision_rms_norm(*pool_, cx_.data(), S, C_, final_.norm.w, eps_, ch_.data());
+    cbig_.assign((size_t) (rows * in_dim), 0.0f);
+    for (int64_t y = 0; y < gh; ++y)
+        for (int64_t x = 0; x < gw; ++x) {
+            float* dst_row = cbig_.data() + (size_t) ((y * gw + x) * in_dim);
+            for (int64_t c = 0; c < C_; ++c)
+                for (int64_t dy = 0; dy < merge_; ++dy) {
+                    const int64_t py = y * merge_ + dy;
+                    if (py >= ph) continue;
+                    for (int64_t dx = 0; dx < merge_; ++dx) {
+                        const int64_t px = x * merge_ + dx;
+                        if (px >= pw) continue;
+                        dst_row[(size_t) ((c * merge_ + dy) * merge_ + dx)] = ch_[(size_t) ((py * pw + px) * C_ + c)];
+                    }
+                }
+        }
+    cy_.resize((size_t) (rows * final_.fc1.n));
+    product_cpu(cbig_.data(), final_.fc1, cy_.data(), rows);
+    kc::vision_gelu_erf(*pool_, cy_.data(), rows * final_.fc1.n);
+    std::vector<float> merged((size_t) (rows * out_dim_));
+    product_cpu(cy_.data(), final_.fc2, merged.data(), rows);
+
+    VisionOut out;
+    out.dim = out_dim_;
+    out.image_grid_h = gh;
+    out.image_grid_w = gw;
+    out.rows = gh * (gw + 1) + 2;
+    out.grid_h = 1;
+    out.grid_w = out.rows;
+    out.main.resize((size_t) (out.rows * out_dim_));
+    int64_t o = 0;
+    std::memcpy(out.main.data() + (size_t) (o++) * out_dim_, img_start_.data(), (size_t) out_dim_ * 4);
+    for (int64_t y = 0; y < gh; ++y) {
+        std::memcpy(out.main.data() + (size_t) o * out_dim_,
+                    merged.data() + (size_t) (y * gw) * out_dim_, (size_t) (gw * out_dim_) * 4);
+        o += gw;
+        std::memcpy(out.main.data() + (size_t) (o++) * out_dim_, img_break_.data(), (size_t) out_dim_ * 4);
+    }
+    std::memcpy(out.main.data() + (size_t) (o++) * out_dim_, img_end_.data(), (size_t) out_dim_ * 4);
+    return out;
+}
+
 VisionOut Vision::encode_cpu(const float* rgb, int64_t width, int64_t height) {
     if (pixtral_) return encode_pixtral_cpu(rgb, width, height);
+    if (ds41_) return encode_ds41_cpu(rgb, width, height);
     namespace kc = kernels::cpu;
     const kc::ScopedThreadPin pin(host_cpu_);
     std::vector<float> patches, pos;

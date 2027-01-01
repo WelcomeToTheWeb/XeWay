@@ -708,11 +708,12 @@ class DeepSeek41(unittest.TestCase):
         e = X.variant("ds41-autoround-native")
         self.assertEqual((e["kind"], e["local"], e["local_kind"], e["tier"]),
                          ("native", True, "native-pack", "MXFP4"))
-        self.assertEqual(list(e["quants"]), ["MXFP4", "INT4", "INT3", "INT2"])
+        self.assertEqual(list(e["quants"]), ["MXFP4", "INT3", "INT2"])
+        self.assertNotIn("prebuilt_repo", e["native_pack"])
         self.assertEqual((e["resident_bytes"], e["ple"], e["max_par"], e["spill_experts"]),
                          (9770947008, 188.8331327587366, 1, True))
         rows = X.local_sizes(e)
-        self.assertEqual([t["tier"] for t in rows], ["MXFP4", "INT4", "INT3", "INT2"])
+        self.assertEqual([t["tier"] for t in rows], ["MXFP4", "INT3", "INT2"])
         for t in rows:
             self.assertFalse(t["installed"])
             self.assertEqual(t["resident"], 9770947008)               # dense path only; experts are spilled by design

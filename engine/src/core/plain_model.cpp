@@ -4779,6 +4779,7 @@ void PlainModel::prompt_carve(int64_t T, PromptBufs& b, uint8_t* dev, uint8_t* h
         take(b.d_oaT, U * GO * 4); take(b.d_oa, U * GO * 4);
         take(b.d_engr, U * RW * 4); take(b.d_engkv, U * N * (HC + 1) * 4);
         take(b.d_meta, U * (uint64_t) kDsMeta * 4);
+        take(b.d_dkeep, U * 4); take(b.d_dvl, U * 4);
         take(b.g_ffg, U * FS * 4); take(b.g_ffu, U * FS * 4);
     }
     if (hy_) {   // XeMaya: plain_prompt_hy4flash.cpp
@@ -4835,6 +4836,8 @@ void PlainModel::prompt_carve(int64_t T, PromptBufs& b, uint8_t* dev, uint8_t* h
         hold(b.h_eng, (uint64_t) std::max<size_t>(1, d_eng_local_.size()) * U *
                           (uint64_t) std::max<int64_t>(1, s.engram_n_heads * s.engram_head_dim) * 4);
         hold(b.h_one, U * 4 * 4);
+        hold(b.h_dkeep, U * 4);
+        hold(b.h_dvl, U * 4);
     }
     if (hy_) {   // XeMaya
         const uint64_t NE = (uint64_t) std::max<size_t>(1, h_eng_local_.size());
@@ -7072,6 +7075,7 @@ bool PlainModel::set_positions(const int32_t* pos3, int64_t n, std::string& err)
     if (ernie_) return true;
     if (loop_) return true;   // Inkling2Loop uses 1D relative positions, not 3D M-RoPE
     if (nc_) return true;     // NemoChonk uses 1D positions / NoPE MQA, not 3D M-RoPE
+    if (spec_.arch == ModelArch::DeepSeek41) return true;   // DeepSeek-V4.1 uses 1D sequential positions, not 3D M-RoPE
     if (glimmer_) {           // NORM RoPE: the cell index is the position; there is no M-RoPE table
         if (n > 0 && pos3 == nullptr) { err = "plain model: missing sequential positions"; return false; }
         for (int64_t c = 0; c < n; ++c)
@@ -11722,6 +11726,10 @@ bool PlainModel::spec_start(int32_t first, int64_t pos, std::string& err, bool n
         }
         return true;
     }
+    if (dspark_enabled()) {
+        if (n_mtp_ < 1 || no_mtp || pos >= opt_.max_cells) return true;
+        return ds41_dspark_draft(first, pos, err);
+    }
     if (!has_mtp_ || n_mtp_ < 1 || no_mtp) return true;
     // the trunk's row before `first`: prompt() leaves it in mtp_h_, a window in hn_
     if (!mtp_h_set_ &&
@@ -11953,6 +11961,16 @@ bool PlainModel::spec_step(const std::vector<int32_t>& stop, int64_t limit, int3
         if (cur_pos_ >= opt_.max_cells || n_mtp_ < 1) { observe(0); return true; }
         const int64_t src = cur_pos_ - 1 - hdf_.tap_pos0;
         if (src >= 0 && src < hdf_.tap_T && !hy4df_draft(out[n], cur_pos_, (int) src, err)) return false;
+        spec_ms_draft_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count();
+        observe((int) drafts_.size());
+        return true;
+    }
+    if (dspark_enabled()) {      // DeepSeek-V4.1 DSpark: commit only the n+1 accepted target taps, then draft 5 tokens
+        drafts_.clear();
+        dprob_.clear();
+        if (!ds41_dspark_seed(dspark_.tap_h, pos, n + 1, cs_, err)) return false;
+        if (cur_pos_ >= opt_.max_cells || n_mtp_ < 1) { observe(0); return true; }
+        if (!ds41_dspark_draft(out[n], cur_pos_, err)) return false;
         spec_ms_draft_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count();
         observe((int) drafts_.size());
         return true;
@@ -12682,6 +12700,23 @@ bool PlainModel::rollback(int n, std::string& err) {
                 !strata::gpu::copy_async(st->qsa_index_[a].tail, st->qsa_tail_snap_[a][(size_t) n], size_t(3) * 128 * 4,
                                          st->cs_)) {
                 err = "plain model: restoring the QSA tail"; return false;
+            }
+        }
+    }
+    for (PlainModel* st : chain()) {
+        if (!st->ds_) continue;
+        const OnDevice on(st->dev_);
+        const int64_t D = st->spec_.key_length;
+        for (int64_t l = st->lb_; l < st->le_; ++l) {
+            if (st->d_cstate_[(size_t) l] == nullptr || st->d_cstate_hist_[(size_t) l] == nullptr) continue;
+            const int64_t ratio = st->dblocks_[(size_t) l].ratio;
+            if (ratio <= 1 || n < 0 || n >= st->opt_.max_t) continue;
+            const size_t state_floats = (size_t) (ratio - 1) * 2 * (size_t) D;
+            if (!strata::gpu::copy_async(st->d_cstate_[(size_t) l],
+                                         st->d_cstate_hist_[(size_t) l] + (size_t) n * state_floats,
+                                         state_floats * 4, st->cs_)) {
+                err = std::string("plain model: restoring DeepSeek compressor state: ") + strata::gpu::last_error();
+                return false;
             }
         }
     }

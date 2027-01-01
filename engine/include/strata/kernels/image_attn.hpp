@@ -123,8 +123,8 @@ void qi_swiglu16(const float* gate, const float* up, int64_t n, uint16_t* y16, v
 void qi_pixtral_merge16(const float* x, int64_t gh, int64_t gw, int64_t merge, int64_t C, uint16_t* y16, void* stream,
                         bool bf16 = false);
 
-/// y16 = GELU(x), the exact (erf) form, n elements.
-void qi_gelu_erf16(const float* x, int64_t n, uint16_t* y16, void* stream);
+/// y16 = GELU(x), the exact (erf) form, n elements (FP16 by default, BF16 when bf16=true).
+void qi_gelu_erf16(const float* x, int64_t n, uint16_t* y16, void* stream, bool bf16 = false);
 
 /// y16 = QuickGELU(x) = x * sigmoid(1.702 * x), n elements (CLIP-L ViT).
 void qi_quick_gelu16(const float* x, int64_t n, uint16_t* y16, void* stream);

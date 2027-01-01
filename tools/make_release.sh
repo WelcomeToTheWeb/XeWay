@@ -58,7 +58,7 @@ features_of() {   # what xeway may offer for an engine folder (xeway release_has
         if [ -f "$E/tools/hy4flash_mtp_q8.py" ] && grep -qa "Hy4-flash's MTP block drafts" "$d/xestrata-engine"; then
             f="$f hy4flash-mtp"
         fi
-        if grep -qa "nemochonk and hy_v4_flash" "$d/xestrata-engine" && \
+        if grep -qaE "nemochonk(,| and) hy_v4_flash" "$d/xestrata-engine" && \
            grep -qa "plain model: --ple-gguf:" "$d/xestrata-engine" && \
            [ -x "$d/xestrata-vision" ] && grep -qa "hy_v4_flash projector tensors" "$d/xestrata-vision"; then
             f="$f hy4flash-vision"
@@ -99,6 +99,13 @@ features_of() {   # what xeway may offer for an engine folder (xeway release_has
         f="$f deepseek41"
         # its Engram table in a GGUF of its own (--engram-gguf): ISTA-DASLab's GSQ-RCO part, read by row
         grep -qa -- "--engram-gguf" "$d/xestrata-engine" && f="$f deepseek41-engram"
+        # native DeepSeek-V4.1 vision (deepseek4v ViT + 3x3 aligner + dynamic/CPU loan + GENI)
+        if grep -qa "hy_v4_flash and deepseek41" "$d/xestrata-engine" && \
+           [ -x "$d/xestrata-vision" ] && grep -qa "DeepSeek-V4.1 image sides" "$d/xestrata-vision"; then
+            f="$f deepseek41-vision"
+        fi
+        # native DeepSeek-V4.1 DSpark drafter (mtp.0..2 sidecar under <pack>/dspark)
+        grep -qa "DeepSeek-V4.1 DSpark drafter loaded" "$d/xestrata-engine" && f="$f deepseek41-dspark"
     fi
     if [ -x "$d/xestrata-engine-tp2" ]; then
         f="$f tensor-parallel"

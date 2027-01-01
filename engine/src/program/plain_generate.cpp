@@ -1437,6 +1437,9 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
             if (image_pad < 0) image_pad = token_id(opt.gguf, "<｜hy_image▁pad:opensource｜>");
             if (image_pad < 0) image_pad = token_id(opt.gguf, "<｜hy_image▁pad:6124c78e｜>");
             if (image_pad < 0) image_pad = 120120;
+        } else if (arch == "deepseek41") {
+            image_pad = token_id(opt.gguf, "<｜deepseek_image｜>");
+            if (image_pad < 0) image_pad = 129264;
         } else {
             image_pad = token_id(opt.gguf, "<|image_pad|>");
             if (image_pad < 0 && arch == "qwen35") image_pad = 248056;
@@ -3436,8 +3439,8 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
                 (void) strata::program::read_geni_media_file(emb_path, N, media_cache, req_media_blocks, ve);
             }
             // M-RoPE: a picture's cells t = p, h = p + y, w = p + x; the text after it at p + max(nx, ny).
-            // Glimmer's NORM RoPE instead gives every text and media cell its ordinary sequential position.
-            const bool sequential_media = arch == "muse-glimmer";
+            // Glimmer's NORM RoPE and DeepSeek-V4.1's 1D RoPE give every text and media cell its sequential position.
+            const bool sequential_media = arch == "muse-glimmer" || arch == "deepseek41";
             auto is_media = [&](int32_t t) { return t == image_pad || (video_pad >= 0 && t == video_pad); };
             int64_t p = 0, i = 0;
             size_t k = 0;
@@ -5848,9 +5851,10 @@ int plain_main(int argc, char** argv) {
     if (eos.empty() && arch == "suzume") eos = eos_tokens(gguf, arch);
     }
     if (opt.vision && arch != "qwen35" && arch != "qwen35moe" && arch != "sensenova_loop" &&
-        arch != "inkling2_loop" && arch != "muse-glimmer" && arch != "nemochonk" && arch != "hy_v4_flash") {
+        arch != "inkling2_loop" && arch != "muse-glimmer" && arch != "nemochonk" && arch != "hy_v4_flash" &&
+        arch != "deepseek41") {
         std::fprintf(stderr, "xestrata (%s): --vision is off: pictures are read for qwen35, qwen35moe, sensenova_loop, "
-                     "inkling2_loop, muse-glimmer, nemochonk and hy_v4_flash\n", arch.c_str());
+                     "inkling2_loop, muse-glimmer, nemochonk, hy_v4_flash and deepseek41\n", arch.c_str());
         opt.vision = false;
     }
     if (!opt.engram_gguf.empty() && arch != "deepseek41") {   // the table is DeepSeek-V4.1-Flash's alone

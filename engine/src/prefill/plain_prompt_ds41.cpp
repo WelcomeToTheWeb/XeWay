@@ -14,6 +14,7 @@
 
 #include "../core/plain_ds41_rope.hpp"
 #include "strata/core/gpu.hpp"
+#include "strata/core/progress.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
 #include "strata/kernels/cpu/native_expert.hpp"
 #include "strata/kernels/ds41.hpp"
@@ -136,12 +137,16 @@ bool PlainModel::prompt_chunks_ds41(const int32_t* tokens, int64_t n, int64_t po
             // the chunk's staging on the host: the tokens, the embeddings, the positions' records, Engram's rows
             for (int64_t t = 0; t < T; ++t) {
                 const int32_t tok = tokens[c0 + t];
-                if (tok < 0 || tok >= n_vocab_ ||
-                    (first() && !k::cpu::native_row_to_float(emb_type_, emb_ + (size_t) tok * emb_row_, P.emb + t * N, N))) {
+                const int64_t p = p0 + t;
+                const bool is_img = emb_rows_ != nullptr && p >= 0 && p < (int64_t) emb_rows_->size() &&
+                                    (*emb_rows_)[(size_t) p] != nullptr;
+                if (tok < 0 || tok >= n_vocab_ || (first() && !embed(tok, p, P.emb + t * N))) {
                     err = "plain prompt: a token is out of the vocabulary";
                     return false;
                 }
-                h_dtok_[p0 + t] = tok;
+                h_dtok_[p] = is_img ? -1 : tok;
+                P.h_dkeep[t] = is_img ? 0.0f : 1.0f;
+                P.h_dvl[t] = is_img ? 1 : 0;
                 if (first()) {
                     float* one = P.h_one + t * kHC;
                     one[0] = 1.0f, one[1] = one[2] = one[3] = 0.0f;
@@ -177,6 +182,8 @@ bool PlainModel::prompt_chunks_ds41(const int32_t* tokens, int64_t n, int64_t po
                           : strata::gpu::copy_async(P.g_hs, hand, (size_t) (T * kHC * N) * 4, cs) &&
                                 strata::gpu::copy_async(pp, hand_pre, (size_t) (T * kHC) * 4, cs)) ||
                 !strata::gpu::copy_async(P.d_meta, P.h_meta, (size_t) (kDsMeta * P.T) * 4, cs) ||
+                !strata::gpu::copy_async(P.d_dkeep, P.h_dkeep, (size_t) T * 4, cs) ||
+                !strata::gpu::copy_async(P.d_dvl, P.h_dvl, (size_t) T * 4, cs) ||
                 !strata::gpu::copy_async(P.dense_bounds, P.h_dense_bounds, 2 * sizeof(int32_t), cs)) {
                 err = std::string("plain prompt: staging: ") + strata::gpu::last_error();
                 return false;
@@ -220,9 +227,20 @@ bool PlainModel::prompt_chunks_ds41(const int32_t* tokens, int64_t n, int64_t po
                         return false;
                     }
                     dense(b.eng_kv, P.d_engr, P.d_engkv, T);
-                    k::ds41_engram_gate(P.g_hs, P.d_engkv, b.eng_gate, nullptr, eps, N, T, cs);
+                    k::ds41_engram_gate(P.g_hs, P.d_engkv, b.eng_gate, P.d_dkeep, eps, N, T, cs);
                     ++eng_at;
                     mark(8);
+                }
+                // DSpark target tap: mean over the 4 mHC streams BEFORE target layers (37, 38, 39) run,
+                // only for the tail of the prompt that survives inside the 128-slot sliding KV cache.
+                if (dspark_.active && p0 + T > pos + n - dspark_.win) {
+                    for (int ti = 0; ti < dspark_.n_targets; ++ti) {
+                        if (dspark_.target_layers[(size_t) ti] != l) continue;
+                        const int64_t t0 = std::max<int64_t>(0, (pos + n - dspark_.win) - p0);
+                        const int64_t cnt = T - t0;
+                        k::ds41_hc_mean(P.g_hs + t0 * kHC * N, dspark_.seed_tap, N, cnt,
+                                        (int64_t) dspark_.n_targets * N, (int64_t) ti * N, cs);
+                    }
                 }
                 // ---- the attention
                 hc_mixes(b.hc_attn_fn, b.hc_attn_scale, b.hc_attn_base, pa);
@@ -314,7 +332,7 @@ bool PlainModel::prompt_chunks_ds41(const int32_t* tokens, int64_t n, int64_t po
                 k::f32_gemm_rows(P.hn, N, b.router, P.rlog, E, N, E, T, cs);
                 const float scale = s.expert_weights_scale > 0 ? (float) s.expert_weights_scale : 1.0f;
                 k::ds41_router(P.rlog, b.router_b, (int) T, (int) E, (int) K, s.expert_weights_norm && K > 1, scale, P.ids,
-                               P.w, cs);
+                               P.w, cs, b.router_b_vl, P.d_dvl);
                 if (!P.int8) k::f32_to_f16_bulk(P.hn, P.x16, T * N, cs);   // the FP16 path's routed rows
                 const int64_t ml = s.moe_index(l);
                 if (!prompt_routed(ml, T, cpu_share, false, INT64_MAX, routes.empty() ? nullptr : routes.data() + ml * P.T * K,
@@ -331,6 +349,7 @@ bool PlainModel::prompt_chunks_ds41(const int32_t* tokens, int64_t n, int64_t po
                 mark(7);
                 k::glm5_hc_post(P.moe_out, P.g_hs, P.g_post, P.g_comb, P.g_hs, N, T, cs);
                 std::swap(pp, pf);
+                progress_tick();   // the serve watchdog: cold file-tier expert reads across 40 layers are slow, not stuck
             }
             if (!last() && (!strata::gpu::copy_async(hand, P.g_hs, (size_t) (T * kHC * N) * 4, cs) ||
                             !strata::gpu::copy_async(hand_pre, pp, (size_t) (T * kHC) * 4, cs) ||
@@ -342,6 +361,11 @@ bool PlainModel::prompt_chunks_ds41(const int32_t* tokens, int64_t n, int64_t po
                               !strata::gpu::copy_async(hsec(kDsHNcand, c0), P.d_ncand, (size_t) T * 4, cs))))) {
                 err = std::string("plain prompt: the rows to the next GPU: ") + strata::gpu::last_error();
                 return false;
+            }
+            if (dspark_.active && p0 + T > pos + n - dspark_.win) {
+                const int64_t t0 = std::max<int64_t>(0, (pos + n - dspark_.win) - p0);
+                const int64_t cnt = T - t0;
+                if (!ds41_dspark_seed(dspark_.seed_tap, p0 + t0, cnt, cs, err)) return false;
             }
             if (last() && c0 + T >= n) {   // the last token's logits, by the decode's head
                 k::ds41_hc_collapse(P.g_hs + (T - 1) * kHC * N, pp + (T - 1) * kHC, P.x, N, 1, cs);
@@ -357,6 +381,7 @@ bool PlainModel::prompt_chunks_ds41(const int32_t* tokens, int64_t n, int64_t po
                 err = std::string("plain prompt: ") + strata::gpu::last_error();
                 return false;
             }
+            progress_beat();
             mark(10);
             if (!routes.empty()) {   // the prompt's routings, as plain_prompt.cpp counts them
                 for (int64_t ml : moe_local_)

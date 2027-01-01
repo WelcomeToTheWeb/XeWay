@@ -556,6 +556,7 @@ int main(int argc, char** argv) {
     if (vision.pixtral() && max_tokens <= 0)
         max_tokens = strata::core::vision_prep::pixtral_max_tokens(vision.patch(), vision.merge(),
                                                                    vision.image_longest_edge());
+    if (vision.ds41() && max_tokens <= 0) max_tokens = vision.max_image_tokens();
     // Warm up at the rejection boundary (max_tokens + max_tokens / 8 rows; 2048x2048 when max_tokens == 0) before
     // READY: the encoder's GPU work buffers are sized up front so no accepted picture triggers a reallocation after the
     // text engine has claimed VRAM.  The CPU's buffers are host memory, so it only verifies the size rule.
@@ -567,6 +568,14 @@ int main(int argc, char** argv) {
             strata::core::glimmer::make_grid(2048, 2048, vision.patch(), vision.merge(), budget);
         check_sz = {grid.pixel_w, grid.pixel_h};
         check_tokens = grid.output_tokens();
+    } else if (vision.ds41()) {
+        const int64_t budget = max_tokens > 0 ? std::min(max_tokens, vision.max_image_tokens()) : vision.max_image_tokens();
+        const auto s = strata::core::vision_prep::ds41_size(
+            2048, 2048, vision.patch(), vision.merge(), vision.min_pixels(), budget);
+        check_sz = {s.w, s.h};
+        const int64_t lh = ((s.h / vision.patch()) + vision.merge() - 1) / vision.merge();
+        const int64_t lw = ((s.w / vision.patch()) + vision.merge() - 1) / vision.merge();
+        check_tokens = strata::core::vision_prep::ds41_num_image_tokens(lh, lw);
     } else if (vision.pixtral()) {
         check_sz = pixtral_reader_size(vision, 2048, 2048, min_tokens, max_tokens);
         check_tokens = (check_sz.w / align) * (check_sz.h / align);
@@ -584,7 +593,8 @@ int main(int argc, char** argv) {
                          (long long) check_tokens, (long long) max_tokens);
     } else {
         const auto warm_t0 = std::chrono::steady_clock::now();
-        const Size warm_sz = max_tokens > 0 ? warm_grid(max_tokens + max_tokens / 8, align) : check_sz;
+        const Size warm_sz = vision.ds41() ? check_sz
+                                           : (max_tokens > 0 ? warm_grid(max_tokens + max_tokens / 8, align) : check_sz);
         try {
             const std::vector<float> rgb((size_t) (3 * warm_sz.w * warm_sz.h), 0.f);
             const strata::core::VisionOut out = vision.encode(rgb.data(), warm_sz.w, warm_sz.h);
@@ -692,6 +702,13 @@ int main(int argc, char** argv) {
                     const strata::core::glimmer::PreprocessedImage image = strata::core::glimmer::preprocess_rgb255(
                         planes, w, h, vision.patch(), vision.merge(), budget);
                     out = vision.encode(image.rgb.data(), image.grid.pixel_w, image.grid.pixel_h);
+                } else if (vision.ds41()) {
+                    const int64_t budget = eff_max > 0 ? std::min(eff_max, vision.max_image_tokens())
+                                                       : vision.max_image_tokens();
+                    const auto s = strata::core::vision_prep::ds41_size(
+                        w, h, vision.patch(), vision.merge(), vision.min_pixels(), budget);
+                    const std::vector<float> rgb = strata::core::vision_prep::ds41_picture_planes(rgba, w, h, s);
+                    out = vision.encode(rgb.data(), s.w, s.h);
                 } else if (vision.pixtral()) {
                     const Size sz = pixtral_reader_size(vision, w, h, eff_min, eff_max);
                     const std::vector<float> rgb = pixtral_planes(vision, rgba, w, h, sz);

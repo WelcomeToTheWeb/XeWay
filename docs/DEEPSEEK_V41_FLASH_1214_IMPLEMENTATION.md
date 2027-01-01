@@ -6,6 +6,14 @@ capability is incomplete or untested), `FAIL` (required and currently failing), 
 `N/A` (evidence-backed absence or agreed out-of-scope). `PARTIAL`, `FAIL` and `UNKNOWN` block the advertisement of the
 row they belong to and keep the optimization gate locked.
 
+**Update 2027-01-01 — Full XeWay Native (`MXFP4`, Playbook mixed `INT3`/`INT2`), Vision (`E3`), DSpark (`E4`), and DSML (`E6`) GPU-qualified on 3× Arc Pro B70:**
+On `xeway-2.0.0` (engine SHA-256 `1938ad8a06ff7e442996c413bfff3e5da4c287f327685e3b30449f463b88b1b0`, local NVMe, 3× Intel Arc Pro B70 32 GB, `--layer-split 13,26 --split-device 1,2 --max-context 32768 --mmap-experts --expert-cache auto --vram-reserve-mib 512`), all three Playbook-aligned native tiers (each bundling native `vision.{bin,txt}` 0.97 GB + lossless MXFP4 `dspark/` 7.94 GB) passed end-to-end GPU qualification ([`engine/data/records/ds41-native-qual-2027-01-01.json`](../engine/data/records/ds41-native-qual-2027-01-01.json)):
+- **3-card watchdog fix (`PASS`):** `MXFP4` (510.22 GB) loaded in `79.9 s`, decoded at **3.65–3.67 tok/s** (`draft=off`); mixed `INT3` (454.17 GB) loaded in `151.4 s`, **2.39 tok/s** (`draft=off`), coherent text & code; mixed `INT2` (386.22 GB) loaded in `114.2 s`, **3.85 tok/s** (`draft=off`), coherent text & clean iterative Fibonacci.
+- **Native Vision (`E3`, `PASS` for XeWay Native):** CPU `xestrata-vision` encoded 336×336 in `1,274 ms` (`184` tokens), `GENI` on 3× B70 `MXFP4` answered `"The square is red and the number inside it is 42."`.
+- **Native DSpark (`E4`, `PASS` for XeWay Native):** synthetic GPU `d_cstate_` rollback parity (`ratio=2`, odd & even prompts, 24/24 greedy tokens) and real 748B `MXFP4` greedy parity (`exact=True`) both passed; code acceptance hit **80.0%** (`36/45`, `MXFP4`), **78.3%** (`36/46`, `INT3`), and **97.1%** (`33/34`, `INT2`).
+- **DSML Tool Calling (`E6`, `PASS` at engine+parser level):** live weather tool prompt on 3× B70 `MXFP4` emitted `<｜DSML｜ calls>` parsed by `serve/dsml.py` into `[('get_weather', {'city': 'Tokyo'})]`; fixed `engine/tools/strata_tokenizer.py` to decode literal added tokens (`｜DSML｜`, id `128825`) cleanly across all 129,280 vocab entries.
+- **Remaining open items:** fixed 24-question quality probe, long-context needle (131K–1M), HTTP `/v1/chat/completions` multi-turn soak, Alchemist/smaller-VRAM runs, batching (`E5`), and INT8 KV (`E7`). Details: [`DEEPSEEK41_NATIVE_PACK.md`](DEEPSEEK41_NATIVE_PACK.md).
+
 **Update 2026-12-28 — XeWay Native pack built and smoke-run:** the GGUF rows below remain the record for the
 Unsloth/ISTA/AtomicChat GGUF artifacts. A GGUF-free XeWay Native pack was built from
 `intel-ai/DeepSeek-V4.1-Flash-1214-MXFP4-AutoRound` and staged in the private Hub repository
@@ -203,15 +211,24 @@ The architecture is compiled into the engine's plain path.  Evidence, by file:
   2.2 TB free, 234 MB/s write and 274 MB/s read) now has room for: its download and a window.  The root
   suite covers the `xeway` half (249 tests, 2026-12-23/24): the gate with and without the
   feature, the argument pointing at the part, and a missing part writing no config.
-- **E3 — image input is off.** `plain_generate.cpp:5759` allows `--vision` for `qwen35`, `qwen35moe`,
-  `sensenova_loop`, `inkling2_loop`, `muse-glimmer` and `nemochonk` only; `deepseek41` takes the fallback.  The
-  manifest already knows the vision router bias (`exp_probs_b_vl.bias`), and all three repositories ship a 0.97 GB
-  projector.  Consequence: `vision: False` in the catalog, stated as a limitation in `MODELS.md`.
-- **E4 — the DSpark draft cannot be configured.** `DSpark` is a `Drafter` enum value (`spec/draft_probe.hpp:25`) and
-  its kernels are built (`kernels/xe/dspark_ops.cpp`), but every call site passes `dspark=false`
-  (`generate.cpp:13225`, `plain_generate.cpp:2080`) and `load_ds41` forces `opt_.spec = 0`.  `--draft` takes
-  `mtp|dflash2|dfly2|auto|off` and none of them is DSpark.  Consequence: `--spec 0` in the written config, no drafter
-  in the catalog.  Fix: a `dspark` value that loads the 8.5 GB file, its per-slot Markov state and its acceptance rule.
+- **E3 — image input (`PASS` for XeWay Native `deepseek41-vision`, 2027-01-01; GGUF `mmproj` remains `PARTIAL`).**
+  `plain_generate.cpp` enables `--vision` for `deepseek41` (`<｜deepseek_image｜>`, id 129264, sequential 1D positions)
+  and `plain_model.cpp::set_positions()` accepts 1D positions for `ModelArch::DeepSeek41`. `vision.cpp` /
+  `vision_preprocess.hpp` / `strata_vision.cpp` / `vision_loan_cmd.hpp` implement the full `deepseek4v` 32-layer ViT +
+  3×3 unfold aligner + reading-order sentinels + `ImageOps.pad` preprocessing (`1.000000` synthetic cosine parity),
+  `plain_ds41.cpp` / `plain_prompt_ds41.cpp` / `ds41.cpp` wire `DEAD` Engram masking + `keep=0` + `bias_vl` VL routing
+  biases from `vision.bin`, and `serve/frontend.py` + `serve/server.py` handle bare `<｜deepseek_image｜>` expansion
+  and literal escaping. Qualified live on 3× Arc Pro B70 (`MXFP4`, `vis_cpu=1,274 ms`, 184 image tokens, answered
+  `"The square is red and the number inside it is 42."`).
+- **E4 — native DSpark drafter (`PASS` for XeWay Native `deepseek41-dspark`, 2027-01-01; GGUF DSpark remains `PARTIAL`).**
+  `tools/deepseek41_native.py --attach-dspark` extracts `mtp.0..2` into `dspark/` (Q8_0 dense projections, BF16 host
+  `markov_embed`, Q8_0 `markov_head`, F32 `confidence_head`, and 3×128 routed draft experts protected in lossless
+  `MXFP4` `BlockX8`). `plain_ds41.cpp` / `plain_prompt_ds41.cpp` / `plain_model.cpp` / `ds41.cpp` implement
+  `load_dspark`, `ds41_dspark_seed` (128-slot sliding KV cache seeded from target layers 37–39), `ds41_dspark_draft`
+  (CPU expert-pool MXFP4 evaluation, 0 extra VRAM for draft experts, Markov + confidence heads), and exact `d_cstate_`
+  rollback snapshots for multi-token verify windows. Qualified live on 3× Arc Pro B70 (`exact=True` greedy parity on
+  both synthetic `ratio=2` rollback and real 748B `MXFP4`; real code acceptance **80.0%** `MXFP4`, **78.3%** `INT3`,
+  **97.1%** `INT2`).
 - **E5 — one chat.** The block allocates one set of rings, compressed caches and candidate state per stage
   (`plain_ds41.cpp:256-290`); there is no `max_t` axis and no batch slot.  Consequence: `max_par: 1`.
 - **E6 — tool calls and thinking are unqualified.** The server reads DS4.1's DSML tool calls (`engine/serve/dsml.py`),
