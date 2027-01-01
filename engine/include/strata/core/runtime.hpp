@@ -23,6 +23,9 @@ namespace strata::core {
 
 /// Whether a GPU is the processor's own graphics (src/core/device.cpp).
 bool integrated_gpu(const sycl::device& d);
+/// Intel GPU IP version (GMDID raw uint32_t; 0 if unsupported or non-Intel), cached per device.
+/// Uses sycl::ext::intel::info::device::ip_version when available, falling back to Level Zero ze_device_ip_version_ext_t.
+uint32_t device_ip_version(const sycl::device& d);
 /// The device's free memory as its runtime reports it, or for a GPU of the xe driver whose runtime cannot say, as the
 /// driver does.  False when neither knows.
 bool device_free_memory(const sycl::device& d, uint64_t& free);
@@ -115,6 +118,14 @@ public:
     };
     // `what` names the wait in the watchdog's report; it must outlive the call.
     void wait(sycl::event event, const char* what = "event");
+    // Sleeping / low-power queue drain: submits a low_power barrier event and yields the host CPU thread (progressive
+    // sleep up to 1 ms, or native driver wait when XESTRATA_LOW_POWER_WAIT=native) so CPU expert workers and prefetch
+    // threads are not starved by a busy-spinning Level Zero wait. Use for long waits (prefill chunks, image diffusion,
+    // queue drains); keep wait_short for hot decode steps.
+    void wait_low_power(sycl::queue& queue, const char* what = "queue drain");
+    // In-order queue wait for hot decode steps: tries the coherent completion marker first (without submitting a
+    // barrier event), falling back to an ordinary wait (or wait_low_power when XESTRATA_LOW_POWER_WAIT=all).
+    void wait_short(sycl::queue& queue, const char* what);
     // The event is an in-order barrier on queue. Try a coherent completion marker; retain the
     // ordinary event wait (including the watchdog and error reporting) on a refusal or timeout.
     void wait_short(sycl::queue& queue, const sycl::event& barrier, const char* what);

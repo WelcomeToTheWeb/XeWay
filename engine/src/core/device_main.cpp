@@ -53,8 +53,11 @@ static int list_devices(bool selectors) {
                     (unsigned long long) d.total_bytes);
         if (d.free_bytes_known) std::printf("%llu", (unsigned long long) d.free_bytes);
         else std::printf("null");
-        std::printf(", \"integrated\": %s, \"compute_units\": %u, \"arch\": %s", d.integrated ? "true" : "false",
-                    d.compute_units, json_text(d.arch).c_str());
+        std::printf(", \"integrated\": %s, \"compute_units\": %u, \"arch\": %s, \"ip_version\": %s, "
+                    "\"ip_version_raw\": %u, \"xe_gen\": %s",
+                    d.integrated ? "true" : "false", d.compute_units, json_text(d.arch).c_str(),
+                    json_text(strata::core::format_ip_version(d.ip_version)).c_str(), d.ip_version,
+                    json_text(strata::core::xe_gen_name(d.xe_gen)).c_str());
         if (selectors) std::printf(", \"selector_index\": %d", strata::core::device_selector_index(i));
         std::puts("}");
     }
@@ -182,6 +185,11 @@ int main(int argc, char** argv) {
         std::puts(version);
         std::printf("device %d: %s (%04x:%04x, %s)\n", d.ordinal, d.name.c_str(), d.vendor_id, d.device_id,
                     d.backend.c_str());
+        if (d.ip_version != 0u) {
+            std::printf("  IP version          %s (%s, 0x%08x)\n",
+                        strata::core::format_ip_version(d.ip_version).c_str(),
+                        strata::core::xe_gen_name(d.xe_gen), d.ip_version);
+        }
         std::printf("  compute units       %u\n  integrated          %s\n", d.compute_units, d.integrated ? "yes" : "no");
         std::printf("  VRAM total / free   %s / %s\n", human(d.total_bytes).c_str(),
                     d.free_bytes_known ? human(d.free_bytes).c_str() : "unavailable");
@@ -212,6 +220,34 @@ int main(int argc, char** argv) {
             } catch (const strata::core::DeviceError&) {
                 std::printf("selftest: over-allocation refused as required\n");
             }
+            // Verify IP version decoding across Intel Xe generations (Xe-LP, Alchemist Xe1, Battlemage Xe2, Xe3).
+            auto mk_ip = [](uint32_t maj, uint32_t min, uint32_t rev) -> uint32_t {
+                return (maj << 22) | (min << 14) | rev;
+            };
+            using strata::core::XeGen;
+            if (strata::core::xe_gen_from_ip(0u) != XeGen::Unknown ||
+                strata::core::xe_gen_from_ip(mk_ip(12, 2, 0)) != XeGen::XeLP ||
+                strata::core::xe_gen_from_ip(mk_ip(12, 55, 8)) != XeGen::Xe1 ||
+                strata::core::xe_gen_from_ip(mk_ip(12, 60, 7)) != XeGen::Xe1 ||
+                strata::core::xe_gen_from_ip(mk_ip(20, 1, 0)) != XeGen::Xe2 ||
+                strata::core::xe_gen_from_ip(mk_ip(20, 2, 0)) != XeGen::Xe2 ||
+                strata::core::xe_gen_from_ip(mk_ip(30, 0, 0)) != XeGen::Xe3 ||
+                strata::core::format_ip_version(mk_ip(20, 2, 0)) != "20.2.0") {
+                std::fprintf(stderr, "selftest: Xe IP version decode mismatch\n");
+                return 1;
+            }
+            if (d.backend == "Level Zero" && d.ip_version == 0u) {
+                std::fprintf(stderr, "selftest: Level Zero device reported ip_version == 0\n");
+                return 1;
+            }
+            // Verify low-power stream sync works cleanly on an engine stream.
+            strata::gpu::Stream s = strata::gpu::stream_create();
+            if (s == nullptr || !strata::gpu::stream_sync_sleep(s, "selftest low_power sync")) {
+                std::fprintf(stderr, "selftest: stream_sync_sleep failed: %s\n", strata::gpu::last_error());
+                if (s != nullptr) strata::gpu::stream_destroy(s);
+                return 1;
+            }
+            strata::gpu::stream_destroy(s);
             std::printf("xestrata-device selftest OK\n");
         }
         return 0;

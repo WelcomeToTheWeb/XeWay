@@ -106,6 +106,77 @@ bool i8_gemm_s32_ok(void* stream);
 bool onednn_i8_group_gemm(const int8_t* X, const float* xs, const int8_t* W, const float* ws_kn, void* Y, int out_kind,
                           int64_t M, int64_t N, int64_t K, int64_t ldy, int64_t group_k, bool accumulate, void* stream);
 
+/// Whether oneDNN's `jit:gemm:any` accepts native MXFP4 (`f4_e2m1` + `e8m0` group-32) on `stream`'s GPU
+/// (cached per device via primitive-descriptor check, zero VRAM allocation or GPU execution).
+bool onednn_mxfp4_ok(void* stream, bool a_bf16 = false);
+
+/// Native MXFP4 (OCP E2M1 + E8M0 group-32) GEMM through oneDNN 3.14+ (`jit:gemm:any`, Intel Arc Xe1/Xe2):
+/// Y [M][N] (out_kind: 0=f32, 1=bf16, 2=f16; row stride ldy, 0: N) =
+///   X [M][K] (bf16 if a_bf16 else f16) . dequant(W [N][K/2] f4_e2m1, ws_kn [K/32][N] e8m0)^T (+ Y if accumulate).
+/// Uses fpmath_mode::any (apply_to_int=true) so oneDNN's Xe JIT kernel upcasts E2M1 in registers without an FP16
+/// weight staging buffer.  Ragged M values are bucketed via queue-local scratch so MoE prefill reuses a small fixed
+/// set of pre-warmable primitives.  Returns false (nothing written) when oneDNN declines the GPU, shape, or queue state.
+bool onednn_mxfp4_gemm(bool a_bf16, const uint16_t* X, const uint8_t* W, const uint8_t* ws_kn, void* Y, int out_kind,
+                       int64_t M, int64_t N, int64_t K, int64_t ldy, bool accumulate, void* stream);
+
+/// Unpacks a row-major native MXFP4 weight matrix (`type` = `kNativeMxfp4` BlockX8 or `kNativeMxfp4X4` BlockX4,
+/// shape [N, K]) on the GPU into oneDNN's `f4_e2m1` [N, K/2] (`even_low` nibbles) + `e8m0` [K/32, N] (`ab`) layout
+/// for `onednn_mxfp4_gemm`.  Uses 4x less staging memory than FP16 dequantization.
+bool mxfp4_blocks_to_onednn(int type, const void* blocks, int64_t N, int64_t K, uint8_t* w_e2m1, uint8_t* ws_kn,
+                            void* stream);
+
+/// Transposes checkpoint-order E8M0 scales (`scales_nk` [N, K/32] row-major) into oneDNN's group-major layout
+/// (`ws_kn` [K/32, N]) for `onednn_mxfp4_gemm` when weight codes are already contiguous `even_low` `f4_e2m1` (ERNIE 5.5).
+bool mxfp4_scales_to_onednn(const uint8_t* scales_nk, int64_t N, int64_t K, uint8_t* ws_kn, void* stream);
+
+/// Canonical M bucket ladder used by `onednn_mxfp4_gemm` and `onednn_s4_group_gemm` (and their async warm-ups).
+int64_t onednn_woq_m_bucket(int64_t M);
+
+/// One MXFP4 GEMM shape `(a_bf16, out_kind, N, K)` to pre-compile in oneDNN's GPU cache.
+struct Mxfp4WarmShape {
+    bool a_bf16 = false;
+    int out_kind = 0;  // 0=f32, 1=bf16, 2=f16
+    int64_t N = 0;
+    int64_t K = 0;
+};
+
+/// Pre-compiles oneDNN's `jit:gemm:any` MXFP4 kernels for `shapes` x `rows` on background CPU threads (zero VRAM / GPU
+/// exec) so first-prompt MoE experts avoid synchronous JIT stalls.  No-op when oneDNN MXFP4 is unavailable.
+void onednn_mxfp4_warm_async(const std::vector<Mxfp4WarmShape>& shapes, const std::vector<int64_t>& rows,
+                             void* stream = nullptr);
+
+/// Whether oneDNN's `jit:gemm:any` accepts native group-scaled signed INT4 (`s4` + FP16 scales, zero-point-free)
+/// for `group_k` (e.g. 128 for AutoRound4, 64 for AutoRoundG64) on `stream`'s GPU (cached per device, zero VRAM).
+bool onednn_s4_group_ok(void* stream, int64_t group_k = 128, bool a_bf16 = false);
+
+/// Native AutoRound W4A16 (`s4` + FP16 group scales, zero-point-free via `code ^ 0x88`) GEMM through oneDNN 3.14+
+/// (`jit:gemm:any`, Intel Arc Xe1/Xe2):
+/// Y [M][N] (out_kind: 0=f32, 1=bf16, 2=f16; row stride ldy, 0: N) =
+///   X [M][K] (bf16 if a_bf16 else f16) . dequant(W_s4 [N][K/2] s4, ws_kn_f16 [K/group_k][N] f16)^T (+ Y if accumulate).
+/// Ragged M values are bucketed via queue-local scratch.  Returns false when oneDNN declines the GPU, shape, or queue.
+bool onednn_s4_group_gemm(bool a_bf16, const uint16_t* X, const uint8_t* W_s4, const uint16_t* ws_kn_f16, void* Y,
+                          int out_kind, int64_t M, int64_t N, int64_t K, int64_t ldy, int64_t group_k, bool accumulate,
+                          void* stream);
+
+/// Unpacks a row-major AutoRound4 (`autoround4::kType`, group-128) or AutoRoundG64 (`autoround_g64::kType`, group-64)
+/// weight matrix [N, K] on the GPU into oneDNN's `s4` [N, K/2] (`byte ^ 0x88`, bit-exact `(u4 - 8)`) + `f16`
+/// [K/group_k, N] (`ab`) scales for `onednn_s4_group_gemm`.  Uses 4x less staging memory than FP16 dequantization.
+bool autoround4_blocks_to_onednn(int type, const void* blocks, int64_t N, int64_t K, uint8_t* w_s4,
+                                 uint16_t* ws_kn_f16, void* stream);
+
+/// One group-scaled `s4` GEMM shape `(a_bf16, out_kind, N, K, group_k)` to pre-compile in oneDNN's GPU cache.
+struct S4GroupWarmShape {
+    bool a_bf16 = false;
+    int out_kind = 0;  // 0=f32, 1=bf16, 2=f16
+    int64_t N = 0;
+    int64_t K = 0;
+    int64_t group_k = 128;
+};
+
+/// Pre-compiles oneDNN's `jit:gemm:any` signed INT4 WOQ kernels for `shapes` x `rows` on background CPU threads.
+void onednn_s4_group_warm_async(const std::vector<S4GroupWarmShape>& shapes, const std::vector<int64_t>& rows,
+                                void* stream = nullptr);
+
 /// One group-scaled INT8 GEMM shape `(out_kind, N, K, group_k, accumulate)` to pre-compile in oneDNN's GPU cache.
 struct I8GroupWarmShape {
     int out_kind = 0;  // 0=f32, 1=bf16, 2=f16

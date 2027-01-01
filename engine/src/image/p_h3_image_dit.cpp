@@ -1825,7 +1825,7 @@ void PH3ImageDit::step(const float* video_latent, int64_t lat_h, int64_t lat_w, 
     std::vector<float> fmod_host;
     eval_adaln(pref("final_layer.adaln_proj.linear.weight"), pref("final_layer.adaln_proj.linear.bias"), unique_t, 1, 2,
                fmod_host);
-    gpu::stream_sync(s_);
+    gpu::stream_sync_sleep(s_, "p_h3 dit blocks drain");
     gpu::copy(mod_dev_, fmod_host.data(), fmod_host.size() * sizeof(float));
 
     auto t_row_idx = [&](float v) -> int64_t {

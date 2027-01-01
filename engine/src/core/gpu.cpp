@@ -108,6 +108,9 @@ Status fail_query(const char* what, const std::exception& e) {
         g_error += " [UR result " + std::to_string((int) ur) + "]";
         if (ur == UR_RESULT_ERROR_DEVICE_LOST) {
             std::fprintf(stderr, "xestrata gpu-failsafe: %s\n", g_error.c_str());
+            std::fprintf(stderr,
+                         "xestrata gpu-failsafe: hint: to isolate the faulting kernel on Intel GPUs, re-run with "
+                         "SYCL_LAUNCH_BLOCKING=1 (requires UR validation / oneAPI 2026.3+ runtime) and XESTRATA_TRACE=1\n");
             core::dump_launch_ring(stderr, 32);
             std::fflush(stderr);
         }
@@ -193,9 +196,13 @@ const char* last_error() { return g_error.c_str(); }
 std::string failure_report(const std::exception& e) {
     std::string r = e.what();
     bool out_of_host_memory = false;
+    bool device_lost = false;
+    bool is_sycl_err = false;
     if (const auto* se = dynamic_cast<const sycl::exception*>(&e)) {
+        is_sycl_err = true;
         const int32_t ur = sycl::detail::get_ur_error(*se);
         out_of_host_memory = ur == UR_RESULT_ERROR_OUT_OF_HOST_MEMORY;
+        device_lost = ur == UR_RESULT_ERROR_DEVICE_LOST;
         char buf[96];
         std::snprintf(buf, sizeof buf, " [SYCL code %d, UR result %d]", se->code().value(), (int) ur);
         r += buf;
@@ -203,10 +210,18 @@ std::string failure_report(const std::exception& e) {
     try {
         auto& runtime = rt();
         const std::string status = runtime.device_status();
-        if (status == "lost") core::dump_launch_ring(stderr, 32);
+        if (status == "lost") {
+            device_lost = true;
+            core::dump_launch_ring(stderr, 32);
+        }
+        const uint32_t ip = core::device_ip_version(runtime.device());
+        const std::string ip_tag =
+            ip != 0u ? (" (" + std::string(core::xe_gen_name(core::xe_gen_from_ip(ip))) + " " +
+                        core::format_ip_version(ip) + ")")
+                     : std::string();
         // with more than one GPU, which one (the logs' CUDA<n>)
         r += (core::Runtime::count() > 1 ? "; GPU " + std::to_string(runtime.ordinal()) : std::string("; the GPU")) +
-             ": " + status;
+             ip_tag + ": " + status;
         size_t free_b = 0, total_b = 0;
         if (status != "lost" && mem_info(&free_b, &total_b)) {
             char buf[64];
@@ -225,6 +240,9 @@ std::string failure_report(const std::exception& e) {
              "driver command space: check the RAM available and the sizes at start (expert cache, --prefill, "
              "--max-context, --spec, --vram-reserve-mib); on a small card raise --vram-reserve-mib (and "
              "--vram-reserve-later-mib on later cards), shrink the cache or context, or put a larger card first";
+    } else if (device_lost || is_sycl_err) {
+        r += "; to isolate the faulting kernel on Intel GPUs, re-run with SYCL_LAUNCH_BLOCKING=1 "
+             "(requires UR validation / oneAPI 2026.3+ runtime) and XESTRATA_TRACE=1";
     }
     return r;
 }
@@ -249,9 +267,17 @@ void stream_destroy(Stream s) {
 bool stream_sync(Stream s) {
     try {
         auto& queue = q(s);
-        rt_of(s).wait_short(queue, queue.ext_oneapi_submit_barrier(), "engine stream drain");
+        rt_of(s).wait_short(queue, "engine stream drain");
         return true;
     } catch (const std::exception& e) { return fail("stream_sync", e); }
+}
+
+bool stream_sync_sleep(Stream s, const char* what) {
+    try {
+        auto& queue = q(s);
+        rt_of(s).wait_low_power(queue, what != nullptr ? what : "engine stream sleep drain");
+        return true;
+    } catch (const std::exception& e) { return fail("stream_sync_sleep", e); }
 }
 
 Status stream_status(Stream s) {

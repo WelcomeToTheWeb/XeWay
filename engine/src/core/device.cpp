@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later AND MIT
 #include "strata/core/gpu.hpp"
 #include "strata/core/on_device.hpp"
+#include "strata/core/per_device.hpp"
 #include "strata/core/runtime.hpp"
 #include "strata/core/watchdog.hpp"
 #define STRATA_DEVICE_ARCH_TAG_TU core_device
@@ -1233,10 +1234,90 @@ void Runtime::wait(sycl::event event, const char* what) {
     check_async();
 }
 
+namespace {
+
+enum class LowPowerWaitMode { Off, Auto, Native, All };
+
+LowPowerWaitMode low_power_wait_mode() {
+    static const LowPowerWaitMode mode = [] {
+        const char* v = strata::env_get("LOW_POWER_WAIT");
+        if (v == nullptr || *v == '\0') return LowPowerWaitMode::Auto;
+        std::string s(v);
+        for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (s == "0" || s == "off" || s == "false" || s == "no") return LowPowerWaitMode::Off;
+        if (s == "native") return LowPowerWaitMode::Native;
+        if (s == "all") return LowPowerWaitMode::All;
+        return LowPowerWaitMode::Auto;
+    }();
+    return mode;
+}
+
+sycl::event submit_low_power_barrier(sycl::queue& queue) {
+#if defined(SYCL_EXT_INTEL_EVENT_MODE)
+    if (low_power_wait_mode() != LowPowerWaitMode::Off &&
+        queue.get_backend() == sycl::backend::ext_oneapi_level_zero) {
+        try {
+            namespace sx = sycl::ext::oneapi::experimental;
+            return sx::submit_with_event(
+                queue, sx::properties{sx::event_mode{sx::event_mode_enum::low_power}},
+                [](sycl::handler& h) { h.ext_oneapi_barrier(); });
+        } catch (const std::exception&) {
+            // Fall back to an ordinary barrier if the runtime rejects event_mode::low_power.
+        }
+    }
+#endif
+    return queue.ext_oneapi_submit_barrier();
+}
+
+}  // namespace
+
+void Runtime::wait_low_power(sycl::queue& queue, const char* what) {
+    const LowPowerWaitMode mode = low_power_wait_mode();
+    sycl::event ev = submit_low_power_barrier(queue);
+    if (mode == LowPowerWaitMode::Off || mode == LowPowerWaitMode::Native) {
+        wait(std::move(ev), what);
+        return;
+    }
+    std::list<Waiter>::iterator self;
+    {
+        std::lock_guard<std::mutex> lock(watch_mutex_);
+        self = waiters_.insert(waiters_.end(), Waiter{std::chrono::steady_clock::now(), what});
+    }
+    struct Done {
+        Runtime& r;
+        std::list<Waiter>::iterator it;
+        ~Done() { std::lock_guard<std::mutex> lock(r.watch_mutex_); r.waiters_.erase(it); }
+    } done{*this, self};
+    // Progressive sleep while polling event completion: drops host CPU usage on long GPU waits (prefill chunks,
+    // image diffusion, queue drains) from 100% spin inside Level Zero down to ~1-2% so CPU expert workers keep
+    // full cores, while still surfacing device-lost/async exceptions promptly and finishing with wait_and_throw().
+    int sleep_us = 50;
+    while (ev.get_info<sycl::info::event::command_execution_status>() !=
+           sycl::info::event_command_status::complete) {
+        std::this_thread::sleep_for(std::chrono::microseconds(sleep_us));
+        if (sleep_us < 1000) sleep_us = std::min(1000, sleep_us * 2);
+    }
+    ev.wait_and_throw();
+    check_async();
+}
+
+void Runtime::wait_short(sycl::queue& queue, const char* what) {
+    if (try_coherent_wait(queue)) {
+        queue.throw_asynchronous();
+        check_async();
+    } else if (low_power_wait_mode() == LowPowerWaitMode::All) {
+        wait_low_power(queue, what);
+    } else {
+        wait(queue.ext_oneapi_submit_barrier(), what);
+    }
+}
+
 void Runtime::wait_short(sycl::queue& queue, const sycl::event& barrier, const char* what) {
     if (try_coherent_wait(queue)) {
         queue.throw_asynchronous();
         check_async();
+    } else if (low_power_wait_mode() == LowPowerWaitMode::All) {
+        wait_low_power(queue, what);
     } else {
         wait(barrier, what);
     }
@@ -1244,8 +1325,8 @@ void Runtime::wait_short(sycl::queue& queue, const sycl::event& barrier, const c
 
 void Runtime::finish(sycl::queue& queue) {
     if (!owns(&queue)) throw DeviceError("cannot drain a queue not owned by the Xe runtime");
-    wait(queue.ext_oneapi_submit_barrier(), &queue == &compute_ ? "compute queue drain"
-                                            : &queue == &transfer_ ? "transfer queue drain" : "engine stream drain");
+    wait_low_power(queue, &queue == &compute_ ? "compute queue drain"
+                          : &queue == &transfer_ ? "transfer queue drain" : "engine stream drain");
 }
 void Runtime::finish() {
     finish(compute_);
@@ -1725,12 +1806,45 @@ int device_selector_index(int ordinal) {
     throw DeviceError("the GPU is not in the SYCL platform list");
 }
 
+uint32_t device_ip_version(const sycl::device& d) {
+    static PerDevice<uint32_t> cache;
+    return cache.get(d, [&d]() -> uint32_t {
+        if (d.get_backend() != sycl::backend::ext_oneapi_level_zero) return 0u;
+#if defined(__SYCL_ANY_DEVICE_HAS_ext_intel_device_info_ip_version__) || \
+    (defined(SYCL_EXT_INTEL_DEVICE_INFO) && SYCL_EXT_INTEL_DEVICE_INFO >= 10)
+        try {
+            if (d.has(sycl::aspect::ext_intel_device_info_ip_version))
+                return static_cast<uint32_t>(d.get_info<sycl::ext::intel::info::device::ip_version>());
+        } catch (const std::exception&) {
+        }
+#endif
+#if defined(STRATA_HAVE_ZE_API) && defined(ZE_DEVICE_IP_VERSION_EXT_NAME)
+        try {
+            using PropsFn = decltype(&zeDeviceGetProperties);
+            auto props_fn = reinterpret_cast<PropsFn>(ze_function("zeDeviceGetProperties", true));
+            if (props_fn != nullptr) {
+                const auto zdev = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(d);
+                ze_device_ip_version_ext_t ip{};
+                ip.stype = ZE_STRUCTURE_TYPE_DEVICE_IP_VERSION_EXT;
+                ze_device_properties_t props{};
+                props.stype = ZE_STRUCTURE_TYPE_DEVICE_PROPERTIES;
+                props.pNext = &ip;
+                if (props_fn(zdev, &props) == ZE_RESULT_SUCCESS && ip.ipVersion != 0u) return ip.ipVersion;
+            }
+        } catch (const std::exception&) {
+        }
+#endif
+        return 0u;
+    });
+}
+
 std::string devices_key_text() {
     std::string k = "engine " STRATA_VERSION "|devices " + std::to_string(Runtime::count());
     for (int i = 0; i < Runtime::count(); ++i) {
         const DeviceInfo d = device_info(i);
         k += "|" + d.backend + " " + d.name + " " + std::to_string(d.total_bytes >> 20) + " MiB cu " +
              std::to_string(d.compute_units) + " driver " + d.driver_version + " runtime " + d.platform_version;
+        if (d.ip_version != 0u) k += " ip " + format_ip_version(d.ip_version);
     }
     return k;
 }
@@ -1748,6 +1862,8 @@ DeviceInfo device_info(int ordinal) {
                                                                        : "other";
     out.vendor_id = d.get_info<sycl::info::device::vendor_id>();
     out.device_id = d.has(sycl::aspect::ext_intel_device_id) ? d.get_info<sycl::ext::intel::info::device::device_id>() : 0;
+    out.ip_version = device_ip_version(d);
+    out.xe_gen = xe_gen_from_ip(out.ip_version);
     out.driver_version = d.get_info<sycl::info::device::driver_version>();
     out.platform_version = d.get_platform().get_info<sycl::info::platform::version>();
     out.total_bytes = d.get_info<sycl::info::device::global_mem_size>();
@@ -1793,7 +1909,8 @@ DeviceArena::DeviceArena(uint64_t bytes, int ordinal, bool poison) : capacity_(b
                 else
                     e = runtime.compute().memset(p, 0xff, piece);
             }
-            runtime.wait(e, "arena poison fill");
+            runtime.wait_low_power(runtime.compute(), "arena poison fill");
+            (void) e;
         }
     } catch (...) { runtime.free(raw_); raw_ = base_ = nullptr; throw; }
 }

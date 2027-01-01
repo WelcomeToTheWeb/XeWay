@@ -20,6 +20,41 @@
 
 namespace strata::core {
 
+/// Intel Xe graphics architecture generation derived from GPU IP version (SKU-independent).
+/// XeLP = Gen12 / UHD 7xx (12.0..12.2); Xe1 = Arc Alchemist / Xe-HPG / Xe-LPG (12.55+);
+/// Xe2 = Arc Battlemage / Lunar Lake (20.x); Xe3 = Celestial+ (30.x+).
+enum class XeGen : uint8_t { Unknown = 0, XeLP = 1, Xe1 = 2, Xe2 = 3, Xe3 = 4 };
+
+inline constexpr uint32_t xe_ip_major(uint32_t ip_version) noexcept { return (ip_version >> 22) & 0x3ffu; }
+inline constexpr uint32_t xe_ip_minor(uint32_t ip_version) noexcept { return (ip_version >> 14) & 0xffu; }
+inline constexpr uint32_t xe_ip_rev(uint32_t ip_version) noexcept { return ip_version & 0x3fu; }
+
+inline constexpr XeGen xe_gen_from_ip(uint32_t ip_version) noexcept {
+    if (ip_version == 0u) return XeGen::Unknown;
+    const uint32_t maj = xe_ip_major(ip_version);
+    const uint32_t min = xe_ip_minor(ip_version);
+    if (maj >= 30u) return XeGen::Xe3;
+    if (maj >= 20u) return XeGen::Xe2;
+    if (maj == 12u) return min >= 55u ? XeGen::Xe1 : XeGen::XeLP;
+    return XeGen::Unknown;
+}
+
+inline constexpr const char* xe_gen_name(XeGen g) noexcept {
+    switch (g) {
+        case XeGen::XeLP: return "xe_lp";
+        case XeGen::Xe1:  return "xe1";
+        case XeGen::Xe2:  return "xe2";
+        case XeGen::Xe3:  return "xe3";
+        default:          return "unknown";
+    }
+}
+
+inline std::string format_ip_version(uint32_t ip_version) {
+    if (ip_version == 0u) return {};
+    return std::to_string(xe_ip_major(ip_version)) + "." + std::to_string(xe_ip_minor(ip_version)) + "." +
+           std::to_string(xe_ip_rev(ip_version));
+}
+
 struct DeviceInfo {
     int ordinal = -1;
     std::string name, driver_version, platform_version;
@@ -27,6 +62,8 @@ struct DeviceInfo {
     std::string pci;                ///< its PCI address (domain:bus:device.function, lower case), "?" if not reported
     std::string arch;               ///< an AMD GPU's ISA as its HIP runtime names it (gfx1200), empty elsewhere
     uint32_t vendor_id = 0, device_id = 0;   ///< device_id: Intel GPUs only (0 elsewhere)
+    uint32_t ip_version = 0;        ///< Intel GPU IP version (GMDID: [31:22]=major, [21:14]=minor, [5:0]=rev; 0 if unknown)
+    XeGen xe_gen = XeGen::Unknown;  ///< Intel Xe generation decoded from ip_version
     uint64_t total_bytes = 0, free_bytes = 0;
     bool free_bytes_known = false;
     uint32_t compute_units = 0;

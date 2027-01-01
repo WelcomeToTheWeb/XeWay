@@ -659,6 +659,11 @@ bool ignore_hang_marker_env() {
     if (write_hang_marker(m)) {
         std::fprintf(stderr, "xestrata gpu-failsafe: wrote hang marker %s\n", hang_marker_path(m.pci).c_str());
     }
+    if (kind == nullptr || std::strncmp(kind, "fault_test_", 11) != 0) {
+        std::fprintf(stderr,
+                     "xestrata gpu-failsafe: diagnostic hint: to pinpoint the faulting kernel on Intel GPUs, "
+                     "re-run with SYCL_LAUNCH_BLOCKING=1 (oneAPI 2026.3+ / UR validation) and XESTRATA_TRACE=1\n");
+    }
     std::fflush(stdout);
     std::fflush(stderr);
     std::_Exit(eff_code);

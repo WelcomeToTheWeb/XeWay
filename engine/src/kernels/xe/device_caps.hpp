@@ -9,14 +9,29 @@
 #pragma once
 
 #include "strata/core/per_device.hpp"
+#include "strata/core/runtime.hpp"
 
 #include <sycl/sycl.hpp>
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <vector>
 
 namespace strata::kernels::xe {
+
+/// Intel GPU IP version (GMDID raw uint32_t; 0 if non-Intel or unavailable), cached per device.
+inline uint32_t ip_version(const sycl::device& d) { return core::device_ip_version(d); }
+inline uint32_t ip_version(const sycl::queue& q) { return ip_version(q.get_device()); }
+
+/// Intel Xe architecture generation decoded from IP version (SKU-independent).
+inline core::XeGen xe_gen(const sycl::device& d) { return core::xe_gen_from_ip(ip_version(d)); }
+inline core::XeGen xe_gen(const sycl::queue& q) { return xe_gen(q.get_device()); }
+inline bool is_xe1(const sycl::device& d) { return xe_gen(d) == core::XeGen::Xe1; }
+inline bool is_xe2_or_later(const sycl::device& d) {
+    const core::XeGen g = xe_gen(d);
+    return g == core::XeGen::Xe2 || g == core::XeGen::Xe3;
+}
 
 /// The device's largest work-group, in work-items.
 inline size_t max_work_group(const sycl::queue& q) {

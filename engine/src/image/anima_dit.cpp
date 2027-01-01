@@ -524,7 +524,7 @@ void AnimaDit::ensure(int64_t hw, int n) {
 }
 
 void AnimaDit::drop_activations() {
-    gpu::stream_sync(s_);
+    gpu::stream_sync_sleep(s_, "anima dit drop activations");
     for (void* p : {(void*) x_, (void*) q_, (void*) k_, (void*) v_, (void*) a_, (void*) o32_, (void*) g_, (void*) h16_,
                     (void*) rs_, (void*) rs2_, (void*) rs_o_, (void*) hs_, (void*) vpart_, (void*) prod_.in.q,
                     (void*) vsv_, (void*) kmean_.buf,
@@ -542,7 +542,7 @@ void AnimaDit::drop_activations() {
 }
 
 void AnimaDit::drop_kv() {
-    gpu::stream_sync(s_);
+    gpu::stream_sync_sleep(s_, "anima dit drop kv");
     for (Ctx& c : ctx_)
         for (uint16_t*& p : c.kv) {
             release(allocs_, p);

@@ -248,6 +248,10 @@ std::string fingerprint(sycl::queue& q, uint64_t scratch_mib, uint64_t ws_mib) {
     add("uuid", uuid);
     num("vendor_id", info.vendor_id);
     num("device_id", info.device_id);
+    if (info.ip_version != 0u) {
+        num("ip_version", info.ip_version);
+        add("xe_gen", xe_gen_name(info.xe_gen));
+    }
     num("compute_units", info.compute_units);
     num("local_mem_size", d.get_info<sycl::info::device::local_mem_size>());
     auto sg = info.subgroup_sizes;

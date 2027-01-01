@@ -46,6 +46,9 @@ Stream stream_create(bool high_priority = false);
 Stream stream_create_copy();
 void stream_destroy(Stream s);
 bool stream_sync(Stream s);
+/// Sleeping / low-power stream drain (Runtime::wait_low_power): yields the host CPU thread while waiting for long GPU
+/// work (prefill chunks, image diffusion steps, hybrid CPU-expert/disk overlap drains) instead of busy-spinning.
+bool stream_sync_sleep(Stream s, const char* what = "engine stream sleep drain");
 /// What a poll found (stream_status, event_status).  Failed: the query itself failed, its message in last_error(); a
 /// device error stays in its context, so every later query fails too and a wait that read it as Pending would spin to
 /// its timeout or forever (issue #12: an illegal address on a later stage's CUDA GPU).

@@ -49,7 +49,7 @@ void sdpa_free(void* ptr, const void*, const void* ctx, void* ev) {
     sycl::free(ptr, *static_cast<const sycl::context*>(ctx));
 }
 
-// a device's oneDNN engine, its compiled partitions by shape, and the scale (FP16, 1 / sqrt(head_dim)) on it
+// a device's oneDNN engine and its compiled partitions by shape (attention scale is passed as an f32 host_scalar)
 // rows, keys, heads, kv_heads, head_dim, causal, batch, window
 using Shape = std::tuple<int64_t, int64_t, int64_t, int64_t, int64_t, bool, int64_t, int64_t>;
 using TrainShape = std::tuple<int64_t, int64_t, int64_t, int64_t, bool>;
@@ -61,7 +61,6 @@ struct Sdpa {
     // a training step's: (rows, keys, heads, hd, backward) -> its partition (nullopt: refused)
     std::map<TrainShape, std::optional<dg::compiled_partition>> train;
     std::list<Shape> order;   // the shapes, the last used first (a prompt's chunks each a shape of its own)
-    std::map<int64_t, sycl::half*> scales;
     // a sliding window's masks by (rows, keys, window), the last used first (a long prompt's chunks share one shape)
     std::list<std::pair<std::tuple<int64_t, int64_t, int64_t>, sycl::half*>> masks;
 };
@@ -96,7 +95,7 @@ dg::compiled_partition compile(const dnnl::engine& eng, int64_t rows, int64_t ke
         return causal ? lt(id++, t, sd, lt::layout_type::strided) : lt(id++, t, lt::layout_type::any);
     };
     const lt S = inner(lt::data_type::f32), SS = inner(lt::data_type::f32), P = inner(lt::data_type::f16);
-    lt SC(kScale, lt::data_type::f16, std::vector<int64_t>{1}, std::vector<int64_t>{1});
+    lt SC(kScale, lt::data_type::f32, 0, lt::layout_type::strided, lt::property_type::host_scalar);
     lt O(kO, lt::data_type::f16, qd, qs);
     dg::graph g(dnnl::engine::kind::gpu);
     dg::op mm1(id++, dg::op::kind::MatMul, "qk");
@@ -186,7 +185,7 @@ dg::compiled_partition compile_train(const dnnl::engine& eng, int64_t rows, int6
     using dt = lt::data_type;
     const auto strided = lt::layout_type::strided;
     lt Q(tQ, dt::f16, qd, qs), K(tK, dt::f16, kd, ks), V(tV, dt::f16, kd, ks);
-    lt SC(tScale, dt::f16, std::vector<int64_t>{1}, std::vector<int64_t>{1});
+    lt SC(tScale, dt::f32, 0, strided, lt::property_type::host_scalar);
     lt O(tO, dt::f16, qd, qs), ST(tStats, dt::f32, td, ts), DO(tDO, dt::f16, qd, qs);
     lt DQ(tDQ, dt::f16, qd, qs), DK(tDK, dt::f16, kd, ks), DV(tDV, dt::f16, kd, ks);
     size_t id = 100;
@@ -251,23 +250,10 @@ bool ensure_engine(sycl::queue& q, Sdpa& d) {
     }
 }
 
-sycl::half* ensure_scale(sycl::queue& q, Sdpa& d, int64_t hd) {
-    auto it = d.scales.find(hd);
-    if (it != d.scales.end() && it->second != nullptr) return it->second;
-    namespace sx = sycl::ext::oneapi::experimental;
-    if (q.ext_oneapi_get_state() == sx::queue_state::recording) return nullptr;
-    sycl::half* sc = sycl::malloc_device<sycl::half>(1, q);
-    if (sc == nullptr) return nullptr;
-    const sycl::half v = 1.0f / std::sqrt((float) hd);
-    q.memcpy(sc, &v, sizeof v).wait();
-    d.scales[hd] = sc;
-    return sc;
-}
-
 struct TrainCall {
     Sdpa* d = nullptr;
     dg::compiled_partition* cp = nullptr;
-    sycl::half* sc = nullptr;
+    float sc = 1.0f;
 };
 bool train_call(sycl::queue& q, int64_t rows, int64_t keys, int64_t heads, int64_t hd, bool bwd, TrainCall& tc) {
     if (no_xmx()) return false;
@@ -291,9 +277,7 @@ bool train_call(sycl::queue& q, int64_t rows, int64_t keys, int64_t heads, int64
         }
     }
     if (!it->second) return false;
-    sycl::half* sc = ensure_scale(q, d, hd);
-    if (sc == nullptr) return false;
-    tc = {&d, &*it->second, sc};
+    tc = {&d, &*it->second, 1.0f / std::sqrt((float) hd)};
     return true;
 }
 
@@ -371,8 +355,6 @@ bool onednn_sdpa(const uint16_t* q16, const uint16_t* k16, const uint16_t* v16, 
         }
         touch_lru();
         if (!it->second) return false;
-        sycl::half* sc = ensure_scale(q, d, hd);
-        if (sc == nullptr) return false;
         sycl::half* mask = nullptr;
         if (window > 0) {
             mask = band_mask(d, q, rows, keys, window);
@@ -380,10 +362,11 @@ bool onednn_sdpa(const uint16_t* q16, const uint16_t* k16, const uint16_t* v16, 
         }
         dnnl::stream strm = dnnl::sycl_interop::make_stream(*d.eng, q);
         dg::compiled_partition& cp = *it->second;
+        float sc_val = 1.0f / std::sqrt((float) hd);
         std::vector<dg::tensor> ins{dg::tensor(cp.query_logical_tensor(kQ), *d.eng, const_cast<uint16_t*>(q16)),
                                     dg::tensor(cp.query_logical_tensor(kK), *d.eng, const_cast<uint16_t*>(k16)),
                                     dg::tensor(cp.query_logical_tensor(kV), *d.eng, const_cast<uint16_t*>(v16)),
-                                    dg::tensor(cp.query_logical_tensor(kScale), *d.eng, sc)};
+                                    dg::tensor::make_scalar_tensor(cp.query_logical_tensor(kScale), &sc_val)};
         int32_t nkeys = (int32_t) keys, nrows = (int32_t) rows;
         float neg = -std::numeric_limits<float>::infinity();
         if (window > 0) {
@@ -436,7 +419,9 @@ bool onednn_sdpa_train_fwd(const uint16_t* q16, const uint16_t* k16, const uint1
         auto t = [&](size_t id, const void* p) {
             return dg::tensor(tc.cp->query_logical_tensor(id), *tc.d->eng, const_cast<void*>(p));
         };
-        std::vector<dg::tensor> ins{t(tQ, q16), t(tK, k16), t(tV, v16), t(tScale, tc.sc)}, outs{t(tO, out16), t(tStats, lse)};
+        std::vector<dg::tensor> ins{t(tQ, q16), t(tK, k16), t(tV, v16),
+                                    dg::tensor::make_scalar_tensor(tc.cp->query_logical_tensor(tScale), &tc.sc)},
+            outs{t(tO, out16), t(tStats, lse)};
         dg::sycl_interop::execute(*tc.cp, strm, ins, outs);
         return true;
     } catch (const std::exception& e) {
@@ -461,7 +446,8 @@ bool onednn_sdpa_train_bwd(const uint16_t* q16, const uint16_t* k16, const uint1
         auto t = [&](size_t id, const void* p) {
             return dg::tensor(tc.cp->query_logical_tensor(id), *tc.d->eng, const_cast<void*>(p));
         };
-        std::vector<dg::tensor> ins{t(tQ, q16), t(tK, k16), t(tV, v16), t(tScale, tc.sc),
+        std::vector<dg::tensor> ins{t(tQ, q16), t(tK, k16), t(tV, v16),
+                                    dg::tensor::make_scalar_tensor(tc.cp->query_logical_tensor(tScale), &tc.sc),
                                     t(tO, o16), t(tStats, lse), t(tDO, do16)};
         std::vector<dg::tensor> outs{t(tDQ, dq16), t(tDK, dk16), t(tDV, dv16)};
         dg::sycl_interop::execute(*tc.cp, strm, ins, outs);
