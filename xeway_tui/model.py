@@ -249,6 +249,7 @@ def features(X, e: dict) -> list[tuple[str, bool]]:
         out.append((f"{label} drafts", enabled))
     else:
         has_mtp = e.get("arch") in ("qwen", "qwen35moe", "hy4", "nemochonk") or (
+            e.get("arch") == "hy_v4_flash" and e.get("local_kind") == "native-pack") or (
             e.get("arch") == "hy_v4_flash" and bool(e.get("mtp_extract"))
             and hasattr(X, "release_for") and hasattr(X, "release_lists")
             and (rel := X.release_for(e)) is not None and X.release_lists(rel, "hy4flash-mtp"))
@@ -276,10 +277,45 @@ def card_counts(X, e: dict, n_cards: int) -> list[int]:
     return [1]
 
 
-def need_of(e: dict, t: dict) -> dict:
+def need_of(e: dict, t: dict, X=None) -> dict:
     """What quant `t` of model `e` needs on this host: its bytes and the family's KV figures."""
-    return {"family": e, "resident": t.get("resident", 0), "experts": t.get("experts"),
+    need = {"family": e, "resident": t.get("resident", 0), "experts": t.get("experts"),
             "download": t.get("download", 0), "ple": t.get("ple", 0), "conv_cache": 0}
+    if X is not None and e.get("arch") == "qwen" and hasattr(X, "kv_token_for"):
+        kvt = X.kv_token_for(e, "fp16")
+        if kvt is not None:
+            need["kv_token"] = kvt
+    return need
+
+
+def parse_context_input(raw: str) -> int | None:
+    """Parse a user-typed context length such as '48k', '96K', '1m', '65536', or '200,000' into tokens."""
+    s = (raw or "").strip().replace(",", "").replace("_", "").replace(" ", "")
+    if not s:
+        return None
+    low = s.lower()
+    mult = 1
+    if low.endswith("k"):
+        mult, low = 1024, low[:-1]
+    elif low.endswith("m"):
+        mult, low = 1048576, low[:-1]
+    try:
+        val = float(low) if "." in low else int(low)
+    except ValueError:
+        return None
+    if val <= 0:
+        return None
+    out = int(round(val * mult))
+    return out if out > 0 else None
+
+
+def parse_concurrency_input(raw: str) -> int | None:
+    """Parse a user-typed concurrency count (positive integer)."""
+    s = (raw or "").strip()
+    if not s or not s.isdigit():
+        return None
+    val = int(s)
+    return val if val > 0 else None
 
 
 def quant_counts(X, e: dict, t: dict, host: dict) -> tuple[list[int], str]:
@@ -612,6 +648,13 @@ class Wizard:
             modes, why = self.X.vision_modes(self.m["cfg"])
             if modes == ["off"]:
                 return why
+        if step == "vision" and self.m is None:
+            arch = e.get("arch")
+            if arch in ("hy_v4_flash", "nemochonk") and hasattr(self.X, "release_for") and hasattr(self.X, "release_lists"):
+                rel = self.X.release_for(e)
+                feat = "hy4flash-vision" if arch == "hy_v4_flash" else "nemochonk-vision"
+                if rel is not None and not self.X.release_lists(rel, feat):
+                    return f"{e.get('title') or arch} pictures need a release with {feat}"
         if step == "images":
             why = self.X.images_supported(self.m["cfg"] if self.m else None, e)
             return why
@@ -885,7 +928,7 @@ class Wizard:
                 self._need_error = f"could not inspect model memory state: {ex}"
                 need = None
         else:
-            need = need_of(self.e, self.t) if self.e and self.t else None
+            need = need_of(self.e, self.t, self.X) if self.e and self.t else None
         if need is not None and not (self.e or {}).get("memory_unknown") and hasattr(self.X, "kv_token_for"):
             eff_kv = (self.f.get("kv") if len(self.kv_choices()) > 1 else
                       (self.X.arg_of(self.m["cfg"], "--kv")
@@ -1064,18 +1107,26 @@ class Wizard:
             return self.f["ctx"], self.f["par"]
         return self.X.recommend(need, self.host_now())
 
+    def min_ctx(self) -> int:
+        return 4096
+
+    def max_ctx(self) -> int:
+        return int((self.e or {}).get("max_ctx", 1048576))
+
+    def max_par(self) -> int:
+        e = self.e or {}
+        if e.get("memory_unknown"):
+            return 1
+        if hasattr(self.X, "par_cap"):
+            return int(self.X.par_cap(e))
+        return int(e.get("max_par") or 16)
+
     def contexts(self) -> list[int]:
-        mx = (self.e or {}).get("max_ctx", 1048576)
+        mx = self.max_ctx()
         return [c for c in self.X.CONTEXTS if c <= mx]
 
     def concurrencies(self) -> list[int]:
-        e = self.e or {}
-        if e.get("memory_unknown"):
-            return [1]                 # no measured KV or slot overhead: do not offer an invented batch capacity
-        if e.get("arch") == "nemochonk" and hasattr(self.X, "par_cap"):
-            mx = self.X.par_cap(e)      # the engine's NC_SLOTS slots (1 or 2), not a memory question
-        else:
-            mx = e.get("max_par") or 16
+        mx = self.max_par()
         return [p for p in self.X.CONCURRENCY if p <= mx] or [1]
 
     def shared_ok(self) -> bool:
@@ -1187,10 +1238,15 @@ class Wizard:
                 return f"alias {a!r}: no spaces or slashes"
         if f["save"] and not X.preset_name_ok(f["name"]):
             return "the preset needs a name: letters, digits, . _ - (48 at most)"
-        if f["ctx"] > self.e.get("max_ctx", 1 << 30):
-            return f"{self.e['title']} holds at most {X.fmt_ctx(self.e.get('max_ctx', 1 << 30))} of context"
+        if f["ctx"] < self.min_ctx():
+            return f"context must be at least {X.fmt_ctx(self.min_ctx())} ({self.min_ctx()} tokens)"
+        if f["ctx"] > self.max_ctx():
+            return f"{self.e['title']} holds at most {X.fmt_ctx(self.max_ctx())} of context"
+        if f["par"] > self.max_par():
+            cap = self.max_par()
+            return f"{self.e['title']} runs at most {cap} concurrent chat{'s' if cap != 1 else ''}"
         if self.e.get("arch") == "nemochonk":
-            cap = self.X.par_cap(self.e) if hasattr(self.X, "par_cap") else 16
+            cap = self.max_par()
             if f["layout"] not in ("one", "split"):
                 return "NemoChonk supports one card or a layer split across cards"
             if f["layout"] == "split" and f["gpus"] < 2:

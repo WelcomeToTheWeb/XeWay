@@ -5,7 +5,19 @@ from rich.markup import escape as esc
 from textual.app import ComposeResult
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import Screen
-from textual.widgets import Button, Checkbox, Footer, Input, ListItem, ListView, OptionList, Select, Static
+from textual.widgets import (
+    Button,
+    Checkbox,
+    Footer,
+    Input,
+    ListItem,
+    ListView,
+    OptionList,
+    Select,
+    Static,
+    TabbedContent,
+    TabPane,
+)
 from textual.widgets.option_list import Option
 
 from .. import model as M
@@ -58,6 +70,8 @@ class WizardScreen(Screen):
         self._quant_sig = None
         self._option_payloads: dict[str, object] = {}
         self._render_seq = 0
+        self._custom_ctx_err = ""
+        self._custom_par_err = ""
 
     def compose(self) -> ComposeResult:
         yield TopBar(self.app.version, self.app.g, id="wiz-topbar")
@@ -498,13 +512,16 @@ class WizardScreen(Screen):
                 self.call_after_refresh(ol.focus)
 
             elif step == "params":
-                ctxs = wz.contexts()
+                self._custom_ctx_err = ""
+                self._custom_par_err = ""
+                preset_ctxs = wz.contexts()
+                ctxs = list(preset_ctxs)
                 if f["ctx"] not in ctxs:
                     ctxs = sorted(set(ctxs) | {f["ctx"]})
                 ctx_sel = Select([(X.fmt_ctx(c), c) for c in ctxs], value=f["ctx"], allow_blank=False, compact=True, id="wf-ctx")
-                body.mount(self._field_row("Context length", ctx_sel))
 
-                pars = wz.concurrencies()
+                preset_pars = wz.concurrencies()
+                pars = list(preset_pars)
                 if f["par"] not in pars:
                     pars = sorted(set(pars) | {f["par"]})
 
@@ -512,20 +529,52 @@ class WizardScreen(Screen):
                     if f["layout"] == "replicas":
                         return f"{p} per card ({p * f['gpus']} total)"
                     if f["layout"] == "tensor" and f["gpus"] > 2:
-                        return f"{p} per pair ({p * (f['gpus'] // 2)} total)"
+                        return f"{p} per TP pair ({p * (f['gpus'] // 2)} total)"
                     return f"{p} concurrent chat{'s' if p != 1 else ''}"
 
-                body.mount(self._field_row(
-                    "Chats at once",
-                    Select([(par_label(p), p) for p in pars], value=f["par"], allow_blank=False, compact=True, id="wf-par"),
-                ))
+                par_sel = Select([(par_label(p), p) for p in pars], value=f["par"], allow_blank=False, compact=True, id="wf-par")
+
+                min_c, max_c, max_p = wz.min_ctx(), wz.max_ctx(), wz.max_par()
+                ctx_custom = Input(
+                    value=X.fmt_ctx(f["ctx"]) if f["ctx"] % 1024 == 0 else str(f["ctx"]),
+                    placeholder=f"{X.fmt_ctx(min_c)}–{X.fmt_ctx(max_c)} (e.g. 48k, 96k, 200000)",
+                    compact=True,
+                    id="wf-ctx-custom",
+                )
+                par_custom = Input(
+                    value=str(f["par"]),
+                    placeholder=f"1..{max_p}",
+                    compact=True,
+                    id="wf-par-custom",
+                )
+                use_custom = (f["ctx"] not in preset_ctxs) or (f["par"] not in preset_pars)
+                sizing_tabs = TabbedContent(id="wf-sizing-tabs")
+                await body.mount(sizing_tabs)
+                await sizing_tabs.add_pane(
+                    TabPane(
+                        "Presets",
+                        self._field_row("Context length", ctx_sel),
+                        self._field_row("Chats at once", par_sel),
+                        id="tab-sizing-presets",
+                    )
+                )
+                await sizing_tabs.add_pane(
+                    TabPane(
+                        "Custom",
+                        self._field_row("Context length", ctx_custom),
+                        self._field_row("Chats at once", par_custom),
+                        Static(self._custom_sizing_hint(), id="wf-custom-status"),
+                        id="tab-sizing-custom",
+                    )
+                )
+                sizing_tabs.active = "tab-sizing-custom" if use_custom else "tab-sizing-presets"
 
                 kvs, kv_why = wz.kv_modes() if hasattr(wz, "kv_modes") else (wz.kv_choices(), "")
                 if len(kvs) > 1:
                     kv_labels = getattr(X, "KV_LABEL", {})
                     kv_opts = [
                         (
-                            ("as configured" if k is None else f"{k} — {kv_labels[k]}" if k in kv_labels else str(k)),
+                            ("default (exact fp16)" if k is None else f"{k} — {kv_labels[k]}" if k in kv_labels else str(k)),
                             "__none__" if k is None else str(k),
                         )
                         for k in kvs
@@ -568,8 +617,8 @@ class WizardScreen(Screen):
                     "Custom flags",
                     Input(value=f["extra"], placeholder="e.g. --prefill 2048", compact=True, id="wf-extra"),
                 ))
-                self._set_help("Adjust context, concurrency, or memory placement; live fit updates below.")
-                self.call_after_refresh(ctx_sel.focus)
+                self._set_help("Use Presets or Custom tab for context & concurrency; live VRAM/RAM fit updates below.")
+                self.call_after_refresh((ctx_custom if use_custom else ctx_sel).focus)
 
             elif step == "options":
                 opts = wz.options()
@@ -819,6 +868,75 @@ class WizardScreen(Screen):
                 wz.goto(target_step)
                 await self._render_all()
 
+    def _custom_sizing_hint(self) -> str:
+        wz, f, X = self.wz, self.wz.f, self.app.X
+        errs = [e for e in (self._custom_ctx_err, self._custom_par_err) if e]
+        if errs:
+            return f"[bold #ff5f5f]{esc(' · '.join(errs))}[/]"
+        min_c, max_c, max_p = wz.min_ctx(), wz.max_ctx(), wz.max_par()
+        return (
+            f"[#8a8f9e]Active: [bold #d6d8de]{f['ctx']:,}[/] tokens ({esc(X.fmt_ctx(f['ctx']))}) "
+            f"× [bold #d6d8de]{f['par']}[/] chat{'s' if f['par'] != 1 else ''}   "
+            f"(range {esc(X.fmt_ctx(min_c))}–{esc(X.fmt_ctx(max_c))}, 1–{max_p})[/]"
+        )
+
+    def _update_custom_status(self) -> None:
+        st = self.query("#wf-custom-status").first()
+        if st is not None:
+            st.update(self._custom_sizing_hint())
+
+    def _sync_custom_inputs(self) -> None:
+        f, X = self.wz.f, self.app.X
+        prev = self._suppress
+        self._suppress = True
+        try:
+            ci = self.query("#wf-ctx-custom").first()
+            if ci is not None:
+                ci.value = X.fmt_ctx(f["ctx"]) if f["ctx"] % 1024 == 0 else str(f["ctx"])
+            pi = self.query("#wf-par-custom").first()
+            if pi is not None:
+                pi.value = str(f["par"])
+            self._custom_ctx_err = ""
+            self._custom_par_err = ""
+            self._update_custom_status()
+        finally:
+            self._suppress = prev
+
+    def on_tabbed_content_tab_activated(self, event: TabbedContent.TabActivated) -> None:
+        if self._suppress or event.tabbed_content.id != "wf-sizing-tabs":
+            return
+        pane_id = event.pane.id if event.pane is not None else ""
+        if pane_id == "tab-sizing-custom":
+            self._sync_custom_inputs()
+        elif pane_id == "tab-sizing-presets":
+            self._custom_ctx_err = ""
+            self._custom_par_err = ""
+            self._set_error("")
+            wz, f, X = self.wz, self.wz.f, self.app.X
+            prev = self._suppress
+            self._suppress = True
+            try:
+                csel = self.query("#wf-ctx").first()
+                if csel is not None:
+                    ctxs = sorted(set(wz.contexts()) | {f["ctx"]})
+                    csel.set_options([(X.fmt_ctx(c), c) for c in ctxs])
+                    csel.value = f["ctx"]
+                psel = self.query("#wf-par").first()
+                if psel is not None:
+                    pars = sorted(set(wz.concurrencies()) | {f["par"]})
+
+                    def par_label(p: int) -> str:
+                        if f["layout"] == "replicas":
+                            return f"{p} per card ({p * f['gpus']} total)"
+                        if f["layout"] == "tensor" and f["gpus"] > 2:
+                            return f"{p} per TP pair ({p * (f['gpus'] // 2)} total)"
+                        return f"{p} concurrent chat{'s' if p != 1 else ''}"
+
+                    psel.set_options([(par_label(p), p) for p in pars])
+                    psel.value = f["par"]
+            finally:
+                self._suppress = prev
+
     async def on_select_changed(self, event: Select.Changed) -> None:
         if self._suppress or event.value is Select.NULL:
             return
@@ -826,9 +944,11 @@ class WizardScreen(Screen):
         sid = event.select.id or ""
         if sid == "wf-ctx":
             f["ctx"] = int(event.value)
+            self._sync_custom_inputs()
             self._refresh_fit_panel()
         elif sid == "wf-par":
             f["par"] = int(event.value)
+            self._sync_custom_inputs()
             self._refresh_fit_panel()
         elif sid == "wf-kv":
             f["kv"] = None if event.value == "__none__" else str(event.value)
@@ -896,9 +1016,37 @@ class WizardScreen(Screen):
     def on_input_changed(self, event: Input.Changed) -> None:
         if self._suppress:
             return
-        f = self.wz.f
+        wz, f, X = self.wz, self.wz.f, self.app.X
         iid = event.input.id or ""
-        if iid == "wf-extra":
+        if iid == "wf-ctx-custom":
+            val = M.parse_context_input(event.value)
+            min_c, max_c = wz.min_ctx(), wz.max_ctx()
+            if val is None:
+                self._custom_ctx_err = "Context: enter a token count (e.g. 48k, 96k, 200000)"
+            elif val < min_c or val > max_c:
+                self._custom_ctx_err = f"Context must be {X.fmt_ctx(min_c)}–{X.fmt_ctx(max_c)} ({min_c:,}–{max_c:,})"
+            else:
+                self._custom_ctx_err = ""
+                f["ctx"] = val
+                self._set_error("")
+                self._refresh_fit_panel()
+                self._render_rail()
+            self._update_custom_status()
+        elif iid == "wf-par-custom":
+            val = M.parse_concurrency_input(event.value)
+            max_p = wz.max_par()
+            if val is None:
+                self._custom_par_err = f"Chats at once: enter a whole number 1–{max_p}"
+            elif val > max_p:
+                self._custom_par_err = f"Chats at once: at most {max_p} for this model"
+            else:
+                self._custom_par_err = ""
+                f["par"] = val
+                self._set_error("")
+                self._refresh_fit_panel()
+                self._render_rail()
+            self._update_custom_status()
+        elif iid == "wf-extra":
             f["extra"] = event.value
         elif iid == "wf-split":
             pts = [x.strip() for x in event.value.replace(" ", ",").split(",") if x.strip()]
@@ -945,6 +1093,19 @@ class WizardScreen(Screen):
                         return
             return
         if step == "params":
+            tabs = self.query("#wf-sizing-tabs").first()
+            if tabs is not None and tabs.active == "tab-sizing-custom":
+                if self._custom_ctx_err or self._custom_par_err:
+                    self._set_error(" · ".join(e for e in (self._custom_ctx_err, self._custom_par_err) if e))
+                    return
+            if wz.f["ctx"] < wz.min_ctx() or wz.f["ctx"] > wz.max_ctx():
+                self._set_error(
+                    f"Context must be {self.app.X.fmt_ctx(wz.min_ctx())}–{self.app.X.fmt_ctx(wz.max_ctx())}."
+                )
+                return
+            if wz.f["par"] < 1 or wz.f["par"] > wz.max_par():
+                self._set_error(f"Chats at once must be between 1 and {wz.max_par()}.")
+                return
             if wz.f.get("split_at"):
                 pts = [x.strip() for x in str(wz.f["split_at"]).split(",") if x.strip()]
                 if not all(x.isdigit() for x in pts):

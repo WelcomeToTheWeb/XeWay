@@ -728,6 +728,26 @@ WizardScreen {
     margin-bottom: 1;
 }
 
+#wf-sizing-tabs {
+    height: auto;
+    margin-bottom: 1;
+}
+
+#wf-sizing-tabs ContentSwitcher {
+    height: auto;
+}
+
+#wf-sizing-tabs TabPane {
+    height: auto;
+    padding: 1 0 0 0;
+}
+
+#wf-custom-status {
+    height: auto;
+    color: #8a8f9e;
+    margin-bottom: 1;
+}
+
 .wiz-row-label {
     width: 22;
     color: $foreground;

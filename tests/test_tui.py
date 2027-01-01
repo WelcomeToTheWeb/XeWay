@@ -921,6 +921,84 @@ class TextualAppTests(unittest.TestCase):
         self.assertEqual(choices, [None])
         self.assertIn("nemochonk-kv-int8", why)
 
+    def test_custom_context_and_concurrency_tab_in_wizard(self):
+        from textual.widgets import Input, TabbedContent
+
+        self.assertEqual(M.parse_context_input("48k"), 49152)
+        self.assertEqual(M.parse_context_input("96K"), 98304)
+        self.assertEqual(M.parse_context_input("1m"), 1048576)
+        self.assertEqual(M.parse_context_input("200,000"), 200000)
+        self.assertIsNone(M.parse_context_input("abc"))
+        self.assertIsNone(M.parse_context_input("-1"))
+        self.assertEqual(M.parse_concurrency_input("5"), 5)
+        self.assertIsNone(M.parse_concurrency_input("0"))
+        self.assertIsNone(M.parse_concurrency_input("2.5"))
+
+        X = fake_backend(False, True)
+
+        async def body():
+            app = A.XeWayApp(X, Glyphs(True), start_live=False)
+            app.live.poll()
+            async with app.run_test(size=(120, 36)) as pilot:
+                await pilot.pause()
+                m = app.model_by_id("xeway-q4-iq3")
+                app.open_wizard(model=m)
+                await pilot.pause()
+                scr = app.screen
+                self.assertIsInstance(scr, WizardScreen)
+                scr.wz.goto("params")
+                await scr._render_all()
+                await pilot.pause()
+
+                tabs = scr.query_one("#wf-sizing-tabs", TabbedContent)
+                self.assertEqual(tabs.active, "tab-sizing-presets")
+
+                # Switch to Custom tab and enter custom context (48k) and concurrency (3)
+                tabs.active = "tab-sizing-custom"
+                await pilot.pause()
+                ctx_in = scr.query_one("#wf-ctx-custom", Input)
+                par_in = scr.query_one("#wf-par-custom", Input)
+                ctx_in.value = "48k"
+                par_in.value = "3"
+                await pilot.pause()
+                self.assertEqual(scr.wz.f["ctx"], 49152)
+                self.assertEqual(scr.wz.f["par"], 3)
+                self.assertEqual(scr._custom_ctx_err, "")
+                self.assertEqual(scr._custom_par_err, "")
+
+                # Invalid custom value blocks advancing past Parameters
+                ctx_in.value = "100"
+                await pilot.pause()
+                self.assertTrue(scr._custom_ctx_err)
+                await scr._advance()
+                await pilot.pause()
+                self.assertEqual(scr.wz.name, "params")
+
+                # Valid custom value lets wizard advance and preserves custom values in settings
+                ctx_in.value = "96k"
+                await pilot.pause()
+                self.assertEqual(scr.wz.f["ctx"], 98304)
+                await scr._advance()
+                await pilot.pause()
+                self.assertNotEqual(scr.wz.name, "params")
+                self.assertEqual(scr.wz.settings()["context"], 98304)
+                self.assertEqual(scr.wz.settings()["concurrency"], 3)
+
+        self._run(body())
+
+    def test_preinstall_vision_skipped_when_release_lacks_feature(self):
+        X = fake_backend(False, True)
+        hy_fam = {"family": "hy41flash-unbound", "group": "hy41flash", "author": "nokeep labs",
+                  "title": "Hy4.1-Flash Unbound", "arch": "hy_v4_flash", "vision": True, "max_ctx": 1048576}
+        X.release_for = lambda e: Path("/fake/rel")
+        X.release_lists = lambda rel, feat: feat != "hy4flash-vision"
+        wz = M.Wizard(X, M.Catalog(X), X.host_memory(), X._intel_cards(), [])
+        wz.e = hy_fam
+        wz.m = None
+        self.assertIn("hy4flash-vision", wz.skipped("vision"))
+        X.release_lists = lambda rel, feat: True
+        self.assertEqual(wz.skipped("vision"), "")
+
 
 if __name__ == "__main__":
     unittest.main()
