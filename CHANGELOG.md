@@ -3,9 +3,58 @@
 Notable changes to XeWay by release. Measured numbers apply to the setup named on each line; see
 [MODELS.md](MODELS.md) for full benchmark tables and hardware details.
 
-## 2.0.0 — 2026-12-28 (local test build; release gates below open)
+## 2.0.0 — 2027-01-01 (XeWay Native, Textual TUI, and Intel oneAPI 2026.3 engine)
 
-### Qwen3.8-Flash-Next XeWay Native AutoRound INT4/INT3/INT2 (staged, public)
+### Textual Terminal UI & Packaging
+
+- **Modern Textual TUI (`xeway_tui/`):** Replaced the legacy curses UI (`canvas.py`/`views.py`) with a modular
+  Textual application (`screens/running.py`, `installed.py`, `models.py`, `presets.py`, `bench.py`, `logs.py`,
+  `wizard.py`; `widgets/dialogs.py`, `header.py`, `xpu_grid.py`; `styles.tcss`) supporting keyboard, mouse, Command
+  Palette (`Ctrl+P`), and 6 screens (`1 Dashboard`, `2 Installed`, `3 Catalog`, `4 Presets`, `5 Bench`, `6 Logs`).
+- **TUI virtual environment packaging:** `install.sh`, `packaging/build_package.sh`, `packaging/setup.sh`, and
+  `packaging/system-setup.sh` now provision `.tui-venv` cleanly (and bundle offline wheels for packaged releases).
+
+### Consolidated XeWay Native Catalog, `MXFP4X4`, and INT8 KV Cache
+
+- **Consolidated MXFP4-default native catalog (`xeway`):** Unified XeWay Native entries across all 5 families with
+  **MXFP4** as the default tier (`qwen4-35b-autoround-native`, `qwen38-flash-next-autoround-native`,
+  `hy41flash-autoround-native`: **MXFP4 / INT3 / INT2**; `nemochonk-autoround-native`, `ds41-autoround-native`:
+  **MXFP4 / INT4 / INT3 / INT2**), retiring duplicate pre-consolidation Qwen4 GGUF/vLLM/separate-MXFP4 catalog entries.
+- **Native `MXFP4X4` BlockX4 format (`0x5853000C`):** Added 128-value (68 B) MXFP4 block support across `gguf_reader`,
+  `xeway_tensor_store`, GPU `iq_kernels`/`iq_mmq`, and CPU fallback for expert shapes divisible by 128 but not 256
+  (such as Qwen3.8-Flash-Next `down_proj` width 640).
+- **NemoChonk Nano & Hy4.1-Flash INT8 KV cache (`--kv int8`):** Added group-64 INT8 KV cache kernels, runners,
+  multi-slot/COW snapshot integration, and parity tests (`nc_kv_int8_test`, `hy4kv_q8_parity`,
+  `tests/test_nemochonk_kv_int8.py`), plus NemoChonk `AutoRoundG64Rot128` prefill (`nc_ar64_prefill_test`) and
+  Mistral-5 / dynamic vision / unclosed tool-call serving fixes (`engine/serve/mistral5.py`, `frontend.py`, `vision.cpp`).
+
+### Intel oneAPI 2026.3 Engine Upgrades (Workstreams #1–#4)
+
+- **Workstream #1 (oneDNN v3.14.2 MXFP4 & SDPA `host_scalar`):** Hardened native MXFP4/INT8 GEMM and oneDNN SDPA
+  `host_scalar` paths (`i8_gemm.cpp`, `sdpa_onednn.cpp`, `i8_gemm_parity.cpp`).
+- **Workstream #2 (SYCL `low_power` sleep waits, GPU `ip_version`, fault diagnostics):** Added `Runtime::wait_low_power`
+  / `gpu::stream_sync_sleep` for long waits (prefill drains, DiT diffusion steps), SKU-independent Intel GPU GMDID
+  `ip_version` probing (`device_ip_version` / `xestrata-device`), and `SYCL_LAUNCH_BLOCKING=1` fault-isolation hints.
+- **Workstream #3 (Scalable N-rank `2..8` GPU collectives & N-stage TP):**
+  - Implemented `TpComm` (`tp_comm.hpp`/`tp_comm.cpp`, `tp_comm_test`, `tp_comm_bench`) supporting `HostRing` and
+    runtime-loaded Intel `oneCCL 2022.3` (`libccl.so.2`, no link dependency) across `AllReduce`, `AllGather`,
+    `ReduceScatter`, and MoE EP `AllToAllV`. Qualified on 2× and 3× Arc Pro B70 (`HostRing` saturates PCIe at
+    3.20 GB/s 2-GPU and 1.55–2.01 GB/s 3-GPU; 320/320 exact greedy TP2 token parity on `Qwen4-35B-A3B-Unbound-Q4_K_M`,
+    3,820 tok/s 8K prefill and 223.5 tok/s decode).
+  - Generalized `generate.cpp`, `Verifier`, `Prefill`, `MtpDrafter`, `DraftSubset`, `TpAgree`, `TpLayerGate`, and
+    `tp_shard.py` from 2 GPUs to **2..8 Intel Arc GPUs**, adding repeatable/comma-separated `--tp-pack`/`--tp-native`/
+    `--tp-mtp`/`--tp-device` and `--tp-shards` shorthand plus `flash_next_tp4` / `qwen4_35b_a3b_tp4` geometries and
+    TP4/TP2 GDN chunked-scan shapes (`qwen4_35b_a3b_tp4` compile-verified).
+- **Workstream #4 (UR Level Zero v2 PR #24258 deadlock fix & opt-in L0 graph stream memops):**
+  - Backported upstream `intel/llvm` PR #24258 (`35-l0v2-cmdbuf-native-handle-deadlock.patch`, fixes `intel/llvm#17847`)
+    and bundled the patched `libur_adapter_level_zero_v2.so.0.12.0` into `release/xeway-2.0.0/engine/lib/`.
+  - Implemented Level Zero captured-graph stream memops (`stream_memop.cpp`) and verified 100% bit-exactness on Arc
+    Pro B70 (64 KiB × 64-replay coherency stress `bad_rounds=0`; 1,600/1,600 tokens across 3 `Qwen4-35B-A3B` regimes).
+    Kept plain-queue L0 stream memops ON by default and gated graph L0 memops opt-in (`XESTRATA_STREAM_MEMOP_L0_GRAPH=1`)
+    because UR's 2× `zeCommandListAppendBarrier()` around native graph commands adds +58.5% per wait and -1.2% on
+    partial-residency decode (`--expert-cache 4096`).
+
+### Qwen3.8-Flash-Next XeWay Native AutoRound (staged, public)
 
 - **GGUF-free native pack pipeline:** `tools/autoround_qwen4_native.py` / `tools/autoround_qwen4_pack.py` read Intel's
   `Intel/Qwen3.8-Flash-Next-W4A16-AutoRound` (rev `4c67bf68…`) own GPTQ g128 experts + BF16 dense/PLE/vision, write

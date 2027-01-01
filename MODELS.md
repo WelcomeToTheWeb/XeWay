@@ -282,7 +282,13 @@ original checkpoint) is downloaded and prepared on the first setup.
 
 ### Qwen3.8-Flash-Next XeWay Native (AutoRound INT4/INT3/INT2, staged)
 
-`qwen38-flash-next-autoround-native` · **Family: Qwen3.8-Flash-Next · Model: XeWay Native · Quants: INT4, INT3, INT2**
+> **Catalog updated 2026-12-31:** `qwen38-flash-next-autoround-native` now offers **MXFP4** (default, 129.0 GB / 66.1 GiB
+> in memory, `XeWay/Qwen3.8-Flash-Next-AutoRound-Native-MXFP4`), **INT3** (116.3 GB / 54.2 GiB), and **INT2**
+> (101.2 GB / 40.2 GiB) using lossless `kNativeMxfp4` + `kNativeMxfp4X4` (`down_proj`) packs and sensitivity-ranked
+> tier plans (`tools/tier_plans/qwen38-flash-next-autoround-*.json`). The earlier INT4 measurement below is retained
+> verbatim as historical qualification evidence.
+
+`qwen38-flash-next-autoround-native` · **Family: Qwen3.8-Flash-Next · Model: XeWay Native · Quants: MXFP4, INT3, INT2**
 
 GGUF-free Intel-native packs built by `tools/autoround_qwen4_native.py` from `Intel/Qwen3.8-Flash-Next-W4A16-AutoRound`
 revision `4c67bf686b7f7fd386bae6b07ab59e8ff1d5b897` (GPTQ group-128 symmetric routed experts + BF16 dense/PLE/vision).
@@ -594,7 +600,8 @@ whose BUILDINFO features list `nemochonk` (1.2.0 on) and `nemochonk-vision` for 
 
 GGUF-free native-pack migration: the geometry pin, converter and real packs are recorded in
 [`docs/NEMOCHONK_NATIVE_PACK.md`](docs/NEMOCHONK_NATIVE_PACK.md); the one XeWay Native entry
-(`nemochonk-autoround-native`) carries **INT4, INT3 and INT2** tiles.  All three keep the 224 gated-delta linears in
+(`nemochonk-autoround-native`) carries **MXFP4 (default), INT4, INT3 and INT2** tiles (57.4 / 58.8 / 47.7 / 37.7 GB;
+public `XeWay/NemoChonk-Nano-95B-A7B-AutoRound-Native-*` repos). All tiers keep the 224 gated-delta linears in
 `AutoRoundG64Rot128` (4-bit group-64 with H128 rotation, 4.25 bpw), exact BF16/F32 dense and MTP tensors, the source
 Pixtral `vision.bin`/`vision.txt` store (byte-identical embeddings to the qualified `mmproj-BF16.gguf`) and the
 `tekken.json`-derived tokenizer, while the 29 routed-expert layers × 512 experts (including MTP block 40) use
