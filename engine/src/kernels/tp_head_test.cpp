@@ -77,6 +77,45 @@ int main() {
         bad += !ok;
         std::printf("row %d: whole %d split %d %s\n", t, ref[t], out[t], ok ? "ok" : "DIFFERS");
     }
+    // N-rank split-head parity (N = 3, 4, 8) against the exact same whole-vocab reference `ref`
+    for (int nr : {3, 4, 8}) {
+        std::vector<int> v0n(static_cast<size_t>(nr), 0), vnn(static_cast<size_t>(nr), 0);
+        const int chunk = ((V + nr - 1) / nr + 255) / 256 * 256;
+        for (int r = 0; r < nr; ++r) {
+            v0n[static_cast<size_t>(r)] = std::min(V, r * chunk);
+            vnn[static_cast<size_t>(r)] = std::min(V, (r + 1) * chunk) - v0n[static_cast<size_t>(r)];
+        }
+        const size_t pf = static_cast<size_t>(2 * nr * T);
+        std::vector<float> psum(pf, 0.0f);
+        for (int r = 0; r < nr; ++r) {
+            const int vn_r = vnn[static_cast<size_t>(r)];
+            float *d_shr = nullptr, *d_pr = nullptr;
+            g::alloc_device(&d_shr, std::max<size_t>(1, (size_t) T * (size_t) vn_r) * 4);
+            g::alloc_device(&d_pr, pf * 4);
+            std::vector<float> hh((size_t) T * (size_t) vn_r);
+            for (int t = 0; t < T; ++t)
+                for (int v = 0; v < vn_r; ++v) hh[(size_t) t * vn_r + v] = row(t)[v0n[static_cast<size_t>(r)] + v];
+            if (!hh.empty()) g::copy(d_shr, hh.data(), hh.size() * 4);
+            k::tp_head_pick_local_n(d_shr, T, vn_r, v0n[static_cast<size_t>(r)], V, r, nr, d_pr, s);
+            g::stream_sync(s);
+            std::vector<float> hp(pf);
+            g::copy(hp.data(), d_pr, pf * 4);
+            for (size_t i = 0; i < pf; ++i) psum[i] += hp[i];
+            g::free(d_shr);
+            g::free(d_pr);
+        }
+        float* d_sumn = nullptr;
+        g::alloc_device(&d_sumn, pf * 4);
+        g::copy(d_sumn, psum.data(), pf * 4);
+        k::tp_head_pick_merge_n(d_sumn, T, nr, V, d_out, s);
+        g::stream_sync(s);
+        g::copy(out.data(), d_out, T * 4);
+        g::free(d_sumn);
+        int nbad = 0;
+        for (int t = 0; t < T; ++t) nbad += (ref[t] != out[t]);
+        bad += nbad;
+        std::printf("N=%d split-head (%d rows): %s\n", nr, T, nbad ? "DIFFERS" : "ok");
+    }
     std::printf("tp_head_test: %s\n", bad ? "FAIL" : "ok");
     return bad ? 1 : 0;
 }

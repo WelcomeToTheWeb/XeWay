@@ -1532,8 +1532,10 @@ template <class F> void gdn_dispatch(int64_t h_k, int64_t h_v, const char* what,
     if (h_k == 16 && h_v == 48) f(Gdn<16, 48>{});
     else if (h_k == 16 && h_v == 32) f(Gdn<16, 32>{});
     else if (h_k == 16 && h_v == 16) f(Gdn<16, 16>{});
-    else if (h_k == 8 && h_v == 16) f(Gdn<8, 16>{});   // one GPU's half of Qwen4-35B-A3B (tensor parallel)
-    else if (h_k == 8 && h_v == 24) f(Gdn<8, 24>{});   // one GPU's half of Qwen3.8-Flash-Next (tensor parallel)
+    else if (h_k == 8 && h_v == 16) f(Gdn<8, 16>{});   // one GPU's half of Qwen4-35B-A3B (TP2)
+    else if (h_k == 8 && h_v == 24) f(Gdn<8, 24>{});   // one GPU's half of Qwen3.8-Flash-Next (TP2)
+    else if (h_k == 4 && h_v == 8) f(Gdn<4, 8>{});     // one GPU's quarter of Qwen4-35B-A3B (TP4)
+    else if (h_k == 4 && h_v == 12) f(Gdn<4, 12>{});   // one GPU's quarter of Qwen3.8-Flash-Next (TP4)
     else throw core::DeviceError(std::string(what) + ": no kernels for " + std::to_string(h_k) + " key and " +
                                  std::to_string(h_v) + " value heads");
 }

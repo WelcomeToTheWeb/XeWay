@@ -78,6 +78,43 @@ int main() {
         // the next request reuses the key: a clean pair still agrees
         pair_run({4096}, {true}, {true}, false);
     }
+    // 5. N-rank scaling (3, 4, 8 ranks): N-way AND + partial-group timeout cleanup
+    for (int nr : {3, 4, 8}) {
+        TpAgree a;
+        a.set_nranks(nr);
+        const std::vector<int64_t> keys = {0, 4096, 8192, 12288};
+        std::vector<std::vector<int>> got(static_cast<size_t>(nr), std::vector<int>(keys.size(), -1));
+        std::vector<std::thread> th;
+        for (int r = 0; r < nr; ++r) {
+            th.emplace_back([&, r] {
+                for (size_t i = 0; i < keys.size(); ++i) {
+                    // chunk 0: all true; chunk 1: last rank false; chunk 2: rank 0 false; chunk 3: all true
+                    const bool w = (i == 0 || i == 3) ? true : (i == 1 ? (r != nr - 1) : (r != 0));
+                    bool all = false, peers = false;
+                    if (a.meet(r, keys[i], w, all, peers, 5s) == TpAgree::Result::kAgreed)
+                        got[static_cast<size_t>(r)][i] = all ? 1 : 0;
+                }
+            });
+        }
+        for (auto& t : th) t.join();
+        const int want[4] = {1, 0, 0, 1};
+        for (int r = 0; r < nr; ++r)
+            for (size_t i = 0; i < keys.size(); ++i) CHECK(got[static_cast<size_t>(r)][i] == want[i]);
+        CHECK(a.held() == 0);
+
+        // Missing 1 rank out of nr: all arriving ranks time out cleanly and leave held() == 0
+        std::vector<TpAgree::Result> res(static_cast<size_t>(nr - 1), TpAgree::Result::kAgreed);
+        std::vector<std::thread> th2;
+        for (int r = 0; r < nr - 1; ++r) {
+            th2.emplace_back([&, r] {
+                bool all = true, peers = true;
+                res[static_cast<size_t>(r)] = a.meet(r, 99999, true, all, peers, 50ms);
+            });
+        }
+        for (auto& t : th2) t.join();
+        for (auto rv : res) CHECK(rv == TpAgree::Result::kTimedOut);
+        CHECK(a.held() == 0);
+    }
     if (g_fail == 0) std::printf("tp_agree_test: ok\n");
     return g_fail == 0 ? 0 : 1;
 }

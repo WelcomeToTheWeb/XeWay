@@ -40,11 +40,11 @@ public:
     bool load_ids(const std::string& path, int64_t n_vocab, const char* who, std::string& err);
     /// Reads `path`'s ids below `n_vocab` and gathers their `row_bytes` rows of `head_rows` (device) into VRAM.
     /// False (and `err`) when they do not fit, after a hint of the smaller subsets setup ships; true with size() 0
-    /// when the file has no usable id (`who` names the engine in the lines).  `part` 0 or 1: only the first or the
-    /// second half of the file's usable ids (the tensor-parallel split draft head: each GPU its half; the first
-    /// half has (n + 1) / 2 ids); -1: all of them.
+    /// when the file has no usable id (`who` names the engine in the lines).  `part` in `0 .. nparts-1` (`nparts >= 2`):
+    /// only this rank's balanced contiguous slice of the file's usable ids (the tensor-parallel split draft head; for
+    /// `nparts == 2`, part 0 has `(n + 1) / 2` ids); `part < 0`: all of them.
     bool load(const std::string& path, int64_t n_vocab, const void* head_rows, size_t row_bytes, void* stream,
-              const char* who, std::string& err, bool virtual_rows = false, int part = -1);
+              const char* who, std::string& err, bool virtual_rows = false, int part = -1, int nparts = 2);
     int64_t size() const { return (int64_t) ids_.size(); }
     const uint8_t* rows() const { return rows_; }
     const int32_t* ids_device() const { return d_ids_; }

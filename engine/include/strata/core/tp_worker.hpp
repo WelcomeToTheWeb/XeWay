@@ -9,9 +9,11 @@
 
 #include <condition_variable>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
 
 namespace strata::core {
 
@@ -71,6 +73,45 @@ private:
     bool done_ = true, ok_ = true, quit_ = false;
     std::string err_;
     std::thread th_;
+};
+
+/// N-rank peer host-thread pool (`1..7` peer ranks for TP2..TP8): starts all peers concurrently and joins all of them,
+/// preserving the first failing peer's diagnostic in `err`.
+class TpWorkerPool {
+public:
+    explicit TpWorkerPool(int n_peers) {
+        workers_.reserve(static_cast<size_t>(n_peers > 0 ? n_peers : 0));
+        for (int i = 0; i < n_peers; ++i) workers_.push_back(std::make_unique<TpWorker>());
+    }
+    TpWorkerPool(const TpWorkerPool&) = delete;
+    TpWorkerPool& operator=(const TpWorkerPool&) = delete;
+
+    int size() const noexcept { return static_cast<int>(workers_.size()); }
+    TpWorker& at(int idx) { return *workers_[static_cast<size_t>(idx)]; }
+
+    /// Starts `fn(peer_idx, err)` on every peer worker (`peer_idx` in `0 .. size()-1`, corresponding to TP rank `peer_idx+1`).
+    void start_all(const std::function<bool(int peer_idx, std::string& err)>& fn) {
+        for (size_t i = 0; i < workers_.size(); ++i) {
+            const int idx = static_cast<int>(i);
+            workers_[i]->start([fn, idx](std::string& e) { return fn(idx, e); });
+        }
+    }
+    /// Joins every peer worker; returns true iff `own` and every peer succeeded.
+    bool join_all(bool own, std::string& err) {
+        bool all_ok = own;
+        for (size_t i = 0; i < workers_.size(); ++i) {
+            std::string pe;
+            const bool pok = workers_[i]->join(true, pe);
+            if (!pok && all_ok) {
+                err = "tensor parallel, GPU " + std::to_string(i + 1) + ": " + pe;
+                all_ok = false;
+            }
+        }
+        return all_ok;
+    }
+
+private:
+    std::vector<std::unique_ptr<TpWorker>> workers_;
 };
 
 }  // namespace strata::core

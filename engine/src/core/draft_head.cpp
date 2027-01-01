@@ -142,7 +142,7 @@ bool DraftSubset::load_ids(const std::string& path, int64_t n_vocab, const char*
 }
 
 bool DraftSubset::load(const std::string& path, int64_t n_vocab, const void* head_rows, size_t row_bytes, void* stream,
-                       const char* who, std::string& err, bool virtual_rows, int part) {
+                       const char* who, std::string& err, bool virtual_rows, int part, int nparts) {
     ids_.clear();
     if (std::FILE* f = std::fopen(path.c_str(), "rb")) {
         int32_t v = 0;
@@ -150,10 +150,13 @@ bool DraftSubset::load(const std::string& path, int64_t n_vocab, const void* hea
             if (v >= 0 && v < n_vocab) ids_.push_back(v);
         std::fclose(f);
     }
-    if (part == 0 || part == 1) {   // the tensor-parallel split draft head: this GPU's half
-        const size_t h = (ids_.size() + 1) / 2;
-        if (part == 0) ids_.resize(h);
-        else ids_.erase(ids_.begin(), ids_.begin() + (std::ptrdiff_t) h);
+    if (part >= 0 && nparts >= 2 && part < nparts) {   // the tensor-parallel split draft head: this rank's slice
+        const size_t total = ids_.size();
+        const size_t base = total / (size_t) nparts;
+        const size_t rem = total % (size_t) nparts;
+        const size_t lo = (size_t) part * base + std::min<size_t>((size_t) part, rem);
+        const size_t cnt = base + ((size_t) part < rem ? 1u : 0u);
+        ids_.assign(ids_.begin() + (std::ptrdiff_t) lo, ids_.begin() + (std::ptrdiff_t) (lo + cnt));
     }
     if (ids_.empty() || row_bytes == 0) {
         std::fprintf(stderr, "%s: %s: no draft tokens read; the drafts use the whole head\n", who, path.c_str());

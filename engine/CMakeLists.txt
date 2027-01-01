@@ -43,6 +43,7 @@ option(STRATA_PORTABLE "ggml-cpu for any AVX2 CPU; OFF: -march=native" ON)
 # GPUs.
 set(STRATA_LICENSE contrib CACHE STRING "build mode: free or contrib")
 option(XEWAY_INTEL_ONLY "XeWay: Intel Arc only (Linux free build; no CUDA/HIP/oneMKL/Windows)" OFF)
+option(STRATA_ONECCL "Enable optional Intel oneCCL 2022.x collective backend (runtime-loaded libccl.so.2, no link dependency)" ON)
 option(XEMAYA_ALLOW_ICPX "XeMaya: accept Intel oneAPI's icpx as the SYCL compiler (Intel GPUs only; XeWay: OFF, DPC++ 7 as upstream)" OFF)
 # icpx defaults to -fp-model=fast; precise keeps the host references, the CPU experts and the device kernels on the
 # same IEEE arithmetic as intel/llvm and g++ (as XeStrata's contrib-icpx mode did before c75beb882).
@@ -667,6 +668,7 @@ if(STRATA_ENABLE_XE)
                                     src/kernels/xe/gdn.cpp src/kernels/xe/gr.cpp src/kernels/xe/fused_gr.cpp
                                     src/kernels/xe/cvec.cpp src/kernels/xe/verify_kernels.cpp
                                     src/kernels/xe/tp_exchange.cpp
+                                    src/kernels/xe/tp_comm.cpp
                                     src/kernels/xe/tp_head.cpp
                                     src/kernels/xe/s_gemv.cpp src/kernels/xe/s2_gemv.cpp
                                     src/kernels/xe/shared_expert.cpp src/kernels/xe/sampler.cpp
@@ -723,6 +725,11 @@ if(STRATA_ENABLE_XE)
   if(XEWAY_HC_BENCH)
     add_executable(hc_q8_bench src/kernels/hc_q8_bench.cpp)
     target_link_libraries(hc_q8_bench PRIVATE strata_kernels)
+  endif()
+  if(XEWAY_TP_BENCH OR STRATA_BUILD_TESTS)
+    add_executable(tp_comm_bench src/kernels/tp_comm_bench.cpp)
+    find_package(Threads REQUIRED)
+    target_link_libraries(tp_comm_bench PRIVATE strata_kernels Threads::Threads)
   endif()
   if(XEWAY_TP_BENCH)
     add_executable(tp_bulk_bw src/kernels/tp_bulk_bw.cpp)
@@ -1354,6 +1361,8 @@ if(STRATA_ENABLE_XE)
                STRATA_TUNE_ONEDNN=$<BOOL:${STRATA_ONEDNN}> STRATA_TUNE_CUDNN=$<BOOL:${_strata_cudnn_frontend}>
                STRATA_TUNE_AOTRITON=$<BOOL:$<TARGET_EXISTS:strata_sdpa_aotriton>>
                STRATA_TUNE_CUDA=${_strata_tune_cuda})
+  set_property(SOURCE src/kernels/xe/tp_comm.cpp APPEND PROPERTY COMPILE_DEFINITIONS
+               STRATA_ONECCL=$<BOOL:${STRATA_ONECCL}>)
   target_link_libraries(strata_kernels PRIVATE ${CMAKE_DL_LIBS})
   # stb_image (third_party/main/stb, MIT or the Unlicense) for an edit's reference image: its implementation in
   # qi_image_io.cpp alone, its own warnings not the build's
@@ -1577,10 +1586,15 @@ if(STRATA_ENABLE_XE)
     target_compile_options(tp_exchange_test PRIVATE -fno-fast-math -ffp-contract=off)
     add_test(NAME tp_exchange_test COMMAND tp_exchange_test)
     set_tests_properties(tp_exchange_test PROPERTIES SKIP_RETURN_CODE 77)
+    find_package(Threads REQUIRED)
+    add_executable(tp_comm_test src/kernels/tp_comm_test.cpp)
+    target_link_libraries(tp_comm_test PRIVATE strata_kernels Threads::Threads)
+    target_compile_options(tp_comm_test PRIVATE -fno-fast-math -ffp-contract=off)
+    add_test(NAME tp_comm_test COMMAND tp_comm_test)
+    set_tests_properties(tp_comm_test PROPERTIES SKIP_RETURN_CODE 77)
     # the tensor-parallel layer gate's threads alone (no GPU)
     add_executable(tp_layer_gate_test src/core/tp_layer_gate_test.cpp)
     target_include_directories(tp_layer_gate_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
-    find_package(Threads REQUIRED)
     target_link_libraries(tp_layer_gate_test PRIVATE Threads::Threads)
     add_test(NAME tp_layer_gate_test COMMAND tp_layer_gate_test)
     # the tensor-parallel draft K/V branch: both GPUs' prompt threads take the same one (no GPU)
@@ -1632,6 +1646,10 @@ if(STRATA_ENABLE_XE)
     add_executable(ds41_parity src/kernels/ds41_parity.cpp)
     target_link_libraries(ds41_parity PRIVATE strata_kernels)
     add_test(NAME ds41_parity COMMAND ds41_parity --selftest)
+    # XeWay: Hy4.1-Flash INT8 KV cache kernels (hy4flash.hpp's _q8 variants) against host references
+    add_executable(hy4kv_q8_parity src/kernels/hy4kv_q8_parity.cpp)
+    target_link_libraries(hy4kv_q8_parity PRIVATE strata_kernels)
+    add_test(NAME hy4kv_q8_parity COMMAND hy4kv_q8_parity)
     # XeMaya: MiniMax-M3's sparse attention and swiglu-oai (minimax.hpp) against host references
     add_executable(minimax_parity src/kernels/minimax_parity.cpp)
     target_link_libraries(minimax_parity PRIVATE strata_kernels)
@@ -2143,6 +2161,16 @@ if(STRATA_NATIVE_EXPERTS)
     add_executable(nc_snapshot_test tests/core/nc_snapshot_test.cpp)
     target_include_directories(nc_snapshot_test PRIVATE include)
     add_test(NAME nc_snapshot_test COMMAND nc_snapshot_test)
+    # NemoChonk's --kv int8 kernels, synthetic runner, multi-slot/COW snapshots and PlainModel --kv refusal
+    add_executable(nc_kv_int8_test tests/core/nc_kv_int8_test.cpp)
+    target_link_libraries(nc_kv_int8_test PRIVATE strata_engine strata_prefill strata_spec strata_vision)
+    add_test(NAME nc_kv_int8_test COMMAND nc_kv_int8_test)
+    set_tests_properties(nc_kv_int8_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120 LABELS gpu)
+    # NemoChonk's AutoRoundG64Rot128 prefill (T>8, narrow ssm_alpha/ssm_beta w.f32) vs decode (T=1) & F32 ref
+    add_executable(nc_ar64_prefill_test tests/core/nc_ar64_prefill_test.cpp)
+    target_link_libraries(nc_ar64_prefill_test PRIVATE strata_engine strata_prefill strata_spec strata_vision)
+    add_test(NAME nc_ar64_prefill_test COMMAND nc_ar64_prefill_test)
+    set_tests_properties(nc_ar64_prefill_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120 LABELS gpu)
     # the Q5_1 block dequantizer (a Q5_1 PLE table, upstream #651) against ggml's, synthetic blocks: no model, no GPU
     add_executable(dequant_q5_1_test tests/core/dequant_q5_1_test.cpp)
     target_link_libraries(dequant_q5_1_test PRIVATE strata_artifact ggml-base)

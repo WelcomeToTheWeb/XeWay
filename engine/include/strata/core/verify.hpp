@@ -32,6 +32,7 @@
 #include "strata/core/moe_window.hpp"
 #include "strata/core/session.hpp"
 #include "strata/kernels/sampler.hpp"
+#include "strata/kernels/tp_comm.hpp"
 #include "strata/kernels/tp_exchange.hpp"
 #include "strata/kernels/window_limits.hpp"
 #include "strata/spec/spec_tree.hpp"
@@ -203,7 +204,8 @@ public:
     size_t captured_graph_bytes() const { return graph_bytes_max_; }
     size_t device_arena_bytes() const { return arena_bytes_; }
     /// Whether a window of T tokens can run without running the card out of memory: its graph is captured already,
-    /// or the VRAM free leaves room to capture it (half as much again as the most a capture has taken, and 64 MiB)
+    /// or the VRAM free leaves room to capture it (half as much again as the most a capture has taken, and 64 MiB;
+    /// before any graph has been measured, the first-capture floor of XESTRATA_CAPTURE_ROOM_MIB, see capture()).
     bool window_fits(int T) const;
     /// Free other single-request window graphs (largest first, keeping `keep_t` and any in-flight size) until
     /// `window_fits(keep_t)` holds or nothing remains to free (#3702).
@@ -311,12 +313,22 @@ public:
     /// from tools/tp_shard.py, the engine built for the halved geometry), and adds the other GPU's partial sums after
     /// each layer's mixer and FFN through `ring` (both GPUs' windows record the same exchanges in the same order).
     /// Set before init; null (the default): no exchanges.
-    void set_tp(const strata::kernels::TpRing* ring, int gpu) { tp_ring_ = ring; tp_gpu_ = gpu; }
-    bool tp() const { return tp_ring_ != nullptr; }
-    /// On GPU 0's verifier: the other GPU's (set_tp(ring, 1)), which run and commit drive alongside this one's - the
-    /// host's loop calls this verifier only.  Every expert must be resident on both (the window asks the host nothing).
-    void set_tp_peer(Verifier* peer) { tp_peer_ = peer; }
-    Verifier* tp_peer() const { return tp_peer_; }
+    void set_tp(const strata::kernels::TpRing* ring, int gpu) { tp_ring_ = ring; tp_comm_ = nullptr; tp_gpu_ = gpu; }
+    void set_tp(const strata::kernels::TpComm* comm, int rank) { tp_comm_ = comm; tp_ring_ = nullptr; tp_gpu_ = rank; }
+    bool tp() const { return tp_comm_ != nullptr || tp_ring_ != nullptr; }
+    int tp_nranks() const { return tp_comm_ != nullptr ? tp_comm_->nranks() : (tp_ring_ != nullptr ? 2 : 1); }
+    /// On GPU 0's verifier: the peer GPU verifiers (`1..nranks-1`), which run and commit drive alongside this one's -
+    /// the host's loop calls this verifier only.  Every expert must be resident on all GPUs.
+    void set_tp_peer(Verifier* peer) {
+        tp_peers_.clear();
+        if (peer != nullptr) tp_peers_.push_back(peer);
+    }
+    void add_tp_peer(Verifier* peer) {
+        if (peer != nullptr) tp_peers_.push_back(peer);
+    }
+    void set_tp_peers(std::vector<Verifier*> peers) { tp_peers_ = std::move(peers); }
+    Verifier* tp_peer() const { return tp_peers_.empty() ? nullptr : tp_peers_[0]; }
+    const std::vector<Verifier*>& tp_peers() const { return tp_peers_; }
     /// The DFlash2 drafter's taps: the completed output (the mean of the hyper-connection streams) of these layers,
     /// gathered for every window row into tap_dev() ([T][ntap][n_embd]).  Only the layers this stage runs below the
     /// last are kept.  Set before init; empty (the default) allocates nothing and records nothing.
@@ -697,11 +709,20 @@ private:
     bool capture_res(int T, std::string& err);
     bool prepare_twindex_graph(int T, int64_t pos0, bool res, std::string& err);
     int64_t lb_ = 0, le_ = -1;           ///< set_stage: the layers this verifier runs (-1: to the last)
-    const strata::kernels::TpRing* tp_ring_ = nullptr;   ///< set_tp
+    const strata::kernels::TpRing* tp_ring_ = nullptr;   ///< set_tp (legacy 2-GPU ring)
+    const strata::kernels::TpComm* tp_comm_ = nullptr;   ///< set_tp (N-rank communicator)
     int tp_gpu_ = 0;
-    Verifier* tp_peer_ = nullptr;   ///< set_tp_peer
-    bool tp_noblock_ = false;       ///< the peer's run: return once its window is launched (tp_wait finishes it)
+    std::vector<Verifier*> tp_peers_;                    ///< set_tp_peer / set_tp_peers (ranks 1..nranks-1)
+    bool tp_noblock_ = false;                            ///< peer run: return once its window is launched (tp_wait finishes it)
     bool tp_wait(std::string& err);
+    bool tp_failed() const {
+        return (tp_comm_ != nullptr && tp_comm_->failed()) ||
+               (tp_ring_ != nullptr && strata::kernels::tp_ring_failed(*tp_ring_));
+    }
+    void tp_allreduce_op(float* v, size_t n, void* cs, bool exact = false) const {
+        if (tp_comm_ != nullptr) tp_comm_->allreduce(v, n, tp_gpu_, cs, exact);
+        else if (tp_ring_ != nullptr) strata::kernels::tp_allreduce(v, n, tp_gpu_, *tp_ring_, cs, exact);
+    }
     // The split head (XESTRATA_TP_HEAD_SPLIT, on by default in the tensor-parallel layout): this GPU scores the
     // vocabulary's [head_v0_, head_v0_ + head_vn_) into head_half_ (rows of head_vn_), the greedy picks cross in one
     // exact exchange (tp_head.hpp), and head_logits_ gets the whole rows only when a reader asks (full_logits: the
@@ -783,6 +804,11 @@ private:
     bool captured_last_ = false;
     size_t graph_bytes_max_ = 0;   ///< the most VRAM a window's capture and first run have taken
     size_t graph_free0_ = 0;       ///< the VRAM free before the capture of the window run() is running, else 0
+    bool room_refused_ = false;    ///< capture() refused for free VRAM: run() makes this window eager and retries
+    int room_refusals_ = 0;        ///< room refusals since the last graph captured (the log names the first)
+    /// The free VRAM a capture needs before it is attempted: the measured bound once a graph has run, else the
+    /// first-capture floor (XESTRATA_CAPTURE_ROOM_MIB; 0 there disables the floor).
+    size_t capture_room_need(uint64_t total_b) const;
     strata::gpu::Graph* commit_exec_ = nullptr;
     std::vector<strata::gpu::Graph*> segs_[strata::kernels::kWindowMaxT + 1];
     std::vector<strata::gpu::Graph*>* seg_out_ = nullptr;   // the segments of the window being captured

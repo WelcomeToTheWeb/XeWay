@@ -24,29 +24,52 @@ namespace strata::core {
 
 class TpAgree {
 public:
+    static constexpr int kMaxRanks = 8;
     enum class Result { kAgreed, kTimedOut };
 
-    /// GPU `gpu` (0 or 1) says `mine` for the chunk at `key`; waits for the other GPU's word (at most `timeout`).
-    /// kAgreed: `both` = mine AND theirs, `theirs` = the other GPU's word.  kTimedOut: the other GPU never came (its
-    /// prompt path failed or stopped); the caller fails the chunk.
+    /// Sets the participating TP rank count (default 2, up to kMaxRanks).
+    void set_nranks(int nranks) {
+        std::lock_guard<std::mutex> l(m_);
+        nranks_ = nranks < 2 ? 2 : (nranks > kMaxRanks ? kMaxRanks : nranks);
+    }
+    int nranks() const noexcept { return nranks_; }
+
+    /// GPU `gpu` (`0 .. nranks - 1`) says `mine` for the chunk at `key`; waits for all peer GPUs' words (at most
+    /// `timeout`).  kAgreed: `both` = AND of all ranks' words, `theirs` = AND of all peer ranks' words.
+    /// kTimedOut: at least one peer GPU never came (its prompt path failed or stopped); the caller fails the chunk.
     Result meet(int gpu, int64_t key, bool mine, bool& both, bool& theirs, std::chrono::milliseconds timeout) {
         std::unique_lock<std::mutex> l(m_);
+        if (gpu < 0 || gpu >= nranks_) return Result::kTimedOut;
+        const int nr = nranks_;
         Entry& e = at_[key];
-        e.word[(size_t) gpu] = mine ? 1 : 0;
+        e.word[static_cast<size_t>(gpu)] = mine ? 1 : 0;
         cv_.notify_all();
-        const bool came = cv_.wait_for(l, timeout, [&] { return at_[key].word[(size_t) (1 - gpu)] >= 0; });
-        Entry& f = at_[key];
-        if (!came) {
-            at_.erase(key);   // alone: nobody else reads it; a late peer waits out its own timeout
+        auto ready = [&] {
+            const auto it = at_.find(key);
+            if (it == at_.end()) return true;   // a peer timed out and cleared this key
+            for (int r = 0; r < nr; ++r)
+                if (it->second.word[static_cast<size_t>(r)] < 0) return false;
+            return true;
+        };
+        const bool came = cv_.wait_for(l, timeout, ready);
+        const auto it = at_.find(key);
+        if (!came || it == at_.end()) {
+            if (it != at_.end()) at_.erase(it);
+            cv_.notify_all();
             return Result::kTimedOut;
         }
-        theirs = f.word[(size_t) (1 - gpu)] != 0;
-        both = mine && theirs;
-        if (++f.read == 2) at_.erase(key);
+        Entry& f = it->second;
+        bool peers_ok = true;
+        for (int r = 0; r < nr; ++r) {
+            if (r != gpu && f.word[static_cast<size_t>(r)] == 0) peers_ok = false;
+        }
+        theirs = peers_ok;
+        both = mine && peers_ok;
+        if (++f.read == nr) at_.erase(it);
         return Result::kAgreed;
     }
 
-    /// Entries still held (tests: 0 after every matched pair).
+    /// Entries still held (tests: 0 after every matched group).
     size_t held() {
         std::lock_guard<std::mutex> l(m_);
         return at_.size();
@@ -54,9 +77,10 @@ public:
 
 private:
     struct Entry {
-        std::array<int8_t, 2> word{{-1, -1}};
+        std::array<int8_t, kMaxRanks> word{{-1, -1, -1, -1, -1, -1, -1, -1}};
         int read = 0;
     };
+    int nranks_ = 2;
     std::mutex m_;
     std::condition_variable cv_;
     std::map<int64_t, Entry> at_;

@@ -41,6 +41,8 @@
 #include "strata/kernels/native_ple_postops.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/i8_gemm.hpp"
+#include "strata/kernels/autoround4.hpp"
+#include "strata/kernels/autoround_g64.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/cpu/canon_expert.hpp"
@@ -2893,8 +2895,8 @@ bool Prefill::carve(size_t T, void* alloc) {
 }
 
 bool Prefill::finish_loan(std::string& err) {
-    const bool compute = strata::gpu::stream_sync(impl_->cs);
-    const bool copies = strata::gpu::stream_sync(impl_->copy);
+    const bool compute = strata::gpu::stream_sync_sleep(impl_->cs, "prefill loan compute drain");
+    const bool copies = strata::gpu::stream_sync_sleep(impl_->copy, "prefill loan copy drain");
     if (compute && copies) return true;
     err = std::string("prefill: loan streams did not drain: ") + strata::gpu::last_error();
     return false;
@@ -3076,7 +3078,7 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t
                       st.kv_int8 ? nullptr : st.v_pool, st.k_q, st.v_q, st.k_scale, st.v_scale, m.cs, &st.host);
         }
     }
-    if (!strata::gpu::stream_sync(m.cs)) {
+    if (!strata::gpu::stream_sync_sleep(m.cs, "prefill draft kv drain")) {
         err = std::string("prefill: the draft layer's K/V: ") + strata::gpu::last_error();
         return false;
     }
@@ -4132,7 +4134,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             core::progress_at("reading the prompt (batched): layer", l, p0);   // a stall names layer and chunk
             // the tensor-parallel layout: the slots' windows may run before this layer, with neither GPU's prompt work
             // queued (tp_layer_gate.hpp)
-            if (tp_gate_ != nullptr && tp_ring_ != nullptr &&
+            if (tp_gate_ != nullptr && tp() &&
                 !tp_gate_->at_layer(tp_gpu_, p0, l, [] { return strata::gpu::device_sync(); }, err)) return false;
             const core::LayerView v(*m.wt, l);
             // STRATA_KVA: a state-only layer advances its state and writes nothing to R; STRATA_KVA_SKIP=moe runs the
@@ -4368,7 +4370,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 
                 bool bo_is_bf16 = false;
                 // (not in the tensor-parallel layout: its exchange sums FP32 partials of bo, below)
-                const bool allow_bo_bf16 = tp_ring_ == nullptr && !prefill_fp32_ref_enabled() &&
+                const bool allow_bo_bf16 = !tp() && !prefill_fp32_ref_enabled() &&
                                            !(loop_on && la.dual_coda) && !strata::kernels::cvec().covers_block_out(l);
                 if (half == 0 && !core::is_qsa_layer(g, l)) {
                     // ======================= GDN =======================
@@ -4901,7 +4903,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             loop_on && la.dual_coda && la.has_lora(pass, l, strata::kernels::flash_loop::Target::Mlp);
                         const bool steered_e = strata::kernels::cvec().covers(l);
                         // (the tensor-parallel layout exchanges bo itself, before the write: no deferred combine)
-                        return tp_ring_ == nullptr && expert_stream_overlap_enabled() && hc_fuse && m.xn16_disjoint && !dbg_nan_env &&
+                        return !tp() && expert_stream_overlap_enabled() && hc_fuse && m.xn16_disjoint && !dbg_nan_env &&
                                !steered_e && !loop_mat_e && !has_mlp_lora_e && !strata::kernels::cvec().covers_block_out(l) &&
                                next_exists_e && !(nl_e == 1 && ple_on) && K >= 1 && K <= 15;
                     };
@@ -5194,7 +5196,43 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             pt.mark(kPfCombine, cs);
                             moe_combine(m.Dm, m.slot_dev, m.w, m.shared, m.sg, m.bo, T, m.cs, (int) K, (int) N);
                         }
-                    } else if (all_res_f16_ok && m.ensure_gpu_grp_bufs(n_exp) &&
+                    } else if (all_res_f16_ok &&
+                               !([&] {
+                                   if (!lay_c.native || lay_c.mixed() || FF > N) return false;
+                                   const auto& fl = lay_c.fmt[(size_t) l];
+                                   if (strata::kernels::cpu::native_mixed_gu(fl) ||
+                                       fl.up_off != (size_t) fl.n_ff * fl.gu_row)
+                                       return false;
+                                   const auto is_mx4 = [](int t) {
+                                       return t == strata::kernels::kNativeMxfp4 ||
+                                              t == strata::kernels::kNativeMxfp4X4;
+                                   };
+                                   static const bool mx4_on = [] {
+                                       const char* v = strata::env_get("ONEDNN_MXFP4");
+                                       return v == nullptr || std::strtol(v, nullptr, 10) != 0;
+                                   }();
+                                   if (mx4_on && is_mx4(fl.gu_type) && is_mx4(fl.d_type) &&
+                                       strata::kernels::onednn_mxfp4_ok(m.cs, false))
+                                       return true;
+                                   const auto ar4_grp = [](int t) -> int64_t {
+                                       return t == strata::kernels::autoround4::kType
+                                                  ? strata::kernels::autoround4::kGroup
+                                                  : (t == strata::kernels::autoround_g64::kType
+                                                         ? strata::kernels::autoround_g64::kGroup
+                                                         : 0);
+                                   };
+                                   static const bool ar4_on = [] {
+                                       const char* v = strata::env_get("ONEDNN_AR4");
+                                       return v == nullptr || std::strtol(v, nullptr, 10) != 0;
+                                   }();
+                                   const int64_t g_gu = ar4_grp(fl.gu_type), g_d = ar4_grp(fl.d_type);
+                                   if (ar4_on && g_gu > 0 && g_d > 0 && (N % g_gu) == 0 && (FF % g_d) == 0 &&
+                                       strata::kernels::onednn_s4_group_ok(m.cs, g_gu, false) &&
+                                       (g_d == g_gu || strata::kernels::onednn_s4_group_ok(m.cs, g_d, false)))
+                                       return true;
+                                   return false;
+                               }()) &&
+                               m.ensure_gpu_grp_bufs(n_exp) &&
                                m.ensure_gpu_res_wtab(m.g->n_layers, n_exp)) {
                         // E1 Fast Path 1b: All experts of layer l are resident on the FP16 path -> pure GPU grouping +
                         // batched FP16 dequant + compact tile-map grouped GEMM with ZERO per-layer host sync.
@@ -6281,6 +6319,110 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 const char* v = strata::env_get("PF_DQ_FUSED");
                                 return v == nullptr || std::strtol(v, nullptr, 10) != 0;
                             }();
+                            static const bool onednn_mxfp4_on = [] {
+                                const char* v = strata::env_get("ONEDNN_MXFP4");
+                                return v == nullptr || std::strtol(v, nullptr, 10) != 0;
+                            }();
+                            static const bool onednn_ar4_on = [] {
+                                const char* v = strata::env_get("ONEDNN_AR4");
+                                return v == nullptr || std::strtol(v, nullptr, 10) != 0;
+                            }();
+                            const auto is_mx4 = [](int t) {
+                                return t == strata::kernels::kNativeMxfp4 || t == strata::kernels::kNativeMxfp4X4;
+                            };
+                            const auto ar4_grp = [](int t) -> int64_t {
+                                return t == strata::kernels::autoround4::kType
+                                           ? strata::kernels::autoround4::kGroup
+                                           : (t == strata::kernels::autoround_g64::kType
+                                                  ? strata::kernels::autoround_g64::kGroup
+                                                  : 0);
+                            };
+                            if (onednn_mxfp4_on && lay.native && !lay.mixed() && !had_d && FF <= N) {
+                                const auto& f = lay.fmt[(size_t) l];
+                                if (is_mx4(f.gu_type) && is_mx4(f.d_type) && !strata::kernels::cpu::native_mixed_gu(f) &&
+                                    f.up_off == (size_t) f.n_ff * f.gu_row &&
+                                    strata::kernels::onednn_mxfp4_ok(m.cs, false)) {
+                                    static std::once_flag logged_mx4;
+                                    std::call_once(logged_mx4, [] {
+                                        std::fprintf(stderr, "prefill: XESTRATA_ONEDNN_MXFP4=1 active (oneDNN 3.14 native MXFP4)\n");
+                                    });
+                                    const int64_t rj0 = m.xb_host[j], mj = m.xb_host[j + 1] - rj0;
+                                    if (mj > 0) {
+                                        auto* w_gu = reinterpret_cast<uint8_t*>(m.dq_gu);
+                                        uint8_t* s_gu = w_gu + ((size_t) FF2 * (size_t) (N / 2) + 63u) / 64u * 64u;
+                                        auto* w_d = reinterpret_cast<uint8_t*>(m.dq_d);
+                                        uint8_t* s_d = w_d + ((size_t) N * (size_t) (FF / 2) + 63u) / 64u * 64u;
+                                        if (!strata::kernels::mxfp4_blocks_to_onednn(f.gu_type, blob_dev, FF2, N, w_gu, s_gu, m.cs) ||
+                                            !strata::kernels::mxfp4_blocks_to_onednn(f.d_type, blob_dev + f.down_off, N, FF, w_d, s_d, m.cs))
+                                            return false;
+                                        if (slot >= 0) { strata::gpu::event_record(m.used[slot], m.cs); m.used_of[slot] = slot; }
+                                        pt.mark(kPfGemmGU, cs);
+                                        if (!strata::kernels::onednn_mxfp4_gemm(false, m.Xs + (size_t) rj0 * (size_t) N,
+                                                                                w_gu, s_gu, m.GU + (size_t) rj0 * (size_t) FF2,
+                                                                                0, mj, FF2, N, FF2, false, m.cs))
+                                            return false;
+                                        mmq::swiglu(m.GU + (size_t) rj0 * (size_t) FF2, m.Dm + (size_t) rj0 * (size_t) N,
+                                                    mj, FF, false, m.cs, false);
+                                        strata::kernels::f32_to_f16_bulk(m.Dm + (size_t) rj0 * (size_t) N,
+                                                                         m.Hh + (size_t) rj0 * (size_t) FF,
+                                                                         mj * FF, m.cs);
+                                        pt.mark(kPfGemmD, cs);
+                                        if (!strata::kernels::onednn_mxfp4_gemm(false, m.Hh + (size_t) rj0 * (size_t) FF,
+                                                                                w_d, s_d, m.Dm + (size_t) rj0 * (size_t) N,
+                                                                                0, mj, N, FF, N, false, m.cs))
+                                            return false;
+                                    } else if (slot >= 0) {
+                                        strata::gpu::event_record(m.used[slot], m.cs);
+                                        m.used_of[slot] = slot;
+                                    }
+                                    return true;
+                                }
+                            }
+                            if (onednn_ar4_on && lay.native && !lay.mixed() && !had_d && FF <= N) {
+                                const auto& f = lay.fmt[(size_t) l];
+                                const int64_t g_gu = ar4_grp(f.gu_type), g_d = ar4_grp(f.d_type);
+                                if (g_gu > 0 && g_d > 0 && !strata::kernels::cpu::native_mixed_gu(f) &&
+                                    f.up_off == (size_t) f.n_ff * f.gu_row && (N % g_gu) == 0 && (FF % g_d) == 0 &&
+                                    strata::kernels::onednn_s4_group_ok(m.cs, g_gu, false) &&
+                                    (g_d == g_gu || strata::kernels::onednn_s4_group_ok(m.cs, g_d, false))) {
+                                    static std::once_flag logged_ar4;
+                                    std::call_once(logged_ar4, [] {
+                                        std::fprintf(stderr, "prefill: XESTRATA_ONEDNN_AR4=1 active (oneDNN native s4 group WOQ)\n");
+                                    });
+                                    const int64_t rj0 = m.xb_host[j], mj = m.xb_host[j + 1] - rj0;
+                                    if (mj > 0) {
+                                        auto* w_gu = reinterpret_cast<uint8_t*>(m.dq_gu);
+                                        auto* s_gu = reinterpret_cast<uint16_t*>(
+                                            w_gu + ((size_t) FF2 * (size_t) (N / 2) + 63u) / 64u * 64u);
+                                        auto* w_d = reinterpret_cast<uint8_t*>(m.dq_d);
+                                        auto* s_d = reinterpret_cast<uint16_t*>(
+                                            w_d + ((size_t) N * (size_t) (FF / 2) + 63u) / 64u * 64u);
+                                        if (!strata::kernels::autoround4_blocks_to_onednn(f.gu_type, blob_dev, FF2, N, w_gu, s_gu, m.cs) ||
+                                            !strata::kernels::autoround4_blocks_to_onednn(f.d_type, blob_dev + f.down_off, N, FF, w_d, s_d, m.cs))
+                                            return false;
+                                        if (slot >= 0) { strata::gpu::event_record(m.used[slot], m.cs); m.used_of[slot] = slot; }
+                                        pt.mark(kPfGemmGU, cs);
+                                        if (!strata::kernels::onednn_s4_group_gemm(false, m.Xs + (size_t) rj0 * (size_t) N,
+                                                                                   w_gu, s_gu, m.GU + (size_t) rj0 * (size_t) FF2,
+                                                                                   0, mj, FF2, N, FF2, g_gu, false, m.cs))
+                                            return false;
+                                        mmq::swiglu(m.GU + (size_t) rj0 * (size_t) FF2, m.Dm + (size_t) rj0 * (size_t) N,
+                                                    mj, FF, false, m.cs, false);
+                                        strata::kernels::f32_to_f16_bulk(m.Dm + (size_t) rj0 * (size_t) N,
+                                                                         m.Hh + (size_t) rj0 * (size_t) FF,
+                                                                         mj * FF, m.cs);
+                                        pt.mark(kPfGemmD, cs);
+                                        if (!strata::kernels::onednn_s4_group_gemm(false, m.Hh + (size_t) rj0 * (size_t) FF,
+                                                                                   w_d, s_d, m.Dm + (size_t) rj0 * (size_t) N,
+                                                                                   0, mj, N, FF, N, g_d, false, m.cs))
+                                            return false;
+                                    } else if (slot >= 0) {
+                                        strata::gpu::event_record(m.used[slot], m.cs);
+                                        m.used_of[slot] = slot;
+                                    }
+                                    return true;
+                                }
+                            }
                             if (lay.mixed()) {
                                 const auto& f = lay.format(l, order[j]);
                                 strata::kernels::Bih3R1q2Layer layer;
@@ -6585,7 +6727,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         const bool has_mlp_lora_e =
                             loop_on && la.dual_coda && la.has_lora(pass, l, strata::kernels::flash_loop::Target::Mlp);
                         const bool steered_e = strata::kernels::cvec().covers(l);
-                        if (tp_ring_ == nullptr && expert_stream_overlap_enabled() && hc_fuse && m.xn16_disjoint && !dbg_nan_env && !steered_e &&
+                        if (!tp() && expert_stream_overlap_enabled() && hc_fuse && m.xn16_disjoint && !dbg_nan_env && !steered_e &&
                             !loop_mat_e && !has_mlp_lora_e && !strata::kernels::cvec().covers_block_out(l) && next_exists_e &&
                             !(nl_e == 1 && ple_on) && K >= 1 && K <= 15) {
                             combine_deferred = true;
@@ -6620,8 +6762,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     }   // end else (!all_res_mmq_ok)
                     }   // STRATA_PREFILL_GPU_GROUP: the host's grouping
                 }
-                // the tensor-parallel layout: this half's partial sums from both GPUs (the same bits on both)
-                if (tp_ring_ != nullptr) {
+                // the tensor-parallel layout: this half's partial sums from all GPUs (the same bits on all)
+                if (tp_comm_ != nullptr) {
+                    pt.mark(kPfTp, cs);
+                    tp_comm_->allreduce_bulk(m.bo, (size_t) (T * N), tp_gpu_, m.cs);
+                } else if (tp_ring_ != nullptr) {
                     pt.mark(kPfTp, cs);
                     strata::kernels::tp_allreduce_bulk(m.bo, (size_t) (T * N), tp_gpu_, *tp_ring_, m.cs);
                 }
@@ -6945,7 +7090,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         }
         if (on_chunk || on_stage_chunk || (on_taps && tap_rows > 0)) {
             const auto toc = Clock::now();
-            if (!strata::gpu::stream_sync(m.cs)) {
+            if (!strata::gpu::stream_sync_sleep(m.cs, "prefill chunk drain")) {
                 err = std::string("prefill: ") + strata::gpu::last_error();
                 return false;
             }
@@ -6996,7 +7141,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         bad(ss.gdn_state, (int64_t) 64 * 1024);
         std::fprintf(stderr, "\n");
     }
-    if (!strata::gpu::stream_sync(m.cs)) {
+    if (!strata::gpu::stream_sync_sleep(m.cs, "prefill final drain")) {
         err = std::string("prefill: ") + strata::gpu::last_error();
         return false;
     }
@@ -8967,7 +9112,8 @@ bool Prefill::run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, st
             if (!lm_experts(l, Sn)) return false;
         }
         if (next_ != nullptr) {   // the super-chunk's rows are in R_out: the next stage reads them on a thread
-            if (!strata::gpu::stream_sync(cs) || !strata::gpu::stream_sync(m.copy)) {
+            if (!strata::gpu::stream_sync_sleep(cs, "prefill layer-major handoff") ||
+                !strata::gpu::stream_sync_sleep(m.copy, "prefill layer-major copy handoff")) {
                 err = std::string("prefill (layer-major): the layer split's hand-off: ") + strata::gpu::last_error();
                 return false;
             }
@@ -8986,11 +9132,11 @@ bool Prefill::run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, st
     ss.ple_prev[1] = prev[1];
     if (ple_next.valid()) ple_next.wait();
     if (mix_mode) m.mix_moe->reset_prefetch(cs);
-    if (!strata::gpu::stream_sync(cs)) {
+    if (!strata::gpu::stream_sync_sleep(cs, "prefill layer-major final drain")) {
         err = std::string("prefill: ") + strata::gpu::last_error();
         return false;
     }
-    if (!strata::gpu::stream_sync(m.copy)) {
+    if (!strata::gpu::stream_sync_sleep(m.copy, "prefill layer-major copy drain")) {
         err = std::string("prefill: expert copy stream: ") + strata::gpu::last_error();
         return false;
     }
@@ -9039,29 +9185,32 @@ void Prefill::set_loop_request(int passes, float cd_omega, bool cd_thinking, boo
 }
 
 bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err) {
-    // the tensor-parallel layout: GPU 1's prompt path the same chunks on the worker, their exchanges paired
-    if (tp_peer_ != nullptr) {
-        if (tp_peer_->chunk() != chunk()) {
-            err = "prefill: tensor parallel: the two GPUs' prompt paths are laid out for different chunks";
-            return false;
+    // the tensor-parallel layout: all peer GPUs' prompt paths run the same chunks concurrently, exchanges paired
+    if (!tp_peers_.empty()) {
+        for (Prefill* pr : tp_peers_) {
+            if (pr->chunk() != chunk()) {
+                err = "prefill: tensor parallel: GPUs' prompt paths are laid out for different chunks";
+                return false;
+            }
+            pr->embd_rows = embd_rows;   // a picture prompt: every peer embeds the same rows
         }
-        Prefill* pr = tp_peer_;
-        pr->embd_rows = embd_rows;   // a picture prompt: GPU 1 embeds the same rows (its residual stream is the same)
-        const int dev1 = pr->impl_->device;
-        core::TpLayerGate* gate = tp_gate_ != nullptr && pr->tp_gate_ == tp_gate_ ? tp_gate_ : nullptr;
+        bool gate_all = (tp_gate_ != nullptr);
+        for (Prefill* pr : tp_peers_) gate_all = gate_all && (pr->tp_gate_ == tp_gate_);
+        core::TpLayerGate* gate = gate_all ? tp_gate_ : nullptr;
         if (gate != nullptr) gate->arm();
-        // A stop between chunks (should_stop: a decoding slot's BYIELD) is GPU 0's to decide, and GPU 1 stops at the
-        // same chunk: GPU 0 records each answer in order, GPU 1's run waits for the answer of the same call.  Once GPU
-        // 0's run has returned, a call it never answered is a stop.  GPU 1 deciding alone (it has no should_stop)
-        // read one chunk more than GPU 0, and its exchanges waited for a GPU 0 that had stopped (2026-12-09).
+        // A stop between chunks (should_stop: a decoding slot's BYIELD) is GPU 0's to decide, and every peer stops at
+        // the exact same chunk so no GPU queues an exchange another GPU already skipped.
         struct StopMirror {
             std::mutex mu;
             std::condition_variable cv;
             std::vector<char> said;
             bool done = false;
-            size_t asked = 0;
+            std::vector<size_t> asked;
         } mirror;
-        const std::function<bool()> stop0 = should_stop, stop1 = pr->should_stop;
+        mirror.asked.assign(tp_peers_.size(), 0);
+        const std::function<bool()> stop0 = should_stop;
+        std::vector<std::function<bool()>> prev_stops(tp_peers_.size());
+        for (size_t i = 0; i < tp_peers_.size(); ++i) prev_stops[i] = tp_peers_[i]->should_stop;
         if (stop0) {
             should_stop = [&] {
                 const bool v = stop0();
@@ -9072,21 +9221,29 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                 mirror.cv.notify_all();
                 return v;
             };
-            pr->should_stop = [&] {
-                std::unique_lock<std::mutex> l(mirror.mu);
-                const size_t k = mirror.asked++;
-                mirror.cv.wait(l, [&] { return k < mirror.said.size() || mirror.done; });
-                return k < mirror.said.size() ? mirror.said[k] != 0 : true;
-            };
+            for (size_t i = 0; i < tp_peers_.size(); ++i) {
+                tp_peers_[i]->should_stop = [&, i] {
+                    std::unique_lock<std::mutex> l(mirror.mu);
+                    const size_t k = mirror.asked[i]++;
+                    mirror.cv.wait(l, [&] { return k < mirror.said.size() || mirror.done; });
+                    return k < mirror.said.size() ? mirror.said[k] != 0 : true;
+                };
+            }
         } else {
-            pr->should_stop = nullptr;   // GPU 0 never stops between chunks, so GPU 1 does not either
+            for (Prefill* pr : tp_peers_) pr->should_stop = nullptr;
         }
-        tp_worker_->start([=](std::string& e) {
-            const core::OnDevice on(dev1);   // GPU 1's, on the worker thread
+        auto run_peer = [&](int pi, std::string& e) -> bool {
+            Prefill* pr = tp_peers_[static_cast<size_t>(pi)];
+            const core::OnDevice on(pr->impl_->device);
             const bool ok = pr->run_impl(tokens, n, pos0, e);
-            if (!ok && gate != nullptr) gate->abort();   // GPU 0's side waits at the gate no longer
+            if (!ok && gate != nullptr) gate->abort();
             return ok;
-        });
+        };
+        if (tp_pool_ != nullptr) {
+            tp_pool_->start_all(run_peer);
+        } else {
+            tp_worker_->start([&](std::string& e) { return run_peer(0, e); });
+        }
         const bool own = run_impl(tokens, n, pos0, err);
         {
             std::lock_guard<std::mutex> l(mirror.mu);
@@ -9094,28 +9251,29 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
         }
         mirror.cv.notify_all();
         if (!own && gate != nullptr) gate->abort();
-        bool ok = tp_worker_->join(own, err);
+        bool ok = (tp_pool_ != nullptr) ? tp_pool_->join_all(own, err) : tp_worker_->join(own, err);
         should_stop = stop0;
-        pr->should_stop = stop1;
-        // A wait that ran out set the ring's fail word, and every later wait on the ring would then pass at once and add
-        // a partial the other GPU had not written yet.  This prompt's sums are not to be trusted: it fails, and the
-        // ring starts clean for the next one, once both GPUs' prompt streams are drained (no exchange in flight).
-        if (tp_ring_ != nullptr && strata::kernels::tp_ring_failed(*tp_ring_)) {
+        for (size_t i = 0; i < tp_peers_.size(); ++i) tp_peers_[i]->should_stop = prev_stops[i];
+        const bool comm_failed = (tp_comm_ != nullptr && tp_comm_->failed()) ||
+                                 (tp_ring_ != nullptr && strata::kernels::tp_ring_failed(*tp_ring_));
+        if (comm_failed) {
             const int dev0 = impl_->device;
             if (impl_->cs != nullptr) strata::gpu::stream_sync(impl_->cs);
-            {
-                const core::OnDevice on(dev1);
+            for (Prefill* pr : tp_peers_) {
+                const core::OnDevice on(pr->impl_->device);
                 if (pr->impl_->cs != nullptr) strata::gpu::stream_sync(pr->impl_->cs);
             }
-            const bool clean = strata::kernels::tp_ring_reset(*tp_ring_, dev0, dev1);
+            const bool clean = (tp_comm_ != nullptr)
+                                   ? tp_comm_->reset()
+                                   : strata::kernels::tp_ring_reset(*tp_ring_, dev0, tp_peers_[0]->impl_->device);
             if (ok || err.empty())
-                err = "prefill: tensor parallel: a GPU stopped answering the other's exchanges (a wait ran out)";
-            if (!clean) err += "; zeroing the exchange ring failed";
+                err = "prefill: tensor parallel: a GPU stopped answering peers' exchanges (a wait ran out)";
+            if (!clean) err += "; zeroing the exchange communicator failed";
             ok = false;
         }
         return ok;
     }
-    if (tp_ring_ != nullptr) return run_impl(tokens, n, pos0, err);   // (layer-major has no exchanges)
+    if (tp()) return run_impl(tokens, n, pos0, err);   // (layer-major has no exchanges)
     // Layer-major prefill (XESTRATA_PREFILL_LAYER_MAJOR=auto|1|0, default auto): automatically switches on for
     // multi-chunk prompts where experts are streamed from host/SSD (small VRAM / small chunk), using free VRAM or a
     // borrowed workspace from ExpertCache slots.

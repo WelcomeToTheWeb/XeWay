@@ -17,8 +17,9 @@ inline bool beats(float v, int i, float bv, int bi) { return v > bv || (v == bv 
 
 }  // namespace
 
-void tp_head_pick_local(const float* logits, int T, int vn, int v0, int n_vocab, int gpu, float* pick, void* stream) {
-    if (T <= 0) return;
+void tp_head_pick_local_n(const float* logits, int T, int vn, int v0, int n_vocab, int rank, int nranks, float* pick,
+                          void* stream) {
+    if (T <= 0 || nranks < 1) return;
     Q(stream).submit([&](sycl::handler& h) {
         sycl::local_accessor<float, 1> sv(sycl::range<1>(kThreads), h);
         sycl::local_accessor<int, 1> si(sycl::range<1>(kThreads), h);
@@ -41,26 +42,42 @@ void tp_head_pick_local(const float* logits, int T, int vn, int v0, int n_vocab,
                 }
             }
             if (tid == 0) {
-                float* mine = pick + (size_t) gpu * 2 * T;
-                float* other = pick + (size_t) (1 - gpu) * 2 * T;
-                mine[t] = sv[0];
-                mine[T + t] = (float) si[0];   // exact: ids < 2^24
-                other[t] = 0.0f;
-                other[T + t] = 0.0f;
+                for (int r = 0; r < nranks; ++r) {
+                    float* dst = pick + (size_t) r * 2 * T;
+                    if (r == rank) {
+                        dst[t] = sv[0];
+                        dst[T + t] = (float) si[0];   // exact: ids < 2^24
+                    } else {
+                        dst[t] = 0.0f;
+                        dst[T + t] = 0.0f;
+                    }
+                }
             }
         });
     });
 }
 
-void tp_head_pick_merge(const float* pick, int T, int n_vocab, int* out, void* stream) {
-    if (T <= 0) return;
+void tp_head_pick_merge_n(const float* pick, int T, int nranks, int n_vocab, int* out, void* stream) {
+    if (T <= 0 || nranks < 1) return;
     Q(stream).parallel_for(sycl::range<1>((size_t) T), [=](sycl::id<1> id) {
         const int t = (int) id[0];
-        const float v0 = pick[t], v1 = pick[2 * T + t];
-        const int i0 = (int) pick[T + t], i1 = (int) pick[3 * T + t];
-        const int i = beats(v1, i1, v0, i0) ? i1 : i0;
-        out[t] = i < n_vocab ? i : 0;   // sample_tokens' greedy answer where no logit was taken
+        float bv = pick[t];
+        int bi = (int) pick[T + t];
+        for (int r = 1; r < nranks; ++r) {
+            const float vr = pick[(size_t) r * 2 * T + t];
+            const int ir = (int) pick[(size_t) r * 2 * T + T + t];
+            if (beats(vr, ir, bv, bi)) { bv = vr; bi = ir; }
+        }
+        out[t] = bi < n_vocab ? bi : 0;   // sample_tokens' greedy answer where no logit was taken
     });
+}
+
+void tp_head_pick_local(const float* logits, int T, int vn, int v0, int n_vocab, int gpu, float* pick, void* stream) {
+    tp_head_pick_local_n(logits, T, vn, v0, n_vocab, gpu, 2, pick, stream);
+}
+
+void tp_head_pick_merge(const float* pick, int T, int n_vocab, int* out, void* stream) {
+    tp_head_pick_merge_n(pick, T, 2, n_vocab, out, stream);
 }
 
 namespace {
@@ -73,7 +90,9 @@ inline void join(float& m, int& i, float& s, float om, int oi, float os) {
 }
 }  // namespace
 
-void tp_draft_pick_local(const float* logits, int vn, const int32_t* ids, int gpu, float* x, void* stream) {
+void tp_draft_pick_local_n(const float* logits, int vn, const int32_t* ids, int rank, int nranks, float* x,
+                           void* stream) {
+    if (nranks < 1) return;
     Q(stream).submit([&](sycl::handler& h) {
         sycl::local_accessor<float, 1> sm(sycl::range<1>(kThreads), h);
         sycl::local_accessor<float, 1> ss(sycl::range<1>(kThreads), h);
@@ -100,32 +119,51 @@ void tp_draft_pick_local(const float* logits, int vn, const int32_t* ids, int gp
                 }
             }
             if (tid == 0) {
-                float* mine = x + gpu * 3;
-                float* other = x + (1 - gpu) * 3;
                 const bool any = si[0] < vn;
-                mine[0] = sm[0];
-                mine[1] = any ? (float) ids[si[0]] : -1.0f;   // exact: ids < 2^24
-                mine[2] = any ? ss[0] : 0.0f;
-                other[0] = 0.0f; other[1] = 0.0f; other[2] = 0.0f;
+                for (int r = 0; r < nranks; ++r) {
+                    float* dst = x + r * 3;
+                    if (r == rank) {
+                        dst[0] = sm[0];
+                        dst[1] = any ? (float) ids[si[0]] : -1.0f;   // exact: ids < 2^24
+                        dst[2] = any ? ss[0] : 0.0f;
+                    } else {
+                        dst[0] = 0.0f; dst[1] = 0.0f; dst[2] = 0.0f;
+                    }
+                }
             }
         });
     });
 }
 
-void tp_draft_pick_merge(const float* x, int32_t* out_id, float* out_prob, void* stream) {
+void tp_draft_pick_merge_n(const float* x, int nranks, int32_t* out_id, float* out_prob, void* stream) {
+    if (nranks < 1) return;
     Q(stream).single_task([=] {
         constexpr float ninf = -std::numeric_limits<float>::infinity();
-        const float m0 = x[0], m1 = x[3], s0 = x[2], s1 = x[5];
-        const int i0 = (int) x[1], i1 = (int) x[4];
-        const bool one = i1 >= 0 && (i0 < 0 || m1 > m0);   // GPU 0 keeps a tie: its share's draft indices are lower
-        const float m = one ? m1 : m0;
+        float m = ninf;
+        int id = -1;
+        for (int r = 0; r < nranks; ++r) {
+            const float mr = x[r * 3 + 0];
+            const int ir = (int) x[r * 3 + 1];
+            if (ir >= 0 && (id < 0 || mr > m)) { m = mr; id = ir; }   // lower rank keeps a tie
+        }
         float tot = 0.0f;
-        if (i0 >= 0 && m0 > ninf) tot += s0 * sycl::exp(m0 - m);
-        if (i1 >= 0 && m1 > ninf) tot += s1 * sycl::exp(m1 - m);
-        const int id = one ? i1 : i0;
+        for (int r = 0; r < nranks; ++r) {
+            const float mr = x[r * 3 + 0];
+            const int ir = (int) x[r * 3 + 1];
+            const float sr = x[r * 3 + 2];
+            if (ir >= 0 && mr > ninf) tot += sr * sycl::exp(mr - m);
+        }
         *out_id = id >= 0 ? id : 0;   // sample_tokens' greedy answer where no logit was taken
         *out_prob = tot > 0.0f ? 1.0f / tot : 0.0f;
     });
+}
+
+void tp_draft_pick_local(const float* logits, int vn, const int32_t* ids, int gpu, float* x, void* stream) {
+    tp_draft_pick_local_n(logits, vn, ids, gpu, 2, x, stream);
+}
+
+void tp_draft_pick_merge(const float* x, int32_t* out_id, float* out_prob, void* stream) {
+    tp_draft_pick_merge_n(x, 2, out_id, out_prob, stream);
 }
 
 }  // namespace strata::kernels

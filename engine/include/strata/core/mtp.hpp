@@ -22,6 +22,7 @@
 //   * all 512 routed experts live in VRAM (708 MB) and run through the grouped hit kernels.
 #pragma once
 
+#include "strata/kernels/tp_comm.hpp"
 #include "strata/kernels/tp_exchange.hpp"
 #include "strata/core/tp_worker.hpp"
 
@@ -71,29 +72,58 @@ public:
     bool load(const std::string& rt_dir, const ModelGeometry& g, SessionState& ss, int max_t, std::string& err,
               int64_t window = 32768, const MtpDrafter* shared = nullptr);
     /// The prompt's length: prefill() skips the cells the attention window can never reach again.
-    void set_prompt_len(int64_t n) { prompt_len_ = n; if (tp_peer_ != nullptr) tp_peer_->set_prompt_len(n); }
-    /// At most this many drafts per round (below max_t - 1): a window longer than the MTP's comes from elsewhere.
-    void set_max_drafts(int k) { max_drafts_ = k; if (tp_peer_ != nullptr) tp_peer_->set_max_drafts(k); }
-    /// The tensor-parallel layout (Verifier::set_tp): this GPU's half of the layer, the other GPU's partial sums added
-    /// after the attention output and the combine.  Set before the first draft; null: none.
-    void set_tp(const strata::kernels::TpRing* ring, int gpu) { tp_ring_ = ring; tp_gpu_ = gpu; }
-    /// The tensor-parallel layout's split draft head (XESTRATA_TP_DRAFT_HEAD_SPLIT, on by default): this GPU (`gpu`
-    /// 0 or 1) gathers and scores one half of the draft head's rows (the first or the second half of the token
-    /// subset, or of the whole head), and a draft's pick crosses in one exact exchange a step - the greedy pick with
-    /// its softmax mass, or under coupled sampling each half's stage-1 lists, so the drawn token is the whole head's.
-    /// Half the head's bytes read a step and half its VRAM.  Called on both GPUs' drafters after load and before
-    /// bind_bytes / bind (a slot drafter bound on a split one takes its split); the 2-bit head is not used with it.
-    void set_head_split(int gpu);
-    bool head_split() const { return hs_part_ >= 0; }
-    /// On GPU 0's drafter: GPU 1's (set_tp(ring, 1)), whose same calls run on `worker` beside this one's.  `my_R` /
-    /// `peer_R` (`R_bytes`): GPU 0's and GPU 1's window residual rows, so a row pointer passed in is the peer's there.
-    void set_tp_peer(MtpDrafter* peer, TpWorker* worker, const float* my_R, const float* peer_R, size_t R_bytes) {
-        tp_peer_ = peer; tp_worker_ = worker; tp_R_[0] = my_R; tp_R_[1] = peer_R; tp_R_bytes_ = R_bytes;
+    void set_prompt_len(int64_t n) {
+        prompt_len_ = n;
+        for (MtpDrafter* p : tp_peers_)
+            if (p != nullptr) p->set_prompt_len(n);
     }
-    /// One more pair of row ranges tp_map translates (a slot drafter's draft_first reads the verifier's final rows,
-    /// not its own buffer): `my_R` on GPU 0, `peer_R` its counterpart on GPU 1.
+    /// At most this many drafts per round (below max_t - 1): a window longer than the MTP's comes from elsewhere.
+    void set_max_drafts(int k) {
+        max_drafts_ = k;
+        for (MtpDrafter* p : tp_peers_)
+            if (p != nullptr) p->set_max_drafts(k);
+    }
+    /// The tensor-parallel layout (Verifier::set_tp): this GPU's slice of the layer, peer partial sums added after the
+    /// attention output and the combine.  Set before the first draft; null: none.
+    void set_tp(const strata::kernels::TpRing* ring, int gpu) { tp_ring_ = ring; tp_comm_ = nullptr; tp_gpu_ = gpu; }
+    void set_tp(const strata::kernels::TpComm* comm, int rank) { tp_comm_ = comm; tp_ring_ = nullptr; tp_gpu_ = rank; }
+    bool tp() const { return tp_comm_ != nullptr || tp_ring_ != nullptr; }
+    int tp_nranks() const { return tp_comm_ != nullptr ? tp_comm_->nranks() : (tp_ring_ != nullptr ? 2 : 1); }
+    void set_head_split(int rank, int nranks = 2);
+    bool head_split() const { return hs_part_ >= 0; }
+    /// On GPU 0's drafter: GPU 1's (set_tp(comm/ring, 1)), whose same calls run on `worker` beside this one's.
+    void set_tp_peer(MtpDrafter* peer, TpWorker* worker, const float* my_R, const float* peer_R, size_t R_bytes) {
+        tp_peers_.clear();
+        tp_R_peers_.clear();
+        if (peer != nullptr) {
+            tp_peers_.push_back(peer);
+            tp_R_peers_.push_back(peer_R);
+        }
+        tp_worker_ = worker;
+        tp_pool_ = nullptr;
+        tp_R0_ = my_R;
+        tp_R_bytes_ = R_bytes;
+    }
+    /// N-rank peer registration (`1..7` peer drafters on `pool` with per-peer window residual bases).
+    void set_tp_peers(std::vector<MtpDrafter*> peers, TpWorkerPool* pool, const float* my_R,
+                      std::vector<const float*> peer_Rs, size_t R_bytes) {
+        tp_peers_ = std::move(peers);
+        tp_R_peers_ = std::move(peer_Rs);
+        tp_pool_ = pool;
+        tp_worker_ = nullptr;
+        tp_R0_ = my_R;
+        tp_R_bytes_ = R_bytes;
+    }
+    /// One more pair/set of row ranges tp_map translates (a slot drafter's draft_first reads the verifier's final rows).
     void set_tp_peer_rows(const float* my_R, const float* peer_R, size_t R_bytes) {
-        tp_R2_[0] = my_R; tp_R2_[1] = peer_R; tp_R2_bytes_ = R_bytes;
+        tp_R2_0_ = my_R;
+        tp_R2_peers_.assign(1, peer_R);
+        tp_R2_bytes_ = R_bytes;
+    }
+    void set_tp_peers_rows(const float* my_R, std::vector<const float*> peer_Rs, size_t R_bytes) {
+        tp_R2_0_ = my_R;
+        tp_R2_peers_ = std::move(peer_Rs);
+        tp_R2_bytes_ = R_bytes;
     }
     int max_drafts() const { return max_drafts_; }
     int max_t() const { return max_t_; }
@@ -285,24 +315,45 @@ private:
     int device_ = -1;   ///< the device `load` ran on: the public calls switch to it (layer split)
     int max_drafts_ = 1 << 30;
     const strata::kernels::TpRing* tp_ring_ = nullptr;
-    MtpDrafter* tp_peer_ = nullptr;     ///< set_tp_peer
+    const strata::kernels::TpComm* tp_comm_ = nullptr;
+    std::vector<MtpDrafter*> tp_peers_;     ///< set_tp_peer / set_tp_peers
     TpWorker* tp_worker_ = nullptr;
-    const float* tp_R_[2] = {nullptr, nullptr};
+    TpWorkerPool* tp_pool_ = nullptr;
+    const float* tp_R0_ = nullptr;
+    std::vector<const float*> tp_R_peers_;
     size_t tp_R_bytes_ = 0;
     bool tp_in_ = false;                ///< inside a mirrored call: this drafter's own part
-    const float* tp_R2_[2] = {nullptr, nullptr};
+    const float* tp_R2_0_ = nullptr;
+    std::vector<const float*> tp_R2_peers_;
     size_t tp_R2_bytes_ = 0;
-    const float* tp_map(const float* x) const {
-        const uintptr_t a = (uintptr_t) x, b = (uintptr_t) tp_R_[0], c = (uintptr_t) tp_R2_[0];
-        if (a >= b && a < b + tp_R_bytes_) return tp_R_[1] + (a - b) / sizeof(float);
-        return a >= c && a < c + tp_R2_bytes_ ? tp_R2_[1] + (a - c) / sizeof(float) : x;
+    const float* tp_map(const float* x, size_t peer_idx = 0) const {
+        const uintptr_t a = (uintptr_t) x, b = (uintptr_t) tp_R0_, c = (uintptr_t) tp_R2_0_;
+        if (peer_idx < tp_R_peers_.size() && a >= b && a < b + tp_R_bytes_)
+            return tp_R_peers_[peer_idx] + (a - b) / sizeof(float);
+        if (peer_idx < tp_R2_peers_.size() && a >= c && a < c + tp_R2_bytes_)
+            return tp_R2_peers_[peer_idx] + (a - c) / sizeof(float);
+        return x;
+    }
+    void tp_allreduce_op(float* v, size_t n, void* cs, bool exact = false) const {
+        if (tp_comm_ != nullptr) tp_comm_->allreduce(v, n, tp_gpu_, cs, exact);
+        else if (tp_ring_ != nullptr) strata::kernels::tp_allreduce(v, n, tp_gpu_, *tp_ring_, cs, exact);
+    }
+    void tp_start_peers(const std::function<bool(int peer_idx, std::string& e)>& fn) {
+        if (tp_pool_ != nullptr) tp_pool_->start_all(fn);
+        else tp_worker_->start([fn](std::string& e) { return fn(0, e); });
+    }
+    bool tp_join_peers(bool own, std::string& err) {
+        return tp_pool_ != nullptr ? tp_pool_->join_all(own, err) : tp_worker_->join(own, err);
     }
     int tp_gpu_ = 0;
-    // set_head_split: this GPU's half of the draft head (0 or 1; -1: the whole head), both halves' rows and stage-1
-    // blocks (bind), the exchange buffer, and the ids of a whole head's half (owned; a subset's half is subset_'s)
+    // set_head_split: this rank's slice of the draft head (`0 .. hs_nranks_-1`; -1: whole head), every rank's row
+    // offset/count and stage-1 blocks (bind), the exchange buffer, and the ids of a whole head's slice (owned; a
+    // subset's slice is subset_'s)
     int hs_part_ = -1;
-    int64_t hs_n_[2] = {0, 0};
-    int hs_nb_[2] = {0, 0};
+    int hs_nranks_ = 2;
+    int64_t hs_off_[8] = {};
+    int64_t hs_n_[8] = {};
+    int hs_nb_[8] = {};
     float* hs_x_ = nullptr;
     int32_t* hs_ids_own_ = nullptr;
     int32_t* ident_ = nullptr;   ///< XeWay R3b: qsa_split_attn_batch's ids (0..cap_-1 a row), carved and filled at bind

@@ -1965,6 +1965,22 @@ bool gdn_chunk_prepare(sycl::queue& q, int64_t h_k, int64_t h_v, int64_t T) {
         const ChunkDev& dv = chunk_dev<16, 16>(q);
         if (dv.forms.empty()) return false;
         ck = dv.ck;
+    } else if (h_k == 8 && h_v == 16) {
+        const ChunkDev& dv = chunk_dev<8, 16>(q);
+        if (dv.forms.empty()) return false;
+        ck = dv.ck;
+    } else if (h_k == 8 && h_v == 24) {
+        const ChunkDev& dv = chunk_dev<8, 24>(q);
+        if (dv.forms.empty()) return false;
+        ck = dv.ck;
+    } else if (h_k == 4 && h_v == 8) {
+        const ChunkDev& dv = chunk_dev<4, 8>(q);
+        if (dv.forms.empty()) return false;
+        ck = dv.ck;
+    } else if (h_k == 4 && h_v == 12) {
+        const ChunkDev& dv = chunk_dev<4, 12>(q);
+        if (dv.forms.empty()) return false;
+        ck = dv.ck;
     } else {
         return false;
     }
@@ -1978,8 +1994,10 @@ const std::vector<int>& gdn_chunk_forms(sycl::queue& q, int64_t h_k, int64_t h_v
     if (h_k == 16 && h_v == 48) return chunk_dev<16, 48>(q).forms;
     if (h_k == 16 && h_v == 32) return chunk_dev<16, 32>(q).forms;
     if (h_k == 16 && h_v == 16) return chunk_dev<16, 16>(q).forms;
-    if (h_k == 8 && h_v == 16) return chunk_dev<8, 16>(q).forms;   // one GPU's half of Qwen4-35B-A3B (tensor parallel)
-    if (h_k == 8 && h_v == 24) return chunk_dev<8, 24>(q).forms;   // one GPU's half of Qwen3.8-Flash-Next
+    if (h_k == 8 && h_v == 16) return chunk_dev<8, 16>(q).forms;   // one GPU's half of Qwen4-35B-A3B (TP2)
+    if (h_k == 8 && h_v == 24) return chunk_dev<8, 24>(q).forms;   // one GPU's half of Qwen3.8-Flash-Next (TP2)
+    if (h_k == 4 && h_v == 8) return chunk_dev<4, 8>(q).forms;     // one GPU's quarter of Qwen4-35B-A3B (TP4)
+    if (h_k == 4 && h_v == 12) return chunk_dev<4, 12>(q).forms;   // one GPU's quarter of Qwen3.8-Flash-Next (TP4)
     return kNone;
 }
 
@@ -1990,6 +2008,8 @@ bool gdn_chunk_run(sycl::queue& q, int form, int64_t h_k, int64_t h_v, float* st
     if (h_k == 16 && h_v == 32) return run_shape<16, 32>(q, form, state, h, gate, beta, y, norm, T);
     if (h_k == 8 && h_v == 16) return run_shape<8, 16>(q, form, state, h, gate, beta, y, norm, T);
     if (h_k == 8 && h_v == 24) return run_shape<8, 24>(q, form, state, h, gate, beta, y, norm, T);
+    if (h_k == 4 && h_v == 8) return run_shape<4, 8>(q, form, state, h, gate, beta, y, norm, T);
+    if (h_k == 4 && h_v == 12) return run_shape<4, 12>(q, form, state, h, gate, beta, y, norm, T);
     return run_shape<16, 16>(q, form, state, h, gate, beta, y, norm, T);
 }
 

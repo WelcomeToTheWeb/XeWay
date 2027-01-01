@@ -35,37 +35,52 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from gguf_reader import BLOCK_GEOMETRY, GGUFFile  # noqa: E402
 
 SIZE = 2
-HALVED = ("attention.head_count", "attention.head_count_kv", "ssm.group_count", "ssm.time_step_rank",
-          "ssm.inner_size", "expert_feed_forward_length", "expert_shared_feed_forward_length")
+SHARDED = ("attention.head_count", "ssm.group_count", "ssm.time_step_rank",
+           "ssm.inner_size", "expert_feed_forward_length", "expert_shared_feed_forward_length")
 META_SIZE = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
 META_FMT = {0: "B", 1: "b", 2: "H", 3: "h", 4: "I", 5: "i", 6: "f", 7: "?", 10: "Q", 11: "q", 12: "d"}
 
 
 class Shape:
-    """The model's head layout, from the source's metadata."""
+    """The model's head layout, from the source's metadata, for an N-way TP split (N = 2, 4, 8)."""
 
-    def __init__(self, meta: dict):
+    def __init__(self, meta: dict, tp_size: int = SIZE):
         a = meta["general.architecture"]
         if a != "qwen4exp":
             raise SystemExit(f"tp_shard: {a} files are not supported (qwen4exp only)")
         u = lambda k: int(meta[f"{a}.{k}"])  # noqa: E731
         self.arch = a
+        self.tp_size = int(tp_size)
+        if self.tp_size < 2 or self.tp_size > 8:
+            raise SystemExit(f"tp_shard: tp_size must be in [2, 8], got {self.tp_size}")
         self.hk, self.hv = u("ssm.group_count"), u("ssm.time_step_rank")
         self.ds = u("ssm.state_size")
         self.nh, self.nkv = u("attention.head_count"), u("attention.head_count_kv")
         self.hd = u("attention.key_length")
         self.ff, self.ffs = u("expert_feed_forward_length"), u("expert_shared_feed_forward_length")
-        if self.hk % SIZE or self.hv % self.hk or self.nh % SIZE or self.nkv % SIZE or self.ff % SIZE or \
-                self.ffs % SIZE or u("ssm.inner_size") != self.hv * self.ds:
-            raise SystemExit("tp_shard: the heads or widths do not halve")
+        # KV heads divide evenly when nkv >= tp_size, or replicate across rank groups when tp_size % nkv == 0.
+        kv_ok = (self.nkv >= self.tp_size and self.nkv % self.tp_size == 0) or (
+            self.tp_size > self.nkv and self.tp_size % self.nkv == 0
+        )
+        if self.hk % self.tp_size or self.hv % self.hk or self.nh % self.tp_size or not kv_ok or \
+                self.ff % self.tp_size or self.ffs % self.tp_size or u("ssm.inner_size") != self.hv * self.ds:
+            raise SystemExit(f"tp_shard: heads or widths do not divide cleanly by tp_size={self.tp_size}")
+        self.kv_replicated = self.tp_size > self.nkv
+        self.local_nkv = 1 if self.kv_replicated else (self.nkv // self.tp_size)
 
     def kheads(self, c: int) -> list[int]:
-        n = self.hk // SIZE
+        n = self.hk // self.tp_size
         return list(range(c * n, (c + 1) * n))
 
     def vheads(self, c: int) -> list[int]:
         own = set(self.kheads(c))
         return [h for h in range(self.hv) if h % self.hk in own]
+
+    def kvheads(self, c: int) -> list[int]:
+        if self.kv_replicated:
+            group = self.tp_size // self.nkv
+            return [c // group]
+        return list(range(c * self.local_nkv, (c + 1) * self.local_nkv))
 
 
 def runs(items: list[int]) -> list[tuple[int, int]]:
@@ -110,8 +125,8 @@ def rule(name: str, shape: list[int], s: Shape, c: int):
         return "elems", vh
     if t == "ssm_out.weight":
         return "cols", heads_rows(vh, s.ds)
-    qh = list(range(c * s.nh // SIZE, (c + 1) * s.nh // SIZE))
-    kv = list(range(c * s.nkv // SIZE, (c + 1) * s.nkv // SIZE))
+    qh = list(range(c * s.nh // s.tp_size, (c + 1) * s.nh // s.tp_size))
+    kv = s.kvheads(c)
     if t == "attn_q.weight":   # each head's q rows then its gate rows
         return "rows", heads_rows(qh, 2 * s.hd)
     if t in ("attn_k.weight", "attn_v.weight"):
@@ -119,16 +134,16 @@ def rule(name: str, shape: list[int], s: Shape, c: int):
     if t == "attn_output.weight":
         return "cols", heads_rows(qh, s.hd)
     if t in ("ffn_gate_shexp.weight", "ffn_up_shexp.weight"):
-        h = s.ffs // SIZE
+        h = s.ffs // s.tp_size
         return "rows", list(range(c * h, (c + 1) * h))
     if t == "ffn_down_shexp.weight":
-        h = s.ffs // SIZE
+        h = s.ffs // s.tp_size
         return "cols", list(range(c * h, (c + 1) * h))
     if t in ("ffn_gate_exps.weight", "ffn_up_exps.weight"):
-        h = s.ff // SIZE
+        h = s.ff // s.tp_size
         return "rows", list(range(c * h, (c + 1) * h))
     if t == "ffn_down_exps.weight":
-        h = s.ff // SIZE
+        h = s.ff // s.tp_size
         return "cols", list(range(c * h, (c + 1) * h))
     return None
 
@@ -237,11 +252,13 @@ def write_half(src: pathlib.Path, dst: pathlib.Path, s: Shape, c: int, source_na
     meta = raw_meta(src)
     entries = []
     for key, t, raw in meta:
-        if any(key == f"{s.arch}.{h}" for h in HALVED):
+        if key == f"{s.arch}.attention.head_count_kv":
+            raw = struct.pack("<" + META_FMT[t], s.local_nkv)
+        elif any(key == f"{s.arch}.{h}" for h in SHARDED):
             (v,) = struct.unpack("<" + META_FMT[t], raw)
-            raw = struct.pack("<" + META_FMT[t], v // SIZE)
+            raw = struct.pack("<" + META_FMT[t], v // s.tp_size)
         entries.append(kv(key, t, raw))
-    for key, val in (("xestrata.tp.rank", c), ("xestrata.tp.size", SIZE)):
+    for key, val in (("xestrata.tp.rank", c), ("xestrata.tp.size", s.tp_size)):
         entries.append(kv(key, 4, struct.pack("<I", val)))
     b = source_name.encode()
     entries.append(kv("xestrata.tp.source", 8, struct.pack("<Q", len(b)) + b))
@@ -271,49 +288,61 @@ def write_half(src: pathlib.Path, dst: pathlib.Path, s: Shape, c: int, source_na
     return off
 
 
-def verify(src: pathlib.Path, halves: list[pathlib.Path], s: Shape) -> int:
+def verify(src: pathlib.Path, shards: list[pathlib.Path], s: Shape) -> int:
     g = GGUFFile(src)
-    h = [GGUFFile(p) for p in halves]
+    h = [GGUFFile(p) for p in shards]
     by = [{t.name: t for t in x.tensors} for x in h]
     bad = cut = 0
-    with src.open("rb") as f0, halves[0].open("rb") as f1, halves[1].open("rb") as f2:
-        ms = [mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) for f in (f0, f1, f2)]
-        for t in g.tensors:
-            for c in range(SIZE):
-                shape, pieces = cut_plan(t, s, c)
-                ht = by[c].get(t.name)
-                if ht is None or ht.shape != shape or ht.type_id != t.type_id:
-                    print(f"  {t.name}: half {c} missing or shaped {ht and ht.shape} (want {shape})")
-                    bad += 1
-                    continue
-                want = extract(ms[0], g.data_start + t.offset, pieces)
-                start = h[c].data_start + ht.offset
-                if ms[1 + c][start:start + len(want)] != want:
-                    print(f"  {t.name}: half {c} bytes differ")
-                    bad += 1
-            if rule(t.name, t.shape, s, 0) is not None:
-                cut += 1
-                # the two halves cover the source exactly once (each index in one half)
-                for c0 in (0,):
-                    r0, r1 = rule(t.name, t.shape, s, c0)[1], rule(t.name, t.shape, s, 1)[1]
-                    if sorted(r0 + r1) != list(range(len(r0) + len(r1))):
-                        print(f"  {t.name}: the halves do not partition it")
+    fhs = [src.open("rb")] + [p.open("rb") for p in shards]
+    try:
+        ms = [mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) for f in fhs]
+        try:
+            for t in g.tensors:
+                for c in range(s.tp_size):
+                    shape, pieces = cut_plan(t, s, c)
+                    ht = by[c].get(t.name)
+                    if ht is None or ht.shape != shape or ht.type_id != t.type_id:
+                        print(f"  {t.name}: rank {c} missing or shaped {ht and ht.shape} (want {shape})")
                         bad += 1
-        for m in ms:
-            m.close()
-    print(f"{src.name}: {len(g.tensors)} tensors, {cut} cut, {bad} problems")
+                        continue
+                    want = extract(ms[0], g.data_start + t.offset, pieces)
+                    start = h[c].data_start + ht.offset
+                    if ms[1 + c][start:start + len(want)] != want:
+                        print(f"  {t.name}: rank {c} bytes differ")
+                        bad += 1
+                if rule(t.name, t.shape, s, 0) is not None:
+                    cut += 1
+                    all_idx = [i for c in range(s.tp_size) for i in rule(t.name, t.shape, s, c)[1]]
+                    is_kv = bool(re.match(r"blk\.\d+\.attn_[kv]\.weight$", t.name))
+                    if is_kv and s.kv_replicated:
+                        rep = s.tp_size // s.nkv
+                        expected = sorted(list(range(s.nkv * s.hd)) * rep)
+                        if sorted(all_idx) != expected:
+                            print(f"  {t.name}: replicated KV ranks do not cover source {rep}x")
+                            bad += 1
+                    elif sorted(all_idx) != list(range(len(all_idx))):
+                        print(f"  {t.name}: the {s.tp_size} ranks do not partition it")
+                        bad += 1
+        finally:
+            for m in ms:
+                m.close()
+    finally:
+        for f in fhs:
+            f.close()
+    print(f"{src.name}: {len(g.tensors)} tensors, {cut} cut (tp={s.tp_size}), {bad} problems")
     return bad
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--verify", action="store_true")
+    ap.add_argument("--tp-size", type=int, default=SIZE, help="tensor-parallel rank count (default: 2; supports 2, 4, 8)")
     ap.add_argument("src", type=pathlib.Path)
     ap.add_argument("outdir", type=pathlib.Path)
     a = ap.parse_args()
     files = shards_of(a.src)
-    s = Shape(GGUFFile(files[0]).metadata)
-    dirs = [a.outdir / f"tp2-r{c}" for c in range(SIZE)]
+    s = Shape(GGUFFile(files[0]).metadata, tp_size=a.tp_size)
+    dirs = [a.outdir / f"tp{s.tp_size}-r{c}" for c in range(s.tp_size)]
     if a.verify:
         return 1 if sum(verify(f, [d / f.name for d in dirs], s) for f in files) else 0
     for d in dirs:

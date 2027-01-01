@@ -185,6 +185,54 @@ int main() {
                             (void*) d_op}) g::free(p);
         }
     }
+    // ---- N-rank greedy split draft head (N = 3, 4, 8): verify exact token id and softmax prob vs whole head
+    for (int nr : {3, 4, 8}) {
+        std::vector<float> l(NV);
+        for (auto& x : l) x = nd(rng);
+        // Tie across rank 0 / rank 1 boundary
+        const int bnd = (NV + nr - 1) / nr;
+        l[bnd - 1] = 45.f;
+        l[bnd] = 45.f;
+        float* d_l = dev(l);
+        int32_t* d_ref = nullptr;
+        float* d_rp = nullptr;
+        g::alloc_device(&d_ref, 4);
+        g::alloc_device(&d_rp, 4);
+        k::SamplerParams sp;
+        sp.greedy = true;
+        sp.temperature = 0.0f;
+        k::sample_tokens(d_l, 1, NV, nullptr, 0, sp, d_ref, s);
+        k::row_top_prob(d_l, 1, NV, d_ref, d_rp, s);
+        k::map_ids(d_ref, d_sub, 1, s);
+        std::vector<float> xsum(static_cast<size_t>(3 * nr), 0.0f);
+        for (int r = 0; r < nr; ++r) {
+            const int i0 = std::min(NV, r * bnd);
+            const int cnt = std::min(NV, (r + 1) * bnd) - i0;
+            std::vector<float> lr(l.begin() + i0, l.begin() + i0 + cnt);
+            std::vector<int32_t> subr(sub.begin() + i0, sub.begin() + i0 + cnt);
+            float *d_lr = dev(lr), *d_xr = nullptr;
+            int32_t* d_subr = dev(subr);
+            g::alloc_device(&d_xr, static_cast<size_t>(3 * nr) * 4);
+            k::tp_draft_pick_local_n(d_lr, cnt, d_subr, r, nr, d_xr, s);
+            g::stream_sync(s);
+            auto hx = host(d_xr, static_cast<size_t>(3 * nr));
+            for (size_t i = 0; i < xsum.size(); ++i) xsum[i] += hx[i];
+            g::free(d_lr); g::free(d_subr); g::free(d_xr);
+        }
+        float *d_xs = dev(xsum), *d_op = nullptr;
+        int32_t* d_oi = nullptr;
+        g::alloc_device(&d_op, 4);
+        g::alloc_device(&d_oi, 4);
+        k::tp_draft_pick_merge_n(d_xs, nr, d_oi, d_op, s);
+        g::stream_sync(s);
+        const int ref_id = host(d_ref, 1)[0], got_id = host(d_oi, 1)[0];
+        const float rp = host(d_rp, 1)[0], gp = host(d_op, 1)[0];
+        const bool ok = ref_id == got_id && std::fabs(rp - gp) <= 1e-5f * std::max(1e-30f, std::fabs(rp));
+        bad += !ok;
+        std::printf("N=%d greedy draft head: whole %d p %.7g, split %d p %.7g %s\n", nr, ref_id, rp, got_id, gp,
+                    ok ? "ok" : "DIFFERS");
+        g::free(d_l); g::free(d_ref); g::free(d_rp); g::free(d_xs); g::free(d_op); g::free(d_oi);
+    }
     std::printf("tp_draft_head_test: %s (%d greedy rows, %d coupled draws)\n", bad ? "FAIL" : "ok", 6, ci);
     return bad ? 1 : 0;
 }

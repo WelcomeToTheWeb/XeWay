@@ -21,6 +21,7 @@
 #include "strata/core/tp_worker.hpp"
 #include "strata/core/weights.hpp"
 #include "strata/platform/env.hpp"
+#include "strata/kernels/tp_comm.hpp"
 #include "strata/kernels/tp_exchange.hpp"
 
 #include <algorithm>
@@ -290,11 +291,22 @@ public:
     /// Positions [pos0, pos0 + n) holding `tokens`; `ss.ple_prev` must be the two tokens before pos0 (oldest
     /// first, -1 for none) and is advanced to the last two of these.
     bool run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err);
-    /// The tensor-parallel layout: this GPU's half of every layer, the partial sums exchanged through `ring` before
-    /// each hyper-connection write.  On GPU 0's prompt path, `set_tp_peer` names GPU 1's: each run() runs it on
-    /// `worker` beside this one, over the same chunks (both laid out for the same chunk).
-    void set_tp(strata::kernels::TpRing* ring, int gpu) { tp_ring_ = ring; tp_gpu_ = gpu; }
-    void set_tp_peer(Prefill* peer, core::TpWorker* worker) { tp_peer_ = peer; tp_worker_ = worker; }
+    /// The tensor-parallel layout: this GPU's slice of every layer, partial sums exchanged before each hyper-connection
+    /// write.  On GPU 0's prompt path, `set_tp_peer` / `set_tp_peers` names the peer GPUs (ranks 1..nranks-1).
+    void set_tp(strata::kernels::TpRing* ring, int gpu) { tp_ring_ = ring; tp_comm_ = nullptr; tp_gpu_ = gpu; }
+    void set_tp(strata::kernels::TpComm* comm, int rank) { tp_comm_ = comm; tp_ring_ = nullptr; tp_gpu_ = rank; }
+    bool tp() const { return tp_comm_ != nullptr || tp_ring_ != nullptr; }
+    void set_tp_peer(Prefill* peer, core::TpWorker* worker) {
+        tp_peers_.clear();
+        if (peer != nullptr) tp_peers_.push_back(peer);
+        tp_worker_ = worker;
+        tp_pool_ = nullptr;
+    }
+    void set_tp_peers(std::vector<Prefill*> peers, core::TpWorkerPool* pool) {
+        tp_peers_ = std::move(peers);
+        tp_pool_ = pool;
+        tp_worker_ = nullptr;
+    }
     /// The tensor-parallel layout: both GPUs' prompt paths meet `gate` before each layer of each chunk (the slots'
     /// windows may run there, between the prompt's layers: tp_layer_gate.hpp); nullptr: no meeting.
     void set_tp_gate(core::TpLayerGate* gate) { tp_gate_ = gate; }
@@ -423,9 +435,11 @@ private:
     bool latent_mmq_u(int64_t l, int64_t T, int64_t K, Impl& m, std::string& err);   // latent: U into Dm
     std::unique_ptr<Impl> impl_;
     strata::kernels::TpRing* tp_ring_ = nullptr;
+    strata::kernels::TpComm* tp_comm_ = nullptr;
     int tp_gpu_ = 0;
-    Prefill* tp_peer_ = nullptr;
+    std::vector<Prefill*> tp_peers_;
     core::TpWorker* tp_worker_ = nullptr;
+    core::TpWorkerPool* tp_pool_ = nullptr;
     core::TpLayerGate* tp_gate_ = nullptr;
     PrefillStats stats_;
 };

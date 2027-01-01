@@ -20,10 +20,11 @@ inline constexpr const ModelGeometry& g = kCompiledGeometry;
 // ---- held fixed: the same in every published Qwen3-Next / 3.5 / 3.6 config and in Flash-Next; the kernels unroll them
 static_assert(g.ssm_state_size == 128,
               "geometry: ssm.state_size must be 128 (the GDN kernels: 4 rows a lane, 128-thread blocks, 32x32 state tiles)");
-static_assert(g.ssm_k_heads == 16 || (g.ssm_k_heads == 8 && (g.ssm_v_heads == 16 || g.ssm_v_heads == 24)),
-              "geometry: ssm.group_count must be 16, or 8 with 16 or 24 value heads (the GDN kernels' instantiated "
-              "shapes; 8/16 and 8/24 are one GPU's halves of Qwen4-35B-A3B and Qwen3.8-Flash-Next in the "
-              "tensor-parallel layout)");
+static_assert(g.ssm_k_heads == 16 ||
+                  (g.ssm_k_heads == 8 && (g.ssm_v_heads == 16 || g.ssm_v_heads == 24)) ||
+                  (g.ssm_k_heads == 4 && (g.ssm_v_heads == 8 || g.ssm_v_heads == 12)),
+              "geometry: ssm.group_count must be 16, 8 (with 16 or 24 value heads: TP2), or 4 (with 8 or 12 value "
+              "heads: TP4)");
 static_assert(g.ssm_d_conv == 4, "geometry: ssm.conv_kernel must be 4 (3 history taps and 4 weights are unrolled)");
 static_assert(g.head_dim == 256,
               "geometry: attention.key_length must be 256 (the QSA decode: one work-item a dimension, 4 warps x 64)");
@@ -35,8 +36,8 @@ static_assert(g.idx_q_heads == 4 && g.idx_key_dim == 128,
 // ---- ranges and divisibility the tiles were written for
 static_assert(g.n_embd % 256 == 0 && g.n_embd >= 1024 && g.n_embd <= 4096,
               "geometry: embedding_length must be a multiple of 256 within 1024..4096 (K-quant rows, 8x512 partial sums)");
-static_assert(g.n_ff % 64 == 0 && g.n_ff >= 256 && g.n_ff <= 1100,
-              "geometry: expert_feed_forward_length must be a multiple of 64 within 256..1100 (the Q2 blobs, 64-wide act groups)");
+static_assert(g.n_ff % 64 == 0 && g.n_ff >= 128 && g.n_ff <= 1100,
+              "geometry: expert_feed_forward_length must be a multiple of 64 within 128..1100 (the Q2 blobs, 64-wide act groups)");
 static_assert(g.hc_lr % 64 == 0 && g.hc_lr / 8 >= 32 && g.hc_lr / 8 <= 64 && g.hc_lr % 8 == 0,
               "geometry: hyper_connection.low_rank must be a multiple of 64 with 32 <= low_rank/8 <= 64 (the fused_gr lane rule)");
 static_assert(g.n_head_kv >= 1 && g.n_head % g.n_head_kv == 0 && g.n_head / g.n_head_kv <= 16,

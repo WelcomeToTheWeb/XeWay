@@ -17,6 +17,7 @@
 // An error on either side aborts the gate, so the other side never waits for good.
 #pragma once
 
+#include <array>
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
@@ -27,26 +28,37 @@ namespace strata::core {
 
 class TpLayerGate {
 public:
+    static constexpr int kMaxRanks = 8;
+
     /// GPU 0's thread: whether the windows run before this layer (the prompt's queued work is not waited for yet).
     std::function<bool(int64_t p0, int64_t layer)> due;
-    /// GPU 0's thread, both GPUs drained of prompt work: the slots' windows.  false: an error in `err`.
+    /// GPU 0's thread, all GPUs drained of prompt work: the slots' windows.  false: an error in `err`.
     std::function<bool(std::string& err)> windows;
+
+    /// Sets the participating TP rank count (default 2, up to kMaxRanks). Call before arm().
+    void set_nranks(int nranks) {
+        std::lock_guard<std::mutex> l(m_);
+        nranks_ = nranks < 2 ? 2 : (nranks > kMaxRanks ? kMaxRanks : nranks);
+    }
+    int nranks() const noexcept { return nranks_; }
 
     /// Arms the gate for one read: the decisions start again.
     void arm() {
         std::lock_guard<std::mutex> l(m_);
-        seq_ = decided_ = peer_seq_ = parked_ = released_ = 0;
+        seq_ = decided_ = released_ = 0;
+        peer_seq_.fill(0);
+        parked_.fill(0);
         aborted_ = false;
     }
-    /// Either side's error: the other side stops waiting (and fails).
+    /// Any rank's error: every other rank stops waiting (and fails).
     void abort() {
         { std::lock_guard<std::mutex> l(m_); aborted_ = true; }
         cv_.notify_all();
     }
     int64_t windows_run() const { return n_windows_; }
 
-    /// Before layer `layer` of the chunk at `p0`, on GPU `gpu`'s prompt thread.  `drain` waits for that thread's GPU.
-    /// Every flag is the decision's number, never a value set back: a side that wakes late still sees its own.
+    /// Before layer `layer` of the chunk at `p0`, on GPU `gpu`'s prompt thread (`0 .. nranks - 1`).
+    /// `drain` waits for that thread's GPU. Every flag is the decision's number, never a value set back.
     bool at_layer(int gpu, int64_t p0, int64_t layer, const std::function<bool()>& drain, std::string& err) {
         if (gpu == 0) {
             const bool d = due && due(p0, layer);
@@ -61,7 +73,7 @@ public:
             if (!d) return true;
             if (!drain()) { abort(); err = "the tensor-parallel layer gate: waiting for GPU 0's prompt work"; return false; }
             std::unique_lock<std::mutex> l(m_);
-            cv_.wait(l, [&] { return aborted_ || parked_ == mine; });
+            cv_.wait(l, [&] { return aborted_ || all_peers_parked(mine); });
             if (aborted_) return fail(err);
             l.unlock();
             const bool ok = windows ? windows(err) : true;
@@ -73,17 +85,25 @@ public:
             cv_.notify_all();
             return ok;
         }
+        if (gpu < 0 || gpu >= nranks_) {
+            abort();
+            err = "the tensor-parallel layer gate: invalid rank " + std::to_string(gpu);
+            return false;
+        }
         std::unique_lock<std::mutex> l(m_);
-        const int64_t mine = ++peer_seq_;
+        const int64_t mine = ++peer_seq_[static_cast<size_t>(gpu)];
         cv_.wait(l, [&] { return aborted_ || seq_ >= mine; });
         if (aborted_) return fail(err);
-        // a due layer holds GPU 0 there until GPU 1 parks, so decided_ == mine exactly when this layer is due (GPU 0
-        // may be layers ahead past ones that are not)
+        // a due layer holds GPU 0 there until all peer GPUs park, so decided_ == mine exactly when this layer is due
         if (decided_ != mine) return true;
         l.unlock();
-        if (!drain()) { abort(); err = "the tensor-parallel layer gate: waiting for GPU 1's prompt work"; return false; }
+        if (!drain()) {
+            abort();
+            err = "the tensor-parallel layer gate: waiting for GPU " + std::to_string(gpu) + "'s prompt work";
+            return false;
+        }
         l.lock();
-        parked_ = mine;
+        parked_[static_cast<size_t>(gpu)] = mine;
         l.unlock();
         cv_.notify_all();
         l.lock();
@@ -93,16 +113,22 @@ public:
     }
 
 private:
+    bool all_peers_parked(int64_t seq) const {
+        for (int r = 1; r < nranks_; ++r)
+            if (parked_[static_cast<size_t>(r)] != seq) return false;
+        return true;
+    }
     bool fail(std::string& err) {
-        if (err.empty()) err = "the tensor-parallel layer gate was aborted (the other GPU's prompt thread failed)";
+        if (err.empty()) err = "the tensor-parallel layer gate was aborted (another GPU's prompt thread failed)";
         return false;
     }
     std::mutex m_;
     std::condition_variable cv_;
+    int nranks_ = 2;
     int64_t seq_ = 0;        // GPU 0's layers decided so far
     int64_t decided_ = 0;    // the last of them that runs the windows
-    int64_t peer_seq_ = 0;   // GPU 1's layers reached so far
-    int64_t parked_ = 0;     // the decision GPU 1 is parked at (drained)
+    std::array<int64_t, kMaxRanks> peer_seq_{};   // peer ranks' layers reached so far
+    std::array<int64_t, kMaxRanks> parked_{};     // the decision each peer rank is parked at (drained)
     int64_t released_ = 0;   // the last decision whose windows ran
     bool aborted_ = false;
     int64_t n_windows_ = 0;

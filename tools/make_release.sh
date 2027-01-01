@@ -68,6 +68,7 @@ features_of() {   # what xeway may offer for an engine folder (xeway release_has
     # NemoChonk's runner with MXFP4 experts (the catalog's "needs"), plus Pixtral vision when built in
     if grep -rqa "nemochonk: the MXFP4 experts' layout" "$d/xestrata-engine"; then
         f="$f nemochonk"
+        grep -qa "plain model: --kv takes fp16 or int8 for NemoChonk" "$d/xestrata-engine" && f="$f nemochonk-kv-int8"
         # the runtime gate too: plain_generate.cpp's --vision arch allowlist must name nemochonk, or the engine
         # silently turns --vision off at startup and every image request 400s (found in Phase 4 window 3)
         if grep -qa "the model has no \[IMG\] token" "$d/xestrata-engine" && \
@@ -101,7 +102,7 @@ features_of() {   # what xeway may offer for an engine folder (xeway release_has
     if [ -x "$d/xestrata-engine-tp2" ]; then
         f="$f tensor-parallel"
         # the conversation cache on tensor parallel (xeway's tensor layout keeps it where this is listed), and its files
-        grep -qa "the conversation cache needs both halves of the draft layer" "$d/xestrata-engine-tp2" && f="$f tensor-cache"
+        grep -qaE "the conversation cache needs (both halves|every rank's slice) of the draft layer" "$d/xestrata-engine-tp2" && f="$f tensor-cache"
         grep -qa -- "--conversation-save needs the conversation cache" "$d/xestrata-engine-tp2" && f="$f tensor-save"
     fi
     echo "$f"

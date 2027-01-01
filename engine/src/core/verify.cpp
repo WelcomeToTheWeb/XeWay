@@ -615,6 +615,27 @@ bool verify_eager_env() {
     }();
     return on;
 }
+
+// The free VRAM a window graph's FIRST capture needs before it is attempted (once a graph has been captured and run,
+// window_fits uses the measured graph_bytes_max_ instead).  While recording, the driver keeps the graph's nodes in
+// device memory, and on a card too full it must move memory off the card to make room - which can deadlock the
+// capture so hard that only the issue-#29 watchdog ends the process (2026-12-30, Arc Pro B70, compute-runtime
+// 26.44: captures hung with 2.8-6.7 GiB reported free and completed with 15 GiB, while the previous boot had
+// captured fine with 3 GiB free at the same levels - the driver's capture-time need is not a fixed number and no
+// static floor separates the two, so this floor is a guard, not a guarantee, and it is tunable).
+// XESTRATA_CAPTURE_ROOM_MIB sets the floor in MiB; 0 disables it (the old capture-anyway behaviour).  The default
+// is a sixteenth of the card, clamped to 1-4 GiB: above the engine's 512 MiB low-VRAM warning, low enough not to
+// refuse the full-card configs that capture fine on a healthy driver.  A driver state that needs more (as the
+// 2026-12-30 boot did) is answered with the env var, not a higher default that would send healthy cards eager.
+uint64_t capture_room_floor_bytes(uint64_t total_b) {
+    static const int64_t mib = [] {
+        const char* e = strata::env_get("CAPTURE_ROOM_MIB");
+        return e != nullptr ? std::strtoll(e, nullptr, 10) : -1;
+    }();
+    if (mib == 0) return 0;
+    if (mib > 0) return (uint64_t) mib << 20;
+    return std::clamp<uint64_t>(total_b / 16, 1ull << 30, 4ull << 30);
+}
 }  // namespace
 
 void Verifier::tune_device(const ModelGeometry& g, void* stream) {
@@ -841,15 +862,18 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         const char* v = strata::env_get("TP_HEAD_SPLIT");
         return v == nullptr || std::strtol(v, nullptr, 10) != 0;
     }();
-    head_split_ = tp_ring_ != nullptr && head != nullptr && head->loaded() && head_split_on && n_vocab_ > 512;
+    const int nr = tp_nranks();
+    head_split_ = tp() && nr >= 2 && head != nullptr && head->loaded() && head_split_on && n_vocab_ > 512;
     if (head_split_) {
-        head_vn_max_ = ((n_vocab_ + 1) / 2 + 255) / 256 * 256;
-        head_v0_ = tp_gpu_ == 0 ? 0 : head_vn_max_;
-        head_vn_ = tp_gpu_ == 0 ? head_vn_max_ : n_vocab_ - head_vn_max_;
+        head_vn_max_ = ((n_vocab_ + nr - 1) / nr + 255) / 256 * 256;
+        head_v0_ = std::min<int64_t>(n_vocab_, (int64_t) tp_gpu_ * head_vn_max_);
+        head_vn_ = std::min<int64_t>(n_vocab_, (int64_t) (tp_gpu_ + 1) * head_vn_max_) - head_v0_;
     }
-    if (tp_peer_ != nullptr && tp_peer_->head_split_ != head_split_) {
-        err = "verify: tensor parallel: one GPU has the native head and the other not";
-        return false;
+    for (const Verifier* peer : tp_peers_) {
+        if (peer != nullptr && peer->head_split_ != head_split_) {
+            err = "verify: tensor parallel: GPUs disagree on the native split head";
+            return false;
+        }
     }
 
     const strata::kernels::QsaShapes s = shapes_of(g);
@@ -963,7 +987,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         iqr_moe_xs_ = b.take<float>(T * ((N + 127) / 128));
         head_logits_ = b.take<float>(T * (uint64_t) n_vocab_);
         head_half_ = head_split_ ? b.take<float>(T * (uint64_t) head_vn_max_) : nullptr;
-        head_pick_ = head_split_ ? b.take<float>(4 * T + 4) : nullptr;
+        head_pick_ = head_split_ ? b.take<float>((uint64_t) (2 * tp_nranks()) * T + 4) : nullptr;
         one_ = b.take<int32_t>(4);
         hist_snap_ = b.take<float>(T * HS);
         redo_hist_ = b.take<float>(HS);
@@ -1959,10 +1983,10 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
             err = "verify layer " + std::to_string(l) + ": " + e.what();
             return false;
         }
-        // tensor parallel: the mixer's output projection gave this GPU's partial sum; the other GPU's added
-        if (tp_ring_ != nullptr) {
+        // tensor parallel: the mixer's output projection gave this GPU's partial sum; peers' partial sums added
+        if (tp()) {
             stamp(l, 15, grp);   // (measurement: stage 16 is then the exchange alone)
-            tp_allreduce(bo_ + tb * N, (size_t) n * N, tp_gpu_, *tp_ring_, cs);
+            tp_allreduce_op(bo_ + tb * N, (size_t) n * N, cs);
         }
         stamp(l, 16, grp);
         gr_read_group(1, true, inj_, inj2_);
@@ -2217,9 +2241,9 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
         // tensor parallel: the shared expert's and the routed experts' down rows gave partial sums (the combine is
         // linear in them); the other GPU's added - before the adapter's and the control vector's additions below,
         // which each GPU makes in full
-        if (tp_ring_ != nullptr) {
+        if (tp()) {
             stamp(l, 23, grp);   // (measurement: stage 24 is then the exchange alone)
-            tp_allreduce(bo_ + tb * N, (size_t) n * N, tp_gpu_, *tp_ring_, cs);
+            tp_allreduce_op(bo_ + tb * N, (size_t) n * N, cs);
         }
         if (loop_on && la.dual_coda) {
             try {
@@ -2361,15 +2385,16 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
             }
         }
         if (head_split_) {
-            // this GPU's share of the vocabulary, its picks, the exchange (exact: ids), the pick of the two
+            // this GPU's share of the vocabulary, its picks, the exact N-rank exchange, then the global greedy merge
             try {
+                const int nr = tp_nranks();
                 quantize_q8_1(head_mixed_, xq_, (int) N, T, Q81Rule::Decode, cs);
                 native_mmvq(head_->type(), (const uint8_t*) head_->weights() + (size_t) head_v0_ * head_->row_bytes(),
                             xq_, head_half_, (int) N, (int) head_vn_, T, cs);
-                strata::kernels::tp_head_pick_local(head_half_, T, (int) head_vn_, (int) head_v0_, (int) n_vocab_,
-                                                    tp_gpu_, head_pick_, cs);
-                strata::kernels::tp_allreduce(head_pick_, (size_t) 4 * T, tp_gpu_, *tp_ring_, cs, true);
-                strata::kernels::tp_head_pick_merge(head_pick_, T, (int) n_vocab_, m_out_, cs);
+                strata::kernels::tp_head_pick_local_n(head_half_, T, (int) head_vn_, (int) head_v0_, (int) n_vocab_,
+                                                      tp_gpu_, nr, head_pick_, cs);
+                tp_allreduce_op(head_pick_, (size_t) (2 * nr) * (size_t) T, cs, true);
+                strata::kernels::tp_head_pick_merge_n(head_pick_, T, nr, (int) n_vocab_, m_out_, cs);
                 if (nan_guard_on()) strata::kernels::logits_nonfinite_rows(head_half_, T, (int) head_vn_, m_nf_, cs);
             } catch (const std::exception& e) {
                 err = std::string("verify head (split): ") + e.what();
@@ -2414,7 +2439,7 @@ std::string Verifier::profile_report() {
                                           "(gap)", "head", "  hc0 norm", "  hc0 down", "  hc0 up", "  s17 hc-read1", "  s17 router+top10", "  s17 plan+doorbell"};
     // tensor parallel: stamps 15 and 23 sit before the two exchanges, so stages 16 and 24 are the exchanges alone
     const char* tp_names[kProfPer] = {};
-    if (tp_ring_ != nullptr) {
+    if (tp()) {
         tp_names[15] = "out-proj";
         tp_names[16] = "TP exchange (mixer)";
         tp_names[23] = "copy+combine";
@@ -2440,13 +2465,21 @@ std::string Verifier::profile_report() {
     return out;
 }
 
+size_t Verifier::capture_room_need(uint64_t total_b) const {
+    if (graph_bytes_max_ != 0) return graph_bytes_max_ / 2 * 3 + ((size_t) 64 << 20);
+    return capture_room_floor_bytes(total_b);
+}
+
 bool Verifier::window_fits(int T) const {
     if (T < 1 || T > max_t_) return false;
-    if (eager_graph_ || exec_[T] != nullptr || !segs_[T].empty() || exec_res_[T] != nullptr || graph_bytes_max_ == 0)
-        return true;
+    if (eager_graph_ || exec_[T] != nullptr || !segs_[T].empty() || exec_res_[T] != nullptr) return true;
     size_t free_b = 0, total_b = 0;
     if (!strata::gpu::mem_info(&free_b, &total_b)) return true;
-    return free_b >= graph_bytes_max_ / 2 * 3 + ((size_t) 64 << 20);
+    // Before any graph has been measured the old rule returned true unconditionally, so the FIRST capture of each
+    // size was attempted with whatever VRAM was left - on a card too full that deadlocks inside the driver's
+    // recording (2026-12-30, issue #29 stall: "capturing the 3-token window" was the last line before the watchdog).
+    const size_t need = capture_room_need(total_b);
+    return need == 0 || free_b >= need;
 }
 
 bool Verifier::drop_window_graphs(int& dropped, std::string& err) {
@@ -2652,6 +2685,23 @@ bool Verifier::capture(int T, std::string& err) {
     int freed_sizes = 0;
     if (!window_fits(T)) {
         if (!evict_windows_for(T, freed_sizes, err)) return false;
+        if (!window_fits(T)) {
+            // Still no room after evicting the other sizes' graphs: refuse BEFORE begin_capture.  Recording into a
+            // card this full can deadlock the driver (it must move memory off the card mid-capture), which no
+            // in-process error handling can undo - the issue-#29 watchdog used to kill the whole engine a minute
+            // later.  run() makes this window eager and retries the capture at the next one; capture_all/pl_run
+            // (pipelined windows, which cannot run eager) fail cleanly with this message instead.
+            room_refused_ = true;
+            size_t free_b = 0, total_b = 0;
+            strata::gpu::mem_info(&free_b, &total_b);
+            err = "verify: not enough free VRAM to capture the " + std::to_string(T) + "-token window graph (" +
+                  std::to_string(free_b >> 20) + " MiB free, " +
+                  std::to_string(capture_room_need(total_b) >> 20) +
+                  " MiB needed) - refusing to record it, because a capture into a card this full can deadlock the "
+                  "driver; raise --vram-reserve-mib to leave the room, tune the floor with XESTRATA_CAPTURE_ROOM_MIB "
+                  "(0: attempt captures anyway), or skip command graphs with XESTRATA_VERIFY_EAGER=1";
+            return false;
+        }
     }
     for (;;) {
         size_t free0 = 0;
@@ -2695,6 +2745,11 @@ bool Verifier::capture(int T, std::string& err) {
             const bool synced = strata::gpu::stream_sync(cs_);
             std::fprintf(stderr, "xestrata verify: captured the %d-token window (sync %s)\n", T,
                          synced ? "ok" : strata::gpu::last_error());
+            if (room_refusals_ > 0) {
+                std::fprintf(stderr, "xestrata verify: free VRAM recovered; captured the %d-token window graph after "
+                                     "%d eager window(s)\n", T, room_refusals_);
+                room_refusals_ = 0;
+            }
             graph_free0_ = free0;   // what the graph takes shows at its first run, measured once run() has the window's tokens
             return true;
         }
@@ -2724,6 +2779,20 @@ bool Verifier::capture_res(int T, std::string& err) {
     int freed_sizes = 0;
     if (!window_fits(T)) {
         if (!evict_windows_for(T, freed_sizes, err)) return false;
+        if (!window_fits(T)) {
+            // As capture(): refuse before begin_capture rather than record into a card the driver must move memory
+            // off of (the recording can deadlock there; see capture()).
+            room_refused_ = true;
+            size_t free_b = 0, total_b = 0;
+            strata::gpu::mem_info(&free_b, &total_b);
+            err = "verify: not enough free VRAM to capture the " + std::to_string(T) +
+                  "-token resident window graph (" + std::to_string(free_b >> 20) + " MiB free, " +
+                  std::to_string(capture_room_need(total_b) >> 20) +
+                  " MiB needed) - refusing to record it, because a capture into a card this full can deadlock the "
+                  "driver; raise --vram-reserve-mib to leave the room, tune the floor with XESTRATA_CAPTURE_ROOM_MIB "
+                  "(0: attempt captures anyway), or skip command graphs with XESTRATA_VERIFY_EAGER=1";
+            return false;
+        }
     }
     for (;;) {
         if (!strata::gpu::begin_capture(cs_)) {
@@ -2752,6 +2821,11 @@ bool Verifier::capture_res(int T, std::string& err) {
             const bool synced = strata::gpu::stream_sync(cs_);
             std::fprintf(stderr, "xestrata verify: captured the %d-token window with every expert resident (sync %s)\n", T,
                          synced ? "ok" : strata::gpu::last_error());
+            if (room_refusals_ > 0) {
+                std::fprintf(stderr, "xestrata verify: free VRAM recovered; captured the %d-token resident window graph "
+                                     "after %d eager window(s)\n", T, room_refusals_);
+                room_refusals_ = 0;
+            }
             return true;
         }
         const std::string cap_err = std::string("verify: end capture: ") + strata::gpu::last_error();
@@ -3038,17 +3112,17 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
                               ss.qsa_states[ss.qsa_primary()].host.present();
     // XeWay tensor parallel: both GPUs run the resident window graph, their exchanges in step - no eager window
     // (a fallback on one GPU alone would leave the other waiting at its first exchange)
-    const bool tp = tp_peer_ != nullptr || tp_noblock_;
+    const bool tp_mode = !tp_peers_.empty() || tp_noblock_;
     const bool want_eager = eager_graph_ || kv_cpu_split ||
                             (mix_loader_ != nullptr && (!mix_loader_->all_gpu_resident() || !res_graph_));
-    if (tp && want_eager) {
+    if (tp_mode && want_eager) {
         err = "verify: tensor parallel needs the window graph (no eager window, KV split or mixed loader)";
         return false;
     }
     bool run_eager = want_eager;
     bool res = !run_eager && res_graph_ && all_resident();
-    if (tp && !res) {
-        err = "verify: tensor parallel needs every expert resident on both GPUs";
+    if (tp_mode && !res) {
+        err = "verify: tensor parallel needs every expert resident on all GPUs";
         return false;
     }
     if (!run_eager) {
@@ -3059,30 +3133,45 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         use_tw_ = want_tw;
         qsa_below_bound_ = stage_qsa_below_bound(pos0 + T, want_tw);
     }
+    room_refused_ = false;   // only this attempt's refusal counts (capture_all/pl_run leave it set on their failure)
     captured_last_ = !run_eager && (res ? exec_res_[T] == nullptr : exec_[T] == nullptr && segs_[T].empty());
     if (!run_eager && !(res ? capture_res(T, err) : capture(T, err))) {
-        if (tp) return false;
-        switch_to_eager("window capture", err);
-        err.clear();
-        run_eager = true;
-        res = false;
-        captured_last_ = false;
+        if (tp_mode) return false;
+        if (room_refused_) {
+            // The capture was refused for free VRAM, not broken: run THIS window eagerly and try again at the next
+            // one (room comes back when the prompt's buffers are released), rather than ending the run's graphs for
+            // good.  Pipelined windows (capture_all/pl_run) cannot run eager and fail cleanly with the message.
+            room_refused_ = false;
+            if (room_refusals_++ == 0)
+                std::fprintf(stderr, "xestrata verify: %s; running this window eagerly and retrying the capture at "
+                                     "the next window\n", err.c_str());
+            err.clear();
+            run_eager = true;
+            res = false;
+            captured_last_ = false;
+        } else {
+            switch_to_eager("window capture", err);
+            err.clear();
+            run_eager = true;
+            res = false;
+            captured_last_ = false;
+        }
     }
     if (!run_eager && !capture_commit(err)) {
-        if (tp) return false;
+        if (tp_mode) return false;
         switch_to_eager("commit capture", err);
         err.clear();
         run_eager = true;
         res = false;
         captured_last_ = false;
     }
-    // tensor parallel: the other GPU's window captured, staged and launched now, after this one's capture (a first
-    // capture takes long; its exchanges would wait for it) and before this one's launch
-    if (tp_peer_ != nullptr) {
-        tp_peer_->tp_noblock_ = true;
-        const bool ok = tp_peer_->run(T, tokens, pos0, pool, user, nullptr, err);
-        tp_peer_->tp_noblock_ = false;
-        if (!ok) { err = "tensor parallel, GPU 1: " + err; return false; }
+    // tensor parallel: every peer GPU's window captured, staged and launched now, after GPU 0's capture and before launch
+    for (size_t pi = 0; pi < tp_peers_.size(); ++pi) {
+        Verifier* peer = tp_peers_[pi];
+        peer->tp_noblock_ = true;
+        const bool ok = peer->run(T, tokens, pos0, pool, user, nullptr, err);
+        peer->tp_noblock_ = false;
+        if (!ok) { err = "tensor parallel, GPU " + std::to_string(pi + 1) + ": " + err; return false; }
     }
     VDBG("captured; staging\n");
     const Clock::time_point t0 = Clock::now();
@@ -3145,7 +3234,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     } else {
     VDBG("staged; launching\n");
     const bool le = strata::gpu::graph_launch(res ? exec_res_[T] : win_.segmented() ? segs_[T][0] : exec_[T], cs_);
-    if (!le && (tp_peer_ != nullptr || tp_noblock_)) {   // tensor parallel: no eager window (see above)
+    if (!le && (!tp_peers_.empty() || tp_noblock_)) {   // tensor parallel: no eager window (see above)
         err = std::string("verify: window launch (tensor parallel): ") + strata::gpu::last_error();
         return false;
     }
@@ -3214,7 +3303,8 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     progress_at("verify window: waiting for the GPU to finish the window (flags A/B/M raised)", (int64_t) T);
     const bool se = strata::gpu::stream_sync(cs_);
     if (!se) { err = std::string("verify: ") + strata::gpu::last_error(); return false; }
-    if (tp_peer_ != nullptr && !tp_peer_->tp_wait(err)) return false;
+    for (Verifier* peer : tp_peers_)
+        if (!peer->tp_wait(err)) return false;
     head_dirty(T);
     if (mix_loader_ == nullptr && win_.was_released()) {
         ++windows;
@@ -3231,10 +3321,12 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         accumulate_profile(prof_h_.data());
         // tensor parallel: GPU 1's half of the window stamps its own clock (waited for above, tp_wait)
         // (read on GPU 1's own queue: through GPU 0's the copy fails and the stamps read as zeros)
-        if (tp_peer_ != nullptr && tp_peer_->prof_on_ && tp_peer_->prof_ != nullptr) {
-            const OnDevice peer_device(tp_peer_->device_);
-            if (strata::gpu::copy(tp_peer_->prof_h_.data(), tp_peer_->prof_, tp_peer_->prof_h_.size() * 8))
-                tp_peer_->accumulate_profile(tp_peer_->prof_h_.data());
+        for (Verifier* peer : tp_peers_) {
+            if (peer->prof_on_ && peer->prof_ != nullptr) {
+                const OnDevice peer_device(peer->device_);
+                if (strata::gpu::copy(peer->prof_h_.data(), peer->prof_, peer->prof_h_.size() * 8))
+                    peer->accumulate_profile(peer->prof_h_.data());
+            }
         }
     }
     // ---- a sampled or penalized request: the head's sampling again, host-side so its parameters are this call's
@@ -3333,7 +3425,7 @@ bool Verifier::tree_verify_supported() const {
            !rt_dump_ && !rt_replay_ &&
            hist_d_ == nullptr && sampling_.logit_bias == nullptr && sampling_.allowed == nullptr &&
            !strata::kernels::flash_loop::adapter().loaded() &&   // the tree's GDN parent copies walk layers, not passes
-           tp_peer_ == nullptr && !tp_noblock_ && tp_ring_ == nullptr;   // XeWay: tensor parallel runs the window graph
+           tp_peers_.empty() && !tp_noblock_ && !tp();   // XeWay: tensor parallel runs the window graph
 }
 
 bool Verifier::ensure_tree_bufs(std::string& err) {
@@ -3642,32 +3734,40 @@ bool Verifier::read_logits(int rows, float* host, std::string& err) const {
 // its head_half_ through pinned host memory (its window is done: run() waited for it).  Once a window.
 bool Verifier::full_logits(std::string& err) const {
     if (!head_split_ || head_full_) return true;
-    const Verifier* peer = tp_peer_;
     const int T = head_rows_;
-    if (peer == nullptr || T <= 0 || T > max_t_) { err = "verify: the split head's rows are not on this GPU"; return false; }
-    const size_t pn = (size_t) T * (size_t) peer->head_vn_;
+    if (tp_peers_.empty() || T <= 0 || T > max_t_) { err = "verify: the split head's rows are not on this GPU"; return false; }
     if (head_stage_ == nullptr) {
         const OnDevice on_device(device_);
         head_stage_ = (float*) strata::gpu::alloc_host((size_t) max_t_ * (size_t) head_vn_max_ * sizeof(float));
         if (head_stage_ == nullptr) { err = "verify: the split head's host buffer could not be allocated"; return false; }
     }
+    const size_t row = (size_t) n_vocab_ * sizeof(float);
     {
-        const OnDevice on_peer(peer->device_);
-        if (!strata::gpu::copy(head_stage_, peer->head_half_, pn * sizeof(float))) {
-            err = std::string("verify: the split head's other half: ") + strata::gpu::last_error();
+        const OnDevice on_device(device_);
+        if (!strata::gpu::copy2d_async(head_logits_ + head_v0_, row, head_half_, (size_t) head_vn_ * sizeof(float),
+                                       (size_t) head_vn_ * sizeof(float), (size_t) T, cs_)) {
+            err = std::string("verify: the split head's rows: ") + strata::gpu::last_error();
             return false;
         }
     }
-    const OnDevice on_device(device_);
-    const size_t row = (size_t) n_vocab_ * sizeof(float);
-    if (!strata::gpu::copy2d_async(head_logits_ + head_v0_, row, head_half_, (size_t) head_vn_ * sizeof(float),
-                                   (size_t) head_vn_ * sizeof(float), (size_t) T, cs_) ||
-        !strata::gpu::copy2d_async(head_logits_ + peer->head_v0_, row, head_stage_,
-                                   (size_t) peer->head_vn_ * sizeof(float), (size_t) peer->head_vn_ * sizeof(float),
-                                   (size_t) T, cs_) ||
-        !strata::gpu::stream_sync(cs_)) {
-        err = std::string("verify: the split head's rows: ") + strata::gpu::last_error();
-        return false;
+    for (const Verifier* peer : tp_peers_) {
+        if (peer == nullptr || peer->head_vn_ <= 0) continue;
+        const size_t pn = (size_t) T * (size_t) peer->head_vn_;
+        {
+            const OnDevice on_peer(peer->device_);
+            if (!strata::gpu::copy(head_stage_, peer->head_half_, pn * sizeof(float))) {
+                err = std::string("verify: the split head's peer slice: ") + strata::gpu::last_error();
+                return false;
+            }
+        }
+        const OnDevice on_device(device_);
+        if (!strata::gpu::copy2d_async(head_logits_ + peer->head_v0_, row, head_stage_,
+                                       (size_t) peer->head_vn_ * sizeof(float), (size_t) peer->head_vn_ * sizeof(float),
+                                       (size_t) T, cs_) ||
+            !strata::gpu::stream_sync(cs_)) {
+            err = std::string("verify: the split head's rows: ") + strata::gpu::last_error();
+            return false;
+        }
     }
     head_full_ = true;
     // XESTRATA_TP_HEAD_CHECK=1 (debug): the whole head on this GPU again, compared to the bit with the rows put
@@ -3708,7 +3808,8 @@ bool Verifier::wait_commit(std::string& err) {
             return false;
         }
     }
-    if (tp_peer_ != nullptr && !tp_peer_->wait_commit(err)) return false;
+    for (Verifier* peer : tp_peers_)
+        if (!peer->wait_commit(err)) return false;
     return next_ == nullptr || next_->wait_commit(err);
 }
 
@@ -4028,16 +4129,15 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
     const OnDevice on_device(device_);
     const ModelGeometry& g = *g_;
     if (!stage_batch(rows, S, 0, tokens, pos, err)) return false;
-    if ((tp_peer_ != nullptr || tp_noblock_) && !bres_) {
-        err = "verify: tensor parallel needs every expert resident on both GPUs (batch windows)";
+    if ((!tp_peers_.empty() || tp_noblock_) && !bres_) {
+        err = "verify: tensor parallel needs every expert resident on all GPUs (batch windows)";
         return false;
     }
-    // tensor parallel: the other GPU's batch window staged and launched after this one's (its first capture takes
-    // long; its exchanges would wait for it) and before this one's launch, as run() does
-    if (tp_peer_ != nullptr) {
-        tp_peer_->tp_noblock_ = true;
-        const bool ok = tp_peer_->run_slot_rows(rows, S, tokens, pos, pool, user, nullptr, err);
-        tp_peer_->tp_noblock_ = false;
+    // tensor parallel: every peer GPU's batch window staged and launched before GPU 0's launch
+    for (Verifier* peer : tp_peers_) {
+        peer->tp_noblock_ = true;
+        const bool ok = peer->run_slot_rows(rows, S, tokens, pos, pool, user, nullptr, err);
+        peer->tp_noblock_ = false;
         if (!ok) return false;
     }
     if (!window_exec(rows, S, 0, err)) {
@@ -4062,7 +4162,8 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
     }
     if (!strata::gpu::stream_sync(cs_)) { err = std::string("verify batch: ") + strata::gpu::last_error(); return false; }
     win_.sync_copies();   // no host function of this window may raise flag B in the next one
-    if (tp_peer_ != nullptr && !tp_peer_->tp_wait(err)) return false;
+    for (Verifier* peer : tp_peers_)
+        if (!peer->tp_wait(err)) return false;
     head_dirty(S);
     if (prof_on_) {   // XESTRATA_VERIFY_PROFILE=1 (measurement): the batch window's stage stamps too
         strata::gpu::copy(prof_h_.data(), prof_, prof_h_.size() * 8);
@@ -4089,11 +4190,13 @@ bool Verifier::commit_slots(std::string& err) {
 }
 
 bool Verifier::commit_slot_prefixes(const int* keep, std::string& err) {
-    // the tensor-parallel pair: both GPUs' commits in flight before either is waited for
+    // the tensor-parallel group: all GPUs' commits in flight before any is waited for
     if (!commit_prefixes_launch(keep, err)) return false;
-    if (tp_peer_ != nullptr && !tp_peer_->commit_prefixes_launch(keep, err)) return false;   // the same prefixes there
+    for (Verifier* peer : tp_peers_)
+        if (!peer->commit_prefixes_launch(keep, err)) return false;
     if (!commit_prefixes_finish(keep, err)) return false;
-    if (tp_peer_ != nullptr && !tp_peer_->commit_prefixes_finish(keep, err)) return false;
+    for (Verifier* peer : tp_peers_)
+        if (!peer->commit_prefixes_finish(keep, err)) return false;
     return next_ == nullptr || next_->commit_slot_prefixes(keep, err);
 }
 
@@ -4693,12 +4796,23 @@ void Verifier::note_nonfinite(int T, const int64_t* pos_b) {
     nf_mask_ = 0;
     if (!nan_guard_on() || h_nf_ == nullptr || !last_stage()) return;   // (a stage without the head checks nothing)
     const volatile uint32_t* f = h_nf_;
-    // (the split head: GPU 1's half of each row has its own flags, its window done)
-    const volatile uint32_t* f1 = head_split_ && tp_peer_ != nullptr ? tp_peer_->h_nf_ : nullptr;
-    for (int t = 0; t < T && t < std::max(max_t_, (int) strata::kernels::kVerifyNarrowT); ++t)
-        for (int b = 0; b < strata::kernels::kNonfiniteBlocks; ++b)
-            if (f[t * strata::kernels::kNonfiniteBlocks + b] != 0 ||
-                (f1 != nullptr && f1[t * strata::kernels::kNonfiniteBlocks + b] != 0)) { nf_mask_ |= 1u << t; break; }
+    // (the split head: each peer GPU's slice has its own non-finite flags, its window done)
+    for (int t = 0; t < T && t < std::max(max_t_, (int) strata::kernels::kVerifyNarrowT); ++t) {
+        bool bad_row = false;
+        for (int b = 0; b < strata::kernels::kNonfiniteBlocks && !bad_row; ++b) {
+            if (f[t * strata::kernels::kNonfiniteBlocks + b] != 0) { bad_row = true; break; }
+            if (head_split_) {
+                for (const Verifier* peer : tp_peers_) {
+                    if (peer != nullptr && peer->h_nf_ != nullptr &&
+                        peer->h_nf_[t * strata::kernels::kNonfiniteBlocks + b] != 0) {
+                        bad_row = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if (bad_row) nf_mask_ |= 1u << t;
+    }
     const std::vector<long long>& inject = nan_inject_list();
     if (!inject.empty()) {
         const long long k = g_nf_windows.fetch_add(1) + 1;
@@ -4821,7 +4935,8 @@ bool Verifier::commit(int n_keep, std::string& err) {
                 ss_->ple_prev[1] = last_tokens_[t];
             }
         ms_commit += ms_since(t0);
-        if (tp_peer_ != nullptr && !tp_peer_->commit(n_keep, err)) return false;
+        for (Verifier* peer : tp_peers_)
+            if (!peer->commit(n_keep, err)) return false;
         return next_ == nullptr || next_->commit(n_keep, err);
     }
     std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -4864,19 +4979,23 @@ bool Verifier::commit(int n_keep, std::string& err) {
             ss_->ple_prev[1] = last_tokens_[t];
         }
     ms_commit += ms_since(t0);
-    if (tp_peer_ != nullptr && !tp_peer_->commit(n_keep, err)) return false;
+    for (Verifier* peer : tp_peers_)
+        if (!peer->commit(n_keep, err)) return false;
     return next_ == nullptr || next_->commit(n_keep, err);
 }
 
-// The tensor-parallel peer's window, launched by GPU 0's run (tp_noblock_): done, its copies too; a wait that ran out
-// in either GPU's exchanges (the fail word) fails the window.
+// A tensor-parallel peer's window, launched by GPU 0's run (tp_noblock_): done, its copies too; a wait that ran out
+// in any GPU's exchanges (the fail word) fails the window.
 bool Verifier::tp_wait(std::string& err) {
     const OnDevice on_device(device_);
-    if (!strata::gpu::stream_sync(cs_)) { err = std::string("verify, tensor parallel GPU 1: ") + strata::gpu::last_error(); return false; }
+    if (!strata::gpu::stream_sync(cs_)) {
+        err = "verify, tensor parallel GPU " + std::to_string(tp_gpu_) + ": " + strata::gpu::last_error();
+        return false;
+    }
     win_.sync_copies();
     ++windows;
-    if (tp_ring_ != nullptr && strata::kernels::tp_ring_failed(*tp_ring_)) {
-        err = "verify: tensor parallel: a GPU stopped answering the other's exchanges (a wait ran out)";
+    if (tp_failed()) {
+        err = "verify: tensor parallel: a GPU stopped answering peers' exchanges (a wait ran out)";
         return false;
     }
     return true;

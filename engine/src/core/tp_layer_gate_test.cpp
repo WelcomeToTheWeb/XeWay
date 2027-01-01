@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <random>
 #include <thread>
+#include <vector>
 
 namespace {
 
@@ -109,6 +110,73 @@ int main() {
         const Run r = run(3, 40, 5, -1, -1, true, 14);
         check(!r.ok0 && !r.ok1, "a failed window ends both sides' reads");
     });
+    // N-rank scaling (3, 4, 8 ranks): all N-1 peers must park drained at the same step before windows run;
+    // any peer failing aborts every other rank cleanly.
+    for (int nr : {3, 4, 8}) {
+        within(30, [nr] {
+            strata::core::TpLayerGate gate;
+            gate.set_nranks(nr);
+            std::array<std::atomic<int64_t>, 8> at{}, drained{};
+            for (int r = 0; r < nr; ++r) { at[r].store(-1); drained[r].store(-1); }
+            bool bad_win = false;
+            gate.due = [&](int64_t, int64_t) { return at[0].load() % 7 == 0; };
+            gate.windows = [&](std::string&) {
+                const int64_t s = at[0].load();
+                for (int r = 1; r < nr; ++r)
+                    if (at[r].load() != s || drained[r].load() != s) bad_win = true;
+                std::this_thread::sleep_for(std::chrono::microseconds(150));
+                for (int r = 1; r < nr; ++r)
+                    if (at[r].load() != s) bad_win = true;
+                return true;
+            };
+            gate.arm();
+            std::vector<int> oks(static_cast<size_t>(nr), 0);
+            auto side = [&](int gpu) {
+                std::mt19937 rng(100u + static_cast<unsigned>(nr * 17 + gpu));
+                std::uniform_int_distribution<int> us(0, 40);
+                std::string err;
+                int64_t step = 0;
+                for (int c = 0; c < 2; ++c)
+                    for (int l = 0; l < 28; ++l, ++step) {
+                        at[gpu].store(step);
+                        auto drain = [&] { drained[gpu].store(step); return true; };
+                        if (!gate.at_layer(gpu, (int64_t) c * 4096, l, drain, err)) return;
+                        std::this_thread::sleep_for(std::chrono::microseconds(us(rng)));
+                    }
+                oks[static_cast<size_t>(gpu)] = 1;
+            };
+            std::vector<std::thread> th;
+            for (int r = 1; r < nr; ++r) th.emplace_back(side, r);
+            side(0);
+            for (auto& t : th) t.join();
+            bool all_ok = true;
+            for (int v : oks) all_ok = all_ok && (v != 0);
+            check(all_ok, "N-rank clean read succeeds on all ranks");
+            check(!bad_win, "N-rank windows run only with all peers parked & drained");
+            check(gate.windows_run() == 8, "N-rank exact window count");
+        });
+        // Peer (nr-1) aborting wakes rank 0 and every other peer cleanly
+        within(30, [nr] {
+            strata::core::TpLayerGate gate;
+            gate.set_nranks(nr);
+            gate.due = [&](int64_t, int64_t l) { return l % 5 == 0; };
+            gate.windows = [&](std::string&) { return true; };
+            gate.arm();
+            std::vector<int> oks(static_cast<size_t>(nr), 1);
+            auto side = [&](int gpu) {
+                std::string err;
+                for (int l = 0; l < 20; ++l) {
+                    if (gpu == nr - 1 && l == 12) { gate.abort(); oks[static_cast<size_t>(gpu)] = 0; return; }
+                    if (!gate.at_layer(gpu, 0, l, [] { return true; }, err)) { oks[static_cast<size_t>(gpu)] = 0; return; }
+                }
+            };
+            std::vector<std::thread> th;
+            for (int r = 1; r < nr; ++r) th.emplace_back(side, r);
+            side(0);
+            for (auto& t : th) t.join();
+            for (int v : oks) check(v == 0, "N-rank peer abort ends every rank");
+        });
+    }
     std::printf("tp_layer_gate_test: %s\n", failures == 0 ? "ok" : "FAILED");
     return failures == 0 ? 0 : 1;
 }
