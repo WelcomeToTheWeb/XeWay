@@ -112,6 +112,18 @@ class Policy(unittest.TestCase):
         g.rewind(tok.encode("still planning"))                   # what was kept: back in the thinking
         self.assertTrue(g.in_think)
 
+    def test_mistral5_think_tags_followed(self):
+        tok = ByteTokenizer()
+        g = LG.LoopGuard(in_think=False, pieces=lambda: Detokenizer(tok).push)
+        for t in tok.encode("[THINK]reasoning..."):
+            g.push(t)
+        self.assertTrue(g.in_think)
+        for t in tok.encode("[/THINK]answer"):
+            g.push(t)
+        self.assertFalse(g.in_think)
+        g.rewind(tok.encode("[THINK]still reasoning"))
+        self.assertTrue(g.in_think)
+
     def test_never_inside_a_tool_call(self):
         tok = ByteTokenizer()
         call = '<tool_call>\n<function=read>\n<parameter=path>\nsrc/a.py\n</parameter>\n</function>\n</tool_call>\n'
@@ -191,6 +203,51 @@ class Serving(unittest.TestCase):
     def test_a_thinking_loop_is_closed_and_answered(self):
         engine = LoopingEngine(ByteTokenizer(), "Let me see. ", self.block, "Four.", steered=False)
         svc, text, done = self.run_service(engine, True)
+        self.assertEqual((done["finish"], text["content"].strip()), ("stop", "Four."))
+        self.assertEqual(svc.loop_guard_counts, {"detected": 3, "penalised": 2, "thinking_closed": 1, "stopped": 0})
+
+    def test_mistral5_direct_answer_loop_stops_instead_of_looping(self):
+        class _Mistral5Template:
+            call_form = "mistral5"
+
+        tok = ByteTokenizer()
+        engine = LoopingEngine(tok, "/gallery", "<unk>" * 8, "unused", steered=False)
+        svc = Service(engine, tok, _Mistral5Template())
+        svc.answer_room = False
+        svc.loop_guard = True
+        svc.repeat_stop_tokens = 0
+        out = list(svc.run(tok.encode("[INST]hi[/INST]"), True, [], 6000, {}, threading.Event()))
+        done = out[-1][1]
+        self.assertEqual(done["finish"], "stop")
+        self.assertEqual(svc.loop_guard_counts["stopped"], 1)
+        self.assertLessEqual(len(engine.calls), 3)
+
+    def test_mistral5_thinking_loop_closes_with_bracket_tag(self):
+        class _Mistral5Template:
+            call_form = "mistral5"
+
+        class _M5ThinkEngine(LoopingEngine):
+            def generate(self, ids, max_new, sampling, cancel, **kw):
+                self.calls.append((list(ids), max_new, dict(sampling or {})))
+                if self.start is None:
+                    self.start = len(ids)
+                written = self.tok.decode(ids[self.start:])
+                if "[/THINK]" in written:
+                    out = self.tok.encode(self.answer) + self.tok.encode(IM_END, parse_special=True)
+                else:
+                    text = "" if written else self.head
+                    out = self.tok.encode(text + self.block * 400)
+                yield from out[:max_new]
+
+        tok = ByteTokenizer()
+        engine = _M5ThinkEngine(tok, "[THINK]Let me see. ", self.block, "Four.", steered=False)
+        svc = Service(engine, tok, _Mistral5Template())
+        svc.answer_room = False
+        svc.loop_guard = True
+        out = list(svc.run(tok.encode("[INST]solve[/INST]"), True, [], 6000, {}, threading.Event()))
+        text = {k: "".join(ev.text or "" for kind, ev in out if kind == "event" and ev.kind == k)
+                for k in ("reasoning", "content")}
+        done = out[-1][1]
         self.assertEqual((done["finish"], text["content"].strip()), ("stop", "Four."))
         self.assertEqual(svc.loop_guard_counts, {"detected": 3, "penalised": 2, "thinking_closed": 1, "stopped": 0})
 

@@ -139,6 +139,10 @@ public:
     void set_embeddings(const std::vector<const float*>* rows);
     /// Forget the sequence (states, conv histories, the cache's positions) on the selected slot.
     bool reset(std::string& err);
+    /// Sticky flag raised when head_logits contained any NaN or Inf (checked on the last stage before sampling).
+    bool nonfinite_logits() const;
+    /// Clear the sticky non-finite logit flag on host and device.
+    bool clear_nonfinite(std::string& err);
     /// Time-sliced slots (Options::slots): forward/save/restore/rollback/reset/draft and the sampler setters
     /// (set_sampler/set_logit_bias/set_allowed/set_history) operate on the currently selected slot.  Slots share
     /// the weights and the chunk scratch; each has its own recurrent state, K/V/indexer caches, position and

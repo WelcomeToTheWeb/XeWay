@@ -1579,6 +1579,7 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
             const int64_t acc0 = model.spec_accepted(), off0 = model.spec_drafted(), ev0 = model.spec_evaluated();
             if (!model.spec_step(eos, step_lim, out.data(), n_emit, nullptr, berr))
                 return false;
+            if (model.nonfinite_logits()) { nonfinite_batch = true; return true; }
             s.draft_accepted += model.spec_accepted() - acc0;
             s.draft_offered += model.spec_drafted() - off0;
             s.draft_evaluated += model.spec_evaluated() - ev0;
@@ -2707,6 +2708,19 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
             (void) model.reset(rerr);
             strata::program::print_done({0, n, prompt_ms, 0.0, "cancel", 0, 0, resume, 0, 0, 0, 0, 0.0,
                                          std::max<int64_t>(0, read_to - resume), 0, {}});
+            std::printf("BADM %d 0\n", b);
+            std::fflush(stdout);
+            return true;
+        }
+        if (model.nonfinite_logits()) {
+            std::string nerr;
+            if (!recover_nonfinite(false, nerr)) {
+                std::printf("FATAL expert L1 repair failed: %s\n", nerr.c_str());
+                std::fflush(stdout);
+                return false;
+            }
+            strata::program::print_done({0, n, prompt_ms, 0.0, "nonfinite", 0, 0, resume, 0, 0, 0, 0, 0.0,
+                                         n - resume, 0, {}});
             std::printf("BADM %d 0\n", b);
             std::fflush(stdout);
             return true;

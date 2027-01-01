@@ -8,6 +8,7 @@
 
 #include "strata/core/runtime.hpp"
 #include "strata/image/gelu.hpp"
+#include "strata/kernels/bf16_bits.hpp"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/f16_gpu.hpp"
 #include "strata/kernels/qk_norm_rope.hpp"
@@ -21,7 +22,10 @@ namespace strata::image {
 
 namespace {
 
-using strata::kernels::f16_gpu::f16_from_f32;   // the GPU's conversions (f16_gpu.hpp)
+using strata::kernels::bf16_from_f32;
+using strata::kernels::f16_gpu::hf_sat;   // saturate finite FP16 overflow to +-65504 without masking NaN
+
+inline uint16_t pack16(float v, bool bf16) { return bf16 ? bf16_from_f32(v) : hf_sat(v); }
 
 sycl::queue& queue_for(void* stream) { return core::Runtime::get().stream(stream); }
 
@@ -31,11 +35,11 @@ void finish(void* stream, const sycl::event& e, const char* what) {
 
 }  // namespace
 
-void qi_gelu16(const float* x, int64_t n, uint16_t* y16, void* stream) {
+void qi_gelu16(const float* x, int64_t n, uint16_t* y16, void* stream, bool bf16) {
     if (n <= 0) return;
     const auto e = queue_for(stream).parallel_for(sycl::range<1>((size_t) n), [=](sycl::id<1> i) {
         const float v = x[i];
-        y16[i] = f16_from_f32(gelu_tanh(v));
+        y16[i] = pack16(gelu_tanh(v), bf16);
     });
     finish(stream, e, "qi_gelu16");
 }
@@ -51,10 +55,10 @@ void qi_axpy_scale(float* x, const float* v, const float* scale, int64_t T, int6
     finish(stream, e, "qi_axpy_scale");
 }
 
-void qi_f32_to_f16(const float* x, int64_t n, uint16_t* y16, void* stream) {
+void qi_f32_to_f16(const float* x, int64_t n, uint16_t* y16, void* stream, bool bf16) {
     if (n <= 0) return;
     const auto e = queue_for(stream).parallel_for(sycl::range<1>((size_t) n), [=](sycl::id<1> i) {
-        y16[i] = f16_from_f32(x[i]);
+        y16[i] = pack16(x[i], bf16);
     });
     finish(stream, e, "qi_f32_to_f16");
 }
@@ -83,7 +87,7 @@ void qi_layer_norm16(const float* x, const float* w, const float* b, int64_t T, 
                 l, (int64_t) L, C, eps, [=](int64_t c) { return r[c]; },
                 [&](float v) { return sycl::reduce_over_group(it.get_group(), v, sycl::plus<float>()); });
             for (int64_t c = l; c < C; c += (int64_t) L)
-                y16[t * C + c] = f16_from_f32((r[c] - st.mean) * st.inv * w[c] + b[c]);
+                y16[t * C + c] = hf_sat((r[c] - st.mean) * st.inv * w[c] + b[c]);
         });
     finish(stream, e, "qi_layer_norm16");
 }
@@ -107,7 +111,8 @@ void qi_layer_norm_f32(const float* x, const float* w, const float* b, int64_t T
     finish(stream, e, "qi_layer_norm_f32");
 }
 
-void qi_rms_norm16(const float* x, const float* w, int64_t T, int64_t C, float eps, uint16_t* y16, void* stream) {
+void qi_rms_norm16(const float* x, const float* w, int64_t T, int64_t C, float eps, uint16_t* y16, void* stream,
+                   bool bf16) {
     if (T <= 0) return;
     constexpr size_t L = 256;
     const auto e = queue_for(stream).parallel_for(
@@ -118,7 +123,7 @@ void qi_rms_norm16(const float* x, const float* w, int64_t T, int64_t C, float e
             const auto st = kernels::row_stats::calculate<kernels::row_stats::Kind::rms>(
                 l, (int64_t) L, C, eps, [=](int64_t c) { return r[c]; },
                 [&](float v) { return sycl::reduce_over_group(it.get_group(), v, sycl::plus<float>()); });
-            for (int64_t c = l; c < C; c += (int64_t) L) y16[t * C + c] = f16_from_f32(r[c] * st.inv * w[c]);
+            for (int64_t c = l; c < C; c += (int64_t) L) y16[t * C + c] = pack16(r[c] * st.inv * w[c], bf16);
         });
     finish(stream, e, "qi_rms_norm16");
 }
@@ -140,16 +145,17 @@ void qi_rms_norm_f32(const float* x, const float* w, int64_t T, int64_t C, float
     finish(stream, e, "qi_rms_norm_f32");
 }
 
-void qi_swiglu16(const float* gate, const float* up, int64_t n, uint16_t* y16, void* stream) {
+void qi_swiglu16(const float* gate, const float* up, int64_t n, uint16_t* y16, void* stream, bool bf16) {
     if (n <= 0) return;
     const auto e = queue_for(stream).parallel_for(sycl::range<1>((size_t) n), [=](sycl::id<1> i) {
         const float g = gate[i];
-        y16[i] = f16_from_f32(g / (1.0f + sycl::exp(-g)) * up[i]);
+        y16[i] = pack16(g / (1.0f + sycl::exp(-g)) * up[i], bf16);
     });
     finish(stream, e, "qi_swiglu16");
 }
 
-void qi_pixtral_merge16(const float* x, int64_t gh, int64_t gw, int64_t merge, int64_t C, uint16_t* y16, void* stream) {
+void qi_pixtral_merge16(const float* x, int64_t gh, int64_t gw, int64_t merge, int64_t C, uint16_t* y16, void* stream,
+                        bool bf16) {
     const int64_t mm = merge * merge, row_w = C * mm, total = gh * gw * row_w, pw = gw * merge;
     if (total <= 0) return;
     const auto e = queue_for(stream).parallel_for(sycl::range<1>((size_t) total), [=](sycl::id<1> id) {
@@ -158,7 +164,7 @@ void qi_pixtral_merge16(const float* x, int64_t gh, int64_t gw, int64_t merge, i
         const int64_t gy = r / gw, gx = r % gw;
         const int64_t c = col / mm, k = col % mm, dy = k / merge, dx = k % merge;
         const int64_t src = (gy * merge + dy) * pw + gx * merge + dx;
-        y16[i] = f16_from_f32(x[src * C + c]);
+        y16[i] = pack16(x[src * C + c], bf16);
     });
     finish(stream, e, "qi_pixtral_merge16");
 }
@@ -167,7 +173,7 @@ void qi_gelu_erf16(const float* x, int64_t n, uint16_t* y16, void* stream) {
     if (n <= 0) return;
     const auto e = queue_for(stream).parallel_for(sycl::range<1>((size_t) n), [=](sycl::id<1> i) {
         const float v = x[i];
-        y16[i] = f16_from_f32(gelu_erf(v));
+        y16[i] = hf_sat(gelu_erf(v));
     });
     finish(stream, e, "qi_gelu_erf16");
 }
@@ -176,7 +182,7 @@ void qi_quick_gelu16(const float* x, int64_t n, uint16_t* y16, void* stream) {
     if (n <= 0) return;
     const auto e = queue_for(stream).parallel_for(sycl::range<1>((size_t) n), [=](sycl::id<1> i) {
         const float v = x[i];
-        y16[i] = f16_from_f32(v / (1.0f + sycl::exp(-1.702f * v)));
+        y16[i] = hf_sat(v / (1.0f + sycl::exp(-1.702f * v)));
     });
     finish(stream, e, "qi_quick_gelu16");
 }
@@ -205,7 +211,7 @@ void qi_vit_qkv_rope16(const float* qkv, const int32_t* yx, int64_t T, int64_t h
             const float sc = which == 0 ? q_scale : 1.f;
             const int64_t n = hd;
             return [=](int64_t d, float v) {
-                dst[d] = f16_from_f32(v * sc);
+                dst[d] = hf_sat(v * sc);
                 for (int64_t e = n + d; e < D; e += n) dst[e] = 0;
             };
         }

@@ -157,11 +157,12 @@ def penalty_window(period: int) -> int:
     return min(PENALTY_N_MAX, max(PENALTY_MIN_N, 2 * period))
 
 
-# the thinking's edges in the text: Qwen's and GLM's <think> ... </think>, ERNIE 5.5's <ernie:think> ... </ernie:think>,
-# Inkling's <|content_thinking|> ... <|end_message|>|<|content_text|>, and Harmony's analysis channel
-_THINK_OPEN = re.compile(r"<think>|<ernie:think>|<\|content_thinking\|>|<\|channel\|>analysis")
+# the thinking's edges in the text: Qwen's and GLM's <think> ... </think>, Mistral 5's [THINK] ... [/THINK],
+# ERNIE 5.5's <ernie:think> ... </ernie:think>, Inkling's <|content_thinking|> ... <|end_message|>|<|content_text|>,
+# and Harmony's analysis channel
+_THINK_OPEN = re.compile(r"<think>|<ernie:think>|<\|content_thinking\|>|<\|channel\|>analysis|\[THINK\]")
 _THINK_CLOSE = re.compile(
-    r"</think>|</ernie:think>|<\|end_message\|>|<\|content_text\|>|<\|channel\|>(?:final|commentary)"
+    r"</think>|</ernie:think>|<\|end_message\|>|<\|content_text\|>|<\|channel\|>(?:final|commentary)|\[/THINK\]"
 )
 _TAIL = 48              # the text kept to find a marker split across tokens
 

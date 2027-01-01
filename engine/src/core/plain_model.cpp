@@ -10049,13 +10049,17 @@ void PlainModel::guard_logits(const float* logits, int rows, int vocab, strata::
 
 bool PlainModel::nonfinite_logits() const {
     if (suzume_) return suzume_nonfinite();
+    if (nc_) return nc_nonfinite();
     const PlainModel& st = tail();
     return st.cpu_nonfinite_ || (st.h_nonfinite_ && *st.h_nonfinite_ != 0);
 }
 
 bool PlainModel::repair_nonfinite(std::string& err) {
     if (!spec_end(err)) return false;
-    if (nc_) nc_invalidate_cow();
+    if (nc_) {
+        cancel_frozen_states();
+        return nc_repair_nonfinite(err);
+    }
     cancel_frozen_states();
     for (PlainModel* st : chain()) {
         const OnDevice on(st->dev_);

@@ -9094,7 +9094,13 @@ class Service:
         # the loop guard (serve/loop_guard.py): every id goes through it before the parser; it holds back a short
         # tail that could still be a loop's repeats.  Harmony's thinking is not closed by the server (its closing
         # text is channel-structured), so there a loop in the thinking only gets the penalty.
-        in_think_start = parser.state == "reasoning" or getattr(parser, "reasoning_now", False)
+        # Mistral 5 starts its parser speculatively in "reasoning" (_start=True) because the prompt does not open
+        # [THINK]: the model writes [THINK] itself when it thinks. Starting LoopGuard with in_think=False lets
+        # _THINK_OPEN flip it to True on [THINK], while keeping in_think=False if the model skips [THINK].
+        in_think_start = (
+            (parser.state == "reasoning" and not getattr(parser, "_start", False))
+            or getattr(parser, "reasoning_now", False)
+        )
         guard = loop_guard.ToolSafeGuard(
             in_think_start,
             pieces=self._guard_pieces,
@@ -9595,11 +9601,19 @@ class Service:
                             # a loop: its repeats the client did not get are gone (never in seg); the engine goes on
                             # from what is kept - after the thinking closed, or with the short penalty - or it ends
                             extra = []
-                            # (closed only where the parser is in the thinking too; else as the penalty)
+                            # (closed only where the parser is in the thinking too; else sync out of thinking and
+                            # honor STOP_AFTER so a parser/guard disagreement can never loop PENALTY forever)
                             in_think_now = parser.state == "reasoning" or getattr(parser, "reasoning_now", False)
                             closing = act.kind == loop_guard.CLOSE_THINKING and in_think_now
                             if act.kind == loop_guard.CLOSE_THINKING and not closing:
-                                act = act._replace(kind=loop_guard.PENALTY)
+                                g.in_think = False
+                                g.hits["answer"] += 1
+                                kind = (loop_guard.STOP
+                                        if g.hits["answer"] > 1 or sum(g.hits.values()) >= loop_guard.STOP_AFTER
+                                        else loop_guard.PENALTY)
+                                act = act._replace(kind=kind, where="answer")
+                                if g.events:
+                                    g.events[-1] = act
                             if closing:
                                 close_txt = self._reasoning_close_text(parser, inkling) + (force or "")
                                 extra = self.tok.encode(close_txt, parse_special=True)

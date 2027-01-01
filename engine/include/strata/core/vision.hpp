@@ -105,9 +105,10 @@ public:
 
 private:
     struct W {
-        const uint16_t* w = nullptr;   // FP16 [n][k] (the GPU's)
+        const uint16_t* w = nullptr;   // FP16 (or BF16 when bf16=true) [n][k] (the GPU's)
         const float* b = nullptr;      // the GPU's, or the file's on the CPU
         int64_t n = 0, k = 0;
+        bool bf16 = false;             // true: w holds BF16 weights (Pixtral native BF16 GPU path)
         kernels::cpu::Bf16Matrix b16;  // the CPU's with XESTRATA_VISION_CPU_I8=0, or
         kernels::cpu::I8Matrix q8;     // the CPU's, the default
     };
@@ -146,9 +147,9 @@ private:
                            const std::string& path);
     void build_qwen3vl_vit(const std::unordered_map<std::string, VitTensor>& tensors, int64_t layers,
                            const std::string& path);
-    W linear(const std::string& name);
-    W linear_concat3(const std::string& a, const std::string& b, const std::string& c);
-    W linear_from_f32(int64_t n, int64_t k, const float* w_f32, const float* b_f32);
+    W linear(const std::string& name, bool as_bf16 = false);
+    W linear_concat3(const std::string& a, const std::string& b, const std::string& c, bool as_bf16 = false);
+    W linear_from_f32(int64_t n, int64_t k, const float* w_f32, const float* b_f32, bool as_bf16 = false);
     Norm rms_norm(const std::string& name, int64_t width);
     const uint16_t* upload_f16_dev(const uint16_t* src, int64_t count);
     const float* upload_f32_dev(const float* src, int64_t count);

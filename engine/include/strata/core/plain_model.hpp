@@ -1067,6 +1067,8 @@ private:
                           std::vector<std::pair<uint8_t*, uint64_t>>& out_spans, void*& out_stream,
                           std::string& err);
     bool nc_vision_return(std::string& err);
+    bool nc_nonfinite() const noexcept;
+    bool nc_repair_nonfinite(std::string& err);
     using NcStateBytes = NemoChonk::StateBytes;
     NcStateBytes nc_state_bytes_by_category(int64_t tokens) const;
     size_t nc_state_bytes(int64_t tokens) const;

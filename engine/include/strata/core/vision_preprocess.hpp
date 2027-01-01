@@ -182,8 +182,23 @@ inline std::vector<float> pixtral_picture_planes(const std::vector<uint8_t>& rgb
     return out;
 }
 
+/// Counts non-finite (NaN or Inf) elements in `out.main` and any `out.deepstack` blocks.
+inline size_t count_nonfinite_embeddings(const VisionOut& out) {
+    size_t bad = 0;
+    for (float v : out.main)
+        if (!std::isfinite(v)) ++bad;
+    for (const auto& ds : out.deepstack)
+        for (float v : ds)
+            if (!std::isfinite(v)) ++bad;
+    return bad;
+}
+
 /// Writes one SVE1 record (`{0x31455653, n, nx, ny, dim}` + `n * dim` float32) to `out_path`.
 inline bool write_sve1_file(const std::string& out_path, const VisionOut& out, std::string& err) {
+    if (const size_t bad = count_nonfinite_embeddings(out); bad != 0) {
+        err = "vision encoder produced " + std::to_string(bad) + " non-finite embedding value(s)";
+        return false;
+    }
     std::FILE* f = std::fopen(out_path.c_str(), "wb");
     if (f == nullptr) {
         err = "cannot write " + out_path;

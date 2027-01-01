@@ -83,8 +83,8 @@ bool qi_attention_i8_prefixed(const uint16_t* q16, const uint16_t* k16, const ui
 /// in steps of 1024; STRATA_IMAGE_ATTN_I8 forces it): false where the GPU has no int8 kernel or matrix engines.
 bool qi_attention_i8_preferred(int64_t rows, int64_t keys, int64_t heads, void* stream);
 
-/// y16 = FP16(GELU(x)), GELU's tanh form, n elements.
-void qi_gelu16(const float* x, int64_t n, uint16_t* y16, void* stream);
+/// y16 = FP16/BF16(GELU(x)), GELU's tanh form, n elements.
+void qi_gelu16(const float* x, int64_t n, uint16_t* y16, void* stream, bool bf16 = false);
 
 /// x += a * v, n elements.
 void qi_axpy(float* x, const float* v, float a, int64_t n, void* stream);
@@ -92,8 +92,8 @@ void qi_axpy(float* x, const float* v, float a, int64_t n, void* stream);
 /// x[t, c] += scale[c] * v[t, c], T rows of C (LayerScale residual add).
 void qi_axpy_scale(float* x, const float* v, const float* scale, int64_t T, int64_t C, void* stream);
 
-/// y16[i] = FP16(x[i]), n elements.
-void qi_f32_to_f16(const float* x, int64_t n, uint16_t* y16, void* stream);
+/// y16[i] = FP16/BF16(x[i]), n elements.
+void qi_f32_to_f16(const float* x, int64_t n, uint16_t* y16, void* stream, bool bf16 = false);
 
 /// y[t, :N] += b (+ add[t, :], null: none), T rows of N, a row ldy apart (0: N); b null: nothing.  The image engine's
 /// one bias add (the DiTs', the VAEs', the vision readers').
@@ -108,18 +108,20 @@ void qi_layer_norm16(const float* x, const float* w, const float* b, int64_t T, 
 void qi_layer_norm_f32(const float* x, const float* w, const float* b, int64_t T, int64_t C, float eps, float* y,
                        void* stream);
 
-/// y16 = RMSNorm(x) * w per row of C (eps), FP16 out (Pixtral ViT).
-void qi_rms_norm16(const float* x, const float* w, int64_t T, int64_t C, float eps, uint16_t* y16, void* stream);
+/// y16 = RMSNorm(x) * w per row of C (eps), FP16 or BF16 out (Pixtral ViT).
+void qi_rms_norm16(const float* x, const float* w, int64_t T, int64_t C, float eps, uint16_t* y16, void* stream,
+                   bool bf16 = false);
 
 /// y = RMSNorm(x) * w per row of C (eps), FP32 out (may alias x for in-place).
 void qi_rms_norm_f32(const float* x, const float* w, int64_t T, int64_t C, float eps, float* y, void* stream);
 
-/// y16 = FP16(silu(gate) * up), n elements (Pixtral SwiGLU MLP).
-void qi_swiglu16(const float* gate, const float* up, int64_t n, uint16_t* y16, void* stream);
+/// y16 = FP16/BF16(silu(gate) * up), n elements (Pixtral SwiGLU MLP).
+void qi_swiglu16(const float* gate, const float* up, int64_t n, uint16_t* y16, void* stream, bool bf16 = false);
 
 /// Pixtral patch-merger gather: x [gh * merge, gw * merge, C] -> y16 [gh * gw, C * merge * merge] in
 /// channel-outermost [c][dy][dx] order (matching ggml_im2col / F.unfold).
-void qi_pixtral_merge16(const float* x, int64_t gh, int64_t gw, int64_t merge, int64_t C, uint16_t* y16, void* stream);
+void qi_pixtral_merge16(const float* x, int64_t gh, int64_t gw, int64_t merge, int64_t C, uint16_t* y16, void* stream,
+                        bool bf16 = false);
 
 /// y16 = GELU(x), the exact (erf) form, n elements.
 void qi_gelu_erf16(const float* x, int64_t n, uint16_t* y16, void* stream);

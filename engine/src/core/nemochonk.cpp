@@ -25,6 +25,7 @@
 #include "strata/kernels/native_qsa.hpp"
 #include "strata/kernels/nemochonk.hpp"
 #include "strata/kernels/sampler.hpp"
+#include "strata/kernels/verify_kernels.hpp"
 #include "strata/kernels/window_limits.hpp"
 #include "strata/kernels/xmx_gemm.hpp"
 
@@ -275,6 +276,8 @@ struct NcStage {
     // the last stage: the head's normed rows, the sampler's
     float* hn = nullptr;
     int32_t* d_pick = nullptr;
+    uint32_t* d_nonfinite = nullptr;
+    uint32_t* h_nonfinite = nullptr;
     float* d_bias = nullptr;
     uint32_t* d_allowed = nullptr;
     int allowed_rows = 0;
@@ -342,6 +345,7 @@ struct NcStage {
         }
         for (void* p : owned) gpu::free(p);
         for (void* p : owned_host) gpu::free(p);
+        if (h_nonfinite != nullptr) gpu::free(h_nonfinite);
         if (staging != nullptr) gpu::free(staging);
         if (cs != nullptr) gpu::stream_destroy(cs);
     }
@@ -1630,8 +1634,16 @@ struct NcStage {
         }
         if (le == s.n_layer) {
             if (!(head_logits = dalloc<float>(opt.max_t * n_vocab, err)) || !(hn = dalloc<float>(T * N, err)) ||
-                !(d_pick = dalloc<int32_t>(opt.max_t, err)) || !(d_hist = dalloc<int32_t>(k::kPenaltyWindowCap, err)))
+                !(d_pick = dalloc<int32_t>(opt.max_t, err)) || !(d_hist = dalloc<int32_t>(k::kPenaltyWindowCap, err)) ||
+                !(d_nonfinite = dalloc<uint32_t>(1, err)))
                 return false;
+            h_nonfinite = static_cast<uint32_t*>(gpu::alloc_host(sizeof(uint32_t)));
+            if (h_nonfinite == nullptr ||
+                !gpu::memset_async(d_nonfinite, 0, sizeof(uint32_t), cs) || !gpu::stream_sync(cs)) {
+                err = std::string("nemochonk: non-finite logit guard: ") + gpu::last_error();
+                return false;
+            }
+            *h_nonfinite = 0;
         }
         if (lb > 0 && (std::getenv("NC_AHEAD") == nullptr || std::getenv("NC_AHEAD")[0] != '0')) {
             ps = gpu::stream_create();
@@ -2372,6 +2384,13 @@ struct NcStage {
             }
             if (nrows > 0) {
                 proj(out, hn + (T - nrows) * N, head_logits, nrows);
+                if (d_nonfinite != nullptr && h_nonfinite != nullptr) {
+                    k::logits_nonfinite_rows(head_logits, (int) nrows, (int) n_vocab, d_nonfinite, cs, true);
+                    if (!gpu::copy_async(h_nonfinite, d_nonfinite, sizeof(uint32_t), cs, "nemochonk nonfinite")) {
+                        err = std::string("nemochonk: nonfinite copy: ") + gpu::last_error();
+                        return false;
+                    }
+                }
                 if (picks != nullptr && !sample(nrows, p0 + T - nrows, picks, err)) return false;
                 if (out_logits != nullptr &&
                     !gpu::copy_async(out_logits, head_logits, (size_t) (nrows * n_vocab) * 4, cs, "nemochonk logits")) {
@@ -3679,6 +3698,26 @@ bool NemoChonk::reset(std::string& err) {
     if (!p_->cow_before_mutation(-1, err)) return false;
     for (auto& st : p_->stages)
         if (!st->reset(err)) return false;
+    return true;
+}
+
+bool NemoChonk::nonfinite_logits() const {
+    if (p_->stages.empty()) return false;
+    const NcStage& L = p_->last();
+    return L.h_nonfinite != nullptr && *L.h_nonfinite != 0;
+}
+
+bool NemoChonk::clear_nonfinite(std::string& err) {
+    if (p_->stages.empty()) return true;
+    NcStage& L = p_->last();
+    if (L.h_nonfinite != nullptr) *L.h_nonfinite = 0;
+    if (L.d_nonfinite != nullptr) {
+        set_current_device(L.dev);
+        if (!gpu::memset_async(L.d_nonfinite, 0, sizeof(uint32_t), L.cs) || !gpu::stream_sync(L.cs)) {
+            err = std::string("nemochonk: clear nonfinite: ") + gpu::last_error();
+            return false;
+        }
+    }
     return true;
 }
 int NemoChonk::slot_count() const { return p_->stages.empty() ? 0 : p_->opt.slots; }

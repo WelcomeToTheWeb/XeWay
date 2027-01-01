@@ -564,6 +564,7 @@ bool PlainModel::nc_spec_step(const std::vector<int32_t>& stop, int64_t limit, i
     const auto t0 = Clock::now();
     if (!S.nc.forward(plan.win.data(), T, true, picked.data(), logits, T > 1, err)) return false;
     S.ms_check += ms_since(t0);
+    if (S.nc.nonfinite_logits()) return true;
     const NcSpecAcceptance acceptance = nc_spec_accept(plan, picked, follow, stop, limit, emitted, n_emit);
     if (T > 1) {
         ++S.windows;
@@ -796,6 +797,24 @@ bool PlainModel::nc_vision_borrow(const std::vector<uint64_t>& block_sizes,
 bool PlainModel::nc_vision_return(std::string& err) {
     if (nc_ == nullptr) return true;
     return nc_->nc.vision_return(err);
+}
+
+bool PlainModel::nc_nonfinite() const noexcept {
+    return nc_ != nullptr && nc_->nc.nonfinite_logits();
+}
+
+bool PlainModel::nc_repair_nonfinite(std::string& err) {
+    if (nc_ == nullptr) return true;
+    NcState& S = *nc_;
+    S.nc.invalidate_checkpoints();
+    if (!S.nc.clear_nonfinite(err)) return false;
+    const int slots = std::max(1, S.nc.slot_count());
+    for (int slot = 0; slot < slots; ++slot) {
+        if (slots > 1 && !nc_select_slot(slot, err)) return false;
+        if (!nc_reset(err)) return false;
+    }
+    if (slots > 1 && !nc_select_slot(0, err)) return false;
+    return true;
 }
 
 bool PlainModel::nc_save_cow(int64_t tokens, NcCowSnapshot& snap, std::string& err) {

@@ -722,6 +722,11 @@ int main(int argc, char** argv) {
             std::fflush(stdout);
             continue;
         }
+        if (const size_t bad = strata::core::vision_prep::count_nonfinite_embeddings(out); bad != 0) {
+            std::printf("ERR vision encoder produced %zu non-finite embedding value(s)\n", bad);
+            std::fflush(stdout);
+            continue;
+        }
         FILE* f = std::fopen(out_path.c_str(), "wb");
         if (f == nullptr) {
             std::printf("ERR cannot write %s\n", out_path.c_str());
