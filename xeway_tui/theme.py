@@ -1,12 +1,28 @@
-"""Colours and glyphs: graphite (the terminal's own background and text) with one electric-blue accent.
+"""XeWay TUI theme, glyphs, and status styling helpers.
 
-Green, amber and red only ever mean a status, and they always come with a symbol (✓ ~ ✗ !), so nothing depends on
-colour alone.  NO_COLOR, TERM=dumb or a monochrome terminal fall back to bold / dim / reverse; a terminal that is not
-UTF-8 gets ASCII glyphs."""
+Graphite dark surface with electric-blue accent (#0087ff) and chip indigo (#5f5fff).
+Status indicators always pair colour with a symbol (✓ ~ ✗ !) so nothing relies on colour alone.
+Importing this module does not require Textual at import time (non-TUI tests may import it).
+"""
+from __future__ import annotations
+
 import locale
 import os
 
 STYLES = ("text", "mute", "accent", "head", "ok", "warn", "bad", "sel", "sel_dim", "key", "bar_bg", "brand")
+
+# Rich markup colour map matching XeWay's Textual theme
+RICH_COLORS = {
+    "text": "#d6d8de",
+    "mute": "#8a8f9e",
+    "accent": "bold #0087ff",
+    "head": "bold #38a3ff",
+    "brand": "bold #5f5fff",
+    "ok": "#00d787",
+    "warn": "#ffaf00",
+    "bad": "bold #ff5f5f",
+    "key": "bold #38a3ff",
+}
 
 
 def color_wanted(env=os.environ) -> bool:
@@ -31,64 +47,50 @@ class Glyphs:
         self.off = "○" if u else "o"
         self.cur = "▸" if u else ">"
         self.dot = "·" if u else "-"
-        self.vbar = "│" if u else "|"
-        self.hbar = "─" if u else "-"
         self.more = "…" if u else "~"
         self.right = "›" if u else ">"
         self.left = "‹" if u else "<"
         self.dash = "–" if u else "-"
-        self.full = "█" if u else "#"
-        self.trade = "↔" if u else "<>"      # a speed/quality trade-off
-        self.fast = "⚡" if u else "!"        # leans toward speed
-        self.empty = "░" if u else "."
-        self.spark = "▁▂▃▄▅▆▇█" if u else " .:-=+*#"
-        self.spin = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏" if u else "|/-\\"
+        self.trade = "↔" if u else "<>"
+        self.fast = "⚡" if u else "!"
         self.deg = "°" if u else ""
-        self.ud = "↑↓" if u else "Up/Dn"
-        self.lr = "←→" if u else "Lt/Rt"
-        self.caret = "▏" if u else "_"
-        self.tl, self.tr, self.bl, self.br = ("╭", "╮", "╰", "╯") if u else ("+", "+", "+", "+")
-        # the logo's chip (docs/images/xeway-logo.png): one glyph in the top bar, three rows in the help; none in ASCII
         self.chip = "▣ " if u else ""
-        self.logo = (" ╻╻╻ ", "╺┫▣┣╸", " ╹╹╹ ") if u else ()
 
 
-def curses_attrs(curses, color: bool) -> dict:
-    """Style name -> curses attribute.  Called after initscr()."""
-    A = {k: 0 for k in STYLES}
-    A.update(mute=curses.A_DIM, accent=curses.A_BOLD, brand=curses.A_BOLD, head=curses.A_BOLD, ok=curses.A_BOLD,
-             warn=curses.A_BOLD, bad=curses.A_BOLD, sel=curses.A_REVERSE, sel_dim=curses.A_BOLD, key=curses.A_BOLD,
-             bar_bg=curses.A_DIM)
-    if not curses.has_colors():
-        return A
-    try:                     # the terminal's own colours for everything not styled (curses would paint white on black)
-        curses.start_color()
-        curses.use_default_colors()
-    except curses.error:
-        return A
-    if not color:
-        return A
-    rich = curses.COLORS >= 256
-    blue = 33 if rich else curses.COLOR_BLUE           # electric blue (#0087ff)
-    grey = 245 if rich else -1
-    green = 42 if rich else curses.COLOR_GREEN
-    amber = 214 if rich else curses.COLOR_YELLOW
-    red = 203 if rich else curses.COLOR_RED
-    white = 231 if rich else curses.COLOR_WHITE
-    track = 238 if rich else -1
-    indigo = 63 if rich else curses.COLOR_BLUE         # the logo's chip (#5f5fff)
-    pairs = {"brand": (indigo, -1), "accent": (blue, -1), "mute": (grey, -1), "ok": (green, -1), "warn": (amber, -1),
-             "bad": (red, -1), "sel": (white, blue), "key": (blue, -1), "bar_bg": (track, -1)}
-    for i, (name, (fg, bg)) in enumerate(pairs.items(), start=1):
-        try:
-            curses.init_pair(i, fg, bg)
-        except curses.error:
-            continue
-        p = curses.color_pair(i)
-        A[name] = p | {"accent": curses.A_BOLD, "sel": curses.A_BOLD, "key": curses.A_BOLD,
-                       "brand": curses.A_BOLD}.get(name, 0)
-        if name == "mute" and not rich:
-            A[name] = curses.A_DIM
-    A["head"] = A["accent"]
-    A["sel_dim"] = A["accent"]
-    return A
+def sym(g: Glyphs, kind: str) -> str:
+    return {"ok": g.ok, "no": g.no, "part": g.part, "warn": g.warn, "on": g.on, "off": g.off}.get(kind, kind)
+
+
+def make_textual_theme():
+    """Return the XeWay Textual Theme object (imports Textual lazily)."""
+    from textual.theme import Theme
+
+    return Theme(
+        name="xeway",
+        primary="#0087ff",
+        secondary="#5f5fff",
+        accent="#38a3ff",
+        foreground="#d6d8de",
+        background="#14161c",
+        surface="#1c1f28",
+        panel="#232734",
+        success="#00d787",
+        warning="#ffaf00",
+        error="#ff5f5f",
+        dark=True,
+        variables={
+            "block-cursor-foreground": "#ffffff",
+            "block-cursor-background": "#0087ff",
+            "block-cursor-text-style": "bold",
+            "footer-background": "#181b22",
+            "footer-key-foreground": "#38a3ff",
+            "footer-description-foreground": "#9aa0b0",
+            "input-selection-background": "#0087ff 35%",
+            "scrollbar": "#343a4d",
+            "scrollbar-hover": "#4b5570",
+            "scrollbar-active": "#0087ff",
+            "scrollbar-background": "#14161c",
+            "border": "#2d3344",
+            "border-blurred": "#232836",
+        },
+    )

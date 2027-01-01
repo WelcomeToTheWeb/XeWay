@@ -222,6 +222,17 @@ fi
 # 2. Build: build tools, DPC++ compiler, llama.cpp source, engine(s), releases
 # ---------------------------------------------------------------------------------------------------------------------
 
+ensure_release_venv() {
+    local rdir="$1"
+    if [ -d "$rdir" ] && [ -f "$rdir/requirements.txt" ] && [ ! -x "$rdir/.venv/bin/python" ]; then
+        say "Release Python environment ($rdir/.venv)"
+        python3 -m venv "$rdir/.venv"
+        "$rdir/.venv/bin/python" -m pip install --quiet --upgrade pip
+        "$rdir/.venv/bin/python" -m pip install --quiet -r "$rdir/requirements.txt"
+        ok "$rdir/.venv"
+    fi
+}
+
 build_all() {
     mkdir -p "$BUILD"
 
@@ -257,6 +268,7 @@ build_all() {
     local name="xeway-$VERSION" specs=() g
     if [ -e "$HERE/release/$name" ] && [ "$REBUILD" -eq 0 ]; then
         say "release/$name already exists (--rebuild to build it again)"
+        ensure_release_venv "$HERE/release/$name"
         return 0
     fi
     for g in $GEOMETRIES; do
@@ -303,6 +315,13 @@ fi
 # 3. Link the xeway command
 # ---------------------------------------------------------------------------------------------------------------------
 if [ "$DO_LINK" -eq 1 ]; then
+    ensure_release_venv "$HERE/release/xeway-$VERSION"
+
+    say "Terminal UI environment ($HERE/.tui-venv)"
+    if [ ! -x "$HERE/.tui-venv/bin/python" ]; then python3 -m venv "$HERE/.tui-venv"; fi
+    "$HERE/.tui-venv/bin/python" -m pip install --quiet -r "$HERE/xeway_tui/requirements.txt"
+    ok "textual ($("$HERE/.tui-venv/bin/python" -c 'import textual; print(textual.__version__)'))"
+
     say "Linking the xeway command"
     DST="$(link_path)"
     chmod +x "$HERE/xeway"

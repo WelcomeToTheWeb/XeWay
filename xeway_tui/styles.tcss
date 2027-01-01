@@ -1,0 +1,814 @@
+/* XeWay Textual TUI Stylesheet — Graphite + Electric Blue (#0087ff) */
+
+Screen {
+    background: $background;
+    color: $foreground;
+    layers: base overlay;
+}
+
+/* -------------------------------------------------------------------- Top Bar & Job Banner */
+TopBar {
+    dock: top;
+    height: 1;
+    background: #181b22;
+    color: $foreground;
+    layout: horizontal;
+    padding: 0 1;
+}
+
+TopBar #brand-badge {
+    width: auto;
+    background: $primary;
+    color: #ffffff;
+    text-style: bold;
+    padding: 0 1;
+}
+
+TopBar #version-label {
+    width: auto;
+    color: #8a8f9e;
+    padding: 0 1;
+}
+
+TopBar #crumb-label {
+    width: 1fr;
+    color: $foreground;
+    text-style: bold;
+    padding: 0 1;
+    overflow: hidden;
+}
+
+TopBar #status-strip {
+    width: auto;
+    content-align: right middle;
+}
+
+JobBanner {
+    dock: top;
+    height: 1;
+    display: none;
+    background: #1d2436;
+    color: $accent;
+    padding: 0 2;
+    layout: horizontal;
+}
+
+JobBanner.active {
+    display: block;
+}
+
+JobBanner #job-text {
+    width: 1fr;
+    color: $foreground;
+    overflow: hidden;
+}
+
+JobBanner #job-bar {
+    width: 26;
+    padding: 0 1;
+}
+
+JobBanner #job-elapsed {
+    width: auto;
+    color: $accent;
+    padding: 0 1;
+}
+
+/* -------------------------------------------------------------------- App Shell & Navigation Rail */
+#shell {
+    height: 1fr;
+    layout: horizontal;
+}
+
+#nav-rail {
+    width: 22;
+    background: $surface;
+    border-right: solid $border;
+    layout: vertical;
+    padding: 1 1 0 1;
+}
+
+#nav-rail.compact {
+    width: 17;
+    padding: 1 0 0 0;
+}
+
+#nav-title {
+    color: #8a8f9e;
+    text-style: bold;
+    padding: 0 1 1 1;
+}
+
+#nav-list {
+    height: auto;
+    background: transparent;
+    border: none;
+    padding: 0;
+}
+
+#nav-list > ListItem {
+    height: 1;
+    padding: 0 1;
+    background: transparent;
+    color: $foreground;
+}
+
+#nav-list > ListItem.--highlight {
+    background: $panel;
+    color: $accent;
+    text-style: bold;
+}
+
+#nav-list:focus > ListItem.--highlight {
+    background: $primary;
+    color: #ffffff;
+    text-style: bold;
+}
+
+#nav-list > ListItem.active-section {
+    color: $accent;
+    text-style: bold;
+}
+
+#nav-new-btn {
+    width: 100%;
+    margin: 1 0;
+    min-width: 10;
+    height: 1;
+}
+
+#nav-spacer {
+    height: 1fr;
+}
+
+#nav-host {
+    height: auto;
+    padding: 1 1;
+    color: #8a8f9e;
+    border-top: solid $border;
+}
+
+#main-area {
+    width: 1fr;
+    height: 1fr;
+    padding: 0 1;
+}
+
+/* -------------------------------------------------------------------- Shared Layout Helpers */
+.section-header {
+    height: 1;
+    layout: horizontal;
+    margin: 1 0 0 0;
+}
+
+.section-title {
+    width: auto;
+    color: $accent;
+    text-style: bold;
+}
+
+.section-meta {
+    width: 1fr;
+    color: #8a8f9e;
+    padding: 0 1;
+}
+
+.action-bar {
+    height: 1;
+    layout: horizontal;
+    padding: 0;
+    margin: 0 0 1 0;
+    align-vertical: middle;
+}
+
+.action-bar Button {
+    margin-right: 1;
+    width: auto;
+    min-width: 6;
+    height: 1;
+}
+
+.panel-box {
+    background: $surface;
+    border: round $border;
+    padding: 0 1;
+}
+
+.panel-box:focus-within {
+    border: round $primary;
+}
+
+.inspector-box {
+    background: $surface;
+    border: round $border;
+    padding: 0 1;
+    height: auto;
+    max-height: 12;
+}
+
+.empty-card {
+    background: $surface;
+    border: round $border;
+    padding: 1 2;
+    margin: 1 0;
+    height: auto;
+}
+
+DataTable {
+    background: $surface;
+    border: round $border;
+    height: 1fr;
+}
+
+DataTable:focus {
+    border: round $primary;
+}
+
+DataTable > .datatable--header {
+    background: $panel;
+    color: $accent;
+    text-style: bold;
+}
+
+DataTable > .datatable--cursor {
+    background: $primary;
+    color: #ffffff;
+    text-style: bold;
+}
+
+/* -------------------------------------------------------------------- Dashboard (Running) */
+#dash-router-bar {
+    height: 1;
+    layout: horizontal;
+    margin: 0 0 0 0;
+    padding: 0 1;
+    background: $surface;
+}
+
+#dash-servers-pane {
+    height: auto;
+    max-height: 12;
+    min-height: 4;
+}
+
+#dash-server-table {
+    height: auto;
+    max-height: 7;
+    min-height: 3;
+}
+
+#dash-detail {
+    height: auto;
+    max-height: 7;
+    background: $surface;
+    border: round $border;
+    padding: 0 1;
+    margin: 0;
+}
+
+#dash-detail-live-row {
+    height: 1;
+    layout: horizontal;
+}
+
+#dash-detail-now {
+    width: auto;
+}
+
+#dash-detail-spark {
+    height: 1;
+    width: 24;
+    color: $primary;
+}
+
+#dash-xpu-section {
+    height: 1fr;
+    min-height: 6;
+}
+
+/* -------------------------------------------------------------------- XPU Grid & Cards */
+XpuGrid {
+    height: 1fr;
+    padding: 0;
+}
+
+#xpu-ram-row {
+    height: 1;
+    layout: horizontal;
+    padding: 0 1;
+    background: $surface;
+    margin-bottom: 1;
+}
+
+#ram-label {
+    width: 6;
+}
+
+#ram-bar {
+    width: 18;
+    padding: 0;
+}
+
+#ram-val {
+    width: auto;
+    padding: 0 1;
+}
+
+#xpu-cards-wrap {
+    height: auto;
+    layout: grid;
+    grid-size: 1;
+    grid-gutter: 0 1;
+}
+
+#xpu-cards-wrap.wide {
+    grid-size: 2;
+}
+
+XpuCard {
+    height: auto;
+    background: $surface;
+    border: round $border;
+    padding: 0 1;
+    margin-bottom: 1;
+}
+
+XpuCard .xpu-head {
+    height: 1;
+    width: 100%;
+}
+
+XpuCard .xpu-metric-row {
+    height: 1;
+    layout: horizontal;
+}
+
+XpuCard .xpu-metric-label {
+    width: 6;
+    color: #8a8f9e;
+}
+
+XpuCard .xpu-bar {
+    width: 12;
+    padding: 0;
+}
+
+XpuCard .xpu-val {
+    width: 15;
+    padding: 0 1;
+}
+
+XpuCard .xpu-spark {
+    width: 1fr;
+    height: 1;
+    min-width: 4;
+    color: $primary;
+}
+
+XpuCard .xpu-right {
+    width: auto;
+    color: #8a8f9e;
+    padding-left: 1;
+}
+
+/* -------------------------------------------------------------------- Catalog (3-Column Models) */
+#catalog-filter-row {
+    height: 1;
+    layout: horizontal;
+    align-vertical: middle;
+    margin: 0 0 1 0;
+}
+
+#catalog-filter {
+    width: 1fr;
+    height: 1;
+    margin-right: 1;
+}
+
+#catalog-filter-row Button {
+    margin-right: 1;
+    height: 1;
+    min-width: 6;
+}
+
+#catalog-columns {
+    height: 1fr;
+    layout: horizontal;
+    margin: 0;
+}
+
+.catalog-col {
+    height: 1fr;
+    layout: vertical;
+    margin-right: 1;
+}
+
+#col-families {
+    width: 24%;
+    min-width: 14;
+    max-width: 26;
+}
+
+#col-models {
+    width: 25%;
+    min-width: 14;
+    max-width: 28;
+}
+
+#col-quants {
+    width: 1fr;
+    margin-right: 0;
+}
+
+.col-header {
+    height: 1;
+    color: $accent;
+    text-style: bold;
+    padding: 0 1;
+}
+
+.catalog-list {
+    height: 1fr;
+    background: $surface;
+    border: round $border;
+}
+
+.catalog-list:focus {
+    border: round $primary;
+}
+
+#catalog-inspector {
+    height: auto;
+    max-height: 7;
+    background: $surface;
+    border: round $border;
+    padding: 0 1;
+    margin-top: 0;
+}
+
+/* -------------------------------------------------------------------- Installed & Presets */
+#installed-table, #presets-table {
+    height: 1fr;
+    min-height: 5;
+}
+
+#installed-inspector, #presets-inspector {
+    height: auto;
+    max-height: 9;
+    background: $surface;
+    border: round $border;
+    padding: 0 1;
+    margin-top: 1;
+}
+
+/* -------------------------------------------------------------------- Bench */
+#bench-split {
+    height: 1fr;
+    layout: horizontal;
+}
+
+#bench-split.stacked {
+    layout: vertical;
+}
+
+#bench-builder {
+    width: 38;
+    min-width: 30;
+    height: 1fr;
+    background: $surface;
+    border: round $border;
+    padding: 0 1;
+    margin-right: 1;
+}
+
+#bench-split.stacked #bench-builder {
+    width: 100%;
+    height: auto;
+    max-height: 10;
+    margin-right: 0;
+    margin-bottom: 1;
+}
+
+#bench-results-pane {
+    width: 1fr;
+    height: 1fr;
+    layout: vertical;
+}
+
+#bench-jobs-table {
+    height: 1fr;
+    max-height: 8;
+    min-height: 4;
+}
+
+#bench-detail-box {
+    height: 1fr;
+    background: $surface;
+    border: round $border;
+    padding: 0 1;
+    margin-top: 0;
+}
+
+#bench-detail-table {
+    height: 1fr;
+    border: none;
+}
+
+.field-label {
+    color: #8a8f9e;
+    height: 1;
+    margin-top: 0;
+}
+
+#bench-values-wrap {
+    height: auto;
+    padding: 0;
+}
+
+#bench-plan-text {
+    color: #8a8f9e;
+    margin: 0 0 1 0;
+}
+
+/* -------------------------------------------------------------------- Logs */
+#logs-toolbar {
+    height: 1;
+    layout: horizontal;
+    align-vertical: middle;
+    margin: 0 0 1 0;
+}
+
+#logs-filter {
+    width: 1fr;
+    height: 1;
+    margin-right: 1;
+}
+
+#logs-toolbar Button {
+    margin-right: 1;
+    height: 1;
+    min-width: 6;
+}
+
+#logs-tabs {
+    height: 1fr;
+}
+
+#logs-viewer {
+    height: 1fr;
+    background: $surface;
+    border: round $border;
+    padding: 0 1;
+}
+
+#logs-viewer:focus {
+    border: round $primary;
+}
+
+/* -------------------------------------------------------------------- Unified Setup Wizard */
+WizardScreen {
+    background: $background;
+}
+
+#wiz-shell {
+    height: 1fr;
+    layout: horizontal;
+}
+
+#wiz-rail {
+    width: 24;
+    background: $surface;
+    border-right: solid $border;
+    padding: 1 1 0 1;
+}
+
+#wiz-rail-title {
+    color: $accent;
+    text-style: bold;
+    padding: 0 1 1 1;
+}
+
+#wiz-step-list {
+    height: 1fr;
+    background: transparent;
+    border: none;
+}
+
+#wiz-step-list > ListItem {
+    height: auto;
+    padding: 0 1;
+}
+
+#wiz-step-list > ListItem.wiz-step-current {
+    background: $primary;
+    color: #ffffff;
+    text-style: bold;
+}
+
+#wiz-step-list > ListItem.wiz-step-skip {
+    color: #606675;
+}
+
+#wiz-main {
+    width: 1fr;
+    height: 1fr;
+    padding: 1 2 0 2;
+    layout: vertical;
+}
+
+#wiz-step-head {
+    height: 1;
+    color: $accent;
+    text-style: bold;
+}
+
+#wiz-step-intro {
+    height: auto;
+    color: #8a8f9e;
+    margin-bottom: 1;
+}
+
+#wiz-body {
+    height: 1fr;
+    background: $surface;
+    border: round $border;
+    padding: 1 2;
+}
+
+#wiz-fit-panel {
+    height: auto;
+    background: $panel;
+    border: round $border;
+    padding: 0 1;
+    margin-top: 1;
+    display: none;
+}
+
+#wiz-fit-panel.visible {
+    display: block;
+}
+
+#wiz-fit-head {
+    height: 1;
+    padding: 0 0 0 0;
+}
+
+#wiz-fit-vram-row, #wiz-fit-ram-row {
+    height: 1;
+    layout: horizontal;
+    align-vertical: middle;
+}
+
+#wiz-fit-vram-label, #wiz-fit-ram-label {
+    width: 6;
+    color: #8a8f9e;
+    text-style: bold;
+}
+
+#wiz-fit-vram-bar, #wiz-fit-ram-bar {
+    width: auto;
+    padding: 0 1 0 0;
+}
+
+#wiz-fit-vram-val, #wiz-fit-ram-val {
+    width: 1fr;
+    padding: 0 0 0 1;
+}
+
+#wiz-fit-words {
+    height: auto;
+    padding: 0 0 0 0;
+}
+
+#wiz-error {
+    height: auto;
+    color: $error;
+    text-style: bold;
+    padding: 0 1;
+    display: none;
+}
+
+#wiz-error.visible {
+    display: block;
+}
+
+#wiz-help {
+    height: auto;
+    max-height: 3;
+    color: #8a8f9e;
+    padding: 0 1;
+}
+
+#wiz-footer-bar {
+    height: 1;
+    layout: horizontal;
+    align-vertical: middle;
+    margin-top: 1;
+}
+
+#wiz-footer-bar Button {
+    margin-right: 1;
+    width: auto;
+    min-width: 8;
+    height: 1;
+}
+
+#wiz-plan-box {
+    background: $panel;
+    border: round $border;
+    padding: 0 1;
+    margin-bottom: 1;
+}
+
+.wiz-row {
+    height: auto;
+    min-height: 1;
+    layout: horizontal;
+    align-vertical: middle;
+    margin-bottom: 1;
+}
+
+.wiz-row-label {
+    width: 22;
+    color: $foreground;
+    padding-right: 1;
+}
+
+.wiz-row-control {
+    width: 1fr;
+}
+
+.wiz-toggle {
+    width: auto;
+    height: 1;
+    background: transparent;
+    border: none;
+    padding: 0;
+}
+
+/* -------------------------------------------------------------------- Modals */
+ConfirmModal, InputModal, HelpModal {
+    align: center middle;
+    background: rgba(10, 12, 16, 0.72);
+}
+
+#confirm-dialog {
+    width: 72;
+    max-width: 92%;
+    height: auto;
+    max-height: 85%;
+    background: $surface;
+    border: thick $primary;
+    padding: 1 2;
+}
+
+#confirm-title, #input-title, #help-title {
+    color: $accent;
+    text-style: bold;
+    margin-bottom: 1;
+}
+
+#confirm-body {
+    height: auto;
+    max-height: 16;
+    margin-bottom: 1;
+}
+
+#confirm-buttons, #input-buttons {
+    height: 3;
+    layout: horizontal;
+    align-horizontal: right;
+}
+
+#confirm-buttons Button, #input-buttons Button {
+    margin-left: 1;
+}
+
+#input-dialog {
+    width: 64;
+    max-width: 92%;
+    height: auto;
+    background: $surface;
+    border: thick $primary;
+    padding: 1 2;
+}
+
+#input-error {
+    color: $error;
+    height: auto;
+    margin-top: 1;
+}
+
+#help-dialog {
+    width: 92;
+    max-width: 96%;
+    height: 84%;
+    background: $surface;
+    border: thick $primary;
+    padding: 1 2;
+}
+
+#help-scroll {
+    height: 1fr;
+    margin-bottom: 1;
+}

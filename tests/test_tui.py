@@ -1,70 +1,166 @@
-"""Headless tests of the TUI: a fake xeway backend (no servers, no network, nothing written), the screens drawn into
-a text grid, keys fed in.  Run: python3 -m unittest discover -s tests"""
+"""Headless tests for XeWay's Textual TUI and domain model (no servers, no network, nothing written).
+
+Run: python3 -m unittest tests/test_tui.py
+"""
+from __future__ import annotations
+
+import asyncio
+import importlib.machinery
+import importlib.util
+from pathlib import Path
 import sys
 import time
 import types
 import unittest
-from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from xeway_tui import app as A, model as M, views as V          # noqa: E402
-from xeway_tui.canvas import Canvas, clip, tail, width, wrap                   # noqa: E402
-from xeway_tui.theme import Glyphs, color_wanted                  # noqa: E402
+from xeway_tui import app as A, model as M  # noqa: E402
+from xeway_tui.screens.logs import LogsPane  # noqa: E402
+from xeway_tui.screens.models import CatalogPane, format_model_detail  # noqa: E402
+from xeway_tui.screens.wizard import WizardScreen  # noqa: E402
+from xeway_tui.theme import Glyphs, color_wanted, make_textual_theme  # noqa: E402
+from xeway_tui.widgets.dialogs import ConfirmModal, HelpModal, InputModal  # noqa: E402
+from xeway_tui.widgets.header import JobBanner, parse_progress_pct  # noqa: E402
+from xeway_tui.widgets.xpu_grid import XpuCard  # noqa: E402
+from textual.widgets import OptionList, Select  # noqa: E402
 
 GiB = 2 ** 30
 CARDS = [("0000:03:00.0", "/sys/a"), ("0000:07:00.0", "/sys/b")]
 
 
-def fake_backend(running=True, presets=True):
-    """Just enough of xeway for the TUI: two cards, one family with two models, one installed config."""
+def fake_backend(running: bool = True, presets: bool = True, n_cards: int = 2):
+    """Fake xeway backend for headless TUI tests (scales across 1..N cards)."""
     X = types.SimpleNamespace()
-    X.__version__ = "1.0"
+    X.__version__ = "2.0.0"
+    X.HERE = Path("/tmp/xeway-fake")
+    X.UPDATES_FILE = Path("/tmp/xeway-fake/updates.json")
     X.calls = []
-    X.GROUPS = [("qwen4", "Qwen4-35B-A3B", "one card, MTP, pictures"), ("hy4", "Hy4-Flash", "a large MoE on two cards")]
+    cards_list = [(f"0000:{i + 3:02x}:00.0", f"/sys/c{i}") for i in range(n_cards)]
+
+    X.GROUPS = [
+        ("qwen4", "Qwen4-35B-A3B", "one card, MTP, pictures"),
+        ("hy4", "Hy4.1-Flash", "a large MoE across cards"),
+    ]
     fams = {
-        "qwen4": [{"family": "q4-unsloth", "group": "qwen4", "title": "Qwen4-35B-A3B (Unsloth UD)", "arch": "qwen",
-                   "geometry": "qwen4_35b_a3b", "one_card": True, "vision": True, "max_ctx": 1048576,
-                   "repo": "unsloth/Qwen4-GGUF", "license": "Apache-2.0", "about": "35B, 3B active", "by": "Qwen"},
-                  {"family": "q4-atomic", "group": "qwen4", "title": "Qwen4-35B-A3B Uncensored (AtomicChat)",
-                   "arch": "qwen", "geometry": "qwen4_35b_a3b", "one_card": True, "vision": True,
-                   "max_ctx": 1048576, "repo": "AtomicChat/Qwen4-GGUF", "about": "abliterated"}],
-        "hy4": [{"family": "hy4-maya", "group": "hy4", "title": "Hy4-Flash Maya", "arch": "hy4", "vision": False,
-                 "max_ctx": 1048576, "max_par": 1, "repo": "x/hy4", "about": "two cards"}]}
+        "qwen4": [
+            {
+                "family": "q4-unsloth", "group": "qwen4", "title": "Qwen4-35B-A3B (Unsloth UD)", "arch": "qwen",
+                "geometry": "qwen4_35b_a3b", "one_card": True, "vision": True, "max_ctx": 1048576,
+                "repo": "unsloth/Qwen4-GGUF", "license": "Apache-2.0", "about": "35B, 3B active", "by": "Qwen",
+            },
+            {
+                "family": "q4-atomic", "group": "qwen4", "title": "Qwen4-35B-A3B Uncensored (AtomicChat)",
+                "arch": "qwen", "geometry": "qwen4_35b_a3b", "one_card": True, "vision": True,
+                "max_ctx": 1048576, "repo": "AtomicChat/Qwen4-GGUF", "about": "abliterated",
+            },
+        ],
+        "hy4": [
+            {
+                "family": "hy4-maya", "group": "hy4", "title": "Hy4.1-Flash (AngelSlim)", "arch": "hy_v4_flash",
+                "vision": False, "artifact_bytes_fit": True, "max_ctx": 131072, "max_par": 1,
+                "repo": "AngelSlim/Hy4.1-flash-GGUF", "about": "220B MoE",
+            }
+        ],
+    }
     X.variants = lambda g: fams[g]
-    sizes = {"q4-unsloth": [
-        {"label": "UD-IQ3_XXS", "tier": "UD-IQ3_XXS", "download": 28.7e9, "resident": 16 * GiB, "installed": True,
-         "config": "xeway-q4-iq3", "id": "xeway-q4-iq3", "dir": "/tmp/x", "about": "3-bit", "known": True},
-        {"label": "Q8_0", "tier": "Q8_0", "download": 60e9, "resident": 40 * GiB, "installed": False,
-         "config": None, "id": "xeway-q4-q8", "dir": "/tmp/y", "about": "8-bit", "known": True}],
-        "q4-atomic": [], "hy4-maya": [
-        {"label": "Maya-S", "tier": "Maya-S", "download": 53e9, "resident": 40 * GiB, "installed": False,
-         "config": None, "id": "xeway-hy4-s", "dir": "/tmp/z", "about": "", "known": True}]}
+    sizes = {
+        "q4-unsloth": [
+            {
+                "label": "UD-IQ3_XXS", "tier": "UD-IQ3_XXS", "download": 28.7e9, "resident": 16 * GiB,
+                "installed": True, "config": "xeway-q4-iq3", "id": "xeway-q4-iq3", "dir": "/tmp/x",
+                "about": "3-bit", "known": True,
+            },
+            {
+                "label": "Q8_0", "tier": "Q8_0", "download": 60e9, "resident": 40 * GiB,
+                "installed": False, "config": None, "id": "xeway-q4-q8", "dir": "/tmp/y",
+                "about": "8-bit", "known": True,
+            },
+            {
+                "label": "INT2", "tier": "INT2", "download": 0, "resident": 0,
+                "installed": False, "config": None, "id": "xeway-q4-int2", "dir": "/tmp/z2",
+                "about": "future native tier", "planned": True,
+            },
+        ],
+        "q4-atomic": [],
+        "hy4-maya": [
+            {
+                "label": "Q4_K_M", "tier": "Q4_K_M", "download": 53e9, "resident": 40 * GiB,
+                "installed": False, "config": None, "id": "xeway-hy4-q4", "dir": "/tmp/z",
+                "about": "artifact-byte checked", "known": True,
+            }
+        ],
+    }
     X.hf_sizes = lambda e, refresh=False: [dict(t) for t in sizes[e["family"]]]
     X.CONTEXTS = [8192, 16384, 32768, 65536, 131072, 262144, 524288, 1048576]
     X.CONCURRENCY = [1, 2, 4, 8]
     X.KV_TYPES = ("int8", "fp16", "q4_0", "k8v4")
+    X.KV_LABEL = {"int8": "half VRAM", "fp16": "exact", "q4_0": "smallest", "k8v4": "mixed"}
+    X.KV_ACCURACY = {"int8": "bits", "fp16": "exact", "q4_0": "lossy", "k8v4": "lossy"}
+    X.KV_WORDS = {"int8": "near-lossless", "fp16": "full precision", "q4_0": "lossy", "k8v4": "lossy"}
     X.VIDEO_DEFAULT = {"fps": 1.0, "max_frames": 16, "frame_tokens": 256}
     X.VIDEO_FPS, X.VIDEO_FRAMES, X.VIDEO_TOKENS = [0.5, 1.0, 2.0], [8, 16, 32], [128, 256, 512]
     X.IMAGE_QUANTS, X.IMAGE_RESERVE_MIB, X.DEFAULT_PORT = ("Q4_K_M", "Q6_K", "Q8_0"), 5632, 32123
-    X.host_memory = lambda cards=None: {"cards": 2, "vram": 64 * GiB, "ram": 96 * GiB, "card_vram": 32 * GiB,
-                                        "vram_use": 61 * GiB, "ram_use": 88 * GiB}
-    X.host_for = lambda h, n: {**h, "cards": n, "vram": 32 * GiB, "vram_use": 30.5 * GiB, "one_card": n == 1}
+    X.IMG_VRAM = ("none", "streamed", "resident")
+    X.ACCURACY = {"exact": ("exact", "bit-exact"), "bits": ("bits", "minor rounding"), "lossy": ("lossy", "trades quality")}
+
+    X.host_memory = lambda cards=None: {
+        "cards": n_cards,
+        "vram": n_cards * 32 * GiB,
+        "ram": 96 * GiB,
+        "card_vram": 32 * GiB,
+        "vram_use": n_cards * 30.5 * GiB,
+        "ram_use": 88 * GiB,
+    }
+    X.host_for = lambda h, n: {**h, "cards": n, "vram": n * 32 * GiB, "vram_use": n * 30.5 * GiB, "one_card": n == 1}
+
+    def artifact_fit(need, host, gpus):
+        h = X.host_for(host, gpus)
+        res = need.get("resident", 0)
+        if res <= h["vram_use"]:
+            return {"tier": 0, "over": 0, "fits": True, "ok": True, "unknown": True, "artifact": True,
+                    "words": "GGUF bytes fit in VRAM; runtime memory is unmeasured",
+                    "vram": h["vram_use"], "ram": h["ram_use"], "resident": res,
+                    "vram_used": res, "ram_used": 0}
+        if res <= h["vram_use"] + h["ram_use"]:
+            return {"tier": 1, "over": res - h["vram_use"], "fits": True, "ok": True, "unknown": True, "artifact": True,
+                    "words": "GGUF bytes need VRAM + RAM; runtime memory is unmeasured",
+                    "vram": h["vram_use"], "ram": h["ram_use"], "resident": res,
+                    "vram_used": h["vram_use"], "ram_used": res - h["vram_use"]}
+        return {"tier": 2, "over": res - h["vram_use"] - h["ram_use"], "fits": False, "ok": False, "unknown": True,
+                "artifact": True, "words": "GGUF bytes exceed VRAM + RAM",
+                "vram": h["vram_use"], "ram": h["ram_use"], "resident": res,
+                "vram_used": h["vram_use"], "ram_used": h["ram_use"]}
+
+    X.artifact_fit = artifact_fit
 
     def fit(need, host, ctx, par):
         kv = ctx * par * 10000
         vram = host["vram_use"] - need.get("reserve", 0)
         share = kv / host["vram_use"]
+        resident = need["resident"]
         if kv + 8 * GiB > vram:
             tier, words = 3, "the KV does not fit in VRAM"
-        elif need["resident"] + kv <= vram:
+        elif resident + kv <= vram:
             tier, words = 0, "all in VRAM"
-        elif need["resident"] + kv <= vram + host["ram_use"]:
+        elif resident + kv <= vram + host["ram_use"]:
             tier, words = 1, "VRAM + RAM"
         else:
             tier, words = 2, "streams from the SSD"
+        over = max(0, resident + kv - vram)
+        if tier == 0:
+            vram_used, ram_used = resident + kv, 0
+        elif tier == 1:
+            vram_used, ram_used = vram, over
+        elif tier == 2:
+            vram_used, ram_used = vram, host["ram_use"]
+        else:
+            vram_used, ram_used = vram, 0
         return {"kv": kv, "share": share, "tier": tier, "words": words, "note": "", "fits": tier < 2,
-                "ok": tier < 2 and share <= 0.3}
+                "ok": tier < 2 and share <= 0.3, "over": over,
+                "resident": resident, "vram": vram, "ram": host["ram_use"],
+                "vram_used": vram_used, "ram_used": ram_used}
+
     X.fit = fit
 
     def recommend(need, host, par=None, ctx=None):
@@ -73,11 +169,16 @@ def fake_backend(running=True, presets=True):
                 if fit(need, host, c, p)["ok"]:
                     return c, p
         return 8192, 1
+
     X.recommend = recommend
     X.fmt_ctx = lambda c: f"{c // 1048576}M" if c >= 1048576 else f"{c // 1024}K"
-    X._intel_cards = lambda: list(CARDS)
-    X.card_name = lambda p: f"xe{[c for c, _ in CARDS].index(p)}" if p in [c for c, _ in CARDS] else p
+    X.fmt_dur = M.fmt_dur
+    X._intel_cards = lambda: list(cards_list)
+    X.card_name = lambda p: f"xe{[c for c, _ in cards_list].index(p)}" if p in [c for c, _ in cards_list] else p
     X.cards_words = lambda ps: " + ".join(X.card_name(p) for p in ps)
+
+    card0 = cards_list[0][0]
+    card_run = cards_list[min(1, n_cards - 1)][0]
     cfg = {"args": ["--native", "/m/a.gguf", "--max-context", "131072", "--kv", "int8"], "aliases": ["WebAI"],
            "xeway": {"port": 32124, "network": True}, "vision": {"mmproj": "/m/mm.gguf"}}
     installed = {"id": "xeway-q4-iq3", "path": "/nonexistent/xeway-q4-iq3.json", "cfg": cfg, "error": None}
@@ -90,18 +191,21 @@ def fake_backend(running=True, presets=True):
             return (fallback or (m or {}).get("id", ""), "")
         name = f"{fams['qwen4'][0]['title']} UD-IQ3_XXS"
         return (f"{cfg['aliases'][0]} · {name}" if cfg.get("aliases") else name, "")
+
     X.model_label = model_label
     X.id_label = lambda i: i
     X.router = {"on": False, "port": 32123, "network": True}
     X.ROUTER_SHIFT = 1000
     X.router_settings = lambda: dict(X.router)
-    X.router_words = lambda: (f"router on :{X.router['port']} (network): 1 model behind it" if X.router["on"]
-                              else "router off")
+    X.router_words = lambda: (
+        f"router on :{X.router['port']} (network): 1 model behind it" if X.router["on"] else "router off"
+    )
     X.router_proc = lambda: {"pid": 1} if X.router["on"] else None
 
     def save_router(**kw):
         X.calls.append(("save_router", kw))
         X.router.update(kw)
+
     X.save_router = save_router
     X.ensure_router = lambda say=print: X.calls.append("ensure_router") or True
     X.stop_router = lambda say=print: X.calls.append("stop_router") or True
@@ -115,16 +219,18 @@ def fake_backend(running=True, presets=True):
     X.ctx_of = lambda c: 131072
     X.par_of = lambda c: 4
     X.gpus_of = lambda c: 1
-    X.one_card_of = lambda c: CARDS[1][0]
-    X.cards_of = lambda c: [CARDS[1][0]]
+    X.one_card_of = lambda c: card_run
+    X.cards_of = lambda c: [card_run]
     X.port_of = lambda c: 32124
     X.network_of = lambda c: True
     X.arg_of = lambda c, f: dict(zip(c["args"][::2], c["args"][1::2])).get(f)
-    X.preset_of = lambda m: {"model": m["id"], "context": 131072, "concurrency": 4, "gpus": 1,
-                             "card": CARDS[1][0], "vision": "images", "port": 32124, "network": True}
+    X.preset_of = lambda m: {
+        "model": m["id"], "context": 131072, "concurrency": 4, "gpus": 1,
+        "card": card_run, "vision": "images", "port": 32124, "network": True,
+    }
     X.model_need = lambda m: {"family": fams["qwen4"][0], "resident": 16 * GiB, "download": 28.7e9,
                               "conv_cache": 0, "reserve": 0}
-    X.gpu_choices = lambda c, need, host: ([1, 2], "")
+    X.gpu_choices = lambda c, need, host: (list(range(1, n_cards + 1)), "")
     X.LAYOUTS = ("one", "split", "replicas", "helper")
     X.LAYOUT_WORDS = {"one": "one card", "split": "layer split", "replicas": "a copy per card", "helper": "helper card"}
     X.HELPER_MIB = 4000
@@ -134,851 +240,686 @@ def fake_backend(running=True, presets=True):
     X.model_layers = lambda c: 40
     X.gpus_error = lambda *a: ""
     X.preset_name_ok = lambda n: bool(n) and len(n) <= 48 and n[0].isalnum() and all(
-        ch.isalnum() or ch in "._-" for ch in n)
+        ch.isalnum() or ch in "._-" for ch in n
+    )
     X.new_api_key = lambda: "xpw-test-key"
-    sv = {"pid": 4242, "id": "xeway-q4-iq3", "port": 32124, "host": "0.0.0.0", "cards": [CARDS[1][0]],
-          "since": time.time() - 3700, "log": None, "config": installed["path"]}
-    snaps = [{"running": sv, "ready": True, "code": 200,
-              "st": {"activity": {"requests": 11, "in_flight": 0}, "machine": {"ram": {"used_gib": 55,
-                                                                                      "total_gib": 92}},
-                     "last_timings": {"prompt_n": 1103, "prompt_per_second": 1226.1, "predicted_n": 916,
-                                      "predicted_per_second": 87.3, "draft_n": 139, "draft_n_accepted": 114},
-                     "vision": True}}] if running else []
+
+    sv = {
+        "pid": 4242, "id": "xeway-q4-iq3", "port": 32124, "host": "0.0.0.0", "cards": [card_run],
+        "since": time.time() - 3700, "log": "/tmp/server-q4.log", "config": installed["path"],
+    }
+    snaps = [
+        {
+            "running": sv, "ready": True, "code": 200,
+            "st": {
+                "activity": {"requests": 11, "in_flight": 0},
+                "machine": {"ram": {"used_gib": 55, "total_gib": 92}},
+                "last_timings": {
+                    "prompt_n": 1103, "prompt_per_second": 1226.1,
+                    "predicted_n": 916, "predicted_per_second": 87.3,
+                    "draft_n": 139, "draft_n_accepted": 114,
+                },
+                "vision": {"available": True},
+            },
+        }
+    ] if running else []
     X.snapshots = lambda: list(snaps)
     X.stages_of = lambda s: []
-    xcards = [{"pci": CARDS[0][0], "idx": 0, "name": "Arc Pro B70", "busy": 0.0, "mem_total": 34e9,
-               "mem_used": 2e9, "power": 30.0, "temp": 40.0, "freq": 1200, "freq_max": 2800,
-               "link_short": "Gen4 x16 of Gen5 x16"},
-              {"pci": CARDS[1][0], "idx": 1, "name": "Arc Pro B70", "busy": 97.0, "mem_total": 34e9,
-               "mem_used": 30e9, "power": 200.0, "temp": 71.0, "mem_temp": 72.0, "freq": 2780, "freq_max": 2800,
-               "link_short": "Gen4 x4 of Gen5 x16", "link_below": True, "compute": 98.0, "copy": 29.0}]
+    xcards = [
+        {
+            "pci": pci, "idx": i, "name": "Arc Pro B70",
+            "busy": 35.0 if (running and pci == card_run) else 0.0,
+            "mem_total": 32 * GiB, "mem_used": (20 if (running and pci == card_run) else 2) * GiB,
+            "power": 120.0 if (running and pci == card_run) else 30.0,
+            "temp": 60.0 if (running and pci == card_run) else 42.0,
+            "freq": 2400, "freq_max": 2800, "link_short": "Gen4 x16", "link_below": False,
+        }
+        for i, (pci, _sys) in enumerate(cards_list)
+    ]
     X.xpus = lambda stages=None: ("xpumd", [dict(c) for c in xcards])
-    X.http_json = lambda path, port, timeout=2.0, key=None: (200, {"live": {
-        "state": "generating", "tok_s": 87.0, "parallel": 4, "running": 1,
-        "slots": [{"slot": 0, "state": "generating", "held_tokens": 2048}, {"slot": 1, "state": "idle"}]},
-        "engine": {"context": 131072, "kv": "int8", "version": "xe0.2.20-1"},
-        "conversation_cache": {"prompt_tokens": 100, "reused_tokens": 80}})
-    X.server_key = lambda sv: None
-    pre = [{"name": "Qwen4-Fast", "model": "xeway-q4-iq3", "context": 262144, "concurrency": 2, "gpus": 1,
-            "card": CARDS[1][0], "vision": "images", "port": 32124, "network": True, "error": None},
-           {"name": "Broken", "error": "not JSON"}] if presets else []
-    X.presets = lambda: list(pre)
-    X.preset_line = lambda p: f"{p.get('model')} {p.get('context')}"
-    X.logs = lambda: []
-    X.log_tail = lambda n, p: []
-    X.start_plan = lambda m: {"cards": [CARDS[1][0]], "stop": [sv] if running else [], "keep": [], "error": ""}
-    X.plan_words = lambda plan: "It runs on xe1."
+    X.server_key = lambda r: None
+    X.http_json = lambda path, port, key=None: (200, {
+        "live": {"state": "generating", "tok_s": 85.4, "running": 1, "parallel": 4,
+                 "slots": [{"slot": 0, "state": "generating", "held_tokens": 2400}]},
+        "engine": {"context": 131072, "kv": "int8", "version": "xe0.2.23-3"},
+        "conversation_cache": {"prompt_tokens": 1000, "reused_tokens": 600},
+    })
+    preset_list = [
+        {
+            "name": "daily", "model": "xeway-q4-iq3", "context": 131072, "concurrency": 4,
+            "gpus": 1, "card": card0, "vision": "images", "port": 32124, "network": True,
+            "saved": "2026-12-28 10:00",
+        }
+    ] if presets else []
+    X.presets = lambda: [dict(p) for p in preset_list]
+    X.preset_line = lambda p: f"{p['name']}: {X.fmt_ctx(p['context'])} x {p['concurrency']}"
+    X.save_preset = lambda name, p: X.calls.append(("save_preset", name, p)) or Path(f"/tmp/{name}.json")
+    X.delete_preset = lambda name: X.calls.append(("delete_preset", name))
     X.previewed = lambda m, p: m
-    X.updates_words = lambda rows, name=None: ("the Hub did not answer: nothing was checked", False)
-    X.check_updates = lambda say=print: [{"id": "xeway-q4-iq3", "config": "xeway-q4-iq3", "state": "failed"}]
-
-    def record(name, ret=True):
-        def f(*a, **k):
-            X.calls.append(name)
-            return ret
-        return f
-    for n in ("start", "stop", "delete_preset", "save_preset", "remove_model", "apply_settings", "images_on",
-              "images_off", "images_vram"):
-        setattr(X, n, record(n))
-    def fetch(e, t, say=print, progress=None):
-        X.calls.append("fetch")
-        X.installed.append({"id": t["id"], "path": "/nonexistent/" + t["id"] + ".json", "cfg": dict(cfg),
-                            "error": None})
-        return t["id"]
-    X.fetch = fetch
-    X.removal_plan = lambda m, besides=frozenset(): {"presets": ["Qwen4-Fast"], "files": [("/m", 28e9)], "kept": [],
-                                                     "bytes": 28e9}
-    X.disk_free = lambda p: 500e9
+    X.start_plan = lambda m: {"stop": [], "free": 30 * GiB}
+    X.plan_words = lambda plan: "starts on xe0"
+    X.start = lambda m, allow=(), say=print: X.calls.append(("start", m["id"], list(allow))) or True
+    X.stop = lambda sv, say=print: X.calls.append(("stop", sv["id"])) or True
+    X.apply_settings = lambda m, s, say=print, progress=None: X.calls.append(("apply", m["id"], s))
+    X.fetch = lambda e, t, say=print, progress=None: X.calls.append(("fetch", e["family"], t["label"])) or t["id"]
+    X.images_on = lambda m, q, unc, vram="none", say=print, progress=None: True
+    X.images_off = lambda m: None
+    X.images_vram = lambda vram, say=print, skip=None: None
+    X.removal_plan = lambda m, besides=(): {"bytes": 10e9, "presets": ["daily"], "files": ["/tmp/x"], "kept": []}
+    X.remove_model = lambda m, files=False, say=print, besides=frozenset(): X.calls.append(("remove", m["id"], files)) or True
+    X.disk_free = lambda p: 200e9
+    X.disk_need = lambda e, t, extra=0: {"need": t.get("download", 0) + extra, "free": 200e9}
+    X.disk_error = lambda need: ""
+    X.logs = lambda: [("xeway-q4-iq3", "/tmp/server-q4.log")]
+    X.log_tail = lambda n, p: ["server ready on :32124", "WARNING slow prompt", "ERROR synthetic failure"]
+    X.known_updates = lambda: {"checked": time.time() - 60, "sizes": [{"config": "xeway-q4-iq3", "state": "current"}]}
+    X.update_of = lambda i: None
+    X.update_words = lambda u: f"{u['config']}: 1 file changed"
+    X.updates_words = lambda rows, name_fn: ("all models up to date", True)
+    X.check_updates = lambda say=print: []
+    X.update_size = lambda *a, **kw: True
+    X.check_self_update = lambda refresh=True: {"update": False, "current": "2.0.0", "latest": "2.0.0", "tag": "v2.0.0"}
     return X
 
 
-class Fixture(unittest.TestCase):
-    running, presets = True, True
-
-    def setUp(self):
-        self.X = fake_backend(self.running, self.presets)
-        self.app = A.App(self.X, Glyphs(True))
-        self.app.live.poll()
-        self.app.tick()
-
-    def keys(self, *ks):
-        for k in ks:
-            self.app.key(k)
-            self.app.tick()
-
-    def screen(self, w=120, h=36) -> str:
-        cv = Canvas(size=(h, w), glyphs=self.app.g)
-        V.draw(self.app, cv)
-        self.cv = cv
-        return cv.text()
-
-    def wait_jobs(self):
-        for _ in range(200):
-            if not self.app.jobs.busy and not self.app.jobs.done:
-                break
-            time.sleep(0.01)
-            self.app.tick()
-        self.app.tick()
-
-
-class TextHelpers(unittest.TestCase):
-    def test_clip_and_wrap(self):
-        self.assertEqual(clip("abcdef", 4), "abc…")
-        self.assertEqual(clip("abc", 4), "abc")
-        self.assertEqual(wrap("one two three", 7), ["one two", "three"])
-        self.assertTrue(all(len(x) <= 5 for x in wrap("abcdefghijkl", 5)))
-
-    def test_no_color(self):
-        self.assertFalse(color_wanted({"NO_COLOR": "1", "TERM": "xterm"}))
-        self.assertFalse(color_wanted({"TERM": "dumb"}))
+class DomainModelTests(unittest.TestCase):
+    def test_theme_and_glyphs(self):
         self.assertTrue(color_wanted({"TERM": "xterm-256color"}))
-
-    def test_ascii_glyphs(self):
-        g = Glyphs(False)
-        self.assertTrue(all(ord(c) < 128 for c in g.ok + g.no + g.on + g.off + g.cur + g.full + g.empty))
-
-
-class Frame(Fixture):
-    def test_too_small(self):
-        out = self.screen(70, 20)
-        self.assertIn("at least 80 x 24", out)
-
-    def test_every_section_draws_at_min_and_wide(self):
-        for k in "123456":
-            self.keys(k)
-            for w, h in ((80, 24), (100, 30), (160, 50)):
-                out = self.screen(w, h)
-                self.assertIn("? help", out, f"section {k} at {w}x{h}")
-                self.assertTrue(all(len(line) <= w for line in out.split("\n")))
-
-    def test_ascii_mode_draws(self):
-        self.app.g = Glyphs(False)
-        for k in "1234":
-            self.keys(k)
-            out = self.screen(100, 30)
-            self.assertTrue(all(ord(c) < 128 for c in out), f"section {k}")
-
-    def test_header_and_status(self):
-        out = self.screen()
-        self.assertIn("1 running", out)
-        self.assertIn("xe1 71°C 200 W", out)
-
-    def test_tab_and_numbers(self):
-        self.assertEqual(self.app.focus, "side")
-        self.keys("DOWN", "ENTER")
-        self.assertEqual((self.app.section, self.app.focus), ("presets", "main"))
-        self.keys("TAB")
-        self.assertEqual(self.app.focus, "side")
-        self.keys("3")
-        self.assertEqual((self.app.section, self.app.focus), ("models", "main"))
-
-
-class Running(Fixture):
-    def test_monitoring(self):
-        self.keys("1")
-        out = self.screen(120, 40)
-        self.assertIn("WebAI", out)                             # the alias first
-        self.assertIn("generating 87 tok/s", out)
-        self.assertIn("drafts 114/139 kept (82%)", out)
-        self.assertIn("Gen4 x4 of Gen5 x16", out)
-        self.assertIn("71°C (memory 72°C)", out)
-        self.assertIn("RAM", out)
-        self.assertIn("55 / 92 GiB", out)
-
-    def test_stop_asks_and_cancel_is_default(self):
-        self.keys("1", "s")
-        self.assertEqual(self.app.overlay["kind"], "confirm")
-        self.assertIn("Stop WebAI · Qwen4-35B-A3B (Unsloth UD) UD-IQ3_XXS?", self.screen())
-        self.keys("ENTER")                                      # Cancel is chosen first
-        self.wait_jobs()
-        self.assertEqual(self.X.calls, [])
-        self.keys("s", "RIGHT", "ENTER")
-        self.wait_jobs()
-        self.assertEqual(self.X.calls, ["stop"])
-
-    def test_log_key(self):
-        self.keys("1", "l")
-        self.assertEqual(self.app.section, "log")
-
-    def test_router_on_and_off(self):
-        self.keys("1", "o")
-        self.assertIn("Serve every model on port 32123?", self.screen())
-        self.keys("ENTER")                                      # Cancel first
-        self.assertEqual(self.X.calls, [])
-        self.keys("o", "RIGHT", "ENTER")
-        self.assertEqual(self.X.calls, [("save_router", {"on": True}), "ensure_router"])
-        self.app.live.poll()
-        self.app.live_view = self.app.live.view()
-        self.assertIn("router on :32123 (network): 1 model behind it", self.screen())
-        self.X.calls.clear()
-        self.keys("o")
-        self.assertIn("Turn the router on port 32123 off?", self.screen())
-        self.keys("RIGHT", "ENTER")
-        self.assertEqual(self.X.calls, [("save_router", {"on": False}), "stop_router"])
-
-
-class EmptyStates(Fixture):
-    running, presets = False, False
-
-    def test_nothing_running(self):
-        self.keys("1")
-        out = self.screen()
-        self.assertIn("Nothing is running", out)
-        self.assertIn("XPUS", out)                              # the cards are still watched
-
-    def test_no_presets(self):
-        self.keys("2")
-        self.assertIn("No presets yet", self.screen())
-
-
-class Presets(Fixture):
-    def test_list_and_broken(self):
-        self.keys("2")
-        out = self.screen()
-        self.assertIn("Qwen4-Fast", out)
-        self.assertIn("cannot be read", out)
-
-    def test_delete_confirms(self):
-        self.keys("2", "x", "RIGHT", "ENTER")
-        self.assertEqual(self.X.calls, ["delete_preset"])
-
-    def test_start_applies_then_starts(self):
-        self.keys("2", "ENTER")
-        self.assertEqual(self.app.overlay["kind"], "confirm")
-        self.keys("RIGHT", "ENTER")
-        self.wait_jobs()
-        self.assertEqual(self.X.calls, ["apply_settings", "start"])
-
-
-class Models(Fixture):
-    def test_columns_and_fit(self):
-        self.keys("3", "RIGHT")
-        for _ in range(50):
-            if (self.app.cat.peek(self.X.variants("qwen4")[0]) or {}).get("state") == "ok":
-                break
-            time.sleep(0.01)
-        self.keys("RIGHT")
-        out = self.screen()
-        self.assertEqual(self.app.mcol, 2)
-        self.assertIn("UD-IQ3_XXS", out)
-        self.assertIn("✓", out)
-        self.assertIn("fits on 1 card", out)
-        self.keys("DOWN")
-        self.assertIn("not downloaded", self.screen())
-
-    def test_install_needs_confirm(self):
-        self.keys("3", "RIGHT")
-        time.sleep(0.05)
-        self.keys("RIGHT", "DOWN", "i")
-        self.assertEqual(self.app.overlay["kind"], "confirm")
-        self.assertIn("Install", self.screen())
-        self.keys("ESC")
-        self.assertIsNone(self.app.overlay)
-        self.keys("i", "RIGHT", "ENTER")
-        self.wait_jobs()
-        self.assertEqual(self.X.calls, ["fetch"])
-
-    def test_install_disk_error_is_visible_and_failed_fetch_is_not_success(self):
-        def disk_free(_path):
-            raise OSError("simulated disk stat failure")
-
-        self.X.disk_free = disk_free
-        self.keys("3", "RIGHT")
-        time.sleep(0.05)
-        self.keys("RIGHT", "DOWN", "i")
-        self.assertEqual(self.app.overlay["kind"], "confirm")
-        out = " ".join(self.app.overlay["lines"])
-        self.assertIn("free space unknown", out)
-        self.assertIn("simulated disk stat failure", out)
-        self.assertNotIn("0 GB free", out)
-
-        def fetch(_e, _t, say=print, progress=None):
-            self.X.calls.append("fetch")
-            return None
-
-        self.X.fetch = fetch
-        self.keys("RIGHT", "ENTER")
-        self.wait_jobs()
-        messages = str(self.app.jobs.toast) + str(self.app.jobs.log)
-        self.assertIn("was not installed", messages)
-        self.assertNotIn("installed as configs", messages)
-        self.assertEqual(self.X.calls, ["fetch"])
-
-    def test_hy4_fit_decides_card_count(self):
-        e = self.X.variants("hy4")[0]
-        t = self.X.hf_sizes(e)[0]
-        host = self.X.host_memory()
-        self.assertEqual(M.card_counts(self.X, e, 1), [1])
-        self.assertEqual(M.card_counts(self.X, e, 2), [1, 2])
-        fit = M.quant_fit(self.X, e, t, host)
-        self.assertEqual(fit["gpus"], 1)       # this fixture's memory fit, not an arch-wide two-card prohibition
-        self.assertEqual(fit["sym"], "part")   # one card with host RAM in this fixture
-
-
-class Installed(Fixture):
-    def test_detail(self):
-        self.keys("4")
-        out = self.screen()
-        self.assertIn("Qwen4-35B-A3B (Unsloth UD) UD-IQ3_XXS", out)
-        self.assertIn("Presets  Qwen4-Fast", out)
-        self.assertIn("running", out)
-
-    def test_update_record_error_is_visible_and_update_key_is_contained(self):
-        self.X.UPDATES_FILE = Path("/tmp/opencode/unsafe-updates.json")
-
-        def known_updates():
-            raise ValueError(f"unsafe local record {self.X.UPDATES_FILE}")
-
-        def update_of(_config_id):
-            raise ValueError(f"unsafe local record {self.X.UPDATES_FILE}")
-
-        self.X.known_updates = known_updates
-        self.X.update_of = update_of
-        self.X.update_size = lambda *args, **kwargs: True
-        self.keys("4")
-        out = self.screen(160, 36)
-        self.assertIn("update record error", out)
-        self.assertIn("state unknown", out)
-        self.keys("u")
-        self.assertTrue(any("cannot read update record" in line and str(self.X.UPDATES_FILE) in line
-                            for line in self.app.jobs.toast), self.app.jobs.toast)
-
-    def test_malformed_row_preserves_valid_display_but_not_the_action(self):
-        self.X.UPDATES_FILE = Path("/tmp/opencode/mixed-updates.json")
-        valid = {"family": "generic", "label": "Q4", "id": "xeway-q4-iq3", "config": "xeway-q4-iq3",
-                 "dir": "", "state": "update", "changed": [{"name": "a.gguf", "date": "2026-01-01",
-                                                             "title": "new", "size": 4}],
-                 "unknown": [], "errors": []}
-        bad = {"label": "Q4", "id": "bad", "config": "bad", "dir": "", "state": "update",
-               "changed": [], "unknown": [], "errors": []}          # family is deliberately missing
-        self.X.known_updates = lambda: {"checked": 123, "sizes": [bad, valid]}
-        self.X.fmt_dur = lambda _seconds: "1s"
-
-        def update_words(u):
-            if "family" not in u:
-                raise ValueError("size missing family")
-            if not isinstance(u.get("changed"), list) or any(not isinstance(c, dict) for c in u["changed"]):
-                raise ValueError("size changed must be an array of objects")
-            return f"{u['family']} {u['label']}: the Hub has a newer a.gguf"
-
-        self.X.update_words = update_words
-
-        def strict_update_of(_config_id):
-            raise ValueError(f"malformed update record {self.X.UPDATES_FILE}: size missing family")
-
-        self.X.update_of = strict_update_of
-        self.X.update_size = lambda *args, **kwargs: self.X.calls.append("update_size") or True
-        self.keys("4")
-        out = self.screen(160, 36)
-        self.assertIn("update available", out)                 # the unrelated valid row still renders
-        self.assertIn("update record error", out)
-        self.assertIn("state unknown", out)
-        self.assertIn(str(self.X.UPDATES_FILE), out)
-        self.assertIn("size missing family", out)
-        self.keys("u")
-        self.assertTrue(any("cannot read update record" in line and "size missing family" in line
-                            for line in self.app.jobs.toast), self.app.jobs.toast)
-        self.assertNotIn("update_size", self.X.calls)
-
-    def test_remove_refused_while_running(self):
-        self.keys("4", "x")
-        self.assertIsNone(self.app.overlay)
-        self.assertIn("stop it first", self.app.jobs.toast[0])
-
-    def test_save_preset_prompt(self):
-        self.keys("4", "p")
-        self.assertEqual(self.app.overlay["kind"], "input")
-        self.keys("ENTER")
-        self.assertEqual(self.X.calls, ["save_preset"])
-
-
-class Wizard(Fixture):
-    running = False
-
-    def walk_to(self, step):
-        while self.app.wizard.name != step:
-            rows = V.wiz_rows(self.app, self.app.wizard)
-            sel = V.selectable(rows)
-            r = rows[sel[0]] if self.app.wizard.name in ("family", "model", "quant", "cards") else \
-                next(x for x in rows if x["key"] == "next")
-            self.app.wizard.idx = rows.index(r)
-            self.keys("ENTER")
-            if self.app.wizard.name == "quant":
-                for _ in range(100):
-                    if (self.app.cat.peek(self.app.wizard.e) or {}).get("state") == "ok":
-                        break
-                    time.sleep(0.01)
-
-    def test_disk_planning_error_and_record_warning_block_finish(self):
-        self.keys("n")
-        wz = self.app.wizard
-        wz.e = self.X.variants("qwen4")[0]
-        wz.t = self.X.hf_sizes(wz.e)[1]
-        wz.m = None
-        self.X.disk_error = lambda need: need.get("error", "")
-        self.X.disk_need = lambda *args, **kwargs: {"error": "simulated planning stat failure", "warnings": []}
-        wz._disk = None
-        self.assertIn("simulated planning stat failure", wz.check())
-        self.X.disk_need = lambda *args, **kwargs: {"bytes": 0, "headroom": 0, "free": 1,
-                                                   "warnings": ["unsafe record was not authenticated"]}
-        wz._disk = None
-        self.assertIn("resolve the record warning before downloading", wz.check())
-
-        def model_need(_m):
-            raise OSError("simulated model memory stat failure")
-
-        self.X.model_need = model_need
-        wz.m = self.X.installed[0]
-        self.assertIsNone(wz.need())
-        self.assertIn("could not inspect model memory state", wz.check())
-        self.assertIn("simulated model memory stat failure", wz.check())
-
-    def test_full_walk_new_model(self):
-        self.keys("n")
-        self.assertIsNotNone(self.app.wizard)
-        self.assertIn("Step 1 of 11", self.screen())
-        self.walk_to("quant")
-        self.keys("DOWN", "ENTER")                              # Q8_0, not here yet
-        self.assertEqual(self.app.wizard.name, "cards")
-        self.assertIsNone(self.app.wizard.m)
-        self.walk_to("access")
-        wz = self.app.wizard
-        r = next(x for x in V.wiz_rows(self.app, wz) if x["key"] == "api_key")
-        wz.idx = V.wiz_rows(self.app, wz).index(r)
-        self.keys("ENTER")
-        self.assertTrue(wz.f["api_key"])
-        self.assertIn("xpw-test-key", self.screen())
-        self.walk_to("finish")
-        out = self.screen()
-        self.assertIn("Download Q8_0", out)
-        self.assertNotIn("api_key", str(wz.settings(for_preset=True).get("api_key")))
-        self.assertEqual(wz.settings()["api_key"], "xpw-test-key")
-        self.assertIs(wz.settings(for_preset=True)["api_key"], True)
-        r = next(x for x in V.wiz_rows(self.app, wz) if x["key"] == "do")
-        wz.idx = V.wiz_rows(self.app, wz).index(r)
-        self.keys("ENTER")
-        self.wait_jobs()
-        self.assertEqual(self.X.calls[:3], ["fetch", "apply_settings", "save_preset"])
-        self.assertIn("start", self.X.calls)
-
-    def test_image_vram_row_and_finish(self):
-        self.X.images_vram = lambda choice, say=print, skip=None: self.X.calls.append(
-            ("images_vram", choice, skip)) or True
-        self.app.open_wizard(model=self.app.live_view["models"][0])
-        wz = self.app.wizard
-        self.walk_to("images")
-        rows = V.wiz_rows(self.app, wz)
-        r = next(x for x in rows if x["key"] == "img_vram")
-        self.assertIn("none", r["value"])
-        self.assertEqual(r["style"], "mute")                  # no image generation yet
-        wz.idx = rows.index(r)
-        self.keys("RIGHT")
-        self.assertEqual(wz.f["img_vram"], "streamed")
-        wz.f["images"] = "Q8_0"                               # images already here: the choice, applied at Finish
-        wz.had_images = True
-        self.walk_to("finish")
-        r = next(x for x in V.wiz_rows(self.app, wz) if x["key"] == "do")
-        wz.idx = V.wiz_rows(self.app, wz).index(r)
-        self.keys("ENTER")
-        self.wait_jobs()
-        self.assertIn(("images_vram", "streamed", None), self.X.calls)
-
-    def test_engine_options_step(self):
-        opts = [{"key": "prefill", "flag": "--prefill", "title": "Prompt chunk size", "accuracy": "bits",
-                 "values": ["auto", "2048", "4096"], "current": "4096", "about": "How many prompt tokens a pass."},
-                {"key": "aux_cpus", "flag": "--aux-cpus", "title": "Helper threads' cores", "accuracy": "exact",
-                 "values": [None, "auto"], "current": None, "about": "Threads only."}]
-        self.X.engine_options = lambda cfg: [dict(o) for o in opts]
-        self.X.option_flags = lambda: {"--prefill", "--aux-cpus"}
-        self.X.option_words = lambda o, v: "engine default" if v is None else str(v)
-        self.X.ACCURACY = {"exact": ("same answers", "Speed only."), "bits": ("same quality", "Last bits."),
-                           "lossy": ("less accurate", "Trades accuracy.")}
-        self.app.open_wizard(model=self.app.live_view["models"][0])
-        wz = self.app.wizard
-        self.walk_to("options")
-        rows = V.wiz_rows(self.app, wz)
-        r = next(x for x in rows if x["key"] == ("opt", "prefill"))
-        self.assertIn("same quality", r["value"])
-        self.assertEqual(next(x for x in rows if x["key"] == ("opt", "aux_cpus"))["style"], "ok")
-        wz.idx = rows.index(r)
-        self.keys("RIGHT")                                  # 4096 -> auto (round the list)
-        self.assertEqual(wz.f["options"]["prefill"], "auto")
-        out = self.screen()
-        self.assertIn("Engine options", out)
-        self.assertIn("Prompt chunk size *", out)
-        self.assertEqual(wz.summary("options"), "1 changed")
-        self.assertEqual(wz.settings()["options"], {"prefill": "auto", "aux_cpus": None})
-        wz.f["extra"] = "--prefill 1024"
-        self.assertIn("Engine options step", wz.check())
-
-    def test_engine_options_skipped_for_a_new_model(self):
-        self.X.engine_options = lambda cfg: []
-        self.keys("n")
-        self.walk_to("quant")
-        self.keys("DOWN", "ENTER")                              # Q8_0, not here yet
-        self.assertIn("once it is installed", self.app.wizard.skipped("options"))
-
-    def test_ngram_table_row(self):
-        self.X.ple_mode = lambda cfg: "disk"
-        self.X.PLE_MODES = ("disk", "ram")
-        self.X.PLE_WORDS = {"disk": "read from disk", "ram": "held in RAM"}
-        self.app.open_wizard(model=self.app.live_view["models"][0])
-        wz = self.app.wizard
-        self.walk_to("params")
-        rows = V.wiz_rows(self.app, wz)
-        r = next(x for x in rows if x["key"] == "ple")
-        self.assertIn("read from disk", r["value"])
-        wz.idx = rows.index(r)
-        self.keys("RIGHT")
-        self.assertEqual(wz.f["ple"], "ram")
-        self.assertIn("held in RAM", self.screen())
-        self.assertEqual(wz.settings()["ple"], "ram")
-        self.keys("RIGHT")
-        self.assertEqual(wz.settings()["ple"], "disk")
-
-    def test_no_ngram_row_without_a_table(self):
-        self.app.open_wizard(model=self.app.live_view["models"][0])
-        self.walk_to("params")
-        self.assertNotIn("ple", [x["key"] for x in V.wiz_rows(self.app, self.app.wizard)])
-        self.assertNotIn("ple", self.app.wizard.settings())
-
-    def test_layouts_on_two_cards(self):
-        m = self.app.live_view["models"][0]
-        self.app.open_wizard(model=m)
-        wz = self.app.wizard
-        self.assertEqual(wz.name, "cards")
-        rows = V.wiz_rows(self.app, wz)
-        labels = [r["label"] for r in rows]
-        self.assertTrue(any("a copy on each" in x for x in labels), labels)
-        self.assertTrue(any("layers split" in x for x in labels), labels)
-        self.assertTrue(any("helper card" in x for x in labels), labels)
-        r = next(x for x in rows if "layers split" in x["label"])
-        wz.idx = rows.index(r)
-        self.keys("ENTER")
-        self.assertEqual((wz.name, wz.f["layout"], wz.f["gpus"]), ("params", "split", 2))
-        prow = next(x for x in V.wiz_rows(self.app, wz) if x["key"] == "split_at")
-        wz.idx = V.wiz_rows(self.app, wz).index(prow)
-        self.keys("LEFT")                                       # half (20) minus one
-        self.assertEqual(wz.f["split_at"], 19)
-        st = wz.settings()
-        self.assertEqual((st["layout"], st["split_at"]), ("split", 19))
-        self.assertNotIn("card", st)
-        self.assertIn("layer split", wz.summary("cards"))
-
-    def test_skips_steps_a_model_lacks(self):
-        self.keys("n")
-        self.app.wizard.idx = 1
-        self.keys("ENTER", "ENTER")                             # Hy4 > Maya
-        for _ in range(100):
-            if (self.app.cat.peek(self.app.wizard.e) or {}).get("state") == "ok":
-                break
-            time.sleep(0.01)
-        self.keys("ENTER")
-        wz = self.app.wizard
-        self.assertTrue(wz.skipped("vision"))
-        self.assertTrue(wz.skipped("images"))
-        self.walk_to("params")
-        self.keys("ESC", "ESC")
-        self.assertEqual(wz.name, "quant")
-
-    def test_leave_asks(self):
-        self.keys("n", "ESC")
-        self.assertEqual(self.app.overlay["kind"], "confirm")
-        self.keys("RIGHT", "ENTER")
-        self.assertIsNone(self.app.wizard)
-
-    def test_text_edit_and_validation(self):
-        self.keys("n")
-        self.walk_to("access")
-        wz = self.app.wizard
-        rows = V.wiz_rows(self.app, wz)
-        wz.idx = next(i for i, r in enumerate(rows) if r["key"] == "port")
-        self.keys("ENTER", "BS", "BS", "BS", "BS", "BS", "x", "9", "9", "ENTER")
-        self.assertEqual(wz.f["port"], "99")                    # the x was refused
-        self.assertIn("1024..65535", wz.check())
-        wz.f["port"] = "32130"
-        wz.f["name"] = "bad name"
-        self.assertIn("preset needs a name", wz.check())
-
-    def test_edit_installed_opens_on_cards(self):
-        self.keys("4", "e")
-        wz = self.app.wizard
-        self.assertEqual(wz.name, "cards")
-        self.assertEqual(wz.f["port"], "32124")
-        self.assertEqual(wz.f["kv"], "int8")
-
-    def test_picking_a_third_card_keeps_that_card(self):
-        third = "0000:0d:00.0"
-        cards = [*CARDS, (third, "/sys/c")]
-        self.X._intel_cards = lambda: list(cards)
-        self.X.card_name = lambda p: f"xe{[c for c, _ in cards].index(p)}" if p in [c for c, _ in cards] else p
-        self.app._cards_cache = None
-        self.app.open_wizard(model=self.app.live_view["models"][0])
-        wz = self.app.wizard
-        rows = V.wiz_rows(self.app, wz)
-        r = next(x for x in rows if "xe2" in x["label"])
-        wz.idx = rows.index(r)
-        self.keys("ENTER")
-        self.assertEqual((wz.f["card"], wz.settings()["card"]), (third, third))
-
-    def test_does_not_fit_blocks_continue(self):
-        self.keys("n")
-        self.walk_to("params")
-        wz = self.app.wizard
-        wz.f["ctx"], wz.f["par"] = 1048576, 8
-        rows = V.wiz_rows(self.app, wz)
-        wz.idx = next(i for i, r in enumerate(rows) if r["key"] == "next")
-        self.keys("ENTER")
-        self.assertEqual(wz.name, "params")
-        self.assertIn("does not fit", wz.err)
-
-    def test_review_step_lists_all_settings_with_tradeoffs(self):
-        self.keys("n")
-        self.walk_to("review")
-        wz = self.app.wizard
-        self.assertEqual(wz.name, "review")
-        rows = V.wiz_rows(self.app, wz)
-        labels = [r["label"] for r in rows]
-        # All major settings are listed
-        self.assertTrue(any("Model" in l for l in labels), labels)
-        self.assertTrue(any("Quant" in l for l in labels), labels)
-        self.assertTrue(any("Cards" in l for l in labels), labels)
-        self.assertTrue(any("Context" in l for l in labels), labels)
-        self.assertTrue(any("Access" in l for l in labels), labels)
-        # Trade-off indicators are present
-        tradeoffs = wz.tradeoffs()
-        self.assertTrue(len(tradeoffs) > 0, "expected at least one trade-off")
-        # Enter on a row jumps to its step
-        r = next(x for x in rows if x["key"] == ("goto", "params"))
-        wz.idx = rows.index(r)
-        self.keys("ENTER")
-        self.assertEqual(wz.name, "params")
-
-    def test_preset_edit_opens_on_review(self):
-        p = self.X.presets()[0]
-        self.app.open_wizard(model=self.X.installed[0], preset=p)
-        self.assertEqual(self.app.wizard.name, "review")
-
-
-class Cleanup(Fixture):
-    """2026-12-12's clean-up, a test for each fault found by driving the TUI with random keys and through a terminal."""
-
-    def test_wide_and_control_characters_keep_a_line_in_its_width(self):
-        self.assertEqual(clip("\x1b[31mred\rx", 20), " [31mred x")
-        self.assertEqual(width("\u6a21\u578b a"), 6)
-        self.assertLessEqual(width(clip("\u6a21\u578b\u6a21\u578b\u6a21", 6)), 6)
-        self.assertEqual(tail("--prefill 4096", 4), "4096")
-        cv = Canvas(size=(3, 10), glyphs=self.app.g)
-        self.assertEqual(cv.put(1, 0, "\u6a21b"), 3)
-
-    def test_a_failing_then_is_a_message(self):
-        self.app.jobs.run("x", lambda s, p: 1, lambda res: 1 / 0)
-        self.wait_jobs()
-        self.assertIn("ZeroDivisionError", self.app.jobs.log[-1][1])
-
-    def test_a_hub_that_does_not_answer_is_not_called_current(self):
-        self.keys(ord("4"), ord("c"))
-        self.wait_jobs()
-        self.assertIn("did not answer", self.app.jobs.toast[0])
-
-    def test_a_refused_job_says_so(self):
-        self.app.jobs.run("the long one", lambda s, p: time.sleep(0.2))
-        self.keys(ord("4"), ord("c"))
-        self.assertIn("the long one", self.app.jobs.log[-1][1])
-        self.wait_jobs()
-
-    def test_a_preset_s_own_kv_flags_and_key_open_in_the_wizard(self):
-        p = {**self.X.presets()[0], "kv": "fp16", "extra_args": "--prefill 4096", "api_key": True}
-        self.app.open_wizard(model=self.X.installed[0], preset=p)
-        f = self.app.wizard.f
-        self.assertEqual((f["kv"], f["extra"], f["api_key"]), ("fp16", "--prefill 4096", True))
-        self.assertTrue(f["key"])
-
-    def test_a_model_outside_the_catalog_has_no_quant_to_go_back_to(self):
-        m = {"id": "by-hand", "path": "/nonexistent/h.json", "error": None,
-             "cfg": {**self.X.installed[0]["cfg"], "args": list(self.X.installed[0]["cfg"]["args"])}}
-        self.X.installed.append(m)
-        self.X.model_need = lambda _m: {"family": None, "resident": 16 * GiB, "download": 0, "conv_cache": 0,
-                                        "reserve": 0}
-        self.app.open_wizard(model=m)
-        for step in ("family", "model", "quant"):
-            self.assertTrue(self.app.wizard.skipped(step))
-        for _ in range(6):
-            if self.app.wizard:
-                self.keys(27)
-                self.screen()
-
-    def test_a_value_set_by_hand_moves_to_the_next_one_listed(self):
-        self.app.open_wizard(model=self.X.installed[0])
-        wz = self.app.wizard
-        wz.f["ctx"] = 100000
-        wz.cycle("ctx", self.X.CONTEXTS, 1)
-        self.assertEqual(wz.f["ctx"], 131072)
-        wz.f["ctx"] = 100000
-        wz.cycle("ctx", self.X.CONTEXTS, -1)
-        self.assertEqual(wz.f["ctx"], 65536)
-
-    def test_the_keypad_s_enter_is_enter(self):
-        self.keys(ord("4"), 343)
-        self.assertEqual(self.app.overlay["kind"], "confirm")
-
-    def test_help_scrolls_to_its_end_at_80x24(self):
-        self.keys(ord("?"))
-        self.assertNotIn("SYMBOLS", self.screen(80, 24))
-        self.keys(*[258] * 60)
-        self.assertIn("SYMBOLS", self.screen(80, 24))
-
-    def test_long_flags_are_kept_and_their_end_is_seen(self):
-        got = []
-        self.app.ask_input("t", "p", "", got.append, "{}", most=200)
-        flags = "--prefill 4096 --draft-depth 8 --batch-groups 1 --expert-cache-mib 20000"
-        self.keys(*map(ord, flags))
-        self.assertIn("20000", self.screen(80, 24))
-        self.keys(10)
-        self.assertEqual(got, [flags])
-
-    def test_cards_asked_before_the_first_poll_get_their_names_later(self):
-        app = A.App(self.X, Glyphs(True))
-        self.assertEqual([n for _p, n in app.cards()], ["Intel card"] * 2)
-        app.live.poll()
-        app.tick()
-        self.assertEqual([n for _p, n in app.cards()], ["Arc Pro B70"] * 2)
-
-
-class Jobs(unittest.TestCase):
-    def test_failure_is_a_message(self):
-        j = M.Jobs()
-        j.run("boom", lambda say, progress: 1 / 0)
-        for _ in range(100):
-            if not j.busy:
-                break
-            time.sleep(0.01)
-        j.finish()
-        self.assertIn("ZeroDivisionError", j.log[-1][1])
-
-    def test_one_at_a_time(self):
-        j = M.Jobs()
-        self.assertTrue(j.run("a", lambda s, p: time.sleep(0.1)))
-        self.assertFalse(j.run("b", lambda s, p: None))
-
-
-class TuiCleanup(Fixture):
-    """Families=model names, Models=authors only, 4+ cards, no untested/fluff messages."""
-
-    def test_real_catalog_families_and_authors(self):
-        import importlib.machinery
-        import importlib.util
+        self.assertFalse(color_wanted({"NO_COLOR": "1", "TERM": "xterm-256color"}))
+        self.assertFalse(color_wanted({"XEWAY_NO_COLOR": "1", "TERM": "xterm-256color"}))
+        self.assertFalse(color_wanted({"TERM": "dumb"}))
+        g_ascii = Glyphs(False)
+        self.assertEqual(g_ascii.ok, "+")
+        self.assertEqual(g_ascii.no, "x")
+        th = make_textual_theme()
+        self.assertEqual(th.name, "xeway")
+
+    def test_quant_fit_and_planned(self):
+        X = fake_backend()
+        e = X.variants("qwen4")[0]
+        t_iq3, t_q8, t_planned = X.hf_sizes(e)
+        host = X.host_memory()
+        self.assertEqual(M.quant_fit(X, e, t_iq3, host)["sym"], "ok")
+        self.assertEqual(M.quant_fit(X, e, t_q8, host)["gpus"], 2)
+        self.assertEqual(M.quant_fit(X, e, t_planned, host)["short"], "planned")
+
+    def test_artifact_bytes_fit_has_no_share_crash(self):
+        X = fake_backend()
+        e = X.variants("hy4")[0]
+        t = X.hf_sizes(e)[0]
+        ft = M.quant_fit(X, e, t, X.host_memory())
+        self.assertEqual(ft["sym"], "?")
+        self.assertEqual(ft["gpus"], 2)
+
+    def test_wizard_cycle_cards_covers_every_pair(self):
+        """With a model running on xe0+xe1 (3 cards), the Cards step offered only the auto-picked pair;
+        cycle_cards must walk a multi-card row through every set of that many cards and wrap around."""
+        X = fake_backend(True, True, n_cards=3)
+        pcis = [p for p, _ in X._intel_cards()]
+        run = {"pid": 4242, "id": "xeway-q4-iq3", "port": 32124, "host": "0.0.0.0", "cards": pcis[:2],
+               "since": 0, "log": "/tmp/server-q4.log", "config": "/nonexistent/xeway-q4-iq3.json"}
+        X.snapshots = lambda: [{"running": run, "ready": True, "code": 200, "st": {}}]
+        cards = [(p, "Arc Pro B70") for p in pcis]
+        cat = M.Catalog(X)
+        wz = M.Wizard(X, cat, X.host_memory(), cards, X.snapshots())
+        wz.take_group(1)                      # hy4: artifact_bytes_fit, splits across cards
+        wz.take_model_variant(0)
+        wz.take_quant(cat.quants(wz.e)["sizes"][0])
+
+        self.assertEqual(wz.busy(), set(pcis[:2]))
+        self.assertEqual(wz.f["gpus"], 2)
+        first = list(wz.f["cards"])
+        self.assertEqual(sorted(first), sorted([pcis[0], pcis[2]]))     # the auto-pick: xe0 + xe2
+        sets = wz.card_sets(2)
+        self.assertEqual(sets, [[pcis[0], pcis[1]], [pcis[0], pcis[2]], [pcis[1], pcis[2]]])
+
+        seen, cur = [], first
+        for _ in range(4):
+            cur = wz.cycle_cards(cur, 2)
+            seen.append(sorted(cur))
+        self.assertEqual(seen[:3], [sorted([pcis[1], pcis[2]]), sorted([pcis[0], pcis[1]]),
+                                    sorted([pcis[0], pcis[2]])])
+        self.assertEqual(seen[3], seen[0])                               # wrapped around
+        self.assertEqual(len({tuple(s) for s in seen[:3]}), 3)           # all three pairs reached
+
+        self.assertEqual(wz.card_sets(0), [])
+        self.assertEqual(wz.card_sets(4), [])                            # more cards than the machine has
+        self.assertEqual(wz.cycle_cards([pcis[0]], 4), [pcis[0]])         # nothing to cycle to: unchanged
+
+    def test_wizard_helper_row_shows_the_chosen_cards(self):
+        """The helper row must show the cards the wizard holds (layout helper), not re-pick its own."""
+        X = fake_backend(False, False, n_cards=3)
+        pcis = [p for p, _ in X._intel_cards()]
+        cards = [(p, "Arc Pro B70") for p in pcis]
+        cat = M.Catalog(X)
+        wz = M.Wizard(X, cat, X.host_memory(), cards, [])
+        wz.take_group(0)                      # qwen4: one_card, arch qwen -> every layout offered
+        wz.take_model_variant(0)
+        wz.take_quant(cat.quants(wz.e)["sizes"][1])       # Q8_0, not installed -> a new model
+        self.assertIn("helper", wz.layouts())
+        wz.f["layout"], wz.f["gpus"], wz.f["cards"] = "helper", 2, [pcis[2], pcis[0]]
+        rows = [o for o in wz.card_options() if o.get("layout") == "helper"]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["cards"], [pcis[2], pcis[0]])
+        self.assertIn(f"{X.card_name(pcis[2])} + helper card {X.card_name(pcis[0])}", rows[0]["label"])
+
+    def test_live_poll_caches_updates_and_history(self):
+        X = fake_backend()
+        live = M.Live(X)
+        live.poll()
+        v = live.view()
+        self.assertTrue(v["loaded"])
+        self.assertEqual(len(v["snaps"]), 1)
+        self.assertTrue(v["updates"]["loaded"])
+        self.assertEqual(len(live.series("tok", "xeway-q4-iq3")), 1)
+
+    def test_xeway_tui_venv_reexec_handles_symlinked_python(self):
+        """Regression: .tui-venv/bin/python symlinks to /usr/bin/python3, so tui() must compare sys.prefix, not resolved executable."""
+        root = Path(__file__).resolve().parents[1]
+        src = (root / "xeway").read_text(encoding="utf-8")
+        self.assertIn("Path(sys.prefix).resolve() != py.parents[1].resolve()", src)
+        self.assertNotIn("Path(sys.executable).resolve() != py.resolve()", src)
+
+    def test_real_catalog_smoke(self):
         root = Path(__file__).resolve().parents[1]
         loader = importlib.machinery.SourceFileLoader("xeway_tui_catalog_check", str(root / "xeway"))
         spec = importlib.util.spec_from_loader("xeway_tui_catalog_check", loader)
         real_x = importlib.util.module_from_spec(spec)
         loader.exec_module(real_x)
+        cat = M.Catalog(real_x)
+        self.assertGreater(len(cat.groups()), 0)
+        for gk, gt, _ in cat.groups():
+            for e in cat.models(gk):
+                self.assertTrue(M.model_name(e, gt))
 
-        group_titles = {gk: gt for gk, gt, _ in real_x.GROUPS}
-        self.assertEqual(group_titles["qwen38"], "Qwen3.8-Flash-Next")
-        self.assertEqual(group_titles["nemochonk"], "NemoChonk")
-        self.assertEqual(group_titles["glimmer"], "Glimmer 1.5")
-        self.assertEqual(group_titles["qwen4"], "Qwen4-35B-A3B")
-        self.assertNotIn("hy4", group_titles)
-        self.assertNotIn("qwen36", group_titles)
-        families = {e["family"] for e in real_x.CATALOG}
-        self.assertNotIn("hy4-maya", families)
-        for gone in ("qwen36", "qwen36-heretic", "qwen36-apex"):
-            self.assertNotIn(gone, families)
 
-        banned_model_words = ("qwen", "hy4", "nemochonk", "glimmer", "inkling", "sensenova")
-        banned_fluff = ("untested", "unmeasured", "unverified", "experimental", "bring-up",
-                        "two 32 gb", "one 32 gb", "64 gb pc", "tested size", "what is proven")
-        for gk, gt, desc in real_x.GROUPS:
-            for bad in banned_fluff:
-                self.assertNotIn(bad, desc.lower(), (gk, desc))
-        for e in real_x.CATALOG:
-            gtitle = group_titles[e["group"]]
-            author = M.model_name(e, gtitle)
-            self.assertTrue(e.get("author"), e["family"])
-            for mw in banned_model_words:
-                self.assertNotIn(mw, author.lower(), (e["family"], author))
-            for bad in banned_fluff:
-                self.assertNotIn(bad, (e.get("about") or "").lower(), (e["family"], e.get("about")))
-                for qtier, qdesc in (e.get("quants") or {}).items():
-                    self.assertNotIn(bad, qdesc.lower(), (e["family"], qtier, qdesc))
+class TextualAppTests(unittest.TestCase):
+    def _run(self, coro):
+        return asyncio.run(coro)
 
-    def test_unknown_quant_shows_fit_without_untested_warning(self):
-        e = self.X.variants("qwen4")[0]
-        orig = self.X.hf_sizes
-        self.X.hf_sizes = lambda fam, refresh=False: [{**t, "known": False} for t in orig(fam, refresh)]
-        self.keys("3", "RIGHT")
-        for _ in range(50):
-            if (self.app.cat.peek(e) or {}).get("state") == "ok":
-                break
-            time.sleep(0.01)
-        self.keys("RIGHT", "DOWN")
-        out = self.screen(120, 32)
-        self.assertNotIn("tested", out.lower())
-        self.assertIn("runs on 1 card", out)
+    def test_all_six_sections_and_narrow_wide_sizes(self):
+        X = fake_backend(True, True, n_cards=2)
 
-    def test_zero_cards_quant_fit(self):
-        e = self.X.variants("qwen4")[0]
-        t = self.X.hf_sizes(e)[0]
-        self.assertEqual(M.card_counts(self.X, e, 0), [])
-        ft = M.quant_fit(self.X, e, t, {"cards": 0, "vram": 0, "ram": 32 * GiB, "card_vram": 0,
-                                        "vram_use": 0, "ram_use": 24 * GiB})
-        self.assertEqual((ft["sym"], ft["short"]), ("no", "no cards"))
+        async def body():
+            for size in ((80, 24), (132, 38)):
+                app = A.XeWayApp(X, Glyphs(True), start_live=False)
+                app.live.poll()
+                async with app.run_test(size=size) as pilot:
+                    await pilot.pause()
+                    self.assertEqual(app.section, "running")
+                    expected = [
+                        ("2", "installed"),
+                        ("3", "models"),
+                        ("4", "presets"),
+                        ("5", "bench"),
+                        ("6", "log"),
+                        ("1", "running"),
+                    ]
+                    for k, sec in expected:
+                        await pilot.press(k)
+                        await pilot.pause()
+                        self.assertEqual(app.section, sec)
 
-    def test_four_and_eight_cards_draw_cleanly(self):
-        for n in (4, 8):
-            pcis = [(f"0000:0{i + 1}:00.0", f"/sys/{i}") for i in range(n)]
-            self.X._intel_cards = lambda pcis=pcis: list(pcis)
-            self.X.card_name = lambda p, pcis=pcis: f"xe{[c for c, _ in pcis].index(p)}"
-            xcards = [{"pci": pcis[i][0], "idx": i, "name": "Arc Pro B70", "busy": 10.0 + i * 5,
-                       "mem_total": 34e9, "mem_used": 8e9, "power": 60.0, "temp": 55.0 + i,
-                       "link_short": "Gen4 x16"} for i in range(n)]
-            self.X.xpus = lambda stages=None, xcards=xcards: ("xpumd", [dict(c) for c in xcards])
-            self.X.host_memory = lambda cards=None, n=n: {"cards": n, "vram": n * 32 * GiB, "ram": 256 * GiB,
-                                                          "card_vram": 32 * GiB, "vram_use": n * 30.5 * GiB,
-                                                          "ram_use": 240 * GiB}
-            sn = self.X.snapshots()[0]
-            sn["running"]["cards"] = [c for c, _ in pcis]
-            self.X.snapshots = lambda sn=sn: [sn]
-            self.app._cards_cache = None
-            self.app.live.poll()
-            self.app.tick()
-            self.keys("1")
-            for w, h in ((80, 24), (120, 32)):
-                out = self.screen(w, h)
-                self.assertTrue(all(len(line) <= w for line in out.split("\n")), (n, w, h))
-                self.assertIn("RAM", out, (n, w, h))
-                self.assertIn(f"xe{n - 1}", out, (n, w, h))
-            self.assertIn(f"xe0-xe{n - 1}", self.screen(120, 32))
-            if n == 8:
-                self.assertIn("8 GPUs", self.screen(80, 24))
+        self._run(body())
 
-    def test_review_ascii_mode_and_family_row(self):
-        self.X.ple_mode = lambda cfg: "ram"
-        self.X.PLE_MODES = ("disk", "ram")
-        self.X.PLE_WORDS = {"disk": "read from disk", "ram": "held in RAM"}
-        self.app.open_wizard(model=self.X.installed[0])
-        self.app.wizard.f["ple"] = "ram"
-        self.app.wizard.goto("review")
-        utf8_out = self.screen(120, 30)
-        self.assertIn("Family", utf8_out)
-        self.assertIn("Unsloth UD", utf8_out)
-        self.app.g = Glyphs(False)
-        ascii_out = self.screen(100, 30)
-        self.assertTrue(all(ord(c) < 128 for c in ascii_out))
+    def test_multi_card_scaling_8_gpus(self):
+        """AGENTS.md: TUI must scale cleanly to 8 Intel Arc GPUs without truncation crashes."""
+        X = fake_backend(True, True, n_cards=8)
 
-    def test_wizard_cards_scroll_indicator_visible_on_4_cards(self):
-        pcis = [(f"0000:0{i + 1}:00.0", f"/sys/{i}") for i in range(4)]
-        self.X._intel_cards = lambda: list(pcis)
-        self.X.card_name = lambda p: f"xe{[c for c, _ in pcis].index(p)}" if p in [c for c, _ in pcis] else p
-        self.X.LAYOUTS = ("one", "split", "tensor", "replicas", "helper")
-        self.X.LAYOUT_WORDS = {"one": "one card", "split": "layer split", "tensor": "tensor parallel",
-                               "replicas": "a copy per card", "helper": "helper card"}
-        self.app._cards_cache = None
-        self.app.open_wizard(model=self.X.installed[0])
-        out = self.screen(120, 24)
-        self.assertIn("more", out)
-        self.assertNotIn("untested", out.lower())
+        async def body():
+            app = A.XeWayApp(X, Glyphs(True), start_live=False)
+            app.live.poll()
+            async with app.run_test(size=(132, 38)) as pilot:
+                await pilot.pause()
+                cards = list(app.query(XpuCard))
+                self.assertEqual(len(cards), 8)
+
+        self._run(body())
+
+    def test_dashboard_actions_and_router_toggle(self):
+        X = fake_backend(True, True)
+
+        async def body():
+            app = A.XeWayApp(X, Glyphs(True), start_live=False)
+            app.live.poll()
+            async with app.run_test(size=(120, 32)) as pilot:
+                await pilot.pause()
+                await pilot.press("o")
+                await pilot.pause()
+                self.assertIsInstance(app.screen, ConfirmModal)
+                await pilot.click("#btn-on")
+                await pilot.pause()
+                self.assertTrue(X.router["on"])
+                # Jump to server log via 'l'
+                await pilot.press("l")
+                await pilot.pause()
+                self.assertEqual(app.section, "log")
+
+        self._run(body())
+
+    def test_installed_corrupted_update_record_contained(self):
+        X = fake_backend(True, True)
+        X.known_updates = lambda: (_ for _ in ()).throw(ValueError("bad updates json"))
+
+        async def body():
+            app = A.XeWayApp(X, Glyphs(True), start_live=False)
+            app.live.poll()
+            async with app.run_test(size=(120, 32)) as pilot:
+                await pilot.pause()
+                await pilot.press("2")
+                await pilot.pause()
+                self.assertEqual(app.section, "installed")
+                detail = str(app.query_one("#inst-detail").render())
+                self.assertIn("update record error", detail)
+                # Save preset modal
+                await pilot.press("p")
+                await pilot.pause()
+                self.assertIsInstance(app.screen, InputModal)
+                await pilot.click("#btn-ok")
+                await pilot.pause()
+                self.assertTrue(any(c[0] == "save_preset" for c in X.calls))
+
+        self._run(body())
+
+    def test_catalog_filter_does_not_steal_keys_and_installs(self):
+        X = fake_backend(True, True)
+
+        async def body():
+            app = A.XeWayApp(X, Glyphs(True), start_live=False)
+            app.live.poll()
+            async with app.run_test(size=(120, 34)) as pilot:
+                await pilot.pause()
+                await pilot.press("3")
+                await pilot.pause(0.1)
+                self.assertEqual(app.section, "models")
+                # Focus filter input and type characters that are also global shortcuts ('1', 'q', 'n')
+                await pilot.press("/")
+                await pilot.pause()
+                await pilot.press("q", "w", "e", "n")
+                await pilot.pause()
+                self.assertEqual(app.section, "models")  # not hijacked!
+                # Clear filter and install Q8_0 (second row)
+                pane = app.query_one("#models", CatalogPane)
+                pane.query_one("#catalog-filter").value = ""
+                await pilot.pause(0.1)
+                qt = pane.query_one("#cat-quants")
+                qt.focus()
+                qt.move_cursor(row=1)  # Q8_0 (not installed)
+                await pilot.pause()
+                await pilot.press("i")
+                await pilot.pause()
+                self.assertIsInstance(app.screen, ConfirmModal)
+                await pilot.press("escape")
+                await pilot.pause()
+
+        self._run(body())
+
+    def test_logs_many_tabs_wrap_and_filter(self):
+        X = fake_backend(True, True)
+        X.logs = lambda: [(f"srv-{i}", f"/tmp/s{i}.log") for i in range(6)]
+
+        async def body():
+            app = A.XeWayApp(X, Glyphs(True), start_live=False)
+            app.live.poll()
+            async with app.run_test(size=(100, 28)) as pilot:
+                await pilot.pause()
+                await pilot.press("6")
+                await pilot.pause()
+                pane = app.query_one("#log", LogsPane)
+                self.assertEqual(len(pane._sources), 7)  # Activity + 6 server logs
+                pane.select_source("srv-5")
+                await pilot.pause()
+                self.assertEqual(pane._active_name, "srv-5")
+                await pilot.press("w")
+                await pilot.pause()
+                self.assertFalse(pane._wrap)
+                await pilot.press("f")
+                await pilot.pause()
+                self.assertFalse(pane._follow)
+
+        self._run(body())
+
+    def test_unified_wizard_new_model_and_artifact_fit_params(self):
+        """Regression test: artifact_bytes_fit model on Parameters step must NOT crash on missing share/kv."""
+        X = fake_backend(False, False)
+
+        async def body():
+            app = A.XeWayApp(X, Glyphs(True), start_live=False)
+            app.live.poll()
+            async with app.run_test(size=(120, 34)) as pilot:
+                await pilot.pause()
+                e = X.variants("hy4")[0]
+                t = X.hf_sizes(e)[0]
+                app.open_wizard(e=e, t=t)
+                await pilot.pause()
+                self.assertIsInstance(app.screen, WizardScreen)
+                self.assertEqual(app.screen.wz.name, "cards")
+                # Advance from Cards -> Params (artifact_bytes_fit!)
+                await pilot.click("#wiz-btn-next")
+                await pilot.pause()
+                self.assertEqual(app.screen.wz.name, "params")
+                head_txt = str(app.screen.query_one("#wiz-fit-head").render())
+                self.assertIn("Artifact byte placement", head_txt)
+                # Continue through Access -> Review -> Finish
+                for expected_step in ("access", "review", "finish"):
+                    await pilot.click("#wiz-btn-next")
+                    await pilot.pause()
+                    self.assertEqual(app.screen.wz.name, expected_step)
+                # Jump back directly to Cards via step rail!
+                app.screen.wz.goto("cards")
+                await app.screen._render_all()
+                await pilot.pause()
+                self.assertEqual(app.screen.wz.name, "cards")
+
+        self._run(body())
+
+    def test_wizard_full_option_list_walkthrough_no_duplicate_ids(self):
+        """Regression: stepping family -> model -> quant -> cards -> params via OptionList selection must not raise DuplicateIds."""
+        X = fake_backend(False, False)
+
+        async def body():
+            app = A.XeWayApp(X, Glyphs(True), start_live=False)
+            app.live.poll()
+            async with app.run_test(size=(120, 34)) as pilot:
+                await pilot.pause()
+                await pilot.press("n")
+                await pilot.pause()
+                self.assertEqual(app.screen.wz.name, "family")
+                # Select family -> model -> quant -> cards -> params via Enter on OptionList
+                for expected in ("model", "quant", "cards", "params"):
+                    await pilot.press("enter")
+                    await pilot.pause(0.1)
+                    self.assertEqual(app.screen.wz.name, expected)
+                # Step back and forward again to confirm no DuplicateIds on back-navigation either
+                await pilot.press("escape")
+                await pilot.pause()
+                self.assertEqual(app.screen.wz.name, "cards")
+                await pilot.press("enter")
+                await pilot.pause()
+                self.assertEqual(app.screen.wz.name, "params")
+
+        self._run(body())
+
+    def test_wizard_cards_step_c_cycles_through_every_card_set(self):
+        """Regression: with a model running on xe0+xe1 (3 cards), the Cards step offered only the auto-picked
+        pair (xe0+xe2). C on a multi-card row now walks it through every set of that many cards, so xe0+xe1
+        and xe1+xe2 can be chosen too; the row label follows, and the key is unbound off the Cards step."""
+        X = fake_backend(True, True, n_cards=3)
+        pcis = [p for p, _ in X._intel_cards()]
+        run = {"pid": 4242, "id": "xeway-q4-iq3", "port": 32124, "host": "0.0.0.0", "cards": pcis[:2],
+               "since": time.time() - 3700, "log": "/tmp/server-q4.log", "config": "/nonexistent/xeway-q4-iq3.json"}
+        X.snapshots = lambda: [{"running": run, "ready": True, "code": 200, "st": {
+            "activity": {"requests": 11, "in_flight": 0},
+            "machine": {"ram": {"used_gib": 55, "total_gib": 92}},
+            "last_timings": {"prompt_n": 1103, "prompt_per_second": 1226.1,
+                             "predicted_n": 916, "predicted_per_second": 87.3},
+            "vision": {"available": True}}}]
+
+        async def body():
+            app = A.XeWayApp(X, Glyphs(True), start_live=False)
+            app.live.poll()
+            async with app.run_test(size=(120, 34)) as pilot:
+                await pilot.pause()
+                e = X.variants("hy4")[0]
+                app.open_wizard(e=e, t=X.hf_sizes(e)[0])
+                await pilot.pause()
+                screen = app.screen
+                self.assertIsInstance(screen, WizardScreen)
+                wz = screen.wz
+                self.assertEqual(wz.name, "cards")
+                self.assertEqual(wz.busy(), set(pcis[:2]))
+                self.assertTrue(screen.check_action("cycle_cards", ()))
+
+                def row_index(gpus, layout=None):
+                    return next(i for i, o in enumerate(wz.card_options())
+                                if o["gpus"] == gpus and (layout is None or o.get("layout") == layout))
+
+                ol = screen.query_one("#wiz-opt-list", OptionList)
+                ol.highlighted = row_index(2, "split")
+                await pilot.pause()
+                self.assertEqual(sorted(wz.f["cards"]), sorted([pcis[0], pcis[2]]))   # the old auto-pick
+
+                seen = []
+                for _ in range(4):
+                    await pilot.press("c")
+                    await pilot.pause()
+                    seen.append(sorted(wz.f["cards"]))
+                    ol = screen.query_one("#wiz-opt-list", OptionList)
+                    label = str(ol.get_option_at_index(ol.highlighted).prompt)
+                    self.assertIn(" + ".join(X.card_name(c) for c in wz.f["cards"]), label)
+                self.assertEqual(seen[:3], [sorted([pcis[1], pcis[2]]), sorted([pcis[0], pcis[1]]),
+                                            sorted([pcis[0], pcis[2]])])
+                self.assertEqual(seen[3], seen[0])                       # wrapped around
+                self.assertEqual(len({tuple(s) for s in seen[:3]}), 3)    # all three pairs reached
+                self.assertEqual(wz.f["gpus"], 2)
+                self.assertEqual(wz.f["layout"], "split")
+
+                # C on a single-card row changes nothing.
+                before = list(wz.f["cards"])
+                ol = screen.query_one("#wiz-opt-list", OptionList)
+                ol.highlighted = row_index(1)
+                await pilot.pause()
+                await pilot.press("c")
+                await pilot.pause()
+                self.assertEqual(wz.f["cards"], before)
+
+                # Off the Cards step the key is not bound at all.
+                wz.goto("params")
+                await screen._render_all()
+                await pilot.pause()
+                self.assertFalse(screen.check_action("cycle_cards", ()))
+
+        self._run(body())
+
+    def test_wizard_vision_step_no_render_loop_and_video_rows_toggle(self):
+        """Regression: the vision step used to re-render forever. Textual posts Select.Changed
+        when a Select is mounted with an initial value, mount() is deferred past the _suppress
+        guard, and the wf-vision handler re-rendered the body on every Changed — so the
+        Pictures & video choice flashed in and out (~40 renders/second on step entry alone).
+        The step must render once and stay stable, and picking a mode must toggle the video
+        rows in place without re-rendering."""
+        X = fake_backend(False, False)
+
+        async def body():
+            app = A.XeWayApp(X, Glyphs(True), start_live=False)
+            app.live.poll()
+            async with app.run_test(size=(120, 34)) as pilot:
+                await pilot.pause()
+                e = X.variants("qwen4")[0]  # vision-capable family
+                t = X.hf_sizes(e)[0]
+                app.open_wizard(e=e, t=t)
+                await pilot.pause()
+                screen = app.screen
+                self.assertIsInstance(screen, WizardScreen)
+
+                renders = {"n": 0}
+                orig_render = screen._render_step_body
+
+                async def counting_render():
+                    renders["n"] += 1
+                    await orig_render()
+
+                screen._render_step_body = counting_render
+
+                screen.wz.goto("vision")
+                await screen._render_all()
+                await pilot.pause()
+                entry = renders["n"]
+                # Entering the step and waiting must not keep re-rendering on its own.
+                await pilot.pause(0.4)
+                await pilot.pause(0.4)
+                self.assertEqual(renders["n"], entry, "vision step re-rendered on its own")
+
+                sel = screen.query_one("#wf-vision", Select)
+                rows = screen.query_one("#wf-video-rows")
+                self.assertFalse(rows.display)
+                sel.value = "video"  # same reactive assignment a dropdown pick makes
+                await pilot.pause()
+                self.assertEqual(screen.wz.f["vision"], "video")
+                self.assertTrue(rows.display)
+                self.assertEqual(renders["n"], entry, "changing vision must not re-render the step")
+                sel.value = "off"
+                await pilot.pause()
+                self.assertFalse(rows.display)
+                self.assertEqual(renders["n"], entry)
+                # Video sub-selects write through to the wizard state.
+                screen.query_one("#wf-fps", Select).value = 2.0
+                await pilot.pause()
+                self.assertEqual(screen.wz.f["video"]["fps"], 2.0)
+
+        self._run(body())
+
+    def test_unified_wizard_edit_existing_model_and_help_modal(self):
+        X = fake_backend(True, True)
+
+        async def body():
+            app = A.XeWayApp(X, Glyphs(True), start_live=False)
+            app.live.poll()
+            async with app.run_test(size=(120, 34)) as pilot:
+                await pilot.pause()
+                await pilot.press("?")
+                await pilot.pause()
+                self.assertIsInstance(app.screen, HelpModal)
+                await pilot.press("escape")
+                await pilot.pause()
+                # Edit running server in unified wizard
+                await pilot.press("e")
+                await pilot.pause()
+                self.assertIsInstance(app.screen, WizardScreen)
+                self.assertEqual(app.screen.wz.name, "cards")
+                # Verify step rail allows jumping to Review directly when editing existing model
+                self.assertTrue(app.screen._can_jump_to(M.STEPS.index("review")))
+                await pilot.press("ctrl+x")
+                await pilot.pause()
+                self.assertIsInstance(app.screen, ConfirmModal)
+                await pilot.click("#btn-leave")
+                await pilot.pause()
+                self.assertNotIsInstance(app.screen, WizardScreen)
+
+        self._run(body())
+
+    def test_job_banner_progress_bar_determinate_and_indeterminate(self):
+        self.assertEqual(parse_progress_pct("downloading staged pack 64% (136.5/213.5 GB, 85 MB/s)"), 64.0)
+        self.assertEqual(parse_progress_pct("verifying shared tensors.bin 87% (117.0/134.8 GB, 490 MB/s)"), 87.0)
+        self.assertIsNone(parse_progress_pct("writing settings"))
+
+        X = fake_backend(True, True)
+
+        async def body():
+            app = A.XeWayApp(X, Glyphs(True), start_live=False)
+            app.live.poll()
+            async with app.run_test(size=(120, 30)) as pilot:
+                await pilot.pause()
+                banner = app.query_one("#job-banner", JobBanner)
+                banner.refresh_job("installing INT4", "verifying shared tensors.bin 62% (83.5/134.8 GB)", time.time() - 5)
+                await pilot.pause()
+                bar = banner.query_one("#job-bar")
+                self.assertTrue(banner.has_class("active"))
+                self.assertEqual(bar.total, 100)
+                self.assertEqual(bar.progress, 62.0)
+                # Indeterminate when no % is present
+                banner.refresh_job("starting model", "loading takes a few minutes", time.time() - 10)
+                await pilot.pause()
+                self.assertIsNone(bar.total)
+
+        self._run(body())
+
+    def test_self_update_and_format_detail_without_repo(self):
+        X = fake_backend(True, True)
+
+        async def body():
+            app = A.XeWayApp(X, Glyphs(True), start_live=False)
+            app.live.poll()
+            async with app.run_test(size=(100, 30)) as pilot:
+                await pilot.pause()
+                await pilot.press("U")
+                await pilot.pause(0.2)
+                app._tick_ui()
+                self.assertTrue(any("up to date" in m for _, m in app.jobs.log))
+                # Format detail on entry with no repo key
+                e_local = {"family": "local-x", "group": "qwen4", "title": "Local Pack", "arch": "qwen",
+                           "max_ctx": 131072}
+                out = format_model_detail(app, ("qwen4", "Qwen4-35B-A3B", "desc"), e_local, None)
+                self.assertIn("local artifact", out)
+
+        self._run(body())
+
+    def test_start_failure_surfaces_reason_in_toast_and_wizard(self):
+        """Regression: fast X.start() failure (e.g. launch_gap) must surface its exact reason, not clobber the toast."""
+        X = fake_backend(False, True)
+        reason = "cannot start xeway-q4-iq3: /opt/xeway/release/xeway-2.0.0/.venv/bin/python is missing"
+
+        def fail_start(m, allow=(), say=print):
+            say(f"! {reason}")
+            return False
+
+        X.start = fail_start
+
+        async def body():
+            app = A.XeWayApp(X, Glyphs(True), start_live=False)
+            app.live.poll()
+            async with app.run_test(size=(120, 32)) as pilot:
+                await pilot.pause()
+                m = app.model_by_id("xeway-q4-iq3")
+                app.do_start(m, [])
+                await pilot.pause(0.4)
+                app._tick_ui()
+                msg, style, _at = app.jobs.toast
+                self.assertEqual(style, "bad")
+                self.assertIn(".venv/bin/python is missing", msg)
+                # Wizard Finish start failure must also keep the reason in the error toast
+                app.open_wizard(model=m)
+                await pilot.pause()
+                self.assertIsInstance(app.screen, WizardScreen)
+                app.screen.wz.f["save"] = False
+                app.screen.wz.f["start"] = True
+                app.finish_wizard(app.screen)
+                await pilot.pause(0.4)
+                app._tick_ui()
+                msg2, style2, _at2 = app.jobs.toast
+                self.assertEqual(style2, "bad")
+                self.assertIn(".venv/bin/python is missing", msg2)
+
+        self._run(body())
+
+    def test_nemochonk_kv_choices_live_fit_and_reset(self):
+        X = fake_backend(False, True)
+        nc_fam = {"family": "nemochonk-autoround-native", "group": "nemochonk", "author": "XeWay Native",
+                  "title": "NemoChonk Nano 95B-A7B", "arch": "nemochonk", "kind": "native",
+                  "kv_token": 11520, "scores_token": 2048, "seq_gib": 0.118, "fixed_gib": 5.8, "layers": 40,
+                  "max_ctx": 262144, "vision": True}
+        nc_cfg = {"exe": "/r/engine/strata",
+                  "args": ["--native", "/m/nc", "--max-context", "131072", "--kv", "int8"],
+                  "xeway": {"family": "nemochonk-autoround-native", "port": 32125, "network": False}}
+        nc_model = {"id": "xeway-nemochonk-autoround-native", "path": "/nonexistent/nc.json",
+                    "cfg": nc_cfg, "error": None}
+        X.family_of = lambda m: nc_fam if m.get("cfg") is nc_cfg else None
+        X.model_need = lambda m: {"family": nc_fam, "resident": 50 * GiB, "conv_cache": 0, "kv_token": 11520, "reserve": 0}
+        X.kv_token_for = lambda e, kv: (7056 if kv == "int8" else 11520) if (e or {}).get("arch") == "nemochonk" else 11400
+        has_flag = {"ok": True}
+        X.kv_types_for = lambda e, cfg=None: (
+            (("int8", "fp16"), "") if has_flag["ok"] else ((), "NemoChonk's --kv int8 needs a release with nemochonk-kv-int8")
+        )
+        X.arg_of = lambda cfg, flag: (
+            cfg["args"][cfg["args"].index(flag) + 1] if flag in cfg.get("args", [])[:-1] else None
+        )
+
+        wz = M.Wizard(X, M.Catalog(X), X.host_memory(), X._intel_cards(), [], model=nc_model)
+        self.assertEqual(wz.kv_choices(), [None, "int8", "fp16"])
+        self.assertEqual(wz.f["kv"], "int8")
+        self.assertEqual(wz.need()["kv_token"], 7056)
+
+        # Resetting dropdown to "as configured" (None) updates live kv_token to 11520 and emits kv="default"
+        wz.f["kv"] = None
+        self.assertEqual(wz.need()["kv_token"], 11520)
+        self.assertEqual(wz.settings(for_preset=False)["kv"], "default")
+        self.assertNotIn("kv", wz.settings(for_preset=True))
+
+        # Old release without nemochonk-kv-int8 hides dropdown and explains why
+        has_flag["ok"] = False
+        choices, why = wz.kv_modes()
+        self.assertEqual(choices, [None])
+        self.assertIn("nemochonk-kv-int8", why)
 
 
 if __name__ == "__main__":

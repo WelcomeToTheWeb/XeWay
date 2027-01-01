@@ -2,6 +2,7 @@
 whether each quant fits, one background job at a time, and the setup wizard.  `X` is the xeway module (its functions
 do the real work), passed in so the tests can hand over a fake."""
 import collections
+import itertools
 import threading
 import time
 
@@ -22,6 +23,7 @@ class Live:
         self.source = ""
         self.models: list = []
         self.presets: list = []
+        self.updates: dict = {"ku": {}, "rows": [], "errors": [], "loaded": False}
         self.hist = collections.defaultdict(lambda: collections.deque(maxlen=HIST))
         self.updated = 0.0
         self.error = ""
@@ -54,6 +56,7 @@ class Live:
             slow = now - self._slow > 6 or not self.loaded
             models = X.models() if slow else None
             presets = X.presets() if slow else None
+            updates = read_known_updates(X) if slow else None
             rs = X.router_settings()
             router = {"on": rs["on"], "port": rs["port"], "words": X.router_words(),
                       "running": X.router_proc() is not None}
@@ -61,7 +64,7 @@ class Live:
                 self.snaps, self.metrics, self.cards, self.source = snaps, mets, cards, source
                 self.router = router
                 if slow:
-                    self.models, self.presets, self._slow = models, presets, now
+                    self.models, self.presets, self.updates, self._slow = models, presets, updates, now
                 for c in cards:
                     k = c.get("pci", "?")
                     self.hist[("busy", k)].append(c.get("busy"))
@@ -83,7 +86,8 @@ class Live:
         with self.lock:
             return {"snaps": list(self.snaps), "metrics": dict(self.metrics), "cards": list(self.cards),
                     "source": self.source, "models": list(self.models), "presets": list(self.presets),
-                    "updated": self.updated, "error": self.error, "loaded": self.loaded, "router": dict(self.router)}
+                    "updates": dict(self.updates), "updated": self.updated, "error": self.error,
+                    "loaded": self.loaded, "router": dict(self.router)}
 
     def series(self, kind: str, key: str) -> list:
         with self.lock:
@@ -331,21 +335,26 @@ def quant_fit(X, e: dict, t: dict, host: dict) -> dict:
         card_vram = host.get("card_vram")
         ram = host.get("ram_use", 0)
         if not vram or not res:
-            return {"sym": "ok", "style": "ok", "short": "1 card", "words": "can run on 1 card",
+            return {"sym": "?", "style": "warn", "short": "1 card",
+                    "words": "artifact bytes not checked; runtime memory is unmeasured",
                     "gpus": 1, "ctx": 0, "par": 0}
         one_vram = max(0, card_vram - 1.5 * GiB) if card_vram else vram / n_cards
         if res <= one_vram:
-            return {"sym": "ok", "style": "ok", "short": "1 card", "words": "fits on 1 card (VRAM)",
+            return {"sym": "?", "style": "warn", "short": "1 card",
+                    "words": "artifact bytes fit on 1 card; runtime memory is unmeasured",
                     "gpus": 1, "ctx": 0, "par": 0}
         if res <= vram:
             need_n = min(n_cards, max(2, int(-(-res // max(1, one_vram)))))
-            return {"sym": "ok", "style": "ok", "short": f"{need_n} cards",
-                    "words": f"fits on {need_n} cards (VRAM)", "gpus": need_n, "ctx": 0, "par": 0}
+            return {"sym": "?", "style": "warn", "short": f"{need_n} cards",
+                    "words": f"artifact bytes fit on {need_n} cards; runtime memory is unmeasured",
+                    "gpus": need_n, "ctx": 0, "par": 0}
         if res <= vram + ram:
             where = "1 card" if n_cards == 1 else f"{n_cards} cards"
-            return {"sym": "part", "style": "warn", "short": f"{where}+RAM",
-                    "words": f"runs on {where} + RAM", "gpus": n_cards, "ctx": 0, "par": 0}
-        return {"sym": "no", "style": "bad", "short": "too big", "words": "does not fit",
+            return {"sym": "?", "style": "warn", "short": f"{where}+RAM",
+                    "words": f"artifact bytes need {where} + RAM; runtime memory is unmeasured",
+                    "gpus": n_cards, "ctx": 0, "par": 0}
+        return {"sym": "no", "style": "bad", "short": "too big",
+                "words": "artifact bytes do not fit; runtime memory is unmeasured",
                 "gpus": 0, "ctx": 0, "par": 0}
 
     need = need_of(e, t)
@@ -356,6 +365,7 @@ def quant_fit(X, e: dict, t: dict, host: dict) -> dict:
         return {"sym": "no", "style": "bad", "short": "no fit", "words": count_why or "no supported card count",
                 "gpus": 0, "ctx": 0, "par": 0}
     best = None
+    spill = bool(e.get("spill_experts"))
     for n in counts:
         h = X.host_for(host, 1) if n == 1 else {**X.host_for(host, n), "split": True}   # more cards: a layer split
         try:
@@ -364,8 +374,11 @@ def quant_fit(X, e: dict, t: dict, host: dict) -> dict:
         except Exception as ex:                       # odd figures: say so rather than guess
             return {"sym": "no", "style": "bad", "short": "cannot run", "words": str(ex),
                     "gpus": 0, "ctx": 0, "par": 0}
-        ok = ft["fits"] if n == 1 else ft["tier"] < 2
-        cand = {"n": n, "ctx": ctx, "par": par, "ft": ft, "ok": ok and ft["tier"] < 3}
+        if spill:                                    # expert streaming from SSD is this runner's supported tier 2
+            ok = bool(ft["fits"]) and ft["tier"] < 3
+        else:
+            ok = ft["fits"] if n == 1 else ft["tier"] < 2
+        cand = {"n": n, "ctx": ctx, "par": par, "ft": ft, "ok": ok}
         # all in VRAM: the fewest cards (tried first); with part in RAM: the count with the least in RAM, so a quant
         # that spills 3 GiB on two cards is not shown as one card with 30 GiB in RAM (Unsloth UD Q3_K_XL, 12-04)
         better = best is None or not best["ok"] or cand["ft"]["tier"] < best["ft"]["tier"] or (
@@ -385,8 +398,12 @@ def quant_fit(X, e: dict, t: dict, host: dict) -> dict:
             c1, p1 = X.recommend(need, h1)
             f1 = X.fit(need, h1, c1, p1)
             if f1["fits"] and f1["tier"] < 3:
-                alt = (f"; also 1 card ({X.fmt_ctx(c1)} x {p1}" +
-                       (", +RAM)" if f1["tier"] else ")"))
+                if spill:
+                    kind = "" if f1["tier"] == 0 else "+SSD" if f1["tier"] >= 2 else "+RAM"
+                    alt = f"; also 1 card ({X.fmt_ctx(c1)} x {p1}{', ' + kind if kind else ''})"
+                else:
+                    alt = (f"; also 1 card ({X.fmt_ctx(c1)} x {p1}" +
+                           (", +RAM)" if f1["tier"] else ")"))
         except Exception:
             pass
     if not best["ok"]:
@@ -398,6 +415,14 @@ def quant_fit(X, e: dict, t: dict, host: dict) -> dict:
     if ft["tier"] == 0:
         return {"sym": "ok", "style": "ok", "short": where,
                 "words": f"fits on {where} (VRAM): {ctxw} x {chats}{alt}",
+                "gpus": n, "ctx": best["ctx"], "par": best["par"]}
+    if spill:
+        kind = "SSD" if ft["tier"] >= 2 else "RAM"
+        detail = ft.get("words") or ""
+        words = f"runs on {where} + {kind}: {ctxw} x {chats}{alt}"
+        if detail:
+            words += f" ({detail})"
+        return {"sym": "part", "style": "warn", "short": f"{where}+{kind}", "words": words,
                 "gpus": n, "ctx": best["ctx"], "par": best["par"]}
     return {"sym": "part", "style": "warn", "short": f"{where}+RAM",
             "words": f"runs on {where} + RAM: {ctxw} x {chats}{alt}",
@@ -412,6 +437,122 @@ def installed_state(t: dict) -> tuple[str, str]:
     if t.get("installed"):
         return "downloaded", "warn"
     return "not downloaded", "mute"
+
+
+def update_row_error(X, u) -> str | None:
+    """Validate an update row even when an alternate backend did not use xeway's strict reader."""
+    try:
+        validator = getattr(X, "update_row_error", None)
+        if validator is not None:
+            return validator(u)
+        X.update_words(u)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as ex:
+        return str(ex)
+    return None
+
+
+def read_known_updates(X) -> dict:
+    """Read and validate cached Hub update records without letting malformed files crash the UI."""
+    ku, rows, errors, loaded = {}, [], [], False
+    if hasattr(X, "known_updates"):
+        try:
+            if hasattr(X, "_known_updates_partial"):
+                ku, partial_errors = X._known_updates_partial()
+                errors.extend(partial_errors)
+            else:
+                ku = X.known_updates()
+            candidates = ku.get("sizes") or []
+            if not isinstance(candidates, list):
+                raise ValueError("sizes must be an array")
+            loaded = True
+            for candidate in candidates:
+                err = update_row_error(X, candidate)
+                if err:
+                    errors.append(err)
+                else:
+                    rows.append(candidate)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as ex:
+            errors.append(str(ex))
+    return {"ku": ku, "rows": rows, "errors": list(dict.fromkeys(errors)), "loaded": loaded}
+
+
+def fmt_bytes(b, unit: str = "GiB") -> str:
+    if not isinstance(b, (int, float)):
+        return "?"
+    return f"{b / 2 ** 30:.1f} GiB" if unit == "GiB" else f"{b / 1e9:.1f} GB"
+
+
+def fmt_dur(s) -> str:
+    if not isinstance(s, (int, float)) or s < 0:
+        return "?"
+    s = int(s)
+    if s < 60:
+        return f"{s}s"
+    if s < 3600:
+        return f"{s // 60}m"
+    if s < 86400:
+        return f"{s // 3600}h{s % 3600 // 60:02d}m"
+    return f"{s // 86400}d{s % 86400 // 3600}h"
+
+
+def cards_short(X, card_pcis: list) -> str:
+    """Compact GPU list for server rows: xe0, xe1 for up to 3 cards; xe0-xe3 or '4 cards' for 4+."""
+    names = [X.card_name(c) for c in card_pcis]
+    if not names:
+        return "?"
+    if len(names) <= 3:
+        return ", ".join(names)
+    if all(nm.startswith("xe") and nm[2:].isdigit() for nm in names):
+        nums = [int(nm[2:]) for nm in names]
+        if nums == list(range(nums[0], nums[0] + len(nums))):
+            return f"xe{nums[0]}-xe{nums[-1]}"
+    return f"{len(names)} cards"
+
+
+def layout_words(X, p: dict) -> str:
+    lay = p.get("layout") or "one"
+    w = getattr(X, "LAYOUT_WORDS", {}).get(lay, lay)
+    if lay == "split" and p.get("split_at"):
+        w += f" at {p['split_at']}"
+    if lay == "helper" and p.get("helper_mib"):
+        w += f" ({p['helper_mib']} MiB)"
+    return w
+
+
+def split_words(f: dict, n: int | None) -> str:
+    k = f["gpus"]
+    if k <= 2:
+        at = f["split_at"]
+        at = int(at) if str(at or "").isdigit() else None
+        out = str(at or "half")
+        if n:
+            out += f" of {n} (0-{(at or n // 2) - 1} on card 1)"
+        return out
+    pts = [int(x) for x in str(f["split_at"] or "").split(",") if x.strip().isdigit()]
+    if len(pts) != k - 1 and n:
+        pts = [round(n * i / k) for i in range(1, k)]
+        shown = "even"
+    else:
+        shown = ",".join(map(str, pts)) or "even"
+    if not n or len(pts) != k - 1:
+        return shown
+    edges = [0] + pts + [n]
+    return f"{shown} of {n}: " + " | ".join(f"{a}-{b - 1}" for a, b in zip(edges, edges[1:]))
+
+
+def finish_word(wz: "Wizard") -> str:
+    f = wz.f
+    parts = []
+    if wz.m is None:
+        parts.append("Install")
+    elif not f["save"] and not f["start"]:
+        parts.append("Save settings")
+    if f["save"]:
+        parts.append("save preset")
+    if f["start"]:
+        parts.append("start")
+    s = ", ".join(parts)
+    return s[0].upper() + s[1:] if s else "Finish"
 
 
 # ---------------------------------------------------------------------------------------------------- wizard
@@ -712,6 +853,21 @@ class Wizard:
         order = ([first] if first else []) + [c for c in rest if c not in busy] + [c for c in rest if c in busy]
         return order[:n]
 
+    def card_sets(self, k: int) -> list[list[str]]:
+        """Every set of `k` cards, in the machine's card order: what a multi-card row can cycle through."""
+        have = [c for c, _ in self.cards]
+        return [list(cs) for cs in itertools.combinations(have, k)] if 0 < k <= len(have) else []
+
+    def cycle_cards(self, cards: list[str], k: int) -> list[str]:
+        """The next set of `k` cards after `cards`, in the machine's card order, wrapping around: the Cards step's
+        C key walks a multi-card row through every combination, not only the one `pick` chose."""
+        sets = self.card_sets(k)
+        want = sorted(cards)
+        for i, s in enumerate(sets):
+            if sorted(s) == want:
+                return sets[(i + 1) % len(sets)]
+        return sets[0] if sets else list(cards)
+
     def best_card(self) -> str | None:
         """A card no server uses, else the first."""
         busy = {c for sn in self.snaps for c in sn["running"]["cards"]
@@ -730,9 +886,22 @@ class Wizard:
                 need = None
         else:
             need = need_of(self.e, self.t) if self.e and self.t else None
-        if need is not None and self.f.get("images") and (self.e or {}).get("arch", "qwen") == "qwen":
-            res = (getattr(self.X, "IMAGE_RESERVE_MIB", 5632) - 512) * 2 ** 20
-            need = {**need, "reserve": max(need.get("reserve", 0), res)}
+        if need is not None and not (self.e or {}).get("memory_unknown") and hasattr(self.X, "kv_token_for"):
+            eff_kv = (self.f.get("kv") if len(self.kv_choices()) > 1 else
+                      (self.X.arg_of(self.m["cfg"], "--kv")
+                       if self.m is not None and hasattr(self.X, "arg_of") else None))
+            kvt = self.X.kv_token_for(self.e, eff_kv)
+            if kvt is not None:
+                need = {**need, "kv_token": kvt}
+        if need is not None and self.f.get("images"):
+            # The image model's VRAM policy sets what stays free on the text model's card: "none" reserves nothing
+            # (the ladder unloads the text model for an image job), streamed/resident keep the image engine's
+            # minimum/full need free.  This applies to every arch, not only qwen's keep-beside default.
+            img_mib = (self.X.image_reserve_mib_for(self.f.get("img_vram"))
+                       if hasattr(self.X, "image_reserve_mib_for") else 0)
+            if img_mib > 0:
+                res = max(0, img_mib - 512) * 2 ** 20   # host_for already counts the default 512 MiB
+                need = {**need, "reserve": max(need.get("reserve", 0), res)}
         return need
 
     def fit_ok(self, ft: dict | None) -> bool:
@@ -814,8 +983,10 @@ class Wizard:
             for c in sn["running"]["cards"]:
                 by[c].append(sn["running"]["id"])
 
+        models_by_id = {m["id"]: m for m in X.models()} if by else {}
+
         def label(i):
-            m = next((x for x in X.models() if x["id"] == i), None)
+            m = models_by_id.get(i)
             aliases = [a for a in ((m or {}).get("cfg") or {}).get("aliases") or [] if a]
             return aliases[0] if aliases else X.model_label(m, i)[0]
         if 1 in counts:
@@ -862,7 +1033,9 @@ class Wizard:
                     row.update(note=f"first: xeway halves {self.m['id']}", style="warn")
                 out.append(row)
         if "helper" in lays and n > 1:
-            cards = sorted(self.pick(2), key=[c for c, _ in self.cards].index)
+            mine = self.f.get("cards") if self.f.get("layout") == "helper" else None
+            cards = (list(mine) if mine and len(mine) == 2 else
+                     sorted(self.pick(2), key=[c for c, _ in self.cards].index))
             out.append({"gpus": 2, "card": None, "cards": cards, "layout": "helper",
                         "label": f"{X.card_name(cards[0])} + helper card {X.card_name(cards[1])}",
                         **busy(cards)})
@@ -918,11 +1091,24 @@ class Wizard:
             return modes if hasattr(self.X, "ple_mode") and self.X.ple_mode(self.m["cfg"]) else []
         return modes if (self.e or {}).get("ple") else []
 
+    def kv_modes(self) -> tuple[list, str]:
+        """([None, ...supported --kv choices], why_unavailable)."""
+        e = self.e or {}
+        cfg = self.m["cfg"] if self.m is not None else None
+        if hasattr(self.X, "kv_types_for"):
+            types, why = self.X.kv_types_for(e, cfg)
+            return ([None] + list(types) if types else [None]), why
+        if e.get("arch") not in ("qwen", "qwen35moe", "nemochonk"):
+            return [None], ""
+        if e.get("arch") == "nemochonk":
+            if cfg is not None and hasattr(self.X, "release_has") and not self.X.release_has(cfg, "nemochonk-kv-int8"):
+                return [None], "NemoChonk's --kv int8 needs a release with nemochonk-kv-int8"
+            return [None, "int8", "fp16"], ""
+        return [None] + list(getattr(self.X, "KV_TYPES", ())), ""
+
     def kv_choices(self) -> list:
         """None keeps the config's (or the engine's) KV type."""
-        if (self.e or {}).get("arch") not in ("qwen", "qwen35moe"):
-            return [None]
-        return [None] + list(getattr(self.X, "KV_TYPES", ()))
+        return self.kv_modes()[0]
 
     def vision_choices(self) -> list[str]:
         if self.m is not None:
@@ -1073,8 +1259,11 @@ class Wizard:
                 if f.get("cards"):
                     p["cards"] = list(f["cards"])
                     p["gpus"] = len(f["cards"])
-        if f["kv"]:
+        if f["kv"] and len(self.kv_choices()) > 1:
             p["kv"] = f["kv"]
+        elif (not for_preset and self.m is not None and len(self.kv_choices()) > 1 and
+              hasattr(self.X, "arg_of") and self.X.arg_of(self.m["cfg"], "--kv")):
+            p["kv"] = "default"
         if self.ple_choices():
             p["ple"] = f["ple"] or "disk"
         if self.e and self.e.get("vision"):
@@ -1091,7 +1280,11 @@ class Wizard:
         """What Finish will do, step by step: (line, style)."""
         f, out, X = self.f, [], self.X
         if self.m is None and self.t is not None:
-            out.append((f"Download {self.t['label']} ({self.t['download'] / 1e9:.1f} GB) from {self.e['repo']}",
+            e = self.e or {}
+            repo = (self.t.get("prebuilt_repo") or e.get("repo") or e.get("source")
+                    or (e.get("native_pack") or {}).get("repo"))
+            source = f"huggingface.co/{repo}" if repo else "local storage"
+            out.append((f"Download {self.t['label']} ({self.t['download'] / 1e9:.1f} GB) from {source}",
                         "text"))
             need = self.disk()
             if need is not None:
@@ -1110,7 +1303,8 @@ class Wizard:
         if f["save"]:
             out.append((f"Save preset presets/{f['name'] or '?'}.json", "text"))
         if f["start"]:
-            stops = sorted({X.model_label(next((m for m in X.models() if m["id"] == sn["running"]["id"]), None),
+            models_by_id = {m["id"]: m for m in X.models()} if self.snaps else {}
+            stops = sorted({X.model_label(models_by_id.get(sn["running"]["id"]),
                                           sn["running"]["id"])[0] for sn in self.snaps
                             if (self.m and sn["running"]["id"] == self.m["id"]) or
                             (f["gpus"] == 1 and f["card"] in sn["running"]["cards"]) or

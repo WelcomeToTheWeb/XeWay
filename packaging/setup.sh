@@ -89,7 +89,7 @@ PY
         if [ -f "$PREFIX/.installed-files" ]; then
             while IFS= read -r f; do rm -f "$PREFIX/$f"; done < "$PREFIX/.installed-files"
         fi
-        rm -rf "$PREFIX/release" "$PREFIX/.installed-files"
+        rm -rf "$PREFIX/release" "$PREFIX/.tui-venv" "$PREFIX/.installed-files"
         find "$PREFIX" -depth -type d -name __pycache__ -exec rm -rf {} + 2>/dev/null || true
         find "$PREFIX" -depth -type d -empty ! -path "$PREFIX/configs" ! -path "$PREFIX/presets" -delete 2>/dev/null || true
         ok "removed the program and its engines; kept $PREFIX/configs and $PREFIX/presets (--purge removes them)"
@@ -232,6 +232,32 @@ for r in "$SRC"/release/*/; do
     mv "$dst.new" "$dst"
     ok "release $name ($(sed -n 's/^geometry: *//p' "$dst/BUILDINFO"))"
 done
+
+# the terminal UI's Python environment (.tui-venv)
+if [ -f "$PREFIX/xeway_tui/requirements.txt" ]; then
+    TUI_STAMP="py$PYV $(sha256sum "$PREFIX/xeway_tui/requirements.txt" | cut -c1-16)"
+    if [ -x "$PREFIX/.tui-venv/bin/python" ] && [ "$(cat "$PREFIX/.tui-venv/.xeway-stamp" 2>/dev/null || true)" = "$TUI_STAMP" ]; then
+        ok "terminal UI environment (already installed)"
+    else
+        echo "  setting up terminal UI Python environment ..."
+        rm -rf "$PREFIX/.tui-venv.new"
+        python3 -m venv "$PREFIX/.tui-venv.new"
+        WHEELS="$SRC/wheels/py$PYV"
+        if [ -d "$WHEELS" ]; then
+            "$PREFIX/.tui-venv.new/bin/python" -m pip install --quiet --no-index --find-links "$WHEELS" \
+                -r "$PREFIX/xeway_tui/requirements.txt" \
+                || die "installing terminal UI Python packages from the bundled wheels failed"
+        else
+            warn "no bundled Python packages for python $PYV: downloading TUI packages (needs the internet)"
+            "$PREFIX/.tui-venv.new/bin/python" -m pip install --quiet -r "$PREFIX/xeway_tui/requirements.txt" \
+                || die "installing terminal UI Python packages failed"
+        fi
+        echo "$TUI_STAMP" > "$PREFIX/.tui-venv.new/.xeway-stamp"
+        rm -rf "$PREFIX/.tui-venv"
+        mv "$PREFIX/.tui-venv.new" "$PREFIX/.tui-venv"
+        ok "terminal UI environment (.tui-venv)"
+    fi
+fi
 
 # ---------------------------------------------------------------------------------------------------------------------
 # 3. The GPUs, as the engine itself sees them (Level Zero): the one check that tells native and WSL alike

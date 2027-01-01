@@ -136,6 +136,12 @@ if [ "$WHEELS" -eq 1 ]; then
                 --platform manylinux2014_x86_64 --platform any \
                 -r "$S/release/$r/requirements.txt" || die "pip download failed for python $py"
         done
+        if [ -f "$S/xeway_tui/requirements.txt" ]; then
+            python3 -m pip download --quiet --dest "$W" --only-binary=:all: --implementation cp \
+                --python-version "$py" --platform manylinux_2_28_x86_64 --platform manylinux_2_17_x86_64 \
+                --platform manylinux2014_x86_64 --platform any \
+                -r "$S/xeway_tui/requirements.txt" || die "pip download failed for TUI packages (python $py)"
+        fi
         echo "  $(ls "$W" | wc -l) wheels, $(du -sh "$W" | cut -f1)"
     done
 fi

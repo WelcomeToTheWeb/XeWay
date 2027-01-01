@@ -36,6 +36,23 @@ configure)
         fi
         echo "$stamp" > "$r/.venv/.xeway-stamp"
     done
+    if [ -f "$P/xeway_tui/requirements.txt" ]; then
+        tui_stamp="py$PYV $(sha256sum "$P/xeway_tui/requirements.txt" | cut -c1-16)"
+        if [ ! -x "$P/.tui-venv/bin/python" ] || [ "$(cat "$P/.tui-venv/.xeway-stamp" 2>/dev/null)" != "$tui_stamp" ]; then
+            echo "xeway: setting up terminal UI Python environment ..."
+            rm -rf "$P/.tui-venv"
+            python3 -m venv "$P/.tui-venv"
+            if [ -d "$P/wheels/py$PYV" ]; then
+                "$P/.tui-venv/bin/python" -m pip install --quiet --disable-pip-version-check --no-index \
+                    --find-links "$P/wheels/py$PYV" -r "$P/xeway_tui/requirements.txt"
+            else
+                echo "xeway: no bundled packages for Python $PYV: downloading TUI packages"
+                "$P/.tui-venv/bin/python" -m pip install --quiet --disable-pip-version-check \
+                    -r "$P/xeway_tui/requirements.txt"
+            fi
+            echo "$tui_stamp" > "$P/.tui-venv/.xeway-stamp"
+        fi
+    fi
     # the engine finds the GPUs through Level Zero: say it now if it cannot, rather than at the first model start
     dev=$(ls -t "$P"/release/*/engine/xestrata-device 2>/dev/null | head -1 || true)
     if [ -n "$dev" ]; then
@@ -46,7 +63,7 @@ configure)
     echo "xeway: installed. Run 'xeway' (the terminal UI; n sets up a model). Each user's configs: ~/.local/share/xeway"
     ;;
 remove)
-    rm -rf "$P"/release/*/.venv
+    rm -rf "$P"/release/*/.venv "$P/.tui-venv"
     find "$P" -depth -type d -name __pycache__ -exec rm -rf {} + 2>/dev/null || true
     ;;
 *)

@@ -1,0 +1,13 @@
+# SPDX-FileCopyrightText: 2026 the XeWay contributors
+# SPDX-License-Identifier: MIT
+# Pinned Python packages for XeWay's Textual terminal UI (.tui-venv).
+# All packages below are pure-Python (py3-none-any) wheels.
+textual==8.2.8
+rich==15.0.0
+markdown-it-py==4.4.0
+mdit-py-plugins==0.8.0
+mdurl==0.1.2
+linkify-it-py==2.2.3
+Pygments==2.21.1
+platformdirs==4.16.0
+typing_extensions==4.16.0
