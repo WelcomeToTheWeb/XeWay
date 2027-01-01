@@ -13,7 +13,7 @@ const OLD = {monitor: "overview", "monitor/requests": "requests", "monitor/xpus"
 const POINTS = 120;                // the speed charts: two minutes, a point a second
 const LOG_KEEP = 2000;
 const READ_MIN = 256;              // a prompt speed from fewer newly read tokens says little
-const S = {tab: "overview", metrics: null, requests: null, xpu: null, experts: null, expertFlashes: new Map(), about: null, health: null, names: [],
+const S = {tab: "overview", metrics: null, requests: null, xpu: null, experts: null, expertFlashes: new Map(), expertActivity: new Map(), about: null, health: null, names: [],
            dec: [], pre: [], logAt: null, logLines: 0, logBad: 0, logTail: [], shown: null};
 
 // ---------------------------------------------------------------- small helpers
@@ -166,10 +166,23 @@ const expertsOf = (c, i) => {
   const totals = tr("c.expertTotals", "expert totals · no usage ranking");
   return x.tensor ? `${layersOf(c, i)} · ${totals}` : totals;
 };
-// perceptual sqrt heat curve: 0.12 muted grey when unused, rises visibly for active experts, 1.0 VRAM blue at peak
+// high-contrast power curve: 0.04 dark slate when cold, stays deep for low/average use, brightens sharply toward 1.0 VRAM blue at peak
 const expertHeat = (uses, peak, rank, ranked) => uses == null
-  ? Math.max(0.12, 1 - 0.88 * rank / Math.max(1, ranked - 1))
-  : uses > 0 && peak > 0 ? 0.12 + 0.88 * Math.sqrt(Math.min(1, uses / peak)) : 0.12;
+  ? Math.max(0.04, 1 - 0.96 * rank / Math.max(1, ranked - 1))
+  : uses > 0 && peak > 0 ? 0.04 + 0.96 * Math.pow(Math.min(1, uses / peak), 2.2) : 0.04;
+// resting cumulative baseline stays dark and subtle (0.04..0.28) so idle cells fade out and live bursts pop clearly
+const restingHeat = (rate, minRate, peak) => {
+  if (!(peak > 0)) return 0.04;
+  const rel = peak > minRate ? Math.max(0, (rate - minRate) / (peak - minRate)) : 0;
+  return 0.04 + 0.24 * Math.pow(rel, 2.2);
+};
+// live moment-to-moment burst (0..1), subtracting the card's current-tick floor so only the hottest active experts flare bright
+const liveBurst = (use, minUse, hot) => {
+  if (!(hot > 0) || !(use > 0)) return 0;
+  if (hot > minUse) return Math.pow(Math.max(0, use - minUse) / (hot - minUse), 1.8);
+  return 1;
+};
+const ACTIVITY_DECAY = 0.55;
 // 160 cells fill an exact 32 x 5 rectangle with zero trailing holes for any n >= 160; smaller counts align to whole 5-row columns.
 const groupUnits = (units, target = 160) => { const n = units.length; if (!n) return []; const count = n >= target ? target : (n > 5 ? Math.floor(n / 5) * 5 : n); return Array.from({length: count}, (_, k) => units.slice(Math.floor(k * n / count), Math.floor((k + 1) * n / count))); };
 // every grid is five rows: more cells become columns, fewer leave the grid's last rows out
@@ -201,11 +214,39 @@ const linkOf = (c) => (c.link_gen ? `Gen${c.link_gen} x${c.link_width}` : null);
 const bar = (v) => el("div", {class: "bar"}, el("i", {style: {width: Math.max(0, Math.min(100, (v || 0) * 100)) + "%"}}));
 const gauge = (name, v, words) => el("div", {class: "gauge"}, el("span", null, name), bar(v), el("span", null, words));
 
-function dieGroupData(x, units) {
+function advanceExpertActivity(x) {
+  for (const [k, v] of S.expertActivity) {
+    const next = v * ACTIVITY_DECAY;
+    if (next < 0.015) S.expertActivity.delete(k);
+    else S.expertActivity.set(k, next);
+  }
+  if (!x?.known || x.usage !== "counts" || !x.units?.length || !S.expertFlashes.size) return;
+  const nCards = Math.max(1, x.cards?.length || 1);
+  for (let i = 0; i < nCards; i++) {
+    const units = unitsOnCard(x, i);
+    if (!units.length) continue;
+    const groups = groupUnits(units);
+    const newUse = groups.map((group) => groupUse(group, S.expertFlashes));
+    const hot = Math.max(0, ...newUse);
+    if (!(hot > 0)) continue;
+    const minUse = Math.min(...newUse);
+    for (let k = 0; k < groups.length; k++) {
+      const burst = liveBurst(newUse[k], minUse, hot);
+      if (burst > 0) {
+        const key = `${i}:${k}`;
+        S.expertActivity.set(key, Math.max(S.expertActivity.get(key) || 0, burst));
+      }
+    }
+  }
+}
+
+function dieGroupData(x, units, cardIdx = 0) {
   const name = (la) => tr("c.layer", "Layer {n}", {n: la});
   const counts = x.usage === "counts", groups = groupUnits(units), rows = groupRows(groups);
   const totals = groups.map((group) => group.reduce((sum, u) => sum + (u[4] || 0), 0));
-  const peak = Math.max(0, ...totals.map((uses, k) => uses / groups[k].length));
+  const rates = totals.map((uses, k) => uses / groups[k].length);
+  const peak = Math.max(0, ...rates);
+  const minRate = rates.length ? Math.min(...rates) : 0;
   const newUse = counts ? groups.map((group) => groupUse(group, S.expertFlashes)) : null;
   const hot = counts ? Math.max(0, ...newUse) : 0;
   const cut = counts ? flashCut(newUse, hot) : Infinity;
@@ -213,16 +254,23 @@ function dieGroupData(x, units) {
     rows,
     items: groups.map((group, k) => {
       const first = group[0], last = group[group.length - 1], uses = totals[k];
-      const use = counts ? tr("c.expertUses", "{n} uses", {n: fmt(uses)})
+      const delta = counts ? newUse[k] : 0;
+      const use = counts ? tr("c.expertUses", "{n} uses", {n: fmt(uses)}) + (delta > 0 ? ` (+${fmt(delta)})` : "")
         : group.length === 1 ? tr("c.expertRank", "usage rank {n}", {n: fmt(first[3] + 1)})
         : `${tr("c.expertRank", "usage rank {n}", {n: fmt(first[3] + 1)})}–${fmt(last[3] + 1)}`;
       const span = first[0] === last[0] ? name(first[0]) : tr("c.layers", "layers {r}", {r: `${first[0]}–${last[0]}`});
       const label = group.length === 1
         ? `${name(first[0])} · ${tr("c.expertN", "Expert {n}", {n: first[1]})}\n${use}\nVRAM`
         : `${span} · ${tr("c.expertsOf", "{n} of {of} experts", {n: fmt(group.length), of: fmt(x.total)})}\n${use}\nVRAM`;
-      const opacity = counts ? expertHeat(uses / group.length, peak, k, groups.length)
-        : group.length === 1 ? expertHeat(null, 1, first[3], x.units.length) : expertHeat(null, 1, k, groups.length);
-      const flash = counts ? groupFlash(newUse[k], hot, cut) : 0;
+      let opacity;
+      if (counts) {
+        const base = restingHeat(rates[k], minRate, peak);
+        const act = S.expertActivity.get(`${cardIdx}:${k}`) || 0;
+        opacity = Math.min(1, base + act * (1 - base));
+      } else {
+        opacity = group.length === 1 ? expertHeat(null, 1, first[3], x.units.length) : expertHeat(null, 1, k, groups.length);
+      }
+      const flash = counts ? groupFlash(delta, hot, cut) : 0;
       return {label, opacity, flash};
     }),
   };
@@ -262,7 +310,7 @@ function die(i) {
     });
   }
   if (!units.length) return el("span", {class: "none"}, tr("c.noResidentExperts", "No resident experts are reported for this card."));
-  const {rows, items} = dieGroupData(x, units);
+  const {rows, items} = dieGroupData(x, units, i);
   return el("div", {class: "expert-grid expert-groups", role: "list", tabindex: "0",
       style: {gridTemplateRows: `repeat(${rows}, 14px)`},
       "aria-label": tr("c.expertHeatAria", "{n} experts in VRAM. Brighter cells are used more.", {n: fmt(units.length)})},
@@ -271,28 +319,30 @@ function die(i) {
       style: {"--heat": String(opacity), "--flash": String(flash)}})));
 }
 
-function updateDieHeat(cards) {
+function updateDieHeat(cards, withFlashes = false) {
   const x = S.experts;
   if (!x?.known || !x.units?.length) return;
   cards.forEach((c, i) => {
     const grid = document.querySelector(`[data-die="${i}"] .expert-groups`);
     if (!grid) return;
     const units = unitsOnCard(x, i);
-    const {items} = dieGroupData(x, units);
+    const {items} = dieGroupData(x, units, i);
     const cells = grid.children;
     if (cells.length !== items.length) return;
     for (let k = 0; k < items.length; k++) {
       const node = cells[k], {label, opacity, flash} = items[k];
       node.style.setProperty("--heat", String(opacity));
-      node.style.setProperty("--flash", String(flash));
       node.setAttribute("aria-label", label);
       node.dataset.tip = label;
-      if (flash > 0) {
-        node.classList.remove("in-use");
-        void node.offsetWidth;
-        node.classList.add("in-use");
-      } else {
-        node.classList.remove("in-use");
+      if (withFlashes) {
+        node.style.setProperty("--flash", String(flash));
+        if (flash > 0) {
+          node.classList.remove("in-use");
+          void node.offsetWidth;
+          node.classList.add("in-use");
+        } else {
+          node.classList.remove("in-use");
+        }
       }
     }
     const meta = document.querySelector(`[data-meta="${i}"]`);
@@ -300,7 +350,7 @@ function updateDieHeat(cards) {
   });
 }
 
-function renderBoard() {
+function renderBoard(withFlashes = false) {
   const cards = wayCards(), x = S.experts, beside = sideBySide(cards);
   if (!cards.length) return;
   // rebuild the chips only when topology/placement structure or language changes; live expert counts update in place
@@ -323,7 +373,7 @@ function renderBoard() {
       : [el("div", {class: "lane"}, trace(), cards.flatMap((c, i) => (i ? [trace(), chip(c, i)] : [chip(c, i)])), trace())]));
     $("board").classList.toggle("beside", beside);
   } else {
-    updateDieHeat(cards);
+    updateDieHeat(cards, withFlashes);
   }
   cards.forEach((c, i) => {
     document.querySelector(`[data-env="${i}"]`).textContent = [num(c.temp) ? fmt(c.temp) + " °C" : null, num(c.power) ? fmt(c.power) + " W" : null, beside ? linkOf(c) : null].filter(Boolean).join(" · ");
@@ -600,7 +650,8 @@ every(1000, async () => {
   document.querySelectorAll(".expert-group.in-use").forEach((n) => n.classList.remove("in-use"));
   S.experts = await get("api/experts");
   S.expertFlashes = expertUsageDeltas(before, S.experts);
-  try { renderBoard(); } finally { S.expertFlashes = new Map(); }
+  advanceExpertActivity(S.experts);
+  try { renderBoard(true); } finally { S.expertFlashes = new Map(); }
 });
 every(30000, async () => {
   S.health = await get("health"); S.about = await get("api/xeway");

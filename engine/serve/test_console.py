@@ -403,18 +403,34 @@ class Page(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("node"), "node is not installed")
     def test_expert_heat_brightens_with_use_and_keeps_zero_visible(self):
-        line = re.search(r"const expertHeat = .*?;", self.JS, re.S).group(0)
-        calls = "[[null, null, 0, 8], [null, null, 7, 8], [0, 100, 0, 8], [25, 100, 0, 8], [50, 100, 0, 8], [100, 100, 0, 8]]"
-        out = subprocess.run(["node", "-e", f"{line}console.log(JSON.stringify({calls}.map((a) => expertHeat(...a))))"],
-                             capture_output=True, text=True, check=True).stdout
-        best_rank, last_rank, zero, quarter, half, peak = json.loads(out)
-        self.assertEqual((best_rank, last_rank, zero, peak), (1, 0.12, 0.12, 1))
-        # perceptual sqrt curve: active experts visibly brighten above muted cold cells, monotonically to peak
-        self.assertAlmostEqual(quarter, zero + (peak - zero) * 0.5, places=6)
-        self.assertAlmostEqual(half, zero + (peak - zero) * (0.5 ** 0.5), places=6)
+        heat = re.search(r"const expertHeat = .*?;", self.JS, re.S).group(0)
+        rest = re.search(r"const restingHeat = .*?\n\};", self.JS, re.S).group(0)
+        burst = re.search(r"const liveBurst = .*?\n\};", self.JS, re.S).group(0)
+        script = "\n".join((heat, rest, burst, """
+const h = [[null, null, 0, 8], [null, null, 7, 8], [0, 100, 0, 8], [25, 100, 0, 8], [50, 100, 0, 8], [100, 100, 0, 8]].map((a) => expertHeat(...a));
+const r = [restingHeat(10, 10, 100), restingHeat(55, 10, 100), restingHeat(100, 10, 100)];
+const b = [liveBurst(0, 0, 100), liveBurst(50, 50, 200), liveBurst(125, 50, 200), liveBurst(200, 50, 200)];
+console.log(JSON.stringify({h, r, b}));
+"""))
+        out = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout
+        got = json.loads(out)
+        best_rank, last_rank, zero, quarter, half, peak = got["h"]
+        self.assertEqual((best_rank, zero, peak), (1, 0.04, 1))
+        self.assertAlmostEqual(last_rank, 0.04, places=6)
+        # steep contrast curve: low/mid cumulative use stays dim so live peak bursts stand out dramatically
         self.assertLess(zero, quarter)
-        self.assertLess(quarter, half)
+        self.assertLess(quarter, 0.12)
+        self.assertLess(half, 0.30)
         self.assertLess(half, peak)
+        # resting baseline fades out to a low ceiling (0.04..0.28)
+        self.assertAlmostEqual(got["r"][0], 0.04, places=6)
+        self.assertLess(got["r"][1], 0.12)
+        self.assertAlmostEqual(got["r"][2], 0.28, places=6)
+        # live burst subtracts background floor and peaks sharply at 1.0
+        self.assertEqual(got["b"][0], 0)
+        self.assertEqual(got["b"][1], 0)
+        self.assertLess(got["b"][2], 0.35)
+        self.assertAlmostEqual(got["b"][3], 1.0, places=6)
 
     @unittest.skipUnless(shutil.which("node"), "node is not installed")
     def test_only_new_expert_use_counts_towards_a_flash(self):
@@ -490,7 +506,7 @@ console.log(JSON.stringify([
         self.assertIn(
             ".die .expert-group.in-use{position:relative;z-index:1;animation:expert-use "
             "calc(.55s + .55s * var(--flash,1)) ease-out}", self.CSS)
-        self.assertIn("@keyframes expert-use{0%{filter:brightness(calc(1.2 + .6 * var(--flash,1)))", self.CSS)
+        self.assertIn("@keyframes expert-use{0%{filter:brightness(calc(1.25 + .75 * var(--flash,1)))", self.CSS)
         self.assertIn("100%{filter:brightness(1);", self.CSS)
         reduced = self.CSS.split("@media (prefers-reduced-motion:reduce){", 1)[1]
         self.assertIn(".die .expert-group.in-use{animation:none;"
