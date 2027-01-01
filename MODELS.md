@@ -50,11 +50,9 @@ and VRAM sizes. NVIDIA and AMD are out of scope. See the
 | [Hy4.1-Flash (AngelSlim)](#hy41-flash-angelslim) | `engine/` (`xeway-1.3.2-hy41`, BUILDINFO `hy4flash`, `hy4flash-mtp`) | 1–3+ (dynamic 1..N fit) | 64–96 GB+ | 23–26 tok/s (3× B70 MTP; up to 43 tok/s warm); 20–22 tok/s base | 321–397 tok/s (3× B70); 40–98 tok/s (2× B70) | blocked: no pinned projector (image gen ✓) | 128K verified (1M metadata) |
 | [NemoChonk Nano](#nemochonk-nano) | `engine/` (1.2.0+) | 2 | 16 GB+ | 79–93 tok/s (MTP; +5–13% in 1.3.0) | 2,146–2,929 tok/s | — | 128K |
 | [Muse Glimmer 1.5](#muse-glimmer-15-experimental) (experimental) | `engine/` (1.3.0, BUILDINFO `glimmer`) | 1–2 | 32 GB+ | 31–35 tok/s base, 36–48 tok/s (DFlash2) | 1,370–1,510 tok/s (19K–125K) | images + video (GPU/dynamic) | 128K verified (1M metadata) |
-| [Inkling-2-Mini](#inkling-2-mini) | `engine/` | 1 | 16 GB+ | 26–29 tok/s | 150–171 tok/s | — | 32K |
-| [SenseNova-Loop-9B](#sensenova-loop-9b) | `engine/` | 1 | 16 GB+ | not measured | not measured | images | 512K |
 | [GLM-5.3-Flash](#glm-53-flash-experimental) (experimental) | `engine/` | 2 | 96 GB | 13 tok/s | 152 tok/s | — | — |
 
-\* Vision on Flash-Next needs a variation that ships a vision encoder (Swift 1.5, ISTA-DASLab, DavidAU, huihui Swift,
+\* Vision on Flash-Next needs a variation that ships a vision encoder (Swift 1.5, ISTA-DASLab, huihui Swift,
 Unsloth UD — its repository now ships `mmproj-BF16.gguf` — and huihui-ai's copies, whose repository ships
 `mmproj-Qwen3.8-Flash-Next-BF16.gguf` and `mmproj-Swift-Qwen3.8-Flash-Next-BF16.gguf`).
 
@@ -335,21 +333,6 @@ Thinks much shorter (-63% thinking tokens, 1.8x sooner answers by its authors' n
 | IQ3_XXS | 76.0 GB | 43.9 GiB | ~ 256K × 1 | ✓ 128K × 4 | 3-bit i-quant: 75.8 GB, 60 GB |
 | IQ3_S | 83.7 GB | 51.2 GiB | ~ 256K × 1 | ✓ 128K × 4 | 3.5-bit, matches the full model: 83.6 GB, 62 GB |
 | IQ3_S_G8 | 84.4 GB | 51.8 GiB | ~ 256K × 1 | ✓ 128K × 4 | untested size |
-
-### Qwen3.8-Flash-Next (DavidAU Turbo Brilliance, abliterated GSQ-RCO)
-
-`davidau-turbo` · by SC117's abliterated GSQ-RCO quant, with DavidAU's Turbo Brilliance model card · [huggingface.co/DavidAU/Qwen3.8-Flash-Next-Abliterated-Uncensored-Turbo-Brilliance-50x-Reasoning-Instruct-GSQ-RCO-GGUF](https://huggingface.co/DavidAU/Qwen3.8-Flash-Next-Abliterated-Uncensored-Turbo-Brilliance-50x-Reasoning-Instruct-GSQ-RCO-GGUF) · Apache-2.0
-
-Refusals removed (abliteration): far fewer refusals and reduced safety filtering, so check what it writes. Its reasoning/instruct modes and AI constructs are prompt text from its model card; reads pictures.
-
-✓ Vision · ✓ Video · ✓ Image gen · ✓ MTP drafts · ✓ Batching
-
-| Quant | Download | In memory | 1 card | 2 cards | Notes |
-| --- | ---: | ---: | --- | --- | --- |
-| IQ3_S | 83.9 GB | 51.3 GiB | ~ 256K × 1 | ✓ 128K × 4 | 3.5-bit, matches the full model, needs a 64 GB PC: 83.9 GB, 62 GB |
-
-Its repository also publishes a 93.7 GB `UD-IQ4_XS`, which XeWay does not offer: this family is catalogued at `IQ3_S`
-only, so nobody downloads a size the catalog has never run.
 
 ### Qwen3.8-Flash-Next (ISTA-DASLab GSQ-RCO)
 
@@ -688,66 +671,6 @@ The generated Q4_0/BF16-selector pack is 1,709,249,536 bytes (verified after con
 (`tools/make_release.sh` with automatic `glimmer`/`glimmer-dflash` `BUILDINFO` detection, 540/540 `MANIFEST.sha256`),
 normal `xeway` lifecycle, 125.5K needle recall, cold-restart cache restore, and mixed-modality soak are all qualified;
 full evidence and signed-off release-gate checklist are in `docs/MUSE_GLIMMER_1_5_IMPLEMENTATION.md`.
-
-## Inkling-2-Mini
-
-1.8B active parameters out of 128 experts, with a 3-pass loop and a 32K context. A thinking model: give it enough
-`max_tokens`, or the answer ends up in `reasoning_content`.
-
-### Inkling-2-Mini (QSA)
-
-`inkling-qsa` · by Thinking Machines; .strata by strata-engine; QSA indexer by tamanekokoro · [huggingface.co/strata-engine/Inkling-2-Mini-Strata](https://huggingface.co/strata-engine/Inkling-2-Mini-Strata) · Apache-2.0
-
-1.8B active of 128 experts, a 3-pass loop, hybrid attention; the block-sparse QSA indexer makes long chats faster, though it may miss details far back. Text only, 32K context.
-
-– Vision · – Video · – Image gen · – MTP drafts · ✓ Batching
-
-| Quant | Download | In memory | 1 card | Notes |
-| --- | ---: | ---: | --- | --- |
-| SQ-10 | 10.5 GB | 9.8 GiB | ✓ 32K × 8 | 2- and 3-bit experts, the smallest: 10.5 GB, 14.3 GiB of card |
-| SQ-15 | 14.3 GB | 13.4 GiB | ✓ 32K × 8 | 4- and 5-bit experts, the middle: 14.3 GB, 17.9 GiB of card |
-| SQ-20 | 19.3 GB | 18.0 GiB | ✓ 32K × 8 | NVFP4 and MXFP8 experts as published, the largest: 19.3 GB, 22.5 GiB of card |
-
-### Inkling-2-Mini
-
-`inkling` · by Thinking Machines; .strata by strata-engine · [huggingface.co/strata-engine/Inkling-2-Mini-Strata](https://huggingface.co/strata-engine/Inkling-2-Mini-Strata) · Apache-2.0
-
-The same model without the QSA indexer: exact recall of many facts at once is better here than with it. Text only, 32K context.
-
-– Vision · – Video · – Image gen · – MTP drafts · ✓ Batching
-
-| Quant | Download | In memory | 1 card | Notes |
-| --- | ---: | ---: | --- | --- |
-| SQ-10 | 10.5 GB | 9.8 GiB | ✓ 32K × 3 | 2- and 3-bit experts: 10.5 GB, 14.3 GiB of card |
-| SQ-15 | 14.3 GB | 13.4 GiB | ✓ 32K × 3 | 4- and 5-bit experts: 14.3 GB, 17.9 GiB of card |
-| SQ-20 | 19.3 GB | 18.0 GiB | ✓ 32K × 3 | NVFP4 and MXFP8 experts as published: 19.3 GB, 22.5 GiB of card |
-
-**Needs:** one card with enough VRAM for the size (all of it stays on the card); RAM use is under 1 GB.
-
-**Measured** (SQ-20, 1 card, 32K × 4): decode 25.8–29 tok/s alone, 59 tok/s in total with 4 chats; prefill
-150–171 tok/s. It holds 23.1 GiB of VRAM and 0.3 GiB of RAM.
-
-## SenseNova-Loop-9B
-
-A 9B dense model whose 32-layer block runs in a loop 56 times, with QSA sparse attention, 512K context, text and
-pictures.
-
-### SenseNova-Loop-9B (QSA)
-
-`sensenova-loop-qsa` · by SenseNova (Apache-2.0); the QSA GGUFs by MistVVK · [huggingface.co/MistVVK/SenseNova-Loop-9B-QSA-GGUF](https://huggingface.co/MistVVK/SenseNova-Loop-9B-QSA-GGUF) · Apache License 2.0
-
-9B dense, 32 layers run 56 times with two-stream mHC; block-sparse QSA attention; text and images, up to 512K context. The plain serve path: one request at a time is what is proven.
-
-✓ Vision · – Video · – Image gen · – MTP drafts · ✓ Batching
-
-| Quant | Download | In memory | 1 card | 2 cards | Notes |
-| --- | ---: | ---: | --- | --- | --- |
-| Q4_K_M | 6.0 GB | 5.6 GiB | ✓ 32K × 2 | ✓ 128K × 1 | 4-bit, with QSA indexers: 6.0 GB |
-| Q5_K_M | 6.8 GB | 6.3 GiB | ✓ 32K × 2 | ✓ 128K × 1 | 5-bit: 6.8 GB |
-| Q8_0 | 9.9 GB | 9.3 GiB | ✓ 32K × 2 | ✓ 128K × 1 | 8-bit: 9.9 GB |
-| BF16 | 18.6 GB | 17.3 GiB | ✓ 32K × 2 | ✓ 128K × 1 | the unquantized weights: 18.6 GB |
-
-**Needs:** one card with 16 GB or more. Not benchmarked on the reference machine.
 
 ## GLM-5.3-Flash (experimental)
 

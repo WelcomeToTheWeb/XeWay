@@ -127,7 +127,7 @@ class NemoChonkKvInt8Test(unittest.TestCase):
 
         m_new = self._make_config(self.rel_new)
         types_new, why_new = X.kv_types_for(e, m_new["cfg"])
-        self.assertEqual(types_new, ("int8", "fp16"))
+        self.assertEqual(types_new, ("fp16", "int8"))
         self.assertEqual(why_new, "")
 
         cards = [("0000:03:00.0", "Arc Pro B70"), ("0000:07:00.0", "Arc Pro B70")]
@@ -137,7 +137,7 @@ class NemoChonkKvInt8Test(unittest.TestCase):
              mock.patch.object(X, "host_memory", return_value=host):
             X.save_extras(m_new, kv="int8")
             self.assertEqual(X.arg_of(m_new["cfg"], "--kv"), "int8")
-            with self.assertRaisesRegex(ValueError, "int8, fp16"):
+            with self.assertRaisesRegex(ValueError, "fp16, int8"):
                 X.save_extras(m_new, kv="q4_0")
             self.assertEqual(X.arg_of(json.loads(Path(m_new["path"]).read_text()), "--kv"), "int8")
             X.save_extras(m_new, kv="fp16")

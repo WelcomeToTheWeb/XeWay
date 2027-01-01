@@ -141,6 +141,32 @@ class AttachOnTurnOn(unittest.TestCase):
         self.assertEqual(X.vision_mode(cfg), "images")
         self.assertEqual(cfg["vision"]["video"]["enabled"], False)   # the block stays, video off
 
+    def test_glimmer_offers_video_and_accepts_600_frames(self):
+        glimmer = X.variant("glimmer-unsloth")
+        mm = self.models / Path(glimmer["mmproj"]["path"]).name
+        mm.write_bytes(b"encoder")
+        self.assertEqual(self.modes(glimmer), (list(X.VISION_MODES), ""))
+        cfg = self.save("video", fam=glimmer, video={"fps": 2.0, "max_frames": 600, "frame_tokens": 256})
+        self.assertEqual(cfg["vision"]["video"]["max_frames"], 600)
+        self.assertEqual(X.vision_mode(cfg), "video")
+
+    def test_native_pack_attachable_vision_respects_family_vision_cfg_and_video(self):
+        pack = self.dir / "packs" / "nc-pack"
+        pack.mkdir(parents=True)
+        (pack / "vision.bin").write_bytes(b"vbin")
+        (pack / "vision.txt").write_text("vtxt")
+        (pack / "xeway_model.json").write_text(json.dumps({
+            "format": "xeway-native-nemochonk-v1",
+            "vision": {"status": "ready", "file": "vision.bin", "index": "vision.txt"},
+        }))
+        cfg = {"exe": str(self.engine / "strata"), "args": ["--native", str(pack)],
+               "xeway": {"family": "nemochonk-autoround-native"}}
+        sec = X.attachable_vision(cfg, X.variant("nemochonk-autoround-native"))
+        self.assertIsNotNone(sec)
+        self.assertEqual(sec["max_tokens"], 2116)
+        self.assertEqual(sec["mmproj"], str(pack / "vision.bin"))
+        self.assertNotIn("video", sec)
+
 
 if __name__ == "__main__":
     unittest.main()

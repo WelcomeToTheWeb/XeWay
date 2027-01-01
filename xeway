@@ -2217,23 +2217,6 @@ CATALOG = [
                 "IQ3_XXS": "3-bit i-quant", "IQ3_S": "3.5-bit"},
      "mmproj": {"repo": "ukisai/Swift-1.5-Qwen3.8-Flash-Next-GSQ-RCO-GGUF",
                 "path": "mmproj-Swift-Qwen3.8-Flash-Next-BF16.gguf", "size": 907543520}},
-    # DavidAU's "Turbo Brilliance" card on SC117's abliterated GSQ-RCO quant (one size, IQ3_S); its modes are prompts,
-    # not weights.  Before qwen-gsq: its files are named Qwen3.8-Flash-Next-GSQ-RCO-abliterated-*, which qwen-gsq's
-    # "match" would also take.
-    {"family": "davidau-turbo", "group": "qwen38", "author": "DavidAU (Turbo Brilliance)",
-     "arch": "qwen", "kind": "gguf",
-     "title": "Qwen3.8-Flash-Next (DavidAU Turbo Brilliance, abliterated GSQ-RCO)",
-     "by": "SC117's abliterated GSQ-RCO quant, with DavidAU's Turbo Brilliance model card", "engine": "qwen",
-     "about": "abliterated GSQ-RCO quant with Turbo Brilliance model card; vision",
-     "repo": "DavidAU/Qwen3.8-Flash-Next-Abliterated-Uncensored-Turbo-Brilliance-50x-Reasoning-Instruct-GSQ-RCO-GGUF",
-     "pattern": r"^Qwen3\.8-Flash-Next-GSQ-RCO-abliterated-(?P<tier>IQ3_S)-(?P<i>\d{5})-of-(?P<n>\d{5})\.gguf$",
-     "dir": "davidau-Qwen3.8-Turbo-GSQ-RCO-{tier}", "pack": "davidau-turbo-gsq-rco-{tl}", "pack_args": [],
-     "id": "xeway-davidau-turbo-{tl}", "ple": 26.8, "kv_token": 13.7e3, "seq_gib": 0.15, "max_ctx": 262144,
-     "vision": True, "match": "GSQ-RCO-abliterated", "license": "Apache-2.0",
-     "quants": {"IQ3_S": "3.5-bit"},
-     "mmproj": {"repo": "DavidAU/Qwen3.8-Flash-Next-Abliterated-Uncensored-Turbo-Brilliance-50x-Reasoning-Instruct-"
-                        "GSQ-RCO-GGUF",
-                "path": "mmproj-Qwen3.8-Flash-Next-BF16.gguf", "size": 907543008}},
     {"family": "qwen-gsq", "group": "qwen38", "author": "ISTA-DASLab",
      "title": "Qwen3.8-Flash-Next (ISTA-DASLab GSQ-RCO)", "arch": "qwen",
      "kind": "gguf", "by": "Qwen; GSQ-RCO quants by ISTA-DASLab", "engine": "qwen",
@@ -2555,7 +2538,8 @@ CATALOG = [
      "id": "xeway-hy41flash-autoround-native", "tier": "MXFP4",
      "resident_bytes": 86675581236, "size_bytes": 156065753704,
      "ple": 0, "kv_token": 41500, "seq_gib": 0.02, "max_ctx": 1048576, "max_par": 1, "needs": "hy4flash",
-     "vision": True, "match": "Hy4.1-flash-MXFP4-AutoRound-native", "license": "Tencent Hy License 1.0",
+     "vision": True, "vision_cfg": {"gpu": False, "max_tokens": 4096, "min_tokens": 4},
+     "match": "Hy4.1-flash-MXFP4-AutoRound-native", "license": "Tencent Hy License 1.0",
      "quants": {
          "MXFP4": "Lossless MXFP4 (primary): checkpoint MXFP4 experts (E2M1 + E8M0/32, 4.25 bpw), Q8_0 dense/embed/head, Q8_0 streamed Engram (67.3 GB), DFly2.1 drafter (9/9 q0..q8)",
          "INT3": "Mixed INT3 (MSE-clipped): lossless MXFP4 boundary layers & sparse/DFly down_proj, MSE-clipped AutoRound3 middle layers (3.25 bpw), Q8_0 dense/Engram, DFly2.1 (40/40 tools, 9/9 q0..q8)",
@@ -2722,55 +2706,6 @@ CATALOG = [
              GLIMMER_MMPROJ: (3852786720, "96ae317bb6741636efe642451abe709c223b6d435977b0ba3134e0483ad2f057"),
              GLIMMER_DFLASH: (1883987232, "06617fd223cfaaa9ced6eb06d926a63e28b91f3ddfe9601de39933203f0e4be9")},
      "quants": {"UD-Q4_K_XL": "4-bit dynamic quant"}},
-    # ---- Inkling-2-Mini (Thinking Machines, Apache-2.0): the engine's .strata path (setup.py 1530-1558, 1606-1621):
-    #      the pack is one .strata file, its tokenizer.json and chat_template.jinja go beside it, and the QSA variant
-    #      adds tamanekokoro's indexer.  "card_gb" is the engine's measured card that holds every expert at 32K.
-    {"family": "inkling-qsa", "group": "inkling", "author": "strata-engine (QSA)",
-     "title": "Inkling-2-Mini (QSA)", "arch": "inkling2",
-     "kind": "strata", "by": "Thinking Machines; .strata by strata-engine; QSA indexer by tamanekokoro",
-     "engine": "inkling-qsa", "plain": True,
-     "about": "1.8B active of 128 experts, 3-pass loop with block-sparse QSA attention; text only, 32K context",
-     "repo": "strata-engine/Inkling-2-Mini-Strata", "qsa": True, "max_context": 32768, "card_gb": True,
-     "pattern": r"^Inkling-2-Mini-(?P<tier>SQ-\d+)\.strata$",
-     "dir": "inkling-{tl}", "pack": None, "pack_args": [], "id": "xeway-inkling-{tl}",
-     "ple": 0, "kv_token": 8192, "seq_gib": 0.0, "max_ctx": 32768, "max_par": 8, "vision": False,
-     "match": "Inkling-2-Mini", "tokenizer": "tokenizer.json", "license": "Apache-2.0",
-     "parts": [("strata-engine/Inkling-2-Mini-Strata", "tokenizer.json", 26178678,
-                "7f332727f9a3f093dd452a39cc978e6757627e5dad1b0673aa4e75174f236dd6"),
-               ("strata-engine/Inkling-2-Mini-Strata", "chat_template.jinja", 6868,
-                "53a9035f3255945704b5857657cfb00c1165090c0641c4f782a0cbf268cc16dc"),
-               ("tamanekokoro/Inkling-2-Mini-QSA-Indexer", "inkling2-qsa-indexer-v3.bin", 23601344,
-                "b1d68173617821a7ce4a110c3ce3a4335fdce331b8d217f1d17517302c2725f7")],
-     "quants": {"SQ-20": "NVFP4 / MXFP8 experts", "SQ-15": "4- and 5-bit experts", "SQ-10": "2- and 3-bit experts"}},
-    {"family": "inkling", "group": "inkling", "author": "strata-engine",
-     "title": "Inkling-2-Mini", "arch": "inkling2", "kind": "strata",
-     "by": "Thinking Machines; .strata by strata-engine", "engine": "inkling", "plain": True,
-     "about": "1.8B active of 128 experts, 3-pass loop, full attention; text only, 32K context",
-     "repo": "strata-engine/Inkling-2-Mini-Strata", "qsa": False, "max_context": 32768, "card_gb": True,
-     "pattern": r"^Inkling-2-Mini-(?P<tier>SQ-\d+)\.strata$",
-     "dir": "inkling-{tl}", "pack": None, "pack_args": [], "id": "xeway-inkling-{tl}",
-     "ple": 0, "kv_token": 37888, "seq_gib": 0.0, "max_ctx": 32768, "max_par": 8, "vision": False,
-     "match": "Inkling-2-Mini", "tokenizer": "tokenizer.json", "license": "Apache-2.0",
-     "parts": [("strata-engine/Inkling-2-Mini-Strata", "tokenizer.json", 26178678,
-                "7f332727f9a3f093dd452a39cc978e6757627e5dad1b0673aa4e75174f236dd6"),
-               ("strata-engine/Inkling-2-Mini-Strata", "chat_template.jinja", 6868,
-                "53a9035f3255945704b5857657cfb00c1165090c0641c4f782a0cbf268cc16dc")],
-     "quants": {"SQ-20": "NVFP4 / MXFP8 experts", "SQ-15": "4- and 5-bit experts", "SQ-10": "2- and 3-bit experts"}},
-    # ---- SenseNova-Loop-9B (SenseNova, Apache-2.0): 9B dense, 32 layers executed 56 times (two-stream mHC), block-
-    #      sparse QSA indexers trained into the GGUFs (setup.py 1762-1770 + SENSENOVA_QSA_FILES): 512K context, text
-    #      and images (the base repository's F16 vision encoder).  The plain serve path, no pack.
-    {"family": "sensenova-loop-qsa", "group": "sensenova", "author": "MistVVK (QSA)",
-     "title": "SenseNova-Loop-9B (QSA)", "arch": "sensenova",
-     "kind": "gguf", "by": "SenseNova (Apache-2.0); the QSA GGUFs by MistVVK", "engine": "sensenova-loop-qsa", "plain": True,
-     "about": "9B dense, 32-layer loop (56 passes), QSA attention, vision, up to 512K context",
-     "repo": "MistVVK/SenseNova-Loop-9B-QSA-GGUF",
-     "pattern": r"^(?P<tier>Q4_K_M|Q5_K_M|Q8_0|BF16)-qsa\.gguf$",
-     "dir": "mistvvk-SenseNova-Loop-9B-QSA-{tier}", "pack": None, "pack_args": [],
-     "id": "xeway-sensenova-{tl}", "ple": 0, "kv_token": 57344, "seq_gib": 0.0, "max_ctx": 524288, "max_par": 4,
-     "vision": True, "match": "SenseNova-Loop-9B", "tokenizer": "gguf", "license": "Apache License 2.0",
-     "quants": {"Q4_K_M": "4-bit with QSA indexers", "Q5_K_M": "5-bit", "Q8_0": "8-bit", "BF16": "unquantized"},
-     "mmproj": {"repo": "sensenova/SenseNova-Loop-9B-GGUF", "path": "mmproj-SenseNova-Loop-9B-F16.gguf",
-                "size": 918165984, "sha256": "1bb6afd085020f555b3dca73b6d2139f3a7b28455228b0f07285d0f0ebc61481"}},
     # ---- DeepSeek-V4.1-Flash-1214 (arch "deepseek41", the plain path): the capability contract and every open row are
     #      in docs/DEEPSEEK_V41_FLASH_1214_IMPLEMENTATION.md.  One chat at a time (the engine's DS4.1 block has no batch
     #      slots), pictures not yet (plain_generate.cpp's --vision allowlist), the DSpark draft not yet (no --draft
@@ -2888,13 +2823,11 @@ CATALOG = [
 ]
 # The wizard's first screen: the families, in the order the engine's own ladder puts them (setup.py's FIRST_CHOICE,
 # 1911-1928: Inkling's step, SenseNova's, then the Qwen3.8 line; Hy4 is XeWay's).
-GROUPS = [("qwen38", "Qwen3.8-Flash-Next", "512-expert MoE, MTP drafts, vision"),
+GROUPS = [("qwen38", "Qwen3.8-Flash-Next", "512-expert MoE, MTP drafts, vision and video"),
           ("ds41", "DeepSeek-V4.1-Flash-1214", "748B (16B active) MoE, up to 1M context, experts from VRAM/RAM/SSD"),
           ("hy41flash", "Hy4.1-Flash", "512-expert MoE, vision, DFly2.1/MTP drafts, up to 1M"),
           ("nemochonk", "NemoChonk Nano", "95B (7B active) MoE, Pixtral vision, MTP drafts, 1..N cards, up to 16 slots"),
           ("glimmer", "Glimmer 1.5", "30B multimodal, vision and video"),
-          ("inkling", "Inkling-2-Mini", "1.8B active of 128 experts, 32K context, text only"),
-          ("sensenova", "SenseNova-Loop-9B", "9B dense, 512K context, vision"),
           ("qwen4", "Qwen4-35B-A3B", "35B (3B active) MoE, MTP drafts, vision and video, up to 1M")]
 
 
@@ -4121,7 +4054,12 @@ def kv_token_for(e: dict | None, kv: str | None) -> float | None:
         return NEMOCHONK_KV_INT8_TOKEN if kv == "int8" else base
     if arch == "hy_v4_flash":
         return HY4KV_INT8_TOKEN if kv == "int8" else base
-    # qwen and every other arch whose kv_token is the FP16 reference: scale by the --kv type's share.
+    if arch == "qwen":
+        # Qwen3.8/Qwen4 catalog kv_token values are calibrated in int8 (66/128 of FP16); scale to the chosen format
+        # with exact FP16 as the engine default when --kv is omitted.
+        share = KV_TYPE_SHARES.get(kv or "fp16")
+        return base * (share / KV_INT8_SHARE) if share is not None else base
+    # Every other arch whose kv_token is the FP16 reference: scale by the --kv type's share.
     share = KV_TYPE_SHARES.get(kv) if kv else None
     return base * share if share is not None else base
 
@@ -4350,6 +4288,8 @@ def par_cap(e: dict) -> int:
     batch windows scale to the engine's own cap (the concurrency list's top: 16, kWindowMaxT; 8 with wide windows
     off), bounded per machine by fit().  A catalog "max_par" narrows a family whose engine offers fewer slots (Hy4
     has none) - no machine's measured count caps another machine's settings."""
+    if e.get("memory_unknown"):
+        return 1
     if e.get("arch") == "nemochonk":
         return CONCURRENCY[-1]
     return int(e.get("max_par", CONCURRENCY[-1]))
@@ -7610,6 +7550,8 @@ def write_plain_config(e: dict, t: dict, say=print) -> str | None:
             return None
         args += ["--engram-gguf", str(eng)]
     args += e.get("args", [])
+    if e.get("arch") in ("hy_v4_flash", "nemochonk", "deepseek41") and "--expert-usage" not in args:
+        args += ["--expert-usage", str(STATE / f"{new}.usage")]
     if e.get("data"):
         import shutil
         (CONFIGS / new).mkdir(parents=True, exist_ok=True)
@@ -7747,11 +7689,20 @@ def attachable_vision(cfg: dict, fam: dict | None = None) -> dict | None:
                 exe = own if own.is_file() else vision_exe()
                 if exe is None:
                     return None
-                return {"mode": "dynamic", "exe": str(exe), "mmproj": str(vindex),
-                        "model": str(pack / "xeway_model.json"), "gpu": False,
-                        "max_tokens": 1024, "min_tokens": 0,
-                        "fallback": {"exe": str(exe), "gpu": False, "max_tokens": 1024, "min_tokens": 0},
-                        "video": {"enabled": True, "fps": 1.0, "max_frames": 16, "frame_tokens": 256}}
+                vcfg_base = fam.get("vision_cfg") or {}
+                max_tok = int(vcfg_base.get("max_tokens") or vis.get("img_max_token_num") or 1024)
+                min_tok = int(vcfg_base.get("min_tokens", 0))
+                mm_target = vfile if fam.get("arch") == "nemochonk" else vindex
+                sec = {"mode": "dynamic", "exe": str(exe), "mmproj": str(mm_target),
+                       "model": str(pack / "xeway_model.json"), "gpu": False,
+                       "max_tokens": min(max_tok, 4096), "min_tokens": min_tok}
+                if fam.get("arch") == "hy_v4_flash":
+                    sec["fallback"] = {"exe": str(exe), "gpu": False,
+                                       "max_tokens": min(max_tok, 1024), "min_tokens": 0}
+                if fam.get("arch") == "qwen" or ((vcfg_base.get("video") or {}).get("enabled")):
+                    sec["video"] = dict(vcfg_base.get("video") or
+                                        {"enabled": True, "fps": 1.0, "max_frames": 16, "frame_tokens": 256})
+                return sec
         mm_name = (fam.get("mmproj") or {}).get("path")
         if not mm_name:
             return None
@@ -7762,10 +7713,17 @@ def attachable_vision(cfg: dict, fam: dict | None = None) -> dict | None:
         exe = own if own.is_file() else vision_exe()
         if exe is None:
             return None
-        return {"mode": "dynamic", "exe": str(exe), "mmproj": str(mm),
-                "model": str(pack / "xeway_model.json"), "gpu": False, "max_tokens": 1024, "min_tokens": 0,
-                "fallback": {"exe": str(exe), "gpu": False, "max_tokens": 1024, "min_tokens": 0},
-                "video": {"enabled": True, "fps": 1.0, "max_frames": 16, "frame_tokens": 256}}
+        vcfg_base = fam.get("vision_cfg") or {}
+        max_tok = int(vcfg_base.get("max_tokens") or 1024)
+        min_tok = int(vcfg_base.get("min_tokens", 0))
+        sec = {"mode": "dynamic", "exe": str(exe), "mmproj": str(mm),
+               "model": str(pack / "xeway_model.json"), "gpu": False,
+               "max_tokens": min(max_tok, 4096), "min_tokens": min_tok}
+        if fam.get("arch") == "qwen" or ((vcfg_base.get("video") or {}).get("enabled")):
+            sec["fallback"] = {"exe": str(exe), "gpu": False, "max_tokens": min(max_tok, 1024), "min_tokens": 0}
+            sec["video"] = dict(vcfg_base.get("video") or
+                                {"enabled": True, "fps": 1.0, "max_frames": 16, "frame_tokens": 256})
+        return sec
     mm_name = (fam.get("mmproj") or {}).get("path")
     if not mm_name:
         return None
@@ -8012,7 +7970,8 @@ def write_nemochonk_native_config(e: dict, t: dict, say=print) -> str | None:
         say(f"warning: {new} is a running server's config id here (shared state folder) - "
             f"rename the new config before starting it")
     args = ["--native", str(pack), "--max-context", "131072", "--spec", "3",
-            "--conversation-cache-mib", "2048", "--conversation-cache-slots", "4"]
+            "--conversation-cache-mib", "2048", "--conversation-cache-slots", "4",
+            "--expert-usage", str(STATE / f"{new}.usage")]
     have = [p for p, _ in _intel_cards()]
     env: dict[str, str] = {}
     cfg: dict = {}
@@ -8047,6 +8006,8 @@ def write_nemochonk_native_config(e: dict, t: dict, say=print) -> str | None:
         "sampling": {"temperature": 0.7, "top_p": 0.95}, "parallel": 2,
         "xeway": {"description": f"{e['title']} {t['label']} (local native pack)",
                   "family": e["family"], "port": 32123, "network": False,
+                  "server_env": {"STRATA_ADMIT_SHORT_FIRST": "0", "STRATA_YIELD_SHORT_FIRST": "1",
+                                 "STRATA_YIELDS_MAX": "2", "STRATA_YIELD_AFTER_S": "0"},
                   "hf": {"local": True, "tier": t["tier"], "sub": t["sub"], "path": str(pack)}},
     })
     if env:
@@ -8118,7 +8079,8 @@ def write_plain_native_config(e: dict, t: dict, say=print) -> str | None:
                                            "max_tokens": min(max_tokens, 1024), "min_tokens": 0}}
     if e.get("arch") == "deepseek41":
         args = ["--native", str(pack), "--max-context", str(min(131072, e.get("max_ctx", 131072))),
-                "--mmap-experts", "--expert-cache", "auto", "--spec", "0", "--draft", "off"]
+                "--mmap-experts", "--expert-cache", "auto", "--spec", "0", "--draft", "off",
+                "--expert-usage", str(STATE / f"{new}.usage")]
     else:
         if dfly:
             # DFly2.1 fuse012 anchors slots 0..2; --spec 4 with --spec-window min-p --spec-min-p 0.70
@@ -8135,7 +8097,8 @@ def write_plain_native_config(e: dict, t: dict, say=print) -> str | None:
                 *draft_args,
                 "--conversation-cache-mib", "2048", "--conversation-cache-slots", "4",
                 "--conversation-cache-min-tokens", "4096",
-                "--conversation-save", str(STATE / f"conv-save-{new}"), "--conversation-save-mib", "8192"]
+                "--conversation-save", str(STATE / f"conv-save-{new}"), "--conversation-save-mib", "8192",
+                "--expert-usage", str(STATE / f"{new}.usage")]
         save = STATE / f"expert-profile-{new}.bin"
         args += ["--expert-profile-save", str(save)]
         prof = geometry_profile(rel, pack, save, new, say)
@@ -8206,7 +8169,7 @@ def write_native_config(e: dict, t: dict, say=print) -> str | None:
         say(f"warning: {new} is a running server's config id here (shared state folder) - "
             f"rename the new config before starting it")
     args = ["--pack", str(pack), "--expert-cache", "auto", "--prefill", "4096", "--max-context", "131072",
-            "--kv", "int8", "--kv-resident", "0", "--mmap-experts", "--resident-budget-gib", "10",
+            "--kv", "fp16", "--kv-resident", "0", "--mmap-experts", "--resident-budget-gib", "10",
             "--vram-reserve-mib", "512", "--ple-io", "direct",
             "--conversation-cache-mib", "2048", "--conversation-cache-slots", "4",
             "--conversation-cache-min-tokens", "4096",
@@ -8418,6 +8381,9 @@ def write_config(e: dict, t: dict, say=print) -> str | None:
             return None
         set_arg(cfg, "--ple-gguf", str(ple_p))
     if e.get("arch") == "hy_v4_flash" and e.get("vision") and release_has(cfg, "hy4flash-vision"):
+        if vision_on_write(e, t, cfg, shards[0], say) and "--vision" not in a:
+            a.append("--vision")
+    if e.get("arch") == "nemochonk" and e.get("vision") and release_has(cfg, "nemochonk-vision"):
         if vision_on_write(e, t, cfg, shards[0], say) and "--vision" not in a:
             a.append("--vision")
     if "--vision" in a and not vision_on_write(e, t, cfg, shards[0], say):
@@ -8787,10 +8753,11 @@ def vision_modes(cfg: dict) -> tuple[list[str], str]:
     mm = v.get("mmproj")
     if isinstance(mm, str) and mm and not Path(mm).exists():
         return ["off"], f"the picture reader's mmproj is missing ({mm})"
-    qwen = fam.get("arch") == "qwen" or (fam.get("arch") != "qwen35moe" and
-                                         "qwen" in Path(str(mm or "")).name.lower())
-    if not qwen:
-        return ["off", "images"], "video is offered for Qwen3.8-Flash-Next only"
+    has_video = (fam.get("arch") == "qwen" or
+                 bool(((fam.get("vision_cfg") or {}).get("video") or {}).get("enabled")) or
+                 (fam.get("arch") != "qwen35moe" and "qwen" in Path(str(mm or "")).name.lower()))
+    if not has_video:
+        return ["off", "images"], "video is offered for Qwen and Glimmer models only"
     return list(VISION_MODES), ""
 
 
@@ -8836,11 +8803,13 @@ def save_vision(m: dict, mode: str, video: dict | None = None) -> None:
         if "--vision" not in a:
             a.append("--vision")
         if mode == "video" or isinstance(v.get("video"), dict):
+            fam = family_of({"cfg": cfg}) or {}
+            max_frames_cap = max(128, int(((fam.get("vision_cfg") or {}).get("video") or {}).get("max_frames") or 128))
             vo = dict(video_opts(cfg))
             vo.update({k: video[k] for k in VIDEO_DEFAULT if video and k in video})
-            if not (0.05 <= float(vo["fps"]) <= 8 and 1 <= int(vo["max_frames"]) <= 128 and
+            if not (0.05 <= float(vo["fps"]) <= 8 and 1 <= int(vo["max_frames"]) <= max_frames_cap and
                     32 <= int(vo["frame_tokens"]) <= 2048):
-                raise ValueError("video: fps 0.05..8, max frames 1..128, frame tokens 32..2048")
+                raise ValueError(f"video: fps 0.05..8, max frames 1..{max_frames_cap}, frame tokens 32..2048")
             v["video"] = {"enabled": mode == "video", "fps": float(vo["fps"]), "max_frames": int(vo["max_frames"]),
                           "frame_tokens": int(vo["frame_tokens"])}
     tmp = path.with_suffix(".json.tmp")
@@ -9198,10 +9167,10 @@ def apply_settings(m: dict, p: dict, say=None, progress=None) -> None:
         raise ValueError(next(x for x in miss if TP_ENGINE in x))
     if miss and not m.get("preview"):                       # (minutes: a preview only shows what would be written)
         make_tp_halves(m, say or (lambda *a, **k: None), progress)
-    # Apply KV reduction (--kv int8) before layout/context checks so switching up into an int8-only shape succeeds,
-    # while switching back to fp16/default runs after context/concurrency reductions below.
+    # Apply KV reduction (--kv int8/q4_0/k8v4) before layout/context checks so switching up into a smaller-KV shape
+    # succeeds, while switching back to fp16/default runs after context/concurrency reductions below.
     kv_done = False
-    if kv_in == "int8":
+    if kv_in in ("int8", "q4_0", "k8v4"):
         save_extras(m, kv=kv_in)
         kv_done = True
     if p.get("layout"):
@@ -10273,8 +10242,9 @@ def save_ple(m: dict, mode: str) -> None:
     m["cfg"] = cfg
 
 
-KV_TYPES = ("int8", "fp16", "q4_0", "k8v4")      # the engine's --kv choices
-NEMOCHONK_KV_TYPES = ("int8", "fp16")
+KV_TYPES = ("fp16", "int8", "q4_0", "k8v4")      # the engine's --kv choices (exact fp16 first: Quality over Speed)
+NEMOCHONK_KV_TYPES = ("fp16", "int8")
+PLAIN_INT8_KV_TYPES = ("fp16", "int8")
 
 
 def kv_types_for(e: dict | None, cfg: dict | None = None) -> tuple[tuple[str, ...], str]:
@@ -10297,6 +10267,17 @@ def kv_types_for(e: dict | None, cfg: dict | None = None) -> tuple[tuple[str, ..
         if rel is not None and not release_lists(rel, "nemochonk-kv-int8"):
             return (), "NemoChonk's --kv int8 needs a release with nemochonk-kv-int8"
         return NEMOCHONK_KV_TYPES, ""
+    if arch == "hy_v4_flash":
+        if cfg is not None:
+            if cfg.get("exe") and not release_has(cfg, "hy4flash-kv-int8"):
+                return (), "Hy4.1-Flash's --kv int8 needs a release with hy4flash-kv-int8"
+            return PLAIN_INT8_KV_TYPES, ""
+        rel = release_for(e)
+        if rel is not None and not release_lists(rel, "hy4flash-kv-int8"):
+            return (), "Hy4.1-Flash's --kv int8 needs a release with hy4flash-kv-int8"
+        return PLAIN_INT8_KV_TYPES, ""
+    if arch == "muse-glimmer":
+        return PLAIN_INT8_KV_TYPES, ""
     return (), f"{e.get('title') or arch or 'this model'} sets its own KV cache format"
 # what each KV type costs in accuracy (the setup's KV cache row; the labels are ACCURACY's)
 KV_ACCURACY = {"fp16": "exact", "int8": "lossy", "q4_0": "lossy", "k8v4": "lossy"}
@@ -10496,7 +10477,11 @@ def engine_options(cfg: dict) -> list[dict]:
     a = cfg.get("args") or []
     fam = family_of({"cfg": cfg})
     is_plain = bool(fam and fam.get("plain"))
-    need = {"mtp": "--mtp" in a or "--spec" in a or "--draft" in a,
+    draft_off = arg_of(cfg, "--draft") == "off" or arg_of(cfg, "--spec") == "0"
+    has_draft = not draft_off and ("--mtp" in a or "--mtp-gguf" in a or "--draft-model" in a or
+                                   ("--spec" in a and arg_of(cfg, "--spec") not in (None, "0")) or
+                                   ("--draft" in a and arg_of(cfg, "--draft") not in (None, "off")))
+    need = {"mtp": has_draft,
             "native": ("--native" in a or native_pack_dir(cfg) is not None) and not is_plain,
             "mxfp4": native_pack_dir(cfg) is not None,
             "mmap": "--mmap-experts" in a, "batch": par_of(cfg) > 1, None: True}

@@ -50,6 +50,34 @@ class Options(unittest.TestCase):
         bare = {o["key"] for o in X.engine_options(self.model(["--pack", "/p"], par=1)["cfg"])}
         self.assertFalse(bare & {"spec", "suffix_draft", "prefill", "decode_share", "adapt_async"})
         self.assertIn("aux_cpus", bare)
+        # Models with --draft off / --spec 0 must NOT be offered MTP draft options
+        draft_off = {o["key"] for o in X.engine_options(self.model(
+            ["--native", "/m/a.gguf", "--draft", "off", "--spec", "0", "--mmap-experts"], par=1)["cfg"])}
+        self.assertFalse(draft_off & {"spec", "suffix_draft", "lookup_chain"})
+
+    def test_kv_types_and_quality_over_speed_defaults(self):
+        self.assertEqual(X.KV_TYPES[0], "fp16")
+        self.assertEqual(X.NEMOCHONK_KV_TYPES[0], "fp16")
+        q4 = X.variant("qwen4-35b-unsloth")
+        self.assertAlmostEqual(X.kv_token_for(q4, "int8"), 11400.0, places=3)
+        self.assertAlmostEqual(X.kv_token_for(q4, "fp16"), 11400.0 / X.KV_INT8_SHARE, places=3)
+        self.assertAlmostEqual(X.kv_token_for(q4, None), 11400.0 / X.KV_INT8_SHARE, places=3)
+        self.assertLess(X.kv_token_for(q4, "q4_0"), X.kv_token_for(q4, "int8"))
+        # Glimmer supports fp16/int8; Hy4.1-Flash gates int8 on hy4flash-kv-int8
+        self.assertEqual(X.kv_types_for(X.variant("glimmer-unsloth"))[0], ("fp16", "int8"))
+        hy = X.variant("hy41flash-autoround-native")
+        with mock.patch.object(X, "release_has", return_value=True):
+            self.assertEqual(X.kv_types_for(hy, {"exe": "/r/engine/strata"})[0], ("fp16", "int8"))
+        with mock.patch.object(X, "release_has", return_value=False):
+            types, why = X.kv_types_for(hy, {"exe": "/r/engine/strata"})
+            self.assertEqual(types, ())
+            self.assertIn("hy4flash-kv-int8", why)
+        # Catalog cleanup: one-off families removed
+        fams = {e["family"] for e in X.CATALOG}
+        for removed in ("davidau-turbo", "inkling", "inkling-qsa", "sensenova-loop-qsa"):
+            self.assertNotIn(removed, fams)
+        self.assertNotIn("inkling", {g for g, _, _ in X.GROUPS})
+        self.assertNotIn("sensenova", {g for g, _, _ in X.GROUPS})
 
     def test_a_value_outside_the_list_is_shown(self):
         o = next(o for o in X.engine_options(self.model(["--native", "/m", "--prefill", "3072"])["cfg"])

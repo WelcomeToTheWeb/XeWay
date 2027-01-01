@@ -54,6 +54,7 @@ features_of() {   # what xeway may offer for an engine folder (xeway release_has
     # Hy4.1-Flash's native ordinary-projection refusal; generic hy_v4_flash also occurs in older engines.
     if grep -qa "F32 ordinary projections are refused by the Hy4-flash native block" "$d/xestrata-engine"; then
         f="$f hy4flash"
+        grep -qa "plain model: --kv int8 needs kv_lora_rank a multiple of 64" "$d/xestrata-engine" && f="$f hy4flash-kv-int8"
         if [ -f "$E/tools/hy4flash_mtp_q8.py" ] && grep -qa "Hy4-flash's MTP block drafts" "$d/xestrata-engine"; then
             f="$f hy4flash-mtp"
         fi

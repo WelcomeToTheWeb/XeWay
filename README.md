@@ -62,7 +62,6 @@ for *your* cards and RAM inside `xeway` or `xeway sizes <family>`.
 | **[Hy4.1-Flash](MODELS.md#hy41-flash-angelslim)** | 220B (12B active) MoE; Engram table, 128K verified, image gen | 1–3+× 32 GB cards + 64–96 GB RAM | **23–26 tok/s** (3× B70 `Q8e5` MTP; up to 43 warm) | [Hy4.1-Flash](MODELS.md#hy41-flash-angelslim) |
 | **[DeepSeek-V4.1-Flash-1214](MODELS.md#deepseek-v41-flash-1214)** | 748B (16B active) MoE; NVMe/RAM streamed experts, up to 1M ctx | 1–N× 32 GB cards + 96 GB RAM + NVMe | Smoke verified on 1–2× B70 (SSD-streamed) | [DeepSeek-V4.1](MODELS.md#deepseek-v41-flash-1214) |
 | **[Muse Glimmer 1.5](MODELS.md#muse-glimmer-15-experimental)** | 30B multimodal (experimental); images, video, DFlash2, 128K ctx | 1–2× 32 GB cards | **36–48 tok/s** (DFlash2) | [Glimmer 1.5](MODELS.md#muse-glimmer-15-experimental) |
-| **[Inkling-2-Mini](MODELS.md#inkling-2-mini)** / **[SenseNova-Loop-9B](MODELS.md#sensenova-loop-9b)** | Lightweight 1-card models for smaller Arc GPUs (6–16 GB) | 1× Arc card + 16 GB RAM | **26–29 tok/s** (Inkling) | [Inkling](MODELS.md#inkling-2-mini) · [SenseNova](MODELS.md#sensenova-loop-9b) |
 
 > **Note on hardware sizes:** Smaller Intel Arc cards (Arc B580 12 GB, B570 10 GB, A770 16 GB, A750 8 GB, B60 24 GB)
 > work too — experts that exceed VRAM stay in RAM or NVMe. Keep model packs and tables on **local NVMe/SSD** (never
@@ -102,7 +101,7 @@ request board across cards, expert placement heat grid (VRAM / RAM / disk), rece
 | --- | --- |
 | **GPU** | **Intel Arc only** — Alchemist (Arc A-series: A380, A750, A770, …) or Battlemage (Arc B-series: B570, B580, Arc Pro B60, Arc Pro B70). Scales across 1–8 cards and entry-to-32 GB VRAM classes. |
 | **CPU** | x86-64 with AVX2 |
-| **RAM** | 16–32 GB for small / single-card models (Inkling, SenseNova, Qwen4-35B-A3B); 48–64 GB for Qwen3.8 Flash-Next; 96 GB+ for Hy4.1-Flash, DeepSeek-V4.1, or running multiple models at once |
+| **RAM** | 16–32 GB for single-card models (Qwen4-35B-A3B, Glimmer 1.5); 48–64 GB for Qwen3.8 Flash-Next; 96 GB+ for Hy4.1-Flash, DeepSeek-V4.1, or running multiple models at once |
 | **Storage** | ~10 GB for XeWay & compiler + model files (6–500+ GB; **local NVMe/SSD recommended**) |
 | **OS & Drivers** | Linux with glibc 2.38+ (Ubuntu 24.04+, Fedora 40+), `xe` or `i915` kernel driver, Intel Level Zero compute runtime, Python 3.10+ |
 | **Optional** | `ffmpeg` (video input), Intel oneCCL 2022.3 (optional multi-GPU collective backend), Docker ([monitoring stack](#monitoring)) |
