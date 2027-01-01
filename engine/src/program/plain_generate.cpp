@@ -200,7 +200,26 @@ std::vector<int32_t> eos_tokens(const std::string& path, const std::string& arch
     std::vector<int32_t> ids;
     if (std::filesystem::is_directory(path) && strata::artifact::is_xeway_native_pack_dir(path)) {
         if (arch == "nemochonk") return {2};   // </s> in the pack's tekken.json (special rank 2)
-        return {};
+        std::ifstream f(std::filesystem::path(path) / "tokenizer" / "tokenizer.json", std::ios::binary);
+        if (f) {
+            const std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+            try {
+                strata::artifact::manifest_detail::JsonParser p{text.data(), text.size(), 0};
+                const auto root = p.parse_val();
+                if (const auto* sp = root.get("special_ids")) {
+                    for (const char* key :
+                         {"tokenizer.ggml.eos_token_id", "tokenizer.ggml.eot_token_id", "tokenizer.ggml.eom_token_id"}) {
+                        if (const auto* v = sp->get(key)) {
+                            const int64_t id = v->as_i64(-1);
+                            if (id >= 0) strata::program::append_default_eos_id(arch, key, (int32_t) id, ids);
+                        }
+                    }
+                }
+            } catch (const std::exception&) {
+                ids.clear();
+            }
+        }
+        return ids;
     }
     if (std::filesystem::is_directory(path) && strata::core::ernie5_5::is_ernie5_5_dir(path)) return {2, 8};
     if (std::filesystem::is_directory(path) && strata::is_suzume_safetensors_dir(path)) {
@@ -2223,6 +2242,10 @@ static int plain_serve(strata::core::PlainModel& model, const strata::core::Plai
             } else if (key == "draft") {
                 if (val != "mtp" && val != "off")
                     return refuse("only draft=mtp or draft=off is supported by NemoChonk slots");
+            } else if (key == "route_prior") {
+                // NemoChonk's sigmoid top-K router has no expert-VRAM prior: 0 is already its behavior.
+                if (val != "0")
+                    return refuse("only route_prior=0 is supported by NemoChonk slots (its router is already exact)");
             } else if (bimg && key == "img_keys") {
                 // accepted on BGENI (picture hashes for exact-prefix continuation)
             } else if (std::find(allowed_keys.begin(), allowed_keys.end(), key) == allowed_keys.end()) {

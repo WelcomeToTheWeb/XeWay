@@ -58,7 +58,7 @@ def build_native_pack(out: Path, *, dense: int = 1000, experts: int = 2000, ple:
 
 
 def build_nemochonk_native_pack(out: Path, *, dense: int = 3000, experts: int = 2000,
-                                tier: str = "INT4") -> dict:
+                                tier: str = "MXFP4") -> dict:
     out.mkdir(parents=True, exist_ok=True)
     files = {
         "model.meta": b"general.architecture string nemochonk\n",
@@ -86,7 +86,7 @@ def build_nemochonk_native_pack(out: Path, *, dense: int = 3000, experts: int = 
         "config": {"num_hidden_layers": 72, "hidden_size": 3072},
         "tensor_store": {"file": "tensors.bin", "index": "tensors.txt", "tensors": 10,
                          "bytes": dense + experts},
-        "experts": {"format": {"INT4": "AutoRound4", "INT3": "AutoRound3", "INT2": "AutoRound2"}[tier],
+        "experts": {"format": {"MXFP4": "MXFP4", "INT4": "AutoRound4", "INT3": "AutoRound3", "INT2": "AutoRound2"}[tier],
                     "bytes": experts},
         "mtp": {"status": "ready", "block": 40},
         "vision": {"status": "ready", "format": "xeway-native-vision-v1", "projector_type": "pixtral",
@@ -144,11 +144,11 @@ class NativeVariant(unittest.TestCase):
         self.assertEqual(e["geometry"], "qwen4_35b_a3b")
         self.assertEqual(e["author"], "XeWay Native")
         self.assertEqual(e["title"], "Qwen4-35B-A3B XeWay Native")
-        self.assertEqual(e["tier"], "INT4")
-        self.assertEqual(list(e["quants"]), ["INT8", "INT4", "INT3", "INT2"])
+        self.assertEqual(e["tier"], "MXFP4")
+        self.assertEqual(list(e["quants"]), ["MXFP4", "INT3", "INT2"])
         m = {"id": e["id"], "cfg": {"args": ["--pack", str(self.pack)],
                                     "xeway": {"family": FAMILY}}}
-        self.assertEqual(X.quant_of(m), "INT4")
+        self.assertEqual(X.quant_of(m), "MXFP4")
         self.assertIs(X.family_of(m), e)
         # also recognized by its pack folder name when the config has no family yet
         build_native_pack(self.pack)
@@ -158,38 +158,37 @@ class NativeVariant(unittest.TestCase):
     def test_missing_pack_is_reported_without_hub(self):
         with mock.patch.object(X, "hf_files", side_effect=AssertionError("Hub must not be called")):
             sizes = X.hf_sizes(self.e)
-        self.assertEqual([t["tier"] for t in sizes], ["INT8", "INT4", "INT3", "INT2"])
-        self.assertEqual([bool(t.get("planned")) for t in sizes], [True, False, False, False])
-        t = next(x for x in sizes if not x.get("planned"))
+        self.assertEqual([t["tier"] for t in sizes], ["MXFP4", "INT3", "INT2"])
+        self.assertEqual([bool(t.get("planned")) for t in sizes], [False, False, False])
+        t = sizes[0]
         self.assertFalse(t["installed"])
         self.assertIn("xeway_model.json", t["local_missing"])
-        self.assertEqual(t["download"], 44172796674)
-        self.assertEqual(t["resident"], 0)
+        self.assertEqual(t["download"], 44676106912)
+        self.assertEqual(t["resident"], 21079494144)
         self.assertEqual(X.fetch_plan(self.e, t), {"link": {}, "get": [], "bytes": 0})
-        self.assertEqual(X.native_pack_estimate(self.e), (65917522354, 44172796674))
+        self.assertEqual(X.native_pack_estimate(self.e), (46539536050, 44676106912))
         self.make_release()
         said = []
         with mock.patch.object(X, "hf_files", side_effect=OSError("offline")):
             self.assertIsNone(X.fetch(self.e, t, say=said.append))
-        self.assertTrue(any("cannot read the staged pack file list" in s for s in said))
-        planned = next(x for x in sizes if x["tier"] == "INT8")
-        said = []
-        with mock.patch.object(X, "write_native_config") as w:
-            self.assertIsNone(X.fetch(self.e, planned, say=said.append))
-        w.assert_not_called()
-        self.assertTrue(any("planned, not built yet" in s for s in said))
+        self.assertTrue(any("cannot read the checkpoint file list" in s for s in said))
 
     def test_mxfp4_native_catalog_and_autopack_fields(self):
-        e = X.variant("qwen4-35b-autoround-mxfp4-native")
-        self.assertEqual(e["id"], "xeway-qwen4-35b-a3b-autoround-mxfp4-native")
+        """The consolidated entry (2026-12-30): one XeWay Native family carries MXFP4 (default, built from the
+        MXFP4 checkpoint) plus the INT3/INT2 prebuilt tiers; the former split entries are retired."""
+        e = X.variant(FAMILY)
+        self.assertEqual(e["id"], "xeway-qwen4-35b-a3b-autoround-native")
         self.assertEqual((e["tier"], e["local_kind"], e["geometry"]), ("MXFP4", "native-pack", "qwen4_35b_a3b"))
         self.assertEqual(e["native_pack"]["repo"], "intel-ai/Qwen4-35B-A3B-MXFP4-AutoRound")
         self.assertEqual(e["native_pack"]["revision"], "2e67c19a07784c076feb057d5dc239912941d4e1")
         self.assertEqual(X.native_pack_estimate(e), (46539536050, 44676106912))
+        for retired in ("qwen4-35b-autoround", "qwen4-35b-autoround-mxfp4-native", "qwen4-35b-autoround-vllm"):
+            self.assertIsNone(X.variant(retired), retired)
         sizes = X.hf_sizes(e)
-        self.assertEqual([t["tier"] for t in sizes], ["MXFP4"])
+        self.assertEqual([t["tier"] for t in sizes], ["MXFP4", "INT3", "INT2"])
         self.assertFalse(sizes[0]["installed"])
         self.assertTrue(sizes[0]["outpack"])
+        self.assertEqual(sizes[0]["download"], 44676106912)
         pack = self.models / e["dir"]
         build_native_pack(pack)
         t = X.hf_sizes(e)[0]
@@ -197,7 +196,7 @@ class NativeVariant(unittest.TestCase):
         self.assertIs(X.family_of({"id": "m", "cfg": {"args": ["--pack", str(pack)], "xeway": {}}}), e)
 
     def test_autopack_downloads_reuses_checkpoint_and_runs_packer(self):
-        e = X.variant("qwen4-35b-autoround-mxfp4-native")
+        e = X.variant(FAMILY)
         ap = e["native_pack"]
         ckpt = self.models / ap["dir"]
         ckpt.mkdir()
@@ -244,10 +243,183 @@ class NativeVariant(unittest.TestCase):
             self.assertTrue(args["q8_dense"])
             self.assertEqual(args["ple_format"], "q8_0")
 
+    def test_uninstalled_native_tiers_fit_from_catalog_resident_bytes(self):
+        from xeway_tui import model as M
+        host = {"cards": 3, "vram": 3 * 31.9 * GiB, "ram": 96 * GiB, "card_vram": 32 * GiB,
+                "vram_use": 3 * 30.5 * GiB, "ram_use": 84 * GiB}
+        for fam, tiers in (
+                ("qwen4-35b-autoround-native",
+                 {"MXFP4": 21079494144, "INT3": 17052962304, "INT2": 13026430464}),
+                ("qwen38-flash-next-autoround-native",
+                 {"MXFP4": 70930601472, "INT3": 58242831872, "INT2": 43143337472}),
+                ("hy41flash-autoround-native",
+                 {"MXFP4": 86675581236, "INT3": 71274096948, "INT2": 52701718836})):
+            e = X.variant(fam)
+            rows = {t["tier"]: t for t in X.local_sizes(e) if not t.get("planned")}
+            self.assertEqual({k: v["resident"] for k, v in rows.items()}, tiers)
+            self.assertTrue(all(v["download"] > 0 for v in rows.values()), fam)
+        q4 = M.quant_fit(X, X.variant("qwen4-35b-autoround-native"),
+                         next(t for t in X.local_sizes(X.variant("qwen4-35b-autoround-native")) if t["tier"] == "MXFP4"), host)
+        self.assertEqual((q4["gpus"], q4["sym"]), (1, "ok"))
+        q38 = M.quant_fit(X, X.variant("qwen38-flash-next-autoround-native"),
+                          next(t for t in X.local_sizes(X.variant("qwen38-flash-next-autoround-native")) if t["tier"] == "MXFP4"), host)
+        self.assertEqual(q38["gpus"], 3)
+        self.assertEqual(q38["sym"], "ok")
+        hy4 = M.quant_fit(X, X.variant("hy41flash-autoround-native"),
+                          next(t for t in X.local_sizes(X.variant("hy41flash-autoround-native")) if t["tier"] == "INT2"), host)
+        self.assertEqual(hy4["gpus"], 2)
+        self.assertEqual(hy4["sym"], "ok")
+
+    def test_hy4_native_offers_and_writes_a_multi_card_split(self):
+        e = X.variant("hy41flash-autoround-native")
+        t = next(x for x in X.local_sizes(e) if x["tier"] == "MXFP4")
+        need = {"family": e, "resident": t["resident"], "experts": t.get("experts", 0),
+                "download": t["download"], "ple": t.get("ple", 0), "conv_cache": 0}
+        host = {"cards": 3, "vram": 3 * 31.9 * GiB, "ram": 96 * GiB, "card_vram": 32 * GiB,
+                "vram_use": 3 * 30.5 * GiB, "ram_use": 84 * GiB}
+        pcis = ["0000:03:00.0", "0000:07:00.0", "0000:0d:00.0"]
+        cards = [(p, f"/sys/{i}") for i, p in enumerate(pcis)]
+        dummy = {"args": [], "xeway": {"family": e["family"]}}
+        self.assertEqual(X.gpu_choices(dummy, need, host), ([2, 3], ""))
+        self.assertEqual(X.gpus_error(dummy, need, host, 3, 262144, 1), "")
+
+        pack = self.root / "minimal-hy4-pack"
+        pack.mkdir()
+        (pack / "xeway_model.json").write_text(json.dumps({
+            "format": "xeway-native-plain-v1", "architecture": "hy_v4_flash",
+            "geometry": {"num_hidden_layers": 42}, "files": []}))
+        cfg = {"exe": str(self.root / "release/xeway-test/engine/strata"),
+               "args": ["--native", str(pack), "--max-context", "131072"],
+               "xeway": {"family": e["family"]}, "gpu_pci": pcis[-1]}
+        self.assertEqual(X.model_layers(cfg), 42)
+        with mock.patch.object(X, "_intel_cards", return_value=cards):
+            self.assertEqual(X.layout_choices({"cfg": cfg})[0], ["one", "split"])
+            split = X.layout_cfg(cfg, "split", cards=pcis)
+            self.assertEqual((X.gpus_of(split), X.arg_of(split, "--layer-split"),
+                              X.arg_of(split, "--split-device")),
+                             (3, "14,28", f"{pcis[1]},{pcis[2]}"))
+            # with the DFly2.1 sidecar, layers 25..41 stay on the last card; a split past layer 25 is refused
+            (pack / "xeway_model.json").write_text(json.dumps({
+                "format": "xeway-native-plain-v1", "architecture": "hy_v4_flash",
+                "geometry": {"num_hidden_layers": 42}, "files": [],
+                "drafter": {"kind": "dfly2.1", "format": "xeway-dfly-native-v1", "status": "ready",
+                            "target_kv_layers": [25, 29, 33, 37, 41]}}))
+            dfly = X.layout_cfg(cfg, "split", cards=pcis)
+            self.assertEqual(X.arg_of(dfly, "--layer-split"), "12,25")
+            with self.assertRaisesRegex(ValueError, "DFly2.1 drafter needs layers 25"):
+                X.layout_cfg(cfg, "split", split_at="14,28", cards=pcis)
+
+    def test_tui_handles_native_family_without_catalog_repo_key(self):
+        from types import SimpleNamespace
+        from xeway_tui import model as M
+        from xeway_tui.screens.models import format_model_detail
+        from xeway_tui.theme import Glyphs
+        e = X.variant("hy41flash-autoround-native")
+        self.assertNotIn("repo", e)
+        t = next(x for x in X.local_sizes(e) if x["tier"] == "MXFP4")
+        wz = object.__new__(M.Wizard)
+        wz.X, wz.e, wz.t, wz.m = X, e, t, None
+        wz.f = {"save": False, "start": False, "images": None}
+        wz.had_images = False
+        wz.disk = lambda: None
+        plan = "\n".join(line for line, _style in wz.plan_text())
+        self.assertIn("XeWay/Hy4.1-Flash-AutoRound-Native-MXFP4", plan)
+
+        class FakeApp:
+            g = Glyphs(True)
+            X = globals()["X"]
+            cat = SimpleNamespace(models=lambda _g: [e])
+
+            def fit_of(self, _e, _t):
+                return M.quant_fit(self.X, _e, _t, self.X.host_memory())
+
+        app = FakeApp()
+        for selected in (None, t):
+            detail = format_model_detail(app, ("hy41flash", "Hy4.1-Flash", "text"), e, selected)
+            self.assertTrue(detail.strip())
+
+    def test_hy41_native_pack_int2_identity_and_capability_gate(self):
+        """Regression: _artifact_family_and_tier must pick longest match (not qwen4-35b-autoround) and
+        _native_pack_tier must read INT2/engine_format from xeway-native-plain-v1 manifests."""
+        pack = Path(self.tmp.name) / "intel-Hy4.1-flash-MXFP4-AutoRound-native-int2"
+        pack.mkdir()
+        (pack / "xeway_model.json").write_text(json.dumps({
+            "format": "xeway-native-plain-v1",
+            "architecture": "hy_v4_flash",
+            "experts": {"format": "INT2", "engine_format": "AutoRound2"},
+        }))
+        cfg = {
+            "args": ["--native", str(pack)],
+            "xeway": {"family": "hy41flash-autoround-native", "hf": {"local": True, "tier": "INT2"}},
+        }
+        fam, tier = X._artifact_family_and_tier(cfg)
+        self.assertIsNotNone(fam)
+        self.assertEqual(fam["family"], "hy41flash-autoround-native")
+        self.assertEqual(tier, "INT2")
+        self.assertEqual(X.config_capability_error({"id": "xeway-hy41flash-autoround-native-int2", "cfg": cfg}), "")
+        need, err = X._lifecycle_content_needs(cfg)
+        self.assertEqual((need, err), ("hy4flash", ""))
+        self.assertNotIn("prefill", [o["key"] for o in X.engine_options(cfg)])
+
+    def test_prebuilt_native_pack_cleans_oversized_part_and_links_sibling_file(self):
+        """Regression: oversized .part files (> Hub size) must be deleted instead of looping on HTTP 416,
+        and identical verified files in sibling tiers (like 134 GB tensors.bin) should be linked."""
+        import hashlib
+        e = X.variant("hy41flash-autoround-native")
+        t3 = next(x for x in X.local_sizes(e) if x["tier"] == "INT3")
+        t2 = next(x for x in X.local_sizes(e) if x["tier"] == "INT2")
+        d2, d3 = Path(t2["dir"]), Path(t3["dir"])
+        d2.mkdir(parents=True, exist_ok=True)
+        d3.mkdir(parents=True, exist_ok=True)
+        payload = b"shared-tensors-payload-bytes"
+        sha = hashlib.sha256(payload).hexdigest()
+        (d2 / "tensors.bin").write_bytes(payload)
+        (d2 / "xeway_model.json").write_text(json.dumps({
+            "format": "xeway-native-plain-v1", "architecture": "hy_v4_flash",
+            "files": [{"path": "tensors.bin", "bytes": len(payload), "sha256": sha}],
+        }))
+        # Put an oversized corrupt .part in INT3
+        (d3 / "tensors.bin.part").write_bytes(payload + b"EXTRA-CORRUPT-BYTES")
+        (d3 / "xeway_model.json").write_text(json.dumps({
+            "format": "xeway-native-plain-v1", "architecture": "hy_v4_flash",
+            "experts": {"format": "INT3", "engine_format": "mixed"},
+            "files": [{"path": "tensors.bin", "bytes": len(payload), "sha256": sha}],
+        }))
+        (d3 / "model.meta").write_bytes(b"meta")
+        (d3 / "tensors.txt").write_bytes(b"txt")
+        (d3 / "experts.bin").write_bytes(b"exp")
+        (d3 / "native_experts.txt").write_bytes(b"nexp")
+        (d3 / "tokenizer").mkdir(exist_ok=True)
+        (d3 / "tokenizer/tokenizer.json").write_text("{}")
+
+        hub_files = [
+            {"path": "tensors.bin", "name": "tensors.bin", "size": len(payload), "sha256": sha},
+        ]
+        msgs = []
+        with mock.patch.object(X, "release_for", return_value=Path("/tmp/fake-rel")), \
+             mock.patch.object(X, "prebuilt_native_pack_files", return_value=(hub_files, len(payload))), \
+             mock.patch.object(X, "write_native_config", return_value=t3["id"]):
+            got = X.fetch_prebuilt_native_pack(e, t3, say=msgs.append)
+        self.assertEqual(got, t3["id"])
+        self.assertFalse((d3 / "tensors.bin.part").exists())
+        self.assertEqual((d3 / "tensors.bin").read_bytes(), payload)
+        self.assertTrue(any("oversized partial download" in m for m in msgs))
+        self.assertTrue(any("reused identical file" in m for m in msgs))
+
+    def test_deepseek_native_spill_fit_reports_ssd_and_uses_the_cards(self):
+        from xeway_tui import model as M
+        host = {"cards": 3, "vram": 3 * 31.9 * GiB, "ram": 96 * GiB, "card_vram": 32 * GiB,
+                "vram_use": 3 * 30.5 * GiB, "ram_use": 84 * GiB}
+        e = X.variant("ds41-autoround-native")
+        t = next(x for x in X.local_sizes(e) if x["tier"] == "MXFP4")
+        ft = M.quant_fit(X, e, t, host)
+        self.assertEqual((ft["gpus"], ft["short"]), (3, "3 cards+SSD"))
+        self.assertIn("read from the SSD", ft["words"])
+
     def test_ready_pack_sizes_and_memory(self):
         manifest = build_native_pack(self.pack)
         sizes = X.hf_sizes(self.e)
-        t = next(x for x in sizes if x["tier"] == "INT4")
+        t = next(x for x in sizes if x["tier"] == "MXFP4")
         manifest_bytes = (self.pack / "xeway_model.json").stat().st_size
         self.assertTrue(t["installed"])
         self.assertEqual(t["local_missing"], [])
@@ -261,7 +433,7 @@ class NativeVariant(unittest.TestCase):
                         "--vram-reserve-mib", "512", "--kv", "int8"],
                "xeway": {"family": FAMILY, "port": 32124}}
         (self.configs / f"{t['id']}.json").write_text(json.dumps(cfg))
-        self.assertEqual(next(x for x in X.hf_sizes(self.e) if x["tier"] == "INT4")["config"], t["id"])
+        self.assertEqual(next(x for x in X.hf_sizes(self.e) if x["tier"] == "MXFP4")["config"], t["id"])
         self.assertEqual(X.local_config_for(self.pack), t["id"])
         need = X.model_need({"id": t["id"], "cfg": cfg})
         self.assertEqual(need["resident"], 3000)
@@ -275,7 +447,7 @@ class NativeVariant(unittest.TestCase):
     def test_fetch_ready_writes_native_config(self):
         build_native_pack(self.pack)
         rel = self.make_release()
-        t = next(x for x in X.hf_sizes(self.e) if x["tier"] == "INT4")
+        t = next(x for x in X.hf_sizes(self.e) if x["tier"] == "MXFP4")
         profile = self.state / "profile.bin"
         host = {"cards": 1, "vram": 32 * GiB, "ram": 64 * GiB, "card_vram": 32 * GiB,
                 "vram_use": 30.5 * GiB, "ram_use": 56 * GiB}
@@ -313,8 +485,8 @@ class NativeVariant(unittest.TestCase):
 
     def test_one_native_entry_per_family_with_tiers(self):
         for fam, group, tiers, geometry in (
-                (FAMILY, "qwen4", ("INT8", "INT4", "INT3", "INT2"), "qwen4_35b_a3b"),
-                ("qwen38-flash-next-autoround-native", "qwen38", ("INT4", "INT3", "INT2"), "flash_next")):
+                (FAMILY, "qwen4", ("MXFP4", "INT3", "INT2"), "qwen4_35b_a3b"),
+                ("qwen38-flash-next-autoround-native", "qwen38", ("MXFP4", "INT3", "INT2"), "flash_next")):
             e = X.variant(fam)
             self.assertIsNotNone(e)
             self.assertEqual((e["group"], e["geometry"]), (group, geometry))
@@ -322,21 +494,20 @@ class NativeVariant(unittest.TestCase):
             sizes = X.hf_sizes(e)
             self.assertEqual([t["tier"] for t in sizes], list(tiers))
             for tier in tiers:
-                if tier == "INT8":
-                    self.assertTrue(next(t for t in sizes if t["tier"] == tier).get("planned"))
-                    continue
                 self.assertNotIn("planned", next(t for t in sizes if t["tier"] == tier))
                 cfg = e["native_pack"]["tiers"][tier]
                 self.assertTrue((ROOT / cfg["tier_plan"]).is_file())
                 plan = json.loads((ROOT / cfg["tier_plan"]).read_text())
-                fmt = {"INT4": "AutoRound4", "INT3": "AutoRound3", "INT2": "AutoRound2"}[tier]
-                self.assertEqual(plan["default"], {"gate": fmt, "up": fmt, "down": fmt})
+                fmt = {"MXFP4": "Mxfp4", "INT4": "AutoRound4", "INT3": "AutoRound3", "INT2": "AutoRound2"}[tier]
+                down_fmt = "Mxfp4X4" if (fam == "qwen38-flash-next-autoround-native" and tier == "MXFP4") else fmt
+                self.assertEqual(plan["default"], {"gate": fmt, "up": fmt, "down": down_fmt})
                 t = next(t for t in sizes if t["tier"] == tier)
                 if tier != e["tier"]:
                     self.assertTrue(t["prebuilt_repo"].endswith("-" + tier))
                     self.assertTrue(t["id"].endswith("-" + tier.lower()))
-        # no per-GGUF or per-tier extra catalog entries
-        for name in ("qwen4-35b-autoround-native-int3", "qwen38-flash-next-autoround-native-int4"):
+        # no per-GGUF, per-tier or retired split catalog entries (consolidated 2026-12-30)
+        for name in ("qwen4-35b-autoround-native-int3", "qwen38-flash-next-autoround-native-int4",
+                     "qwen4-35b-autoround", "qwen4-35b-autoround-mxfp4-native", "qwen4-35b-autoround-vllm"):
             self.assertIsNone(X.variant(name))
 
     def test_prebuilt_qwen38_pack_downloads_staged_files_and_configures(self):
@@ -348,7 +519,8 @@ class NativeVariant(unittest.TestCase):
         build_native_pack(src)
         files = [{"type": "file", "path": p.relative_to(src).as_posix(), "size": p.stat().st_size}
                  for p in sorted(src.rglob("*")) if p.is_file()]
-        dst_pack = self.models / e["dir"]
+        t_int2 = next(t for t in X.hf_sizes(e) if t["tier"] == "INT2")
+        dst_pack = self.models / e["native_pack"]["tiers"]["INT2"]["dir"]
         class FakePopen:
             def __init__(self, cmd, **kw):
                 out = Path(cmd[cmd.index("-o") + 1])
@@ -377,16 +549,15 @@ class NativeVariant(unittest.TestCase):
                 mock.patch.object(X, "_intel_cards", lambda: [("0000:03:00.0", "/sys/a")]), \
                 mock.patch.object(X, "running", lambda *a, **k: None), \
                 mock.patch.object(X.subprocess, "Popen", FakePopen):
-            t = X.hf_sizes(e)[0]
-            self.assertFalse(t["installed"])
-            self.assertEqual(X.fetch(e, t, say=said.append), t["id"])
+            self.assertFalse(t_int2["installed"])
+            self.assertEqual(X.fetch(e, t_int2, say=said.append), t_int2["id"])
         self.assertTrue(any("downloading staged pack" in s for s in said))
         self.assertTrue((dst_pack / "xeway_model.json").is_file())
-        cfg = json.loads((self.configs / f"{t['id']}.json").read_text())
+        cfg = json.loads((self.configs / f"{t_int2['id']}.json").read_text())
         self.assertEqual(X.arg_of(cfg, "--pack"), str(dst_pack))
         self.assertEqual(X.arg_of(cfg, "--prefill"), "4096")
         self.assertEqual(cfg["xeway"]["family"], e["family"])
-        self.assertEqual(X.native_pack_estimate(e)[0], 181239790801)
+        self.assertEqual(X.native_pack_estimate(e)[0], 133042118947)
 
     def test_prebuilt_qwen38_int3_tier_download_uses_tier_repo_and_dir(self):
         import io
@@ -448,7 +619,7 @@ class NativeVariant(unittest.TestCase):
                     "vram_use": 30.5 * GiB, "ram_use": 56 * GiB}), \
                 mock.patch.object(X, "fit", lambda *a, **k: {"words": "all in VRAM", "over": 0, "unknown": False}), \
                 mock.patch.object(X, "_intel_cards", lambda: [("0000:03:00.0", "/sys/a")]):
-            t = next(x for x in X.hf_sizes(self.e) if x["tier"] == "INT4")
+            t = next(x for x in X.hf_sizes(self.e) if x["tier"] == "MXFP4")
             self.assertEqual(X.fetch(self.e, t, say=lambda s: None), t["id"])
         path = self.configs / f"{t['id']}.json"
         m = {"id": t["id"], "path": path, "cfg": json.loads(path.read_text())}
@@ -503,34 +674,36 @@ class NemoChonkNativeVariant(unittest.TestCase):
         e = self.e
         self.assertEqual(e["arch"], "nemochonk")
         self.assertEqual(e["title"], "NemoChonk Nano 95B-A7B XeWay Native AutoRound")
-        self.assertEqual(e["tier"], "INT4")
-        self.assertEqual(list(e["quants"]), ["INT4", "INT3", "INT2"])
+        self.assertEqual(e["tier"], "MXFP4")
+        self.assertEqual(list(e["quants"]), ["MXFP4", "INT4", "INT3", "INT2"])
         ap = e["native_pack"]
         self.assertEqual(ap["repo"], "urakozz/NemoChonk-Nano-95B-A7B-Preview-W4A16-g64-AutoRound")
         self.assertEqual(ap["revision"], "0014ce4321ab80f8347e16149e6bddeae0a8c6de")
         self.assertEqual(ap["config_file"], "params.json")
         self.assertEqual(ap["converter"], "tools/nemochonk_native.py")
+        self.assertEqual(ap["tiers"]["MXFP4"]["dir"], "intel-NemoChonk-Nano-95B-A7B-W4A16-AutoRound-native-mxfp4")
         self.assertEqual(ap["tiers"]["INT4"]["dir"], "intel-NemoChonk-Nano-95B-A7B-W4A16-AutoRound-native")
         self.assertEqual(ap["tiers"]["INT3"]["dir"], "intel-NemoChonk-Nano-95B-A7B-AutoRound-native-int3")
         self.assertEqual(ap["tiers"]["INT2"]["dir"], "intel-NemoChonk-Nano-95B-A7B-AutoRound-native-int2")
+        self.assertTrue(ap["tiers"]["MXFP4"]["prebuilt_repo"].endswith("-MXFP4"))
         self.assertTrue(ap["tiers"]["INT4"]["prebuilt_repo"].endswith("-INT4"))
         self.assertTrue(ap["tiers"]["INT3"]["prebuilt_repo"].endswith("-INT3"))
         self.assertTrue(ap["tiers"]["INT2"]["prebuilt_repo"].endswith("-INT2"))
-        for tier in ("INT4", "INT3", "INT2"):
+        for tier in ("MXFP4", "INT4", "INT3", "INT2"):
             self.assertEqual(len(ap["tiers"][tier]["prebuilt_revision"]), 40)
         self.assertEqual(X.native_pack_estimate(e), (60447863241, ap["pack_bytes"]))
         sizes = X.hf_sizes(e)
-        self.assertEqual([t["tier"] for t in sizes], ["INT4", "INT3", "INT2"])
+        self.assertEqual([t["tier"] for t in sizes], ["MXFP4", "INT4", "INT3", "INT2"])
         self.assertEqual([t["id"] for t in sizes],
-                         ["xeway-nemochonk-autoround-native", "xeway-nemochonk-autoround-native-int3",
-                          "xeway-nemochonk-autoround-native-int2"])
+                         ["xeway-nemochonk-autoround-native", "xeway-nemochonk-autoround-native-int4",
+                          "xeway-nemochonk-autoround-native-int3", "xeway-nemochonk-autoround-native-int2"])
         for t in sizes:
             self.assertFalse(t["installed"])
             self.assertEqual(t["prebuilt_repo"], ap["tiers"][t["tier"]]["prebuilt_repo"])
             self.assertEqual(t["download"], ap["tiers"][t["tier"]]["pack_bytes"])
         self.assertIn("xeway_model.json", sizes[0]["local_missing"])
-        build_nemochonk_native_pack(self.pack)
-        t = next(x for x in X.hf_sizes(e) if x["tier"] == "INT4")
+        build_nemochonk_native_pack(self.pack, tier="MXFP4")
+        t = next(x for x in X.hf_sizes(e) if x["tier"] == "MXFP4")
         self.assertTrue(t["installed"])
         self.assertEqual(t["local_missing"], [])
         self.assertEqual(t["resident"], 5000)
@@ -544,12 +717,12 @@ class NemoChonkNativeVariant(unittest.TestCase):
         self.assertEqual(need["resident"], 5000)
         self.assertEqual(need["download"], t["download"])
         self.assertEqual(X.quant_of({"id": t["id"], "cfg": {"args": ["--native", str(self.pack)],
-                                                            "xeway": {}}}), "INT4")
+                                                            "xeway": {}}}), "MXFP4")
 
     def test_fetch_writes_scalable_plain_path_config(self):
-        build_nemochonk_native_pack(self.pack)
+        build_nemochonk_native_pack(self.pack, tier="MXFP4")
         rel = self.make_release()
-        t = next(x for x in X.hf_sizes(self.e) if x["tier"] == "INT4")
+        t = next(x for x in X.hf_sizes(self.e) if x["tier"] == "MXFP4")
         host = {"cards": 3, "vram": 3 * 31 * GiB, "ram": 96 * GiB, "card_vram": 31 * GiB,
                 "vram_use": 3 * 29.5 * GiB, "ram_use": 80 * GiB}
         cards = [("0000:03:00.0", "a"), ("0000:07:00.0", "b"), ("0000:0d:00.0", "c")]
@@ -582,9 +755,9 @@ class NemoChonkNativeVariant(unittest.TestCase):
         self.assertTrue((self.configs / t["id"] / "tokenizer" / "chat_template.jinja").is_file())
 
     def test_one_card_config_has_no_layer_split(self):
-        build_nemochonk_native_pack(self.pack)
+        build_nemochonk_native_pack(self.pack, tier="MXFP4")
         rel = self.make_release()
-        t = next(x for x in X.hf_sizes(self.e) if x["tier"] == "INT4")
+        t = next(x for x in X.hf_sizes(self.e) if x["tier"] == "MXFP4")
         with mock.patch.object(X, "release_for", lambda e: rel), \
                 mock.patch.object(X, "_intel_cards", lambda: [("0000:03:00.0", "a")]):
             self.assertEqual(X.fetch(self.e, t, say=lambda s: None), t["id"])
@@ -656,6 +829,7 @@ class NemoChonkNativeVariant(unittest.TestCase):
             "import argparse, json, pathlib\n"
             "p = argparse.ArgumentParser(); p.add_argument('--model'); p.add_argument('--out')\n"
             "p.add_argument('--repository'); p.add_argument('--revision')\n"
+            "p.add_argument('--q8-dense', action='store_true')\n"
             "p.add_argument('--expert-tier', default='MXFP4')\n"
             "p.add_argument('--base-repository', default=''); p.add_argument('--base-revision', default='')\n"
             "a = p.parse_args(); out = pathlib.Path(a.out); out.mkdir(parents=True, exist_ok=True)\n"
@@ -692,7 +866,8 @@ class NemoChonkNativeVariant(unittest.TestCase):
             self.assertEqual(args["revision"], e["native_pack"]["revision"])
             self.assertEqual(args["base_repository"], e["native_pack"]["base_repo"])
             self.assertEqual(args["base_revision"], e["native_pack"]["base_revision"])
-            self.assertEqual(args["expert_tier"], "INT4")
+            self.assertEqual(args["expert_tier"], "MXFP4")
+            self.assertTrue(args["q8_dense"])
 
 
 if __name__ == "__main__":

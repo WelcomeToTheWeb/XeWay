@@ -106,6 +106,13 @@ struct BlockX8 {
     uint8_t qs[128];
 };
 static_assert(sizeof(BlockX8) == 136);
+/// Four of ggml's block_mxfp4 as one block of 128 values (kNativeMxfp4X4): 68 bytes, every 32-bit load aligned,
+/// for expert matrices whose input width is a multiple of 128 but not 256 (e.g. Qwen3.8-Flash-Next down_proj 640).
+struct BlockX4 {
+    uint8_t e[4];
+    uint8_t qs[64];
+};
+static_assert(sizeof(BlockX4) == 68);
 inline void regroup_x8(const uint8_t* ggml_blocks, BlockX8* out, int64_t n) {
     for (int64_t b = 0; b < n; ++b)
         for (int i = 0; i < 8; ++i) {

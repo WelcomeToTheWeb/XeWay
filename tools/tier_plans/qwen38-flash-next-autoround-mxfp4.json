@@ -1,0 +1,7 @@
+{
+  "version": 1,
+  "name": "qwen38-flash-next-autoround-mxfp4-v1",
+  "description": "All 48 routed-expert layers of Qwen3.8-Flash-Next in lossless XeWay native MXFP4 (4.25 bpw): gate/up (width 2560) use kNativeMxfp4 BlockX8 (256 values, 136 B) and down (width 640) uses kNativeMxfp4X4 BlockX4 (128 values, 68 B), regrouped without requantization from intel-ai/Qwen3.8-Flash-Next-MXFP4-BF16Attn-PLEMXFP8-CT-AutoRound.",
+  "default": {"gate": "Mxfp4", "up": "Mxfp4", "down": "Mxfp4X4"},
+  "layers": []
+}

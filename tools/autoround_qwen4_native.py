@@ -77,6 +77,10 @@ EXPERT_FORMATS = {
     # even_low nibbles + U8 E8M0 scale per 32 values; the writer regroups and reorders nibbles without
     # requantization.
     "Mxfp4": (0x58530005, 256, 136),
+    # Native MXFP4 BlockX4 (kNativeMxfp4X4 = 0x5853000C): 128 values in 68 bytes = 4 split_half 32-value
+    # blocks after their 4 E8M0 scale bytes, for expert rows whose width is a multiple of 128 but not 256
+    # (e.g. Qwen3.8-Flash-Next down_proj width 640).
+    "Mxfp4X4": (0x5853000C, 128, 68),
 }
 
 
@@ -261,6 +265,54 @@ def mxfp4_packed_to_blocks(packed: np.ndarray, scale: np.ndarray) -> np.ndarray:
     return out.reshape(out_f, ng * 136)
 
 
+_MXFP4_E2M1_LUT = np.array(
+    [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0],
+    dtype=np.float32,
+)
+
+
+def mxfp4_packed_to_blocks_x4(packed: np.ndarray, scale: np.ndarray) -> np.ndarray:
+    """compressed-tensors MXFP4 U8 packed + U8 E8M0 scales -> kNativeMxfp4X4 BlockX4 rows (128 values, 68 B)."""
+    p = np.ascontiguousarray(packed, dtype=np.uint8)
+    sc = np.ascontiguousarray(scale, dtype=np.uint8)
+    if p.ndim != 2 or sc.ndim != 2:
+        raise ValueError("MXFP4 packed/scale must be 2-D")
+    out_f, half = p.shape
+    in_f = half * 2
+    if in_f % 128:
+        raise ValueError(f"Mxfp4X4 needs input width % 128 == 0, got {in_f}")
+    nb = in_f // 32
+    if sc.shape != (out_f, nb):
+        raise ValueError(f"MXFP4 scale shape {sc.shape}, expected {(out_f, nb)}")
+    b = p.reshape(out_f, nb, 16)
+    vals = np.empty((out_f, nb, 32), dtype=np.uint8)
+    vals[:, :, 0::2] = b & 0x0F
+    vals[:, :, 1::2] = b >> 4
+    qs = (vals[:, :, :16] | (vals[:, :, 16:] << 4)).astype(np.uint8)
+    ng = nb // 4
+    out = np.empty((out_f, ng, 68), dtype=np.uint8)
+    out[:, :, :4] = sc.reshape(out_f, ng, 4)
+    out[:, :, 4:] = qs.reshape(out_f, ng, 64)
+    return out.reshape(out_f, ng * 68)
+
+
+def mxfp4_dequant_rows(packed: np.ndarray, scale: np.ndarray) -> np.ndarray:
+    """Decode compressed-tensors MXFP4 U8 packed + U8 E8M0 scales to float32 [out_f, in_f]."""
+    p = np.ascontiguousarray(packed, dtype=np.uint8)
+    sc = np.ascontiguousarray(scale, dtype=np.uint8)
+    out_f, half = p.shape
+    in_f = half * 2
+    if in_f % 32 or sc.shape != (out_f, in_f // 32):
+        raise ValueError(f"MXFP4 scale shape {sc.shape} does not match packed {p.shape}")
+    b = p.reshape(out_f, in_f // 32, 16)
+    codes = np.empty((out_f, in_f // 32, 32), dtype=np.uint8)
+    codes[:, :, 0::2] = b & 0x0F
+    codes[:, :, 1::2] = b >> 4
+    vals = _MXFP4_E2M1_LUT[codes]
+    fac = np.ldexp(np.float32(1.0), sc.astype(np.int32) - 127).astype(np.float32)
+    return (vals * fac[:, :, None]).reshape(out_f, in_f)
+
+
 def _fp16_bytes(x: np.ndarray) -> np.ndarray:
     """(rows, blocks) float32 -> (rows, blocks, 2) little-endian fp16 bytes (rounded through float16)."""
     return np.ascontiguousarray(x, dtype=np.float32).astype(np.float16).view(np.uint8).reshape(*x.shape, 2)
@@ -285,7 +337,7 @@ def autoround8_rows(w: np.ndarray) -> np.ndarray:
 
 
 def _autoround_small_rows(w: np.ndarray, bits: int) -> np.ndarray:
-    """Affine unsigned 3-bit/2-bit group-128 rows: packed codes, fp16 scale, fp16 bias."""
+    """MSE-optimal clipped affine unsigned 3-bit/2-bit group-128 rows: packed codes, fp16 scale, fp16 bias."""
     if bits not in (2, 3):
         raise ValueError("bits must be 2 or 3")
     rows, cols = w.shape
@@ -295,30 +347,60 @@ def _autoround_small_rows(w: np.ndarray, bits: int) -> np.ndarray:
     max_code = (1 << bits) - 1
     code_bytes = 128 * bits // 8
     block_bytes = code_bytes + 4
-    g = np.ascontiguousarray(w, dtype=np.float32).reshape(rows, nb, 128)
-    mn = g.min(axis=2)
-    mx = g.max(axis=2)
-    scale16 = np.where(mx > mn, (mx - mn) / np.float32(max_code), np.float32(0.0)).astype(np.float16)
-    bias16 = np.ascontiguousarray(mn, dtype=np.float32).astype(np.float16)
-    sc = scale16.astype(np.float32)
-    bi = bias16.astype(np.float32)
-    safe = np.where(sc > 0, sc, np.float32(1.0))
-    q = np.where(sc[:, :, None] > 0, np.rint((g - bi[:, :, None]) / safe[:, :, None]), np.float32(0.0))
-    q = np.clip(q, 0, max_code).astype(np.uint8)
+    # Guard against non-finite values from synthetic/extreme inputs before fp16 scale/bias quantization.
+    g = np.nan_to_num(np.ascontiguousarray(w, dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
+    g = np.clip(g, -65504.0, 65504.0).reshape(rows, nb, 128)
+    mn0 = g.min(axis=2, keepdims=True)
+    mx0 = g.max(axis=2, keepdims=True)
+    mu = g.mean(axis=2, keepdims=True)
+    nonconst = (mx0 > mn0)[..., 0]
+
+    best_err = np.full((rows, nb), np.inf, dtype=np.float32)
+    best_sc = np.zeros((rows, nb), dtype=np.float16)
+    best_bi = np.ascontiguousarray(mn0[..., 0], dtype=np.float32).astype(np.float16)
+    best_q = np.zeros((rows, nb, 128), dtype=np.uint8)
+
+    ratios = (1.0, 0.92, 0.85, 0.78, 0.72, 0.66, 0.60, 0.54) if bits == 2 else (1.0, 0.94, 0.88, 0.82, 0.76, 0.70)
+    for r in ratios:
+        lo = mu + (mn0 - mu) * np.float32(r)
+        hi = mu + (mx0 - mu) * np.float32(r)
+        sc0 = np.where(hi > lo, (hi - lo) / np.float32(max_code), np.float32(0.0)).astype(np.float16).astype(np.float32)
+        bi0 = lo.astype(np.float16).astype(np.float32)
+        safe0 = np.where(sc0 > 0, sc0, np.float32(1.0))
+        q0 = np.clip(np.where(sc0 > 0, np.rint((g - bi0) / safe0), np.float32(0.0)), 0, max_code)
+        # Closed-form least-squares (scale, bias) refinement on the quantized codes q0.
+        qm = q0.mean(axis=2, keepdims=True)
+        qd = q0 - qm
+        qvar = (qd * qd).sum(axis=2, keepdims=True)
+        cov = ((g - mu) * qd).sum(axis=2, keepdims=True)
+        sc_ls = np.where(qvar > 1e-6, cov / np.where(qvar > 1e-6, qvar, np.float32(1.0)), sc0)
+        sc_ls = np.clip(sc_ls, np.float32(0.0), np.float32(65504.0)).astype(np.float16)
+        sc_f = sc_ls.astype(np.float32)
+        bi_ls = np.clip(mu - sc_f * qm, np.float32(-65504.0), np.float32(65504.0)).astype(np.float16)
+        bi_f = bi_ls.astype(np.float32)
+        safe = np.where(sc_f > 0, sc_f, np.float32(1.0))
+        q = np.clip(np.where(sc_f > 0, np.rint((g - bi_f) / safe), np.float32(0.0)), 0, max_code)
+        err = ((g - (q * sc_f + bi_f)) ** 2).mean(axis=2)
+        better = nonconst & (err < best_err)
+        best_err = np.where(better, err, best_err)
+        best_sc = np.where(better, sc_ls[..., 0], best_sc)
+        best_bi = np.where(better, bi_ls[..., 0], best_bi)
+        best_q = np.where(better[:, :, None], q.astype(np.uint8), best_q)
+
     out = np.empty((rows, nb, block_bytes), dtype=np.uint8)
     if bits == 2:
-        qq = q.reshape(rows, nb, 32, 4).astype(np.uint32)
+        qq = best_q.reshape(rows, nb, 32, 4).astype(np.uint32)
         packed = qq[..., 0] | (qq[..., 1] << 2) | (qq[..., 2] << 4) | (qq[..., 3] << 6)
         out[:, :, :code_bytes] = packed.astype(np.uint8)
     else:
-        qq = q.reshape(rows, nb, 16, 8).astype(np.uint32)
+        qq = best_q.reshape(rows, nb, 16, 8).astype(np.uint32)
         packed = np.zeros((rows, nb, 16), dtype=np.uint32)
         for k in range(8):
             packed |= qq[..., k] << (3 * k)
         out[:, :, :code_bytes] = np.stack([packed & 0xFF, (packed >> 8) & 0xFF,
                                             (packed >> 16) & 0xFF], axis=-1).astype(np.uint8).reshape(rows, nb, 48)
-    out[:, :, code_bytes:code_bytes + 2] = _fp16_bytes(sc)
-    out[:, :, code_bytes + 2:code_bytes + 4] = _fp16_bytes(bi)
+    out[:, :, code_bytes:code_bytes + 2] = _fp16_bytes(best_sc.astype(np.float32))
+    out[:, :, code_bytes + 2:code_bytes + 4] = _fp16_bytes(best_bi.astype(np.float32))
     return out.reshape(rows, nb * block_bytes)
 
 
@@ -369,6 +451,8 @@ def tier_source_format(path: pathlib.Path) -> str:
         if src.has(base + ".qweight"):
             return "AutoRound AutoGPTQ W4A16 group-128 qweight/scales/qzeros"
         if src.has(base + ".weight_packed"):
+            if src.require(base + ".weight_packed")[1] == "U8":
+                return "AutoRound compressed-tensors MXFP4 group-32 weight_packed/weight_scale"
             return "AutoRound compressed-tensors W4A16 group-128 weight_packed/weight_scale"
     except Exception:  # noqa: BLE001 - a non-standard checkpoint falls through to the generic description
         pass
@@ -397,15 +481,24 @@ class TierSource:
             pbase = base[:-len(".weight")]
             pname, psname = pbase + ".weight_packed", pbase + ".weight_scale"
             if self.src.has(pname):
-                pinfo = self.src.require(pname, "I32")
+                pinfo = self.src.require(pname)
                 if len(pinfo[2]) != 2:
                     raise ValueError(f"{pname}: expected a 2-D matrix, got shape {pinfo[2]}")
-                out_f, words = int(pinfo[2][0]), int(pinfo[2][1])
-                in_f = words * 8
-                sinfo = self.src.require(psname, "F16", [out_f, in_f // 128])
-                packed = self.src.view(pname, "<i4", [out_f, words])
-                scale = self.src.view(psname, "<f2", [out_f, in_f // 128])
-                vals = A.compressed_autoround_dequant_rows(packed, scale, out_f, in_f)
+                if pinfo[1] == "U8":
+                    out_f, half = int(pinfo[2][0]), int(pinfo[2][1])
+                    in_f = half * 2
+                    self.src.require(psname, "U8", [out_f, in_f // 32])
+                    packed = np.asarray(self.src.raw_view(pname), dtype=np.uint8).reshape(out_f, half)
+                    scale = np.asarray(self.src.raw_view(psname), dtype=np.uint8).reshape(out_f, in_f // 32)
+                    vals = mxfp4_dequant_rows(packed, scale)
+                else:
+                    pinfo = self.src.require(pname, "I32")
+                    out_f, words = int(pinfo[2][0]), int(pinfo[2][1])
+                    in_f = words * 8
+                    self.src.require(psname, "F16", [out_f, in_f // 128])
+                    packed = self.src.view(pname, "<i4", [out_f, words])
+                    scale = self.src.view(psname, "<f2", [out_f, in_f // 128])
+                    vals = A.compressed_autoround_dequant_rows(packed, scale, out_f, in_f)
                 if not np.isfinite(vals).all():
                     raise ValueError(f"{pname}: non-finite value in tier source")
                 return vals
@@ -1219,15 +1312,17 @@ class NativePackWriter:
         return tmp, per * n_expert, n_expert
 
     def _write_mxfp4_role(self, layer: int, slot: str, in_f: int, out_f: int,
-                          n_expert: int) -> tuple[object, int, int]:
-        """Write one layer's role in native MXFP4 BlockX8 layout from compressed-tensors weight_packed/scale."""
+                          n_expert: int, x4: bool = False) -> tuple[object, int, int]:
+        """Write one layer's role in native MXFP4 BlockX8/BlockX4 layout from compressed-tensors weight_packed/scale."""
         src = self._ar4_src()
-        if in_f % 256:
-            raise ValueError(f"Mxfp4 needs expert input width % 256 == 0, got {in_f}")
+        blk_n, blk_b = (128, 68) if x4 else (256, 136)
+        if in_f % blk_n:
+            raise ValueError(f"{'Mxfp4X4' if x4 else 'Mxfp4'} needs expert input width % {blk_n} == 0, got {in_f}")
         blocks = in_f // 32
-        row_blocks = out_f * (in_f // 256)
-        per = row_blocks * 136
+        row_blocks = out_f * (in_f // blk_n)
+        per = row_blocks * blk_b
         tmp = tempfile.TemporaryFile(dir=self.out_dir)
+        regroup = mxfp4_packed_to_blocks_x4 if x4 else mxfp4_packed_to_blocks
         for e in range(n_expert):
             base = f"model.language_model.layers.{layer}.mlp.experts.{e}.{slot}"
             pname, sname = base + ".weight_packed", base + ".weight_scale"
@@ -1235,7 +1330,7 @@ class NativePackWriter:
             src.require(sname, "U8", [out_f, blocks])
             raw_p = np.asarray(src.raw_view(pname), dtype=np.uint8).reshape(out_f, in_f // 2)
             raw_s = np.asarray(src.raw_view(sname), dtype=np.uint8).reshape(out_f, blocks)
-            tmp.write(mxfp4_packed_to_blocks(raw_p, raw_s).tobytes())
+            tmp.write(regroup(raw_p, raw_s).tobytes())
         tmp.flush()
         tmp.seek(0)
         return tmp, per * n_expert, n_expert
@@ -1285,7 +1380,7 @@ class NativePackWriter:
         # Require contiguous 0..N-1 trunk layers
         if trunk != list(range(len(trunk))):
             raise ValueError(f"trunk expert layers are not contiguous 0..N-1: {trunk[:5]}...")
-        needs_tier = any(fmt not in ("Q4_0", "AutoRound4", "Mxfp4")
+        needs_tier = any(fmt not in ("Q4_0", "AutoRound4", "Mxfp4", "Mxfp4X4")
                          for l in trunk for fmt in plan_formats[l].values())
         if needs_tier and self.tier_model is None:
             raise ValueError("expert tier plan selects formats above Q4_0; pass --tier-model with a "
@@ -1322,9 +1417,9 @@ class NativePackWriter:
                         want_bytes = expert_matrix_bytes(fmt, in_f, out_f) * n_expert
                         if roles[role][1] != want_bytes:
                             raise RuntimeError(f"{name}: {fmt} bytes {roles[role][1]} != {want_bytes}")
-                    elif fmt == "Mxfp4":
+                    elif fmt in ("Mxfp4", "Mxfp4X4"):
                         slot = {"gate": "gate_proj", "up": "up_proj", "down": "down_proj"}[role]
-                        roles[role] = self._write_mxfp4_role(layer, slot, in_f, out_f, n_expert)
+                        roles[role] = self._write_mxfp4_role(layer, slot, in_f, out_f, n_expert, x4=(fmt == "Mxfp4X4"))
                         want_bytes = expert_matrix_bytes(fmt, in_f, out_f) * n_expert
                         if roles[role][1] != want_bytes:
                             raise RuntimeError(f"{name}: {fmt} bytes {roles[role][1]} != {want_bytes}")
@@ -1725,9 +1820,13 @@ class NativePackWriter:
         if os.environ.get("XEWAY_SOURCE_REPO"):
             src_repo = os.environ["XEWAY_SOURCE_REPO"]
             src_rev = os.environ.get("XEWAY_SOURCE_REVISION", "unpinned")
-        elif "Mxfp4" in self.expert_format_bytes:
-            src_repo = "intel-ai/Qwen4-35B-A3B-MXFP4-AutoRound"
-            src_rev = "unpinned"
+        elif "Mxfp4" in self.expert_format_bytes or "Mxfp4X4" in self.expert_format_bytes:
+            if self.n_layers == 48:
+                src_repo = "intel-ai/Qwen3.8-Flash-Next-MXFP4-BF16Attn-PLEMXFP8-CT-AutoRound"
+                src_rev = "702d11040133d16544b1621400b62d164e594b94"
+            else:
+                src_repo = "intel-ai/Qwen4-35B-A3B-MXFP4-AutoRound"
+                src_rev = "unpinned"
         elif cfg.get("quantization_config", {}).get("quant_method") == "auto-round":
             src_repo = "Intel/Qwen3.8-Flash-Next-W4A16-AutoRound"
             src_rev = os.environ.get("XEWAY_SOURCE_REVISION", "unpinned")

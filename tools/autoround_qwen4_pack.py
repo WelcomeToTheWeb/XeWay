@@ -38,6 +38,7 @@ import json
 import math
 import os
 import pathlib
+import re
 import struct
 import subprocess
 import sys
@@ -1052,20 +1053,43 @@ def _build_mmproj_tensors(w, src: SourceCheckpoint, out_path: pathlib.Path, dept
             "header_bytes": header, "data_bytes": data, "depth": depth}
 
 
+def _expand_template_literals(tmpl: str) -> str:
+    """Resolve simple Jinja `{% set VAR = '...' %}` + `'...{}...'.format(VAR)` tag definitions.
+
+    Hy4.1-Flash's chat template builds its protocol tags via `{%- set HYTK = ':opensource' %}` and
+    `'<tool_call{}>'.format(HYTK)`, so literal substring checks miss `<tool_call:opensource>`, `<think:opensource>`,
+    `<arg_key:opensource>`, etc. unless those `.format(VAR)` expressions are expanded first.
+    """
+    vars_: dict[str, str] = {}
+    for m in re.finditer(r"\{%-?\s*set\s+(\w+)\s*=\s*([\"'])((?:\\.|(?!\2).)*)\2\s*-?%\}", tmpl):
+        vars_[m.group(1)] = m.group(3)
+    if not vars_:
+        return tmpl
+
+    def _repl(m: re.Match[str]) -> str:
+        val = vars_.get(m.group(3))
+        return m.group(0) if val is None else m.group(1) + m.group(2).replace("{}", val) + m.group(1)
+
+    return re.sub(r"([\"'])([^\"']*\{\}[^\"']*)\1\.format\((\w+)\)", _repl, tmpl)
+
+
 def promote_template_specials(tk, tmpl: str | None) -> list[str]:
-    """Promote added tokens the chat template writes (e.g. <think>) to CONTROL (type 3).
+    """Promote added tokens the chat template writes (e.g. <think>, <tool_call>) to USER_DEFINED (type 4).
 
     Some checkpoints mark protocol literals in `added_tokens` with special=false; Hugging Face still matches
-    every added token whole, but the engine's type-1 tokens go through BPE and would split <think> into pieces.
+    every added token whole, while the engine's type-1 tokens go through BPE and split <think> / <tool_call> into
+    pieces.  USER_DEFINED (type 4) matches llama.cpp's GGUF convention: matched whole by the tokenizer, recognized by
+    the 3-phase sampler FSM, and preserved in xgrammar (which clears type 3 CONTROL tokens).
     Returns the promoted literals.
     """
     promoted: list[str] = []
     if not tmpl:
         return promoted
+    expanded = _expand_template_literals(tmpl)
     for name, idx in list(tk.special_ids.items()):
         if (isinstance(idx, int) and 0 <= idx < len(tk.token_types)
-                and tk.token_types[idx] != 3 and name in tmpl):
-            tk.token_types[idx] = 3
+                and tk.token_types[idx] not in (3, 4) and (name in tmpl or name in expanded)):
+            tk.token_types[idx] = 4
             promoted.append(name)
     return promoted
 

@@ -14,6 +14,8 @@ and the rest as BF16/F32.  This converter writes:
   native_experts.txt native expert layout for MXFP4 (lossless regroup to kNativeMxfp4) or a derived
                      INT4/INT3/INT2 tier quantized from this checkpoint's own MXFP4 experts
   tokenizer/         engine tokenizer/chat template from the checkpoint's own HF tokenizer files
+  vision.bin/txt     native vision store (xeway-native-vision-v1): raw vit.* source tensors from the
+                     checkpoint's own vision tower + projector, with hy_v4_flash config metadata
 
 No GGUF weight or metadata shard is written and no other model's weights, quantization or Engram table are used.
 """
@@ -21,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import errno
 import gc
 import hashlib
 import json
@@ -40,11 +43,16 @@ import autoround_qwen4_pack as A  # noqa: E402
 FORMAT = "xeway-native-plain-v1"
 TENSOR_INDEX_FORMAT = "xeway-tensor-index-v1"
 DFLY_FORMAT = "xeway-dfly-native-v1"
+VISION_INDEX_FORMAT = "xeway-native-vision-v1"
 DFLY_PREFIX = "model.dfly_layers."
 DFLY_TENSOR_PREFIX = "dfly."
 ALIGN = 64
 ARCH = "hy_v4_flash"
 ENGRAM_SEED_STRIDE = 10007
+
+# Hy4.1-Flash vision tower: checkpoint `vit.*` source names -> engine canonical names.
+# The engine's read_xeway_vision maps these through hy4_vision_canonical_name().
+VISION_PREFIX = "vit."
 
 # Engine native expert format ids (autoround_tiers.hpp / native_mmvq.hpp)
 EXPERT_FORMATS = {
@@ -170,6 +178,94 @@ def _row_bytes_for(tier: str, cols: int) -> int:
     return (cols // block) * size
 
 
+def expert_role_tier(tier: str, block_id: int, role: str, *,
+                     moe_blocks: list[int],
+                     sparse_moe_blocks: set[int]) -> str:
+    """Select per-layer/per-role expert precision for a Hy4.1-Flash native tier.
+
+    - MXFP4: lossless checkpoint MXFP4 across all MoE layers.
+    - INT4: uniform AutoRound4 (CLI backwards-compatibility only; Playbook prefers lossless MXFP4).
+    - INT3 (mixed, MSE-clipped): 4 boundary MoE layers (first 2 + last 2) and down_proj on interior
+      sparse-attention / DFly-target MoE layers stay in lossless MXFP4; remaining roles use MSE-clipped
+      AutoRound3.
+    - INT2 (mixed, MSE-clipped): 4 boundary MoE layers and down_proj on interior sparse-attention /
+      DFly-target MoE layers use MSE-clipped AutoRound3; remaining roles use MSE-clipped AutoRound2.
+    """
+    if tier == "MXFP4":
+        return "MXFP4"
+    if tier == "INT4":
+        return "INT4"
+    boundary = set(moe_blocks[:2] + moe_blocks[-2:]) if len(moe_blocks) >= 6 else set()
+    if tier == "INT3":
+        if block_id in boundary:
+            return "MXFP4"
+        if role == "down" and block_id in sparse_moe_blocks:
+            return "MXFP4"
+        return "INT3"
+    if tier == "INT2":
+        if block_id in boundary:
+            return "INT3"
+        if role == "down" and block_id in sparse_moe_blocks:
+            return "INT3"
+        return "INT2"
+    raise ValueError(f"unsupported expert tier {tier!r}")
+
+
+def _link_or_copy(src: pathlib.Path, dst: pathlib.Path) -> None:
+    if dst.exists() or dst.is_symlink():
+        dst.unlink()
+    target = src.resolve()
+    try:
+        os.symlink(target, dst)
+    except OSError as e:
+        if e.errno not in (errno.EOPNOTSUPP, errno.EPERM, errno.ENOSYS, errno.EACCES):
+            raise
+        try:
+            os.link(target, dst)
+        except OSError:
+            shutil.copyfile(target, dst)
+
+
+def _parse_hy4_layer_map(base_dir: pathlib.Path) -> tuple[list[int], set[int]]:
+    """Read MoE block indices and sparse-attention MoE block indices from model.meta."""
+    meta_path = base_dir / "model.meta"
+    n_layer = None
+    dense_lead = 1
+    idx_flags: list[bool] | None = None
+    if meta_path.is_file():
+        for line in meta_path.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            parts = line.split(None, 2)
+            if len(parts) < 3:
+                continue
+            key, _kind, val = parts
+            if key == f"{ARCH}.block_count":
+                n_layer = int(val)
+            elif key == f"{ARCH}.leading_dense_block_count":
+                dense_lead = int(val)
+            elif key == f"{ARCH}.attention.indexer.types":
+                idx_flags = [x.strip() == "1" for x in val.split(",") if x.strip()]
+    if n_layer is None:
+        man = json.loads((base_dir / "xeway_model.json").read_text(encoding="utf-8"))
+        n_layer = int((man.get("geometry") or {}).get("num_hidden_layers") or 0)
+        n_moe = int((man.get("experts") or {}).get("layers") or 0)
+        dense_lead = max(0, n_layer - n_moe)
+    moe_blocks = list(range(dense_lead, n_layer))
+    sparse_moe: set[int] = set()
+    if idx_flags is not None and len(idx_flags) >= n_layer:
+        sparse_moe = {l for l in moe_blocks if idx_flags[l]}
+    return moe_blocks, sparse_moe
+
+
+def _bf16_raw_to_q8_bytes(raw_u8: np.ndarray, rows: int, cols: int) -> bytes:
+    if cols % 32 != 0:
+        raise ValueError(f"Q8_0 requires width % 32 == 0, got {cols}")
+    f32 = _f32_from_bf16(np.ascontiguousarray(raw_u8, dtype=np.uint8)).reshape(rows, cols)
+    return A.q8_0_rows(f32).tobytes()
+
+
 def mxfp4_blocks_to_f32(blob: np.ndarray, rows: int, cols: int) -> np.ndarray:
     """Engine kNativeMxfp4 BlockX8 rows [rows, (cols/256)*136] -> float32 [rows, cols]."""
     raw = np.ascontiguousarray(blob, dtype=np.uint8)
@@ -191,13 +287,21 @@ def mxfp4_blocks_to_f32(blob: np.ndarray, rows: int, cols: int) -> np.ndarray:
 class PlainPackWriter:
     def __init__(self, ckpt: pathlib.Path, out_dir: pathlib.Path, *, hash_files: bool = True,
                  expert_tier: str = "MXFP4", reuse_pack: pathlib.Path | None = None,
-                 repository: str = "", revision: str = ""):
+                 repository: str = "", revision: str = "",
+                 engram_format: str = "Q8_0", embed_format: str = "Q8_0",
+                 include_vision: bool = True):
         self.dir = pathlib.Path(ckpt)
         self.out = pathlib.Path(out_dir)
         self.hash_files = hash_files
         if expert_tier not in EXPERT_FORMATS:
             raise ValueError(f"unsupported expert tier {expert_tier!r}")
+        if engram_format not in ("Q8_0", "BF16"):
+            raise ValueError(f"unsupported engram_format {engram_format!r}")
+        if embed_format not in ("Q8_0", "BF16"):
+            raise ValueError(f"unsupported embed_format {embed_format!r}")
         self.expert_tier = expert_tier
+        self.engram_format = engram_format
+        self.embed_format = embed_format
         self.reuse_pack = pathlib.Path(reuse_pack) if reuse_pack else None
         self.repo = repository
         self.rev = revision
@@ -209,6 +313,7 @@ class PlainPackWriter:
         self.written: list[dict] = []
         self.meta_rows: list[tuple[str, str, object]] = []
         self.expert_rows: list[dict] = []
+        self.expert_format_stats: dict[str, dict[str, int]] = {}
         self.tensor_file_bytes = 0
         self.expert_file_bytes = 0
         self.ple_bytes = 0
@@ -222,6 +327,11 @@ class PlainPackWriter:
         self.dfly_file_bytes = 0
         self.dfly_sha256 = None
         self.dfly_meta: dict | None = None
+        self.vision_specs: list[dict] = []
+        self.vision_meta: dict | None = None
+        self.vision_file_bytes = 0
+        self.vision_sha256 = None
+        self.include_vision = include_vision
 
     # ---------------------------------------------------------------- source helpers
     def has(self, name: str) -> bool:
@@ -512,6 +622,183 @@ class PlainPackWriter:
         self.dfly_meta = meta
         return meta
 
+    # ---------------------------------------------------------------- Hy4.1 vision tower (vit.*)
+    def plan_vision(self) -> bool:
+        """Collect the checkpoint's vit.* vision tensors for the native vision store.
+
+        Returns True when the checkpoint has a vision tower.  The source tensor names are kept as-is;
+        the engine's read_xeway_vision maps them through hy4_vision_canonical_name() and build_hy4_vit()
+        applies the projector conv permutation, exactly as the GGUF mmproj loader does.
+        """
+        self.vision_specs: list[dict] = []
+        self.vision_meta: dict | None = None
+        vc = self.config.get("vision_config")
+        if not isinstance(vc, dict) or not vc:
+            return False
+        if not self.has("vit.embeddings.patch_embedding.weight"):
+            return False
+        layers = int(vc["num_hidden_layers"])
+        hidden = int(vc["hidden_size"])
+        ffn = int(vc["intermediate_size"])
+        heads = int(vc["num_attention_heads"])
+        out_dim = int(vc.get("out_hidden_size") or vc.get("text_hidden_size") or 0)
+        patch = int(vc["patch_size"])
+        merge = int(vc.get("spatial_merge_size") or 2)
+        eps = float(vc.get("rms_norm_eps") or 1e-5)
+        rope_theta = float(vc.get("rope_2d_theta") or 10000.0)
+        max_image = int(vc.get("max_image_size") or vc.get("resize_resolution") or 0)
+        if layers <= 0 or hidden <= 0 or ffn <= 0 or heads <= 0 or out_dim <= 0 or patch <= 0 or merge <= 1:
+            raise ValueError("vision_config has invalid geometry")
+        if hidden % heads != 0:
+            raise ValueError(f"vision hidden_size {hidden} not divisible by heads {heads}")
+
+        specs: list[dict] = []
+
+        def add(src: str):
+            if not self.has(src):
+                raise KeyError(f"missing vision tensor {src}")
+            dt, shape = self.dtype_shape(src)
+            specs.append({"name": src, "dtype": dt, "shape": list(shape), "source": src})
+
+        # Patch + position embeddings
+        add("vit.embeddings.patch_embedding.weight")
+        add("vit.embeddings.patch_embedding.bias")
+        add("vit.embeddings.position_embedding.weight")
+        # 27 ViT layers: LayerNorm (weight+bias), Q/K/V/O projections (weight+bias), MLP (weight+bias)
+        for i in range(layers):
+            p = f"vit.layers.{i}."
+            for suffix in ("input_layernorm.weight", "input_layernorm.bias",
+                           "post_attention_layernorm.weight", "post_attention_layernorm.bias",
+                           "self_attn.q_proj.weight", "self_attn.q_proj.bias",
+                           "self_attn.k_proj.weight", "self_attn.k_proj.bias",
+                           "self_attn.v_proj.weight", "self_attn.v_proj.bias",
+                           "self_attn.o_proj.weight", "self_attn.o_proj.bias",
+                           "mlp.dense_h_to_4h.weight", "mlp.dense_h_to_4h.bias",
+                           "mlp.dense_4h_to_h.weight", "mlp.dense_4h_to_h.bias"):
+                add(p + suffix)
+        # Projector: RMSNorm pre-norm (no bias), 2x2 stride-2 conv, 1x1 conv, image_newline
+        add("vit.perceive.norm.weight")
+        add("vit.perceive.proj.0.weight")
+        add("vit.perceive.proj.0.bias")
+        add("vit.perceive.proj.2.weight")
+        add("vit.perceive.proj.2.bias")
+        add("vit.perceive.image_newline")
+
+        # Validate critical shapes
+        pdt, pshape = self.dtype_shape("vit.embeddings.patch_embedding.weight")
+        pk = 3 * patch * patch
+        pshape_int = [int(x) for x in pshape]
+        if pshape_int != [hidden, pk] and pshape_int != [hidden, 3, patch, patch]:
+            raise ValueError(
+                f"vit patch_embedding.weight is {pshape}, expected [{hidden}, {pk}] or [{hidden}, 3, {patch}, {patch}]"
+            )
+        pos_dt, pos_shape = self.dtype_shape("vit.embeddings.position_embedding.weight")
+        if len(pos_shape) != 2 or int(pos_shape[1]) != hidden:
+            raise ValueError(f"vit position_embedding.weight is {pos_shape}, expected [grid*grid, {hidden}]")
+        pos_rows = int(pos_shape[0])
+        grid = int(round(pos_rows ** 0.5))
+        pos_skip_rows = 0
+        if grid * grid != pos_rows:
+            grid = int(round((pos_rows - 1) ** 0.5))
+            if grid * grid == pos_rows - 1:
+                pos_skip_rows = 1
+            else:
+                raise ValueError(f"vit position_embedding rows {pos_rows} is not a perfect square (or square + 1)")
+        if pos_skip_rows:
+            elem_bytes = {"BF16": 2, "F16": 2, "F32": 4}.get(pos_dt)
+            if elem_bytes is None:
+                raise ValueError(f"unsupported position_embedding dtype {pos_dt}")
+            for sp in specs:
+                if sp["name"] == "vit.embeddings.position_embedding.weight":
+                    sp["shape"] = [grid * grid, hidden]
+                    sp["skip_bytes"] = pos_skip_rows * hidden * elem_bytes
+                    break
+        nl_dt, nl_shape = self.dtype_shape("vit.perceive.image_newline")
+        if int(nl_shape[0]) != out_dim:
+            raise ValueError(f"vit.perceive.image_newline is {nl_shape}, expected [{out_dim}]")
+
+        self.vision_specs = specs
+        self.vision_meta = {
+            "projector_type": "hy_v4_flash",
+            "block_count": str(layers),
+            "embedding_length": str(hidden),
+            "feed_forward_length": str(ffn),
+            "projection_dim": str(out_dim),
+            "attention.head_count": str(heads),
+            "attention.layer_norm_epsilon": repr(eps),
+            "patch_size": str(patch),
+            "spatial_merge_size": str(merge),
+            "image_longest_edge": str(max_image),
+            "rope.freq_base": repr(rope_theta),
+            "position_grid": str(grid),
+        }
+        return True
+
+    def write_vision(self) -> dict:
+        """Write vision.bin + vision.txt (xeway-native-vision-v1) from the planned vit.* specs."""
+        if not self.vision_specs or self.vision_meta is None:
+            return {"status": "absent", "note": "checkpoint has no vit.* vision tower"}
+        voff = 0
+        for v in self.vision_specs:
+            _, _, _, o0, o1 = self.src.where[v["source"]]
+            skip = int(v.get("skip_bytes") or 0)
+            v["nbytes"] = (o1 - o0) - skip
+            voff = (voff + ALIGN - 1) // ALIGN * ALIGN
+            v["offset"] = voff
+            voff += v["nbytes"]
+        vision_total = (voff + ALIGN - 1) // ALIGN * ALIGN
+        vpath = self.out / "vision.bin"
+        tmp = vpath.with_suffix(".bin.part")
+        offset = 0
+        with open(tmp, "wb") as raw_f:
+            wf = HashWriter(raw_f, self.hash_files)
+            for v in self.vision_specs:
+                pad = (-offset) % ALIGN
+                if pad:
+                    wf.write(b"\0" * pad)
+                    offset += pad
+                skip = int(v.get("skip_bytes") or 0)
+                data = self.src.raw_view(v["source"])[skip:]
+                if len(data) != v["nbytes"]:
+                    raise RuntimeError(f"{v['name']}: read {len(data)} bytes, expected {v['nbytes']}")
+                wf.write(data)
+                offset += v["nbytes"]
+            if offset % ALIGN:
+                wf.write(b"\0" * ((-offset) % ALIGN))
+                offset += (-offset) % ALIGN
+            self.vision_file_bytes = raw_f.tell()
+            self.vision_sha256 = wf.hexdigest()
+        tmp.replace(vpath)
+        with open(self.out / "vision.txt", "w", encoding="utf-8", newline="\n") as f:
+            f.write("# xeway native vision source index v1 -- generated by tools/hy41flash_native.py\n")
+            for key in sorted(self.vision_meta):
+                f.write(f"# meta {key} {self.vision_meta[key]}\n")
+            f.write(f"# align {ALIGN} file vision.bin total_bytes {self.vision_file_bytes} tensors {len(self.vision_specs)}\n")
+            f.write("# name dtype shape offset bytes\n")
+            for v in self.vision_specs:
+                f.write(f"{v['name']} {v['dtype']} {','.join(str(x) for x in v['shape'])} "
+                        f"{v['offset']} {v['nbytes']}\n")
+        return {
+            "status": "ready",
+            "format": VISION_INDEX_FORMAT,
+            "projector_type": "hy_v4_flash",
+            "source": "raw-source",
+            "file": "vision.bin",
+            "index": "vision.txt",
+            "tensors": len(self.vision_specs),
+            "bytes": self.vision_file_bytes,
+            "blocks": int(self.vision_meta["block_count"]),
+            "projection_dim": int(self.vision_meta["projection_dim"]),
+            "image_longest_edge": int(self.vision_meta["image_longest_edge"]),
+            "image_token_id": int(self.config.get("image_token_id") or 0),
+            "image_start_token_id": int(self.config.get("image_start_token_id") or 0),
+            "image_end_token_id": int(self.config.get("image_end_token_id") or 0),
+            "image_newline_token_id": int(self.config.get("image_newline_token_id") or 0),
+            "video_token_id": int(self.config.get("video_token_id") or 0),
+            "video_start_token_id": int(self.config.get("video_start_token_id") or 0),
+            "video_end_token_id": int(self.config.get("video_end_token_id") or 0),
+        }
+
     # ---------------------------------------------------------------- Hy4 plan
     def plan_hy4(self):
         tc = self.tc
@@ -571,7 +858,22 @@ class PlainPackWriter:
         emb_dt, emb_shape = self.dtype_shape("model.embed_tokens.weight")
         if emb_dt != "BF16" or emb_shape != [vocab, hidden]:
             raise ValueError(f"model.embed_tokens.weight is {emb_dt} {emb_shape}, expected BF16 [{vocab}, {hidden}]")
-        self.add_bf16("token_embd.weight", self.raw("model.embed_tokens.weight"), [vocab, hidden])
+        if self.embed_format == "Q8_0":
+            if hidden % 32 != 0:
+                raise ValueError(f"Q8_0 token_embd.weight needs hidden % 32 == 0, got {hidden}")
+            emb_q8_bytes = vocab * (hidden // 32) * 34
+
+            def emb_chunks():
+                raw = self.raw("model.embed_tokens.weight")
+                row_bytes = hidden * 2
+                step = 8192
+                for r0 in range(0, vocab, step):
+                    r1 = min(vocab, r0 + step)
+                    yield _bf16_raw_to_q8_bytes(raw[r0 * row_bytes:r1 * row_bytes], r1 - r0, hidden)
+
+            self.add_chunked_tensor("token_embd.weight", "Q8_0", [hidden, vocab], emb_chunks, emb_q8_bytes)
+        else:
+            self.add_bf16("token_embd.weight", self.raw("model.embed_tokens.weight"), [vocab, hidden])
         self.add_q8("output.weight", self.read_matrix_float("lm_head"))
         self.add_vector_f32("output_norm.weight", "model.norm.weight")
         self.add_f32("output_hc_fn.weight", self.read_float("model.hc_head.hc_head_fn"))
@@ -722,20 +1024,39 @@ class PlainPackWriter:
         if base != rows_table:
             raise ValueError(f"Engram bucket offsets end at {base} rows, tables hold {rows_table}")
         self.ple_rows = rows_table
-        self.ple_bytes = rows_table * head_dim * 2
+        if self.engram_format == "Q8_0":
+            if head_dim % 32 != 0:
+                raise ValueError(f"Q8_0 Engram table requires engram_head_dim % 32 == 0, got {head_dim} "
+                                 "(pass --engram-format BF16 for smaller synthetic widths)")
+            self.ple_bytes = rows_table * (head_dim // 32) * 34
 
-        def table_chunks():
-            row_bytes = head_dim * 2
-            step = 1 << 20
-            for name in self.table_names:
-                raw = self.raw(name)
-                rows = int(self.src.where[name][2][0])
-                for r0 in range(0, rows, step):
-                    r1 = min(rows, r0 + step)
-                    yield raw[r0 * row_bytes:r1 * row_bytes].tobytes()
+            def table_chunks():
+                row_bytes = head_dim * 2
+                step = 1 << 18
+                for name in self.table_names:
+                    raw = self.raw(name)
+                    rows = int(self.src.where[name][2][0])
+                    for r0 in range(0, rows, step):
+                        r1 = min(rows, r0 + step)
+                        yield _bf16_raw_to_q8_bytes(raw[r0 * row_bytes:r1 * row_bytes], r1 - r0, head_dim)
 
-        self.add_chunked_tensor("per_layer_token_embd.weight", "BF16", [head_dim, rows_table],
-                                table_chunks, self.ple_bytes)
+            self.add_chunked_tensor("per_layer_token_embd.weight", "Q8_0", [head_dim, rows_table],
+                                    table_chunks, self.ple_bytes)
+        else:
+            self.ple_bytes = rows_table * head_dim * 2
+
+            def table_chunks():
+                row_bytes = head_dim * 2
+                step = 1 << 20
+                for name in self.table_names:
+                    raw = self.raw(name)
+                    rows = int(self.src.where[name][2][0])
+                    for r0 in range(0, rows, step):
+                        r1 = min(rows, r0 + step)
+                        yield raw[r0 * row_bytes:r1 * row_bytes].tobytes()
+
+            self.add_chunked_tensor("per_layer_token_embd.weight", "BF16", [head_dim, rows_table],
+                                    table_chunks, self.ple_bytes)
 
         A_ = ARCH
         self.meta_rows = [
@@ -833,23 +1154,38 @@ class PlainPackWriter:
             raise ValueError(f"Hy4.1-Flash expert geometry mismatch: gate_up {gsh}, down {dsh}, "
                              f"expected latent={latent}, ff={ff}")
 
-        def row_bytes(cols):
-            _, _, b, sz = EXPERT_FORMATS[tiers]
-            if cols % b:
-                raise ValueError(f"{tiers} expert rows need width % {b} == 0, got {cols}")
-            return (cols // b) * sz
-
-        per_role = {"gate": row_bytes(latent) * ff, "up": row_bytes(latent) * ff,
-                    "down": row_bytes(ff) * latent}
-        blob_bytes = sum(per_role.values())
+        layer_types = tc["layer_types"][:n_layer]
+        sparse_moe = {l for l in moe_layers if layer_types[l] in ("deepseek_sparse_attention", "sparse_attention")}
         self.expert_rows = []
+        self.expert_format_stats = {}
         out_path = self.out / "experts.bin"
         tmp = out_path.with_suffix(".bin.part")
+        cur_off = 0
         with open(tmp, "wb") as raw_f:
             wf = HashWriter(raw_f, self.hash_files)
             for li, l in enumerate(moe_layers):
-                off = li * blob_bytes * n_expert
-                self.expert_rows.append({"layer": li, "block": l, "offset": off, "blob": blob_bytes})
+                gu_tier = expert_role_tier(tiers, l, "gate", moe_blocks=moe_layers, sparse_moe_blocks=sparse_moe)
+                d_tier = expert_role_tier(tiers, l, "down", moe_blocks=moe_layers, sparse_moe_blocks=sparse_moe)
+                gu_fmt_name, gu_type_id, _, _ = EXPERT_FORMATS[gu_tier]
+                d_fmt_name, d_type_id, _, _ = EXPERT_FORMATS[d_tier]
+                per_role = {
+                    "gate": _row_bytes_for(gu_tier, latent) * ff,
+                    "up": _row_bytes_for(gu_tier, latent) * ff,
+                    "down": _row_bytes_for(d_tier, ff) * latent,
+                }
+                blob_bytes = sum(per_role.values())
+                self.expert_rows.append({
+                    "layer": li, "block": l, "offset": cur_off, "blob": blob_bytes,
+                    "gu_tier": gu_tier, "d_tier": d_tier, "gu_type": gu_type_id, "d_type": d_type_id,
+                })
+                cur_off += blob_bytes * n_expert
+                st_gu = self.expert_format_stats.setdefault(gu_fmt_name, {"roles": 0, "bytes": 0})
+                st_gu["roles"] += 2
+                st_gu["bytes"] += n_expert * (per_role["gate"] + per_role["up"])
+                st_d = self.expert_format_stats.setdefault(d_fmt_name, {"roles": 0, "bytes": 0})
+                st_d["roles"] += 1
+                st_d["bytes"] += n_expert * per_role["down"]
+
                 p = f"model.layers.{l}.mlp.experts."
                 sh_gu = list(self.src.where[p + "gate_up_proj.weight_scale"][2])
                 sh_d = list(self.src.where[p + "down_proj.weight_scale"][2])
@@ -858,40 +1194,39 @@ class PlainPackWriter:
                 wp_d = self.src.view(p + "down_proj.weight_packed", "<u1", dsh)
                 ws_d = self.src.view(p + "down_proj.weight_scale", "<u1", sh_d)
                 for e in range(n_expert):
-                    if tiers == "MXFP4":
+                    if gu_tier == "MXFP4":
                         gu_p = np.ascontiguousarray(wp_gu[e])
                         gu_s = np.ascontiguousarray(ws_gu[e])
                         gate = np.ascontiguousarray(N.mxfp4_packed_to_blocks(gu_p[:ff], gu_s[:ff]))
                         up = np.ascontiguousarray(N.mxfp4_packed_to_blocks(gu_p[ff:2 * ff], gu_s[ff:2 * ff]))
-                        down = np.ascontiguousarray(N.mxfp4_packed_to_blocks(np.ascontiguousarray(wp_d[e]),
-                                                                             np.ascontiguousarray(ws_d[e])))
-                        wf.write(gate.tobytes()); wf.write(up.tobytes()); wf.write(down.tobytes())
                     else:
                         gu_f = _mxfp4_decode(np.ascontiguousarray(wp_gu[e]), np.ascontiguousarray(ws_gu[e]))
-                        gate_f, up_f = gu_f[:ff], gu_f[ff:2 * ff]
+                        gate = _derived_quant(gu_tier, gu_f[:ff])
+                        up = _derived_quant(gu_tier, gu_f[ff:2 * ff])
+                    if d_tier == "MXFP4":
+                        down = np.ascontiguousarray(N.mxfp4_packed_to_blocks(np.ascontiguousarray(wp_d[e]),
+                                                                             np.ascontiguousarray(ws_d[e])))
+                    else:
                         down_f = _mxfp4_decode(np.ascontiguousarray(wp_d[e]), np.ascontiguousarray(ws_d[e]))
-                        if tiers == "INT4":
-                            qf = autoround4_rows_from_f32
-                        elif tiers == "INT3":
-                            qf = N.autoround3_rows
-                        else:
-                            qf = N.autoround2_rows
-                        gate = qf(gate_f); up = qf(up_f); down = qf(down_f)
-                        if gate.nbytes != per_role["gate"] or up.nbytes != per_role["up"] or down.nbytes != per_role["down"]:
-                            raise RuntimeError(f"layer {l} expert {e}: quantized sizes disagree")
-                        wf.write(gate.tobytes()); wf.write(up.tobytes()); wf.write(down.tobytes())
-                print(f"hy41flash-native: packed experts layer {l} ({li + 1}/{len(moe_layers)})", flush=True)
+                        down = _derived_quant(d_tier, down_f)
+                    if gate.nbytes != per_role["gate"] or up.nbytes != per_role["up"] or down.nbytes != per_role["down"]:
+                        raise RuntimeError(f"layer {l} expert {e}: quantized sizes disagree")
+                    wf.write(gate.tobytes()); wf.write(up.tobytes()); wf.write(down.tobytes())
+                print(f"hy41flash-native: packed experts layer {l} ({li + 1}/{len(moe_layers)}, "
+                      f"gu={gu_tier}, down={d_tier})", flush=True)
             self.expert_file_bytes = raw_f.tell()
             self.expert_sha256 = wf.hexdigest()
         tmp.replace(out_path)
         self.expert_type_id = type_id
         self.expert_fmt_name = fmt_name
         self.expert_layers = moe_layers
+        mixed = len(self.expert_format_stats) > 1
+        fmt_desc = ", ".join(f"{k}:{v['roles']}r" for k, v in sorted(self.expert_format_stats.items()))
         layouts = ["# xestrata native experts xs1: layer gu_type d_type offset blob_bytes "
                    f"(n_expert {n_expert}, expert_embd {latent}, expert_ff {ff}, total {self.expert_file_bytes}; "
-                   f"expert_tier {tiers}, format={fmt_name}={type_id})"]
+                   f"expert_tier {tiers}, format={'mixed(' + fmt_desc + ')' if mixed else fmt_name + '=' + str(type_id)})"]
         for row in self.expert_rows:
-            layouts.append(f"{row['layer']} {type_id} {type_id} {row['offset']} {row['blob']}")
+            layouts.append(f"{row['layer']} {row['gu_type']} {row['d_type']} {row['offset']} {row['blob']}")
         (self.out / "native_experts.txt").write_text("\n".join(layouts) + "\n", encoding="utf-8")
 
     # ---------------------------------------------------------------- writers
@@ -1033,6 +1368,7 @@ class PlainPackWriter:
         self.write_meta()
         self.write_tensors(reuse=self.reuse_pack)
         drafter = self.write_dfly()
+        vision = self.write_vision() if self.include_vision else {"status": "absent", "note": "vision disabled"}
         tokenizer = self.copy_tokenizer()
         lic = None
         if (self.dir / "LICENSE").is_file():
@@ -1052,6 +1388,13 @@ class PlainPackWriter:
                 else:
                     rec["sha256"] = _sha256(p)
             files.append(rec)
+        if vision.get("status") == "ready":
+            for name in ("vision.bin", "vision.txt"):
+                p = self.out / name
+                rec = {"path": name, "bytes": p.stat().st_size}
+                if self.hash_files:
+                    rec["sha256"] = self.vision_sha256 if name == "vision.bin" else _sha256(p)
+                files.append(rec)
         if lic:
             p = self.out / lic
             rec = {"path": lic, "bytes": p.stat().st_size}
@@ -1075,6 +1418,23 @@ class PlainPackWriter:
                 files.append(rec)
 
         tier = self.expert_tier
+        mixed = len(self.expert_format_stats) > 1
+        fmt_desc = ", ".join(f"{k}:{v['roles']}r" for k, v in sorted(self.expert_format_stats.items()))
+        if tier == "MXFP4":
+            exp_desc = (f"{tier} ({self.expert_fmt_name}, type {self.expert_type_id}): "
+                        "lossless repack of this checkpoint's own compressed-tensors MXFP4 experts")
+        elif mixed:
+            exp_desc = (f"XeWay mixed {tier} ({fmt_desc}): sensitivity-aware MSE-optimal clipped group-128 "
+                        f"AutoRound formats derived from this checkpoint's own MXFP4 experts "
+                        f"(boundary layers and sparse/DFly down_proj protected)")
+        else:
+            exp_desc = (f"{tier} ({self.expert_fmt_name}, type {self.expert_type_id}): "
+                        f"derived by XeWay's native writer from this checkpoint's own MXFP4 experts "
+                        f"(MSE-optimal clipped {self.expert_fmt_name})" if tier in ("INT3", "INT2") else
+                        f"{tier} ({self.expert_fmt_name}, type {self.expert_type_id}): "
+                        f"derived by XeWay's native writer from this checkpoint's own MXFP4 experts "
+                        f"(dequantized then quantized to {self.expert_fmt_name})")
+        blobs = [int(r["blob"]) for r in self.expert_rows] or [0]
         created = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         manifest = {
             "format": FORMAT,
@@ -1084,13 +1444,11 @@ class PlainPackWriter:
             "source": {"repository": self.repo, "revision": self.rev, "checkpoint": str(self.dir)},
             "geometry": self.geometry,
             "quantization": {
-                "experts": (f"{tier} ({self.expert_fmt_name}, type {self.expert_type_id}): "
-                            + ("lossless repack of this checkpoint's own compressed-tensors MXFP4 experts"
-                               if tier == "MXFP4" else
-                               f"derived by XeWay's native writer from this checkpoint's own MXFP4 experts "
-                               f"(dequantized then quantized to {self.expert_fmt_name})")),
-                "dense": "Q8_0 dense projections; F32/BF16 exact small tensors; embedding BF16; head Q8_0",
-                "engram": "BF16 Engram table from this checkpoint's own per-layer embeddings (tensor store)",
+                "experts": exp_desc,
+                "dense": (f"Q8_0 dense projections; F32/BF16 exact small tensors; "
+                          f"embedding {self.embed_format}; head Q8_0"),
+                "engram": (f"{self.engram_format} Engram table from this checkpoint's own per-layer embeddings "
+                           "(tensor store, streamed)"),
             },
             "metadata_file": "model.meta",
             "tensor_store": {
@@ -1103,16 +1461,19 @@ class PlainPackWriter:
             },
             "experts": {
                 "file": "experts.bin", "layout": "native_experts.txt", "format": tier,
-                "engine_format": self.expert_fmt_name, "type_id": self.expert_type_id,
+                "engine_format": "mixed" if mixed else self.expert_fmt_name,
+                "primary_format": self.expert_fmt_name,
+                "type_id": self.expert_type_id,
+                "formats": self.expert_format_stats,
                 "layers": len(self.expert_layers), "experts_per_layer": int(self.tc["n_routed_experts"]),
-                "bytes": self.expert_file_bytes, "blob_bytes": self.expert_rows[0]["blob"] if self.expert_rows else 0,
+                "bytes": self.expert_file_bytes, "blob_bytes": max(blobs), "min_blob_bytes": min(blobs),
             },
             "ple": {
-                "tensor": "per_layer_token_embd.weight", "file": "tensors.bin", "format": "BF16",
+                "tensor": "per_layer_token_embd.weight", "file": "tensors.bin", "format": self.engram_format,
                 "rows": self.ple_rows, "width": int(self.geometry["engram_head_dim"]), "bytes": self.ple_bytes,
                 "streamed": True,
             },
-            "vision": {"status": "absent", "note": "native Hy4.1 vision adapter not wired yet; text pack"},
+            "vision": vision,
             "tokenizer": tokenizer,
             "files": files,
         }
@@ -1133,6 +1494,7 @@ class PlainPackWriter:
 
 
 _DERIVED_CTX: dict = {}
+_Q8_UPGRADE_CTX: dict = {}
 
 
 def _derived_worker_init(ctx: dict) -> None:
@@ -1141,6 +1503,52 @@ def _derived_worker_init(ctx: dict) -> None:
     _DERIVED_CTX.update(ctx)
     _DERIVED_CTX["mm"] = np.memmap(ctx["base_file"], dtype=np.uint8, mode="r")
     _DERIVED_CTX["out_fd"] = os.open(ctx["out_file"], os.O_RDWR)
+
+
+def _q8_upgrade_worker_init(src_path: str, dst_path: str) -> None:
+    _Q8_UPGRADE_CTX.clear()
+    _Q8_UPGRADE_CTX["src_fd"] = os.open(src_path, os.O_RDONLY)
+    _Q8_UPGRADE_CTX["dst_fd"] = os.open(dst_path, os.O_RDWR)
+
+
+def _q8_upgrade_worker_task(task):
+    src_off, dst_off, rows, cols = task
+    src_fd = _Q8_UPGRADE_CTX["src_fd"]
+    dst_fd = _Q8_UPGRADE_CTX["dst_fd"]
+    want_in = rows * cols * 2
+    buf = os.pread(src_fd, want_in, src_off)
+    if len(buf) != want_in:
+        raise IOError(f"short pread at {src_off}: got {len(buf)}, want {want_in}")
+    out_bytes = _bf16_raw_to_q8_bytes(np.frombuffer(buf, dtype=np.uint8), rows, cols)
+    wrote = 0
+    mv = memoryview(out_bytes)
+    while wrote < len(out_bytes):
+        n = os.pwrite(dst_fd, mv[wrote:], dst_off + wrote)
+        if n <= 0:
+            raise IOError(f"short pwrite at {dst_off + wrote}")
+        wrote += n
+    return rows
+
+
+def _copy_range_fd(src_fd: int, dst_fd: int, src_off: int, dst_off: int, nbytes: int) -> None:
+    left = nbytes
+    so, do = src_off, dst_off
+    chunk = 8 << 20
+    while left > 0:
+        step = min(left, chunk)
+        buf = os.pread(src_fd, step, so)
+        if len(buf) != step:
+            raise IOError(f"short pread at {so}: got {len(buf)}, want {step}")
+        wrote = 0
+        mv = memoryview(buf)
+        while wrote < step:
+            n = os.pwrite(dst_fd, mv[wrote:], do + wrote)
+            if n <= 0:
+                raise IOError(f"short pwrite at {do + wrote}")
+            wrote += n
+        so += step
+        do += step
+        left -= step
 
 
 def _derived_quant(tier: str, w: np.ndarray) -> np.ndarray:
@@ -1156,7 +1564,10 @@ def _derived_worker_task(task):
     C = _DERIVED_CTX
     E, ff, latent = C["E"], C["ff"], C["latent"]
     base_blob, base_gate, base_up, base_down = C["base_blob"], C["base_gate"], C["base_up"], C["base_down"]
-    new_blob, new_gate, new_up, new_down = C["new_blob"], C["new_gate"], C["new_up"], C["new_down"]
+    spec = C["layer_specs"][l]
+    gu_tier, d_tier = spec["gu_tier"], spec["d_tier"]
+    new_blob, new_gate, new_up, new_down = spec["blob"], spec["gate"], spec["up"], spec["down"]
+    out_layer_off = spec["offset"]
     n = min(C["chunk"], E - e0)
     base_layer = l * E * base_blob
     gb = np.empty((n, base_gate), dtype=np.uint8)
@@ -1169,31 +1580,295 @@ def _derived_worker_task(task):
         gb[j] = blob[:base_gate]
         ub[j] = blob[base_gate:base_gate + base_up]
         db[j] = blob[base_gate + base_up:]
-    gate = _derived_quant(C["tier"], mxfp4_blocks_to_f32(gb.reshape(n * ff, -1), n * ff, latent))
-    up = _derived_quant(C["tier"], mxfp4_blocks_to_f32(ub.reshape(n * ff, -1), n * ff, latent))
-    down = _derived_quant(C["tier"], mxfp4_blocks_to_f32(db.reshape(n * latent, -1), n * latent, ff))
+    if gu_tier == "MXFP4":
+        gate = gb
+        up = ub
+    else:
+        gate = _derived_quant(gu_tier, mxfp4_blocks_to_f32(gb.reshape(n * ff, -1), n * ff, latent))
+        up = _derived_quant(gu_tier, mxfp4_blocks_to_f32(ub.reshape(n * ff, -1), n * ff, latent))
+    if d_tier == "MXFP4":
+        down = db
+    else:
+        down = _derived_quant(d_tier, mxfp4_blocks_to_f32(db.reshape(n * latent, -1), n * latent, ff))
     if gate.nbytes != n * new_gate or up.nbytes != n * new_up or down.nbytes != n * new_down:
         raise RuntimeError(f"layer {l} experts {e0}..{e0 + n - 1}: quantized sizes disagree")
     outb = np.empty((n, new_blob), dtype=np.uint8)
+    g_flat = gate.reshape(-1)
+    u_flat = up.reshape(-1)
+    d_flat = down.reshape(-1)
     for j in range(n):
-        outb[j, :new_gate] = gate.reshape(-1)[j * new_gate:(j + 1) * new_gate]
-        outb[j, new_gate:new_gate + new_up] = up.reshape(-1)[j * new_up:(j + 1) * new_up]
-        outb[j, new_gate + new_up:] = down.reshape(-1)[j * new_down:(j + 1) * new_down]
-    os.pwrite(C["out_fd"], outb.tobytes(), (l * E + e0) * new_blob)
+        outb[j, :new_gate] = g_flat[j * new_gate:(j + 1) * new_gate]
+        outb[j, new_gate:new_gate + new_up] = u_flat[j * new_up:(j + 1) * new_up]
+        outb[j, new_gate + new_up:] = d_flat[j * new_down:(j + 1) * new_down]
+    os.pwrite(C["out_fd"], outb.tobytes(), out_layer_off + e0 * new_blob)
     return l, e0
 
 
-def build_derived_pack(base_pack: pathlib.Path, out_dir: pathlib.Path, *, expert_tier: str = "INT4",
-                       hash_files: bool = True) -> dict:
-    """Build a derived INT4/INT3/INT2 pack from an existing MXFP4 Hy4 pack, reusing dense/PLE/tokenizer via symlinks."""
+def _read_tensor_index(path: pathlib.Path) -> list[dict]:
+    recs = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        name, dtype, shape_s, off_s, nb_s = line.split()
+        recs.append({
+            "name": name, "type": dtype,
+            "shape": [int(x) for x in shape_s.split(",")],
+            "offset": int(off_s), "bytes": int(nb_s),
+        })
+    return recs
+
+
+def upgrade_pack_tensors_q8(base_pack: pathlib.Path, out_dir: pathlib.Path, *,
+                            engram_format: str = "Q8_0", embed_format: str = "Q8_0",
+                            hash_files: bool = True, require_experts: bool = True) -> dict:
+    """Upgrade a Hy4.1-Flash native pack's tensors.bin to Q8_0 Engram and/or Q8_0 token_embd.weight.
+
+    Preserves all other dense tensors, lossless MXFP4 experts, DFly2.1 drafter, tokenizer and model.meta.
+    When ``require_experts=False`` and ``base_pack/experts.bin`` is absent, carries over the manifest's
+    experts record so ``experts.bin`` can be fetched directly into ``out_dir`` after freeing the old tensors.bin.
+    """
+    import copy
+    import multiprocessing as mp
+
+    if engram_format not in ("Q8_0", "BF16") or embed_format not in ("Q8_0", "BF16"):
+        raise ValueError(f"unsupported formats: engram={engram_format!r}, embed={embed_format!r}")
+    base = pathlib.Path(base_pack)
+    out = pathlib.Path(out_dir)
+    bm = json.loads((base / "xeway_model.json").read_text(encoding="utf-8"))
+    if bm.get("format") != FORMAT or bm.get("architecture") != ARCH:
+        raise ValueError(f"--from-pack {base} is not a {ARCH} {FORMAT} pack")
+    old_recs = _read_tensor_index(base / "tensors.txt")
+    src_bin = base / "tensors.bin"
+    if not src_bin.is_file():
+        raise FileNotFoundError(src_bin)
+
+    plan = []
+    offset = 0
+    dense_pool = 0
+    ple_bytes = 0
+    actual_engram_fmt = str((bm.get("ple") or {}).get("format") or "BF16")
+    actual_embed_fmt = "BF16"
+    for r in old_recs:
+        name, sdt, shape, old_off, old_nb = r["name"], r["type"], r["shape"], r["offset"], r["bytes"]
+        ndt = sdt
+        if name == "per_layer_token_embd.weight":
+            if engram_format == "Q8_0" and sdt == "BF16":
+                if shape[0] % 32 != 0:
+                    raise ValueError(f"{name}: Q8_0 requires width % 32 == 0, got {shape[0]}")
+                ndt = "Q8_0"
+            actual_engram_fmt = ndt
+        elif name == "token_embd.weight":
+            if embed_format == "Q8_0" and sdt == "BF16":
+                if shape[0] % 32 != 0:
+                    raise ValueError(f"{name}: Q8_0 requires width % 32 == 0, got {shape[0]}")
+                ndt = "Q8_0"
+            actual_embed_fmt = ndt
+        nbytes = _payload_bytes(ndt, shape)
+        offset = (offset + ALIGN - 1) // ALIGN * ALIGN
+        plan.append({
+            "name": name, "src_type": sdt, "type": ndt, "shape": shape,
+            "src_offset": old_off, "src_bytes": old_nb,
+            "offset": offset, "bytes": nbytes,
+        })
+        offset += nbytes
+        if name == "per_layer_token_embd.weight":
+            ple_bytes = nbytes
+        else:
+            dense_pool += nbytes
+    total_tensors = (offset + ALIGN - 1) // ALIGN * ALIGN
+
+    out.mkdir(parents=True, exist_ok=True)
+    out_bin = out / "tensors.bin"
+    out_part = out / "tensors.bin.part"
+    with open(out_part, "wb") as f:
+        if hasattr(os, "posix_fallocate"):
+            try:
+                os.posix_fallocate(f.fileno(), 0, total_tensors)
+            except OSError:
+                f.truncate(total_tensors)
+        else:
+            f.truncate(total_tensors)
+
+    src_fd = os.open(src_bin, os.O_RDONLY)
+    dst_fd = os.open(out_part, os.O_RDWR)
+    q8_jobs = []
+    try:
+        for r in plan:
+            if r["src_type"] == r["type"]:
+                _copy_range_fd(src_fd, dst_fd, r["src_offset"], r["offset"], r["bytes"])
+            else:
+                cols, rows = int(r["shape"][0]), int(r["shape"][1])
+                q8_jobs.append((r["name"], r["src_offset"], r["offset"], rows, cols))
+    finally:
+        os.close(src_fd)
+        os.close(dst_fd)
+
+    workers = max(1, min(16, int(os.environ.get("HY4_Q8_WORKERS", (os.cpu_count() or 4) - 1))))
+    for name, src_off, dst_off, rows, cols in q8_jobs:
+        in_row = cols * 2
+        out_row = (cols // 32) * 34
+        chunk_rows = 1 << 18 if rows >= 65536 else rows
+        tasks = [
+            (src_off + r0 * in_row, dst_off + r0 * out_row, min(chunk_rows, rows - r0), cols)
+            for r0 in range(0, rows, chunk_rows)
+        ]
+        if len(tasks) == 1 or workers == 1:
+            _q8_upgrade_worker_init(str(src_bin), str(out_part))
+            try:
+                for t in tasks:
+                    _q8_upgrade_worker_task(t)
+            finally:
+                os.close(_Q8_UPGRADE_CTX["src_fd"])
+                os.close(_Q8_UPGRADE_CTX["dst_fd"])
+        else:
+            done_rows = 0
+            next_log = max(1, rows // 20)
+            with mp.get_context("fork").Pool(workers, initializer=_q8_upgrade_worker_init,
+                                             initargs=(str(src_bin), str(out_part))) as pool:
+                for done in pool.imap_unordered(_q8_upgrade_worker_task, tasks, chunksize=1):
+                    done_rows += done
+                    if done_rows >= next_log or done_rows == rows:
+                        pct = 100.0 * done_rows / max(1, rows)
+                        print(f"hy41flash-native: quantized {name} to Q8_0: "
+                              f"{done_rows:,}/{rows:,} rows ({pct:.1f}%)", flush=True)
+                        next_log = done_rows + max(1, rows // 20)
+
+    out_part.replace(out_bin)
+    with open(out / "tensors.txt", "w", encoding="utf-8", newline="\n") as f:
+        f.write("# xeway native tensor index v1 -- generated by tools/hy41flash_native.py\n")
+        f.write(f"# align {ALIGN} file tensors.bin total_bytes {total_tensors} tensors {len(plan)}\n")
+        f.write("# name type shape offset bytes\n")
+        for r in plan:
+            f.write(f"{r['name']} {r['type']} {','.join(str(x) for x in r['shape'])} {r['offset']} {r['bytes']}\n")
+
+    for name in ("model.meta", "native_experts.txt"):
+        src = base / name
+        if src.is_file():
+            shutil.copyfile(src, out / name)
+    if (base / "LICENSE").is_file():
+        shutil.copyfile(base / "LICENSE", out / "LICENSE")
+    tok_src, tok_dst = base / "tokenizer", out / "tokenizer"
+    if tok_src.is_dir():
+        if tok_dst.exists():
+            shutil.rmtree(tok_dst)
+        shutil.copytree(tok_src, tok_dst)
+    dfly_src, dfly_dst = base / "dfly", out / "dfly"
+    if (bm.get("drafter") is not None) and dfly_src.is_dir():
+        if dfly_dst.exists():
+            shutil.rmtree(dfly_dst)
+        dfly_dst.mkdir(parents=True, exist_ok=True)
+        for name in ("tensors.bin", "tensors.txt", "config.txt"):
+            src = dfly_src / name
+            if not src.is_file():
+                raise FileNotFoundError(f"--from-pack lacks {src}")
+            shutil.copyfile(src, dfly_dst / name)
+
+    exp_src = base / "experts.bin"
+    has_exp = exp_src.is_file()
+    if require_experts and not has_exp:
+        raise FileNotFoundError(exp_src)
+    if has_exp:
+        _link_or_copy(exp_src, out / "experts.bin")
+
+    base_files = {f["path"]: f for f in bm.get("files") or []}
+    files = []
+    for name in ("model.meta", "tensors.txt", "tensors.bin", "experts.bin", "native_experts.txt"):
+        p = out / name
+        if name == "experts.bin" and not p.exists():
+            if "experts.bin" in base_files:
+                files.append(dict(base_files["experts.bin"]))
+            continue
+        rec = {"path": name, "bytes": p.stat().st_size}
+        if hash_files:
+            if name in ("tensors.bin", "tensors.txt"):
+                rec["sha256"] = _sha256(p)
+            elif name in base_files and base_files[name].get("sha256") and base_files[name].get("bytes") == rec["bytes"]:
+                rec["sha256"] = base_files[name]["sha256"]
+            else:
+                rec["sha256"] = _sha256(p)
+        files.append(rec)
+    if (out / "LICENSE").is_file():
+        rec = {"path": "LICENSE", "bytes": (out / "LICENSE").stat().st_size}
+        if hash_files:
+            rec["sha256"] = _sha256(out / "LICENSE")
+        files.append(rec)
+    for p in sorted(tok_dst.iterdir()) if tok_dst.is_dir() else []:
+        if p.is_file():
+            rel = p.relative_to(out).as_posix()
+            rec = {"path": rel, "bytes": p.stat().st_size}
+            if hash_files:
+                rec["sha256"] = _sha256(p)
+            files.append(rec)
+    if dfly_dst.is_dir():
+        for name in ("tensors.txt", "tensors.bin", "config.txt"):
+            p = dfly_dst / name
+            rel = f"dfly/{name}"
+            rec = {"path": rel, "bytes": p.stat().st_size}
+            if hash_files:
+                rec["sha256"] = (base_files[rel]["sha256"]
+                                 if rel in base_files and base_files[rel].get("sha256")
+                                 and base_files[rel].get("bytes") == rec["bytes"]
+                                 else _sha256(p))
+            files.append(rec)
+
+    man = copy.deepcopy(bm)
+    man["created"] = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    man["quantization"]["dense"] = (f"Q8_0 dense projections; F32/BF16 exact small tensors; "
+                                    f"embedding {actual_embed_fmt}; head Q8_0")
+    man["quantization"]["engram"] = (f"{actual_engram_fmt} Engram table from this checkpoint's own per-layer "
+                                     "embeddings (tensor store, streamed)")
+    man["tensor_store"] = {
+        "file": "tensors.bin", "index": "tensors.txt", "format": TENSOR_INDEX_FORMAT,
+        "alignment": ALIGN, "tensors": len(plan), "bytes": total_tensors,
+    }
+    man["dense"] = {
+        "file": "tensors.bin", "index": "tensors.txt", "pool_bytes": int(dense_pool),
+        "tensors": len(plan),
+    }
+    man["ple"]["format"] = actual_engram_fmt
+    man["ple"]["bytes"] = int(ple_bytes)
+    man["ple"]["streamed"] = True
+    man["files"] = files
+    payload = sum(int(f["bytes"]) for f in files)
+    total = payload
+    for _ in range(4):
+        man["total_bytes"] = total
+        text = json.dumps(man, indent=2) + "\n"
+        actual = payload + len(text.encode("utf-8"))
+        if actual == total:
+            break
+        total = actual
+    man["total_bytes"] = total
+    (out / "xeway_model.json").write_text(json.dumps(man, indent=2) + "\n", encoding="utf-8")
+    return man
+
+
+def build_derived_pack(base_pack: pathlib.Path, out_dir: pathlib.Path, *, expert_tier: str = "INT3",
+                       hash_files: bool = True, engram_format: str | None = None,
+                       embed_format: str | None = None) -> dict:
+    """Build a derived pack from an existing MXFP4 Hy4 pack.
+
+    - ``expert_tier="MXFP4"`` with ``engram_format="Q8_0"`` or ``embed_format="Q8_0"`` upgrades the base pack's
+      ``tensors.bin`` to Q8_0 Engram/embedding while preserving lossless MXFP4 experts.
+    - ``expert_tier in ("INT4", "INT3", "INT2")`` builds sensitivity-aware mixed-precision MSE-clipped experts
+      from the base pack's MXFP4 ``experts.bin``, reusing dense/Engram/DFly/tokenizer files.
+    """
     import copy
     if expert_tier == "MXFP4":
-        raise ValueError("--from-pack builds INT4, INT3 or INT2; MXFP4 comes from the source checkpoint")
+        if engram_format != "Q8_0" and embed_format != "Q8_0":
+            raise ValueError("--from-pack with --expert-tier MXFP4 requires --engram-format Q8_0 or --embed-format Q8_0")
+        return upgrade_pack_tensors_q8(base_pack, out_dir,
+                                       engram_format=engram_format or "Q8_0",
+                                       embed_format=embed_format or "Q8_0",
+                                       hash_files=hash_files)
     if expert_tier not in EXPERT_FORMATS:
         raise ValueError(f"unsupported expert tier {expert_tier!r}")
     base = pathlib.Path(base_pack)
     out = pathlib.Path(out_dir)
-    bm = json.loads((base / "xeway_model.json").read_text(encoding="utf-8"))
+    base_man_path = base / "xeway_model.json"
+    base_man_sha = _sha256(base_man_path) if hash_files else ""
+    bm = json.loads(base_man_path.read_text(encoding="utf-8"))
     if bm.get("format") != FORMAT or bm.get("architecture") != ARCH:
         raise ValueError(f"--from-pack {base} is not a {ARCH} {FORMAT} pack")
     if (bm.get("experts") or {}).get("format") != "MXFP4":
@@ -1207,60 +1882,85 @@ def build_derived_pack(base_pack: pathlib.Path, out_dir: pathlib.Path, *, expert
     base_up = ff * _row_bytes_for("MXFP4", latent)
     base_down = latent * _row_bytes_for("MXFP4", ff)
     base_blob = base_gate + base_up + base_down
-    new_gate = ff * _row_bytes_for(expert_tier, latent)
-    new_up = ff * _row_bytes_for(expert_tier, latent)
-    new_down = latent * _row_bytes_for(expert_tier, ff)
-    new_blob = new_gate + new_up + new_down
     if int((bm.get("experts") or {}).get("blob_bytes") or 0) != base_blob:
         raise ValueError(f"base pack blob_bytes {bm['experts'].get('blob_bytes')} != {base_blob}")
     base_file = base / "experts.bin"
     if not base_file.is_file():
         raise FileNotFoundError(base_file)
+
+    moe_blocks, sparse_moe = _parse_hy4_layer_map(base)
+    if len(moe_blocks) != n_moe:
+        moe_blocks = list(range(1, n_moe + 1))
+    layer_specs = []
+    format_stats: dict[str, dict[str, int]] = {}
+    cur_off = 0
+    for li, bid in enumerate(moe_blocks):
+        gu_tier = expert_role_tier(expert_tier, bid, "gate", moe_blocks=moe_blocks, sparse_moe_blocks=sparse_moe)
+        d_tier = expert_role_tier(expert_tier, bid, "down", moe_blocks=moe_blocks, sparse_moe_blocks=sparse_moe)
+        gu_fmt, gu_tid, _, _ = EXPERT_FORMATS[gu_tier]
+        d_fmt, d_tid, _, _ = EXPERT_FORMATS[d_tier]
+        g_b = ff * _row_bytes_for(gu_tier, latent)
+        u_b = ff * _row_bytes_for(gu_tier, latent)
+        d_b = latent * _row_bytes_for(d_tier, ff)
+        blob_b = g_b + u_b + d_b
+        layer_specs.append({
+            "layer": li, "block": bid, "gu_tier": gu_tier, "d_tier": d_tier,
+            "gu_type": gu_tid, "d_type": d_tid,
+            "gate": g_b, "up": u_b, "down": d_b, "blob": blob_b, "offset": cur_off,
+        })
+        cur_off += E * blob_b
+        st_gu = format_stats.setdefault(gu_fmt, {"roles": 0, "bytes": 0})
+        st_gu["roles"] += 2
+        st_gu["bytes"] += E * (g_b + u_b)
+        st_d = format_stats.setdefault(d_fmt, {"roles": 0, "bytes": 0})
+        st_d["roles"] += 1
+        st_d["bytes"] += E * d_b
+    expert_bytes = cur_off
+
     out.mkdir(parents=True, exist_ok=True)
     expert_part = out / "experts.bin.part"
-    total_experts = n_moe * E
     with open(expert_part, "wb") as ef:
         if hasattr(os, "posix_fallocate"):
             try:
-                os.posix_fallocate(ef.fileno(), 0, total_experts * new_blob)
+                os.posix_fallocate(ef.fileno(), 0, expert_bytes)
             except OSError:
-                ef.truncate(total_experts * new_blob)
+                ef.truncate(expert_bytes)
         else:
-            ef.truncate(total_experts * new_blob)
+            ef.truncate(expert_bytes)
     ctx = {
         "base_file": str(base_file), "out_file": str(expert_part), "chunk": 8, "E": E, "ff": ff, "latent": latent,
         "base_blob": base_blob, "base_gate": base_gate, "base_up": base_up, "base_down": base_down,
-        "new_blob": new_blob, "new_gate": new_gate, "new_up": new_up, "new_down": new_down, "tier": expert_tier,
+        "layer_specs": layer_specs, "tier": expert_tier,
     }
     tasks = [(l, e0) for l in range(n_moe) for e0 in range(0, E, 8)]
     import multiprocessing as mp
-    workers = max(1, min(16, (os.cpu_count() or 4) - 1))
+    workers = max(1, min(16, int(os.environ.get("HY4_DERIVE_WORKERS", (os.cpu_count() or 4) - 1))))
+    chunks_per_layer = len(range(0, E, 8))
     done_per_layer = [0] * n_moe
     with mp.get_context("fork").Pool(workers, initializer=_derived_worker_init, initargs=(ctx,)) as pool:
         for l, e0 in pool.imap_unordered(_derived_worker_task, tasks, chunksize=1):
             done_per_layer[l] += 1
-            if done_per_layer[l] == len(range(0, E, 8)):
-                print(f"hy41flash-native: derived {expert_tier} experts layer {l} ({sum(1 for x in done_per_layer if x)}/{n_moe})",
-                      flush=True)
+            if done_per_layer[l] == chunks_per_layer:
+                sp = layer_specs[l]
+                finished = sum(1 for x in done_per_layer if x == chunks_per_layer)
+                print(f"hy41flash-native: derived {expert_tier} layer blk.{sp['block']} "
+                      f"(gu={sp['gu_tier']}, down={sp['d_tier']}) ({finished}/{n_moe})", flush=True)
     expert_part.replace(out / "experts.bin")
-    expert_bytes = n_moe * E * new_blob
-    _, type_id, _, _ = EXPERT_FORMATS[expert_tier]
-    fmt_name = EXPERT_FORMATS[expert_tier][0]
+    fmt_name, type_id, _, _ = EXPERT_FORMATS[expert_tier]
+    mixed = len(format_stats) > 1
+    fmt_desc = ", ".join(f"{k}:{v['roles']}r" for k, v in sorted(format_stats.items()))
     layouts = ["# xestrata native experts xs1: layer gu_type d_type offset blob_bytes "
                f"(n_expert {E}, expert_embd {latent}, expert_ff {ff}, total {expert_bytes}; "
-               f"expert_tier {expert_tier}, format={fmt_name}={type_id})"]
-    for l in range(n_moe):
-        layouts.append(f"{l} {type_id} {type_id} {l * E * new_blob} {new_blob}")
+               f"expert_tier {expert_tier}, format={'mixed(' + fmt_desc + ')' if mixed else fmt_name + '=' + str(type_id)})"]
+    for sp in layer_specs:
+        layouts.append(f"{sp['layer']} {sp['gu_type']} {sp['d_type']} {sp['offset']} {sp['blob']}")
     (out / "native_experts.txt").write_text("\n".join(layouts) + "\n", encoding="utf-8")
-    # Reuse dense/PLE/meta/tokenizer from the base pack via symlinks/copies.
+    # Reuse dense/PLE/meta/tokenizer from the base pack via symlinks (hardlink/copy fallback).
     for name in ("tensors.bin", "tensors.txt", "model.meta"):
         src = base / name
         if not src.is_file():
             raise FileNotFoundError(f"--from-pack lacks {src}")
-        dst = out / name
-        if dst.exists() or dst.is_symlink():
-            dst.unlink()
-        os.symlink(src.resolve(), dst)
+        _link_or_copy(src, out / name)
     tok_src, tok_dst = base / "tokenizer", out / "tokenizer"
     if tok_src.is_dir():
         if tok_dst.exists():
@@ -1277,21 +1977,16 @@ def build_derived_pack(base_pack: pathlib.Path, out_dir: pathlib.Path, *, expert
             src = dfly_src / name
             if not src.is_file():
                 raise FileNotFoundError(f"--from-pack lacks {src}")
-            dst = dfly_dst / name
-            if dst.exists() or dst.is_symlink():
-                dst.unlink()
-            os.symlink(src.resolve(), dst)
+            _link_or_copy(src, dfly_dst / name)
     base_files = {f["path"]: f for f in bm.get("files") or []}
     files = []
     for p in [out / "model.meta", out / "tensors.txt", out / "tensors.bin", out / "experts.bin",
               out / "native_experts.txt"]:
         rec = {"path": p.name, "bytes": p.stat().st_size}
         if hash_files:
-            if p.name == "experts.bin":
+            if p.name in ("experts.bin", "native_experts.txt"):
                 rec["sha256"] = _sha256(p)
-            elif p.name == "native_experts.txt":
-                rec["sha256"] = _sha256(p)
-            elif p.name in base_files and base_files[p.name].get("sha256"):
+            elif p.name in base_files and base_files[p.name].get("sha256") and base_files[p.name].get("bytes") == rec["bytes"]:
                 rec["sha256"] = base_files[p.name]["sha256"]
             else:
                 rec["sha256"] = _sha256(p)
@@ -1314,21 +2009,43 @@ def build_derived_pack(base_pack: pathlib.Path, out_dir: pathlib.Path, *, expert
             rel = f"dfly/{name}"
             rec = {"path": rel, "bytes": p.stat().st_size}
             if hash_files:
-                rec["sha256"] = (_sha256(p) if not base_files.get(rel, {}).get("sha256")
-                                 else base_files[rel]["sha256"])
+                rec["sha256"] = (base_files[rel]["sha256"]
+                                 if rel in base_files and base_files[rel].get("sha256")
+                                 and base_files[rel].get("bytes") == rec["bytes"]
+                                 else _sha256(p))
             files.append(rec)
     man = copy.deepcopy(bm)
     man["created"] = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    man["quantization"]["experts"] = (f"{expert_tier} ({fmt_name}, type {type_id}): derived by XeWay's native "
-                                      f"writer from this checkpoint's own MXFP4 experts (dequantized then quantized to "
-                                      f"{fmt_name})")
+    man["derived_from"] = {
+        "pack": base.name,
+        "manifest_sha256": base_man_sha,
+        "experts_format": "MXFP4",
+        "method": (f"sensitivity-aware mixed-precision {expert_tier} ({fmt_desc}) from this pack's own MXFP4 "
+                   "experts with MSE-optimal clipped affine quantization; boundary MoE layers and interior "
+                   "sparse/DFly down_proj protected; dense, Engram, DFly2.1 drafter and tokenizer unchanged"
+                   if mixed else
+                   f"derived {expert_tier} ({fmt_name}) from this pack's own MXFP4 experts"),
+    }
+    man["quantization"]["experts"] = (
+        f"XeWay mixed {expert_tier} ({fmt_desc}): sensitivity-aware MSE-optimal clipped group-128 AutoRound "
+        f"formats derived from this checkpoint's own MXFP4 experts (boundary MoE layers and interior sparse/DFly "
+        f"down_proj protected)" if mixed else
+        f"{expert_tier} ({fmt_name}, type {type_id}): derived by XeWay's native writer from this checkpoint's own "
+        f"MXFP4 experts (MSE-optimal clipped {fmt_name})" if expert_tier in ("INT3", "INT2") else
+        f"{expert_tier} ({fmt_name}, type {type_id}): derived by XeWay's native writer from this checkpoint's own "
+        f"MXFP4 experts (dequantized then quantized to {fmt_name})"
+    )
+    blobs = [int(sp["blob"]) for sp in layer_specs] or [0]
     man["experts"] = {
         "file": "experts.bin", "layout": "native_experts.txt", "format": expert_tier,
-        "engine_format": fmt_name, "type_id": type_id, "layers": n_moe, "experts_per_layer": E,
-        "bytes": expert_bytes, "blob_bytes": new_blob,
+        "engine_format": "mixed" if mixed else fmt_name,
+        "primary_format": fmt_name, "type_id": type_id,
+        "formats": format_stats,
+        "layers": n_moe, "experts_per_layer": E,
+        "bytes": expert_bytes, "blob_bytes": max(blobs), "min_blob_bytes": min(blobs),
     }
     man["files"] = files
-    payload = sum(f["bytes"] for f in files)
+    payload = sum(int(f["bytes"]) for f in files)
     total = payload
     for _ in range(4):
         man["total_bytes"] = total
@@ -1344,11 +2061,17 @@ def build_derived_pack(base_pack: pathlib.Path, out_dir: pathlib.Path, *, expert
 
 def build_pack(model_dir: pathlib.Path, out_dir: pathlib.Path, *, hash_files: bool = True,
                expert_tier: str = "MXFP4", reuse_pack: pathlib.Path | None = None,
-               repository: str = "", revision: str = "") -> dict:
+               repository: str = "", revision: str = "",
+               engram_format: str = "Q8_0", embed_format: str = "Q8_0",
+               include_vision: bool = True) -> dict:
     w = PlainPackWriter(model_dir, out_dir, hash_files=hash_files, expert_tier=expert_tier,
-                        reuse_pack=reuse_pack, repository=repository, revision=revision)
+                        reuse_pack=reuse_pack, repository=repository, revision=revision,
+                        engram_format=engram_format, embed_format=embed_format,
+                        include_vision=include_vision)
     w.plan_hy4()
     w.plan_dfly()
+    if include_vision:
+        w.plan_vision()
     return w.finish()
 
 
@@ -1387,20 +2110,63 @@ def attach_dfly(pack_dir: pathlib.Path, source_dir: pathlib.Path, *, hash_files:
     return man
 
 
+def attach_vision(pack_dir: pathlib.Path, source_dir: pathlib.Path, *, hash_files: bool = True) -> dict:
+    """Write the native vision store (vision.bin + vision.txt) into an existing native pack and update its manifest."""
+    pack = pathlib.Path(pack_dir)
+    manifest_path = pack / "xeway_model.json"
+    if not manifest_path.is_file():
+        raise FileNotFoundError(f"{pack}: no xeway_model.json")
+    w = PlainPackWriter(pathlib.Path(source_dir), pack, hash_files=hash_files, include_vision=True)
+    if not w.plan_vision():
+        raise ValueError(f"{source_dir}: checkpoint has no vit.* vision tower/config")
+    vision = w.write_vision()
+    man = json.loads(manifest_path.read_text(encoding="utf-8"))
+    files = [f for f in man.get("files", []) if str(f.get("path", "")) not in ("vision.bin", "vision.txt")]
+    for name in ("vision.bin", "vision.txt"):
+        p = pack / name
+        rec = {"path": name, "bytes": p.stat().st_size}
+        if hash_files:
+            rec["sha256"] = w.vision_sha256 if name == "vision.bin" else _sha256(p)
+        files.append(rec)
+    man["vision"] = vision
+    man["files"] = files
+    payload = sum(int(f["bytes"]) for f in files)
+    total = payload
+    for _ in range(4):
+        man["total_bytes"] = total
+        text = json.dumps(man, indent=2) + "\n"
+        actual = payload + len(text.encode("utf-8"))
+        if actual == total:
+            break
+        total = actual
+    man["total_bytes"] = total
+    manifest_path.write_text(json.dumps(man, indent=2) + "\n", encoding="utf-8")
+    return man
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--model", type=pathlib.Path, default=None, help="Hy4.1-Flash safetensors checkpoint directory")
     ap.add_argument("--from-pack", type=pathlib.Path, default=None,
-                    help="build a derived INT4/INT3/INT2 expert tier from an existing MXFP4 pack")
+                    help="derive a tier or upgrade tensors.bin to Q8_0 from an existing MXFP4 pack")
     ap.add_argument("--out", required=True, type=pathlib.Path, help="native pack output directory")
     ap.add_argument("--repository", default="intel-ai/Hy4.1-flash-MXFP4-AutoRound")
     ap.add_argument("--revision", default="")
     ap.add_argument("--expert-tier", choices=tuple(EXPERT_FORMATS), default="MXFP4")
+    ap.add_argument("--engram-format", choices=("Q8_0", "BF16"), default="Q8_0",
+                    help="target format for streamed per_layer_token_embd.weight (default: Q8_0)")
+    ap.add_argument("--embed-format", choices=("Q8_0", "BF16"), default="Q8_0",
+                    help="target format for token_embd.weight (default: Q8_0)")
+    ap.add_argument("--upgrade-tensors-only", action="store_true",
+                    help="with --from-pack --expert-tier MXFP4: upgrade tensors.bin even if experts.bin is not yet present")
     ap.add_argument("--reuse-pack", type=pathlib.Path, default=None,
                     help="existing same-source pack whose dense/PLE/tokenizer files are reused (symlinked)")
     ap.add_argument("--no-hash", action="store_true", help="skip SHA-256 in the manifest")
+    ap.add_argument("--no-vision", action="store_true", help="skip the vit.* vision tower export (text-only pack)")
     ap.add_argument("--attach-dfly", action="store_true",
                     help="with --model SOURCE_DIR and --out PACK: add the DFly2.1 drafter sidecar to an existing pack")
+    ap.add_argument("--attach-vision", action="store_true",
+                    help="with --model SOURCE_DIR and --out PACK: add vision.bin + vision.txt to an existing pack")
     args = ap.parse_args()
     if args.attach_dfly:
         if args.model is None:
@@ -1409,18 +2175,32 @@ def main() -> int:
         print(json.dumps({"format": man["format"], "drafter": man.get("drafter"),
                           "total_bytes": man["total_bytes"]}, indent=2))
         return 0
+    if args.attach_vision:
+        if args.model is None:
+            ap.error("--attach-vision needs --model SOURCE_DIR")
+        man = attach_vision(args.out, args.model, hash_files=not args.no_hash)
+        print(json.dumps({"format": man["format"], "vision": man.get("vision"),
+                          "total_bytes": man["total_bytes"]}, indent=2))
+        return 0
     if args.from_pack is not None:
         if args.model is not None or args.reuse_pack is not None:
             ap.error("--from-pack cannot be combined with --model or --reuse-pack")
         if args.expert_tier == "MXFP4":
-            ap.error("--from-pack needs --expert-tier INT4, INT3 or INT2")
-        man = build_derived_pack(args.from_pack, args.out, expert_tier=args.expert_tier,
-                                 hash_files=not args.no_hash)
+            man = upgrade_pack_tensors_q8(args.from_pack, args.out,
+                                          engram_format=args.engram_format,
+                                          embed_format=args.embed_format,
+                                          hash_files=not args.no_hash,
+                                          require_experts=not args.upgrade_tensors_only)
+        else:
+            man = build_derived_pack(args.from_pack, args.out, expert_tier=args.expert_tier,
+                                     hash_files=not args.no_hash)
     else:
         if args.model is None:
             ap.error("--model is required unless --from-pack is given")
         man = build_pack(args.model, args.out, hash_files=not args.no_hash, expert_tier=args.expert_tier,
-                         reuse_pack=args.reuse_pack, repository=args.repository, revision=args.revision)
+                         reuse_pack=args.reuse_pack, repository=args.repository, revision=args.revision,
+                         engram_format=args.engram_format, embed_format=args.embed_format,
+                         include_vision=not args.no_vision)
     print(json.dumps({"format": man["format"], "tier": args.expert_tier,
                       "experts": man["experts"], "tensor_store": man["tensor_store"],
                       "ple": man["ple"], "total_bytes": man["total_bytes"]}, indent=2))

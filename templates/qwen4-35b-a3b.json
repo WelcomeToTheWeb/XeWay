@@ -74,8 +74,7 @@
       "qwen4-35b-atomicchat",
       "qwen4-35b-gsq",
       "qwen4-35b-swift",
-      "qwen4-35b-unbound",
-      "qwen4-35b-autoround"
+      "qwen4-35b-unbound"
     ],
     "arch": "qwen"
   }

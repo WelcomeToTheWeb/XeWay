@@ -400,3 +400,125 @@ real draft counts.
 **Still unmeasured:** full Phase 4 frozen-release matrix for the native pack (4/6/8-card pairs, Alchemist/smaller
 VRAM shapes, long multi-slot soak, and same-base quality vs the source MXFP4 pack).  The native catalog variant is
 implemented and local-qualified at this level but remains an optional local variant; GGUF stays the default.
+
+## Frozen `xeway-2.0.0` playbook gate — Lossless MXFP4 (2026-12-28)
+
+Verified against [INTEL_QUANTIZATION_PLAYBOOK.md](INTEL_QUANTIZATION_PLAYBOOK.md) Stage 4a + matched throughput +
+fast deterministic quality gate on the frozen `release/xeway-2.0.0` release:
+
+- **Identity:** 2× Intel Arc Pro B70 32 GB (`xe0` PCI `0000:03:00.0` + `xe1` PCI `0000:07:00.0`), 91.7 GiB RAM;
+  `release/xeway-2.0.0` (`engine/xestrata-engine` SHA-256
+  `eca3a8c996320470f65995455311b831c5d407b62088924165425da8ebe78dd4`, `engine/xestrata-vision` SHA-256
+  `9e5334fee801bf7f0350a276beab36ed668191e42ddc4560875e074d8550831a`); pack
+  `~/.local/share/xestrata/models/intel-NemoChonk-Nano-95B-A7B-W4A16-AutoRound-native-mxfp4` (local NVMe `ext2/ext3`,
+  manifest SHA-256 `fa4fe85c2d46d1f0590917ba75623deb8c2110a9db203e4fb462ddcd15af3273`, zero `.gguf` files, 224
+  `AutoRoundG64Rot128` GDP linears + 58 lossless `MXFP4` expert tensors including `blk.40` MTP); layout
+  `--layer-split 21`, `--max-context 131072`, `parallel: 2`, `--spec 3`, dynamic Pixtral vision (`gpu: false`).
+  Evidence: `/tmp/opencode/nemochonk-mxfp4-test/summary.json` (run via `systemd-run --user --unit=xeway-nemochonk-mxfp4-gate`).
+- **Load & memory:** ready in **124.04 s**; VRAM **28.7 / 31.9 GiB** (`xe0`) and **28.2 / 31.9 GiB** (`xe1`), host RAM
+  10.8 / 91.7 GiB (the 124 s load still reflects CPU BF16→Q8 dense conversion — pre-packing `--q8-dense` is the clear
+  next load-time win).
+- **Basic + context ladder + boundary:** **9/9 PASS** — short math `391` (0.584 s, 103.8 tok/s, 21/26 drafts), 2×
+  greedy repeatable, SSE stream (103 chunks, 1.07 s), strict JSON schema (`Reykjavik`, `139875`), Anthropic
+  `/v1/messages` (`4`), 8K needle (7,911 tok, 3.52 s), 32K needle (31,431 tok, 13.11 s), 120K needle (117,671 tok,
+  54.45 s / 54.02 s prompt, ~2,178 tok/s prefill), and over-limit 139,183-token prompt cleanly refused HTTP 400.
+- **Tools:** **40/40 PASS** in 10.96 s.
+- **Vision (native Pixtral `vision.bin`):** **3/3 PASS** — single red (`red`), multi red+blue (`red, blue.`), and
+  concurrent text+image (`64` + `Red` in 0.76 s wall).
+- **Throughput & MTP acceptance (2 repeats × 4 writing prompts × 512 tokens, thinking off):**
+  - `c=1`: **79.5 tok/s** median aggregate (79.3, 79.7) / **82.3 tok/s** per-chat median, TTFT 0.196–0.197 s, MTP
+    acceptance **51.8%–51.9%**;
+  - `c=2`: **78.5 tok/s** median aggregate (77.7, 79.2) / **40.3 tok/s** per-chat median, TTFT 0.261 s, MTP
+    acceptance **49.9%–51.0%**;
+  - Overall `BDONE` MTP acceptance: **4,111 / 8,040 drafts accepted (51.1%)**; 5.4K prompt cells (5,355 tok × 4)
+    **2.60–2.63 s** wall (**2.25–2.27 s** prompt, ~2,370 tok/s prefill).
+- **Fast deterministic greedy quality (`q0..q8`):** **9/9 PASS** in 107.8 s.
+- **Post-window check:** `python3 xeway status` confirmed `stopped`, `xe0` 0.0/31.9 GiB, `xe1` 0.0/31.9 GiB.
+  Full 24-question quality probe (`q0..q11` + `s0..s11`) on `release/xeway-2.0.0`, pre-packed `--q8-dense`, restoring
+  lossless `MXFP4` as the primary tile in `xeway`, and 4/6/8-card & Alchemist/smaller-VRAM measurements remain open.
+
+### Fused `AutoRoundG64Rot128` GDP fast path (2026-12-28)
+
+Added `b.qkv_ar` (`[q; k; v]` contiguous concatenation for `AutoRoundG64Rot128`) and shared single-rotation /
+single-quantization across all six `cur`-input GDP projections (`q`, `k`, `v`, `beta`, `alpha`, `gate`) in
+`engine/src/core/nemochonk.cpp` (`NC_AR64_FUSED=0` opts out), eliminating ~480 redundant GPU kernel/copy launches per
+decode step and fusing QKV + gate quantization on prefill too.
+
+Matched re-run on the exact same machine, pack, layout, context, and flags (`build/engine-flash_next-head/xestrata-engine`
+SHA-256 `de28f44e8aee7082395cc4c22c038b1330b709700ab410708c5f6968148201df`, evidence
+`/tmp/opencode/nemochonk-mxfp4-fused/summary.json`, clean conversation cache):
+
+- **Load & VRAM:** 120.05 s ready; **56.8 GiB** (`28.6` + `28.2 GiB` on `xe0` + `xe1`), zero net VRAM increase.
+- **Gates:** **9/9** basic+context+120K+over-limit (exact `391` / 35 tok, 103 SSE chunks, 120K needle), **40/40** tools,
+  **3/3** native Pixtral vision (concurrent 0.72 s), **9/9** fast deterministic greedy quality `q0..q8` in **86.4 s**
+  (vs 107.8 s before).
+- **Throughput & prefill:**
+  - `c=1`: **81.4 tok/s** median aggregate (81.2, 81.6; **+2.4%** vs 79.5 unfused, **+0.7%** vs 80.8 Unbound GGUF) /
+    **84.0 tok/s** per-chat median (**+2.1%** vs 82.3, **+1.0%** vs 83.2 GGUF); TTFT 0.183–0.186 s;
+  - `c=2`: **83.1 tok/s** median aggregate (83.7, 82.5; **+5.9%** vs 78.5 unfused, **+0.6%** vs 82.6 Unbound GGUF) /
+    **42.6 tok/s** per-chat median (**+5.7%** vs 40.3, **+0.5%** vs 42.4 GGUF); TTFT 0.245–0.249 s;
+  - `BDONE` MTP acceptance: **51.4%** (4,115 / 8,010);
+  - Prefill: 5.4K cells **2.16–2.19 s** (~2,460 tok/s, **+3.8%** vs 2.25–2.27 s), 32K needle **12.41 s** (+3.6%),
+    120K needle **52.43 s** (~2,244 tok/s, **+3.0%** vs 54.02 s).
+- **Post-window check:** `python3 xeway status` confirmed `stopped`, `xe0` 0.0/31.9 GiB, `xe1` 0.0/31.9 GiB.
+- **Exact `w9` single-slot `GEN` suite** (`build/nemochonk/w9-prompts.json`, 15 turns, `--max-new 384`, `temperature=0.7`,
+  `top_p=0.95`, `seed=1234`, same flags as Unsloth `UD-Q4_K_XL` `w9`/`w11`; evidence
+  `/tmp/opencode/nemochonk-w9-native/summary.json`):
+  - Load **115.9 s**; **3,687 tokens** generated in **41.52 s** = **88.79 tok/s** overall (vs Unsloth `w11` baseline
+    **85.98 tok/s**, **+3.3%**; vs 1.3.0 peak **90.67–92.22 tok/s**, −2.1% to −3.7% due to **56.8%** vs **60.7%**
+    draft acceptance — Unsloth used an external BF16 MTP head while the official safetensors checkpoint has MXFP4 MTP
+    experts).
+  - Per-conversation breakdown: `control` **130.09 tok/s** (vs Unsloth 1.3.0 **128.12 tok/s**, +1.5%, 95.8% acc),
+    `doc` **99.32 tok/s** (turn 1 **107.5 tok/s**, 28.5K prompt prefill **3,088 tok/s** in 9.24 s), `chat`
+    **83.04 tok/s** (vs Unsloth `w11` **79.15 tok/s**, +4.9%), `coding` **83.37 tok/s**, `qna` **77.98 tok/s**.
+  - Post-window check: `python3 xeway status` confirmed `stopped`, `xe0` 0.0/31.9 GiB, `xe1` 0.0/31.9 GiB.
+- **Cleanups landed (2026-12-28):**
+  - `tools/nemochonk_native.py` gained `--q8-dense` for both `--model` source builds and `--from-pack --expert-tier MXFP4 --q8-dense` pack-to-pack conversion: pre-packs the 190 `mat()`/`mat_q8()`/`token_embd.weight`/`output.weight` matrices as `Q8_0` (6.11 GB BF16 → 3.25 GB Q8_0, saving 2.87 GB and activating GPU-resident `nc_embed_q8_0` in `nemochonk.cpp`), while preserving all 58 lossless `MXFP4` expert tensors, all 224 `AutoRoundG64Rot128` GDP linears, and all 297 `vec()` small/norm/router tensors untouched (`tests/test_nemochonk_native.py::test_q8_dense_source_and_from_pack_preserve_mxfp4_and_vec_tensors`).
+  - `xeway` restored lossless `MXFP4` (`intel-NemoChonk-Nano-95B-A7B-W4A16-AutoRound-native-mxfp4`) as the primary default tile for `nemochonk-autoround-native` (with `INT4`/`INT3`/`INT2` kept as derived tiles), taught `_native_pack_tier` to recognize `"MXFP4"` on `xeway-native-nemochonk-v1`, and wired `--q8-dense` into source-build converter launches. Full root test suite passes **548/548 OK**.
+- **Real `--q8-dense` lossless MXFP4 pack verified on GPU (2026-12-28):**
+  - Built directly from the local lossless MXFP4 pack via `tools/nemochonk_native.py --from-pack ... --expert-tier MXFP4 --q8-dense` and promoted into `~/.local/share/xestrata/models/intel-NemoChonk-Nano-95B-A7B-W4A16-AutoRound-native-mxfp4`: **57,406,943,490 B** total (`tensors.bin` **54,018,990,144 B** / 50.31 GiB, **−2.87 GB** vs BF16-dense and **1.41 GB smaller** than the derived RTN-INT4 pack; manifest SHA-256 `f71b717c92fbb5d4e55afeb0bc95fc2f18754cf32d3097f049483dcd035a33ef`).
+  - Full matched gate on `xe0+xe1` (`build/engine-flash_next-head/xestrata-engine` SHA-256 `de28f44e…`, local NVMe, `--layer-split 21`, 131K, `parallel: 2`, `--spec 3`, dynamic Pixtral vision; evidence `/tmp/opencode/nemochonk-mxfp4-q8dense/summary.json`):
+    - **Load time:** **82.04 s** (down from 124.04 s — **−42 s / −34%**); VRAM **29.4 + 28.2 GiB** (`xe0` + `xe1`, includes GPU-resident `nc_embed_q8_0`);
+    - **Gates:** **9/9** basic+context+120K+over-limit, **40/40** tools (10.0 s), **3/3** vision (concurrent 0.72 s), **9/9** greedy `q0..q8`;
+    - **Throughput:** `c=1` **81.8 tok/s** agg / **84.6 tok/s** per-chat (rep 1: 83.3 / 86.2), `c=2` **83.0 tok/s** agg / **42.5 tok/s** per-chat (rep 1: 83.7 / 42.8), 5.4K prompt **2.16–2.17 s** (~2,477 tok/s), 120K needle prompt **52.11 s** (~2,258 tok/s).
+  - Post-window check: `python3 xeway status` confirmed `stopped`, `xe0` 0.0/31.9 GiB, `xe1` 0.0/31.9 GiB.
+- **Frozen `release/xeway-2.0.0` rebuild & HF staging (2026-12-28):**
+  - Rebuilt `release/xeway-2.0.0` with `-DXEWAY_INTEL_ONLY=ON` across all four geometries (`flash_next`,
+    `flash_next_tp2`, `qwen4_35b_a3b`, `qwen4_35b_a3b_tp2`), verified `MANIFEST.sha256`, and linked via
+    `./install.sh --link`: `engine/xestrata-engine` SHA-256
+    `6924dd8e5814532721ccb598651c8050e3befc8498bb6d34165e53bae493ae5b`, `engine-qwen4_35b_a3b` SHA-256
+    `07ea300c2c438b81954f52c76524af569b94c2b5c30a3f7e0be6256302608c61`.
+  - Staged the verified Q8-dense lossless MXFP4 pack + Basalt model card to private HF repository
+    `XeWay/NemoChonk-Nano-95B-A7B-AutoRound-Native-MXFP4` revision
+    `8e4f730b1846218af64246edf8c962ca67abe94d` (12/12 payload files + `xeway_model.json` + `README.md`
+    verified against local sizes & LFS SHA-256, 0 mismatches; evidence
+    `/tmp/opencode/nemochonk-mxfp4-stage/upload_result.json`), and pinned `prebuilt_repo`/`prebuilt_revision`
+    on the `MXFP4` primary tile in `xeway`.
+- **Fixed mixed-precision MSE-clipped `INT3` & `INT2` packs (2026-12-29):**
+  - Replaced naive min-max RTN in `tools/autoround_qwen4_native.py::_autoround_small_rows` with vectorized
+    per-block MSE-optimal clipping + closed-form least-squares `(scale, bias)` refinement (−30.9–38.7% MSE on
+    3-bit, −54.5–61.2% MSE on 2-bit on real NemoChonk MXFP4 experts).
+  - Added sensitivity-aware `expert_role_tier()` in `tools/nemochonk_native.py`: protects MTP block 40 in
+    lossless `MXFP4` across all tiers; promotes the 4 boundary MoE layers (`blk.3, 4, 36, 37`) to `MXFP4` (INT3)
+    or MSE-`AutoRound3` (INT2), plus the 6 interior `*E` `down_proj` tensors (`blk.7, 12, 17, 22, 27, 32`) to
+    MSE-`AutoRound3` in INT2; carries over all 190 `Q8_0` dense/embed/head tensors from the Q8-dense MXFP4 base.
+  - Measured on frozen `release/xeway-2.0.0` (`engine/xestrata-engine` `6924dd8e…`, `xe0+xe1`, local NVMe,
+    `--layer-split 21`, `131K`, `parallel: 2`, `--spec 3`, dynamic Pixtral vision; evidence
+    `/tmp/opencode/nemochonk-int3-int2-gate/{int3,int2}/summary.json`):
+    - **Fixed `INT3`** (`47,743,267,819 B` total / `44,355,313,728 B` resident, manifest `97e791fc…`): load
+      **82.04 s** (down from 180.1 s), VRAM **24.6 + 24.1 GiB** (48.7 GiB total, −8.9 GiB vs MXFP4), basic+120K+400
+      **9/9 PASS** (120K needle 52.3 s), vision **3/3 PASS**, `q0..q8` **9/9 PASS**, decode `c=1` **81.6 / 84.1**
+      tok/s (rep 1: 82.3 / 84.9), `c=2` **82.2 / 42.6** tok/s, MTP acceptance **49.8–50.3%**, tools **23/40**
+      (17 calls emitted brief thinking after `[TOOL_CALLS]` under `reasoning_effort="none"`→`low`).
+    - **Fixed `INT2`** (`37,676,938,287 B` total / `34,288,984,128 B` resident, manifest `cdb58d8e…`): load
+      **74.03 s** (down from 137.5 s), VRAM **19.5 + 19.8 GiB** (39.3 GiB total, −18.3 GiB vs MXFP4), basic+120K+400
+      **9/9 PASS** (120K needle 52.0 s), vision **3/3 PASS**, `q0..q8` **6/9 PASS** (`q5` off-by-4, `q6`/`q8` fail),
+      decode `c=1` **84.9 / 87.7** tok/s, `c=2` rep 1 **88.0 / 46.4** tok/s, MTP acceptance **50.2–55.1%**, tools
+      **20/40** (`get_weather` 20/20, `add_numbers` emitted `get_numbers` 20/20 with exact args).
+  - Post-window check: `python3 xeway status` confirmed `stopped`, `xe0` 0.0/31.9 GiB, `xe1` 0.0/31.9 GiB.
+  - **Pushed to Hugging Face & pinned (2026-12-29):** both updated packs and Basalt model cards were uploaded
+    and verified (12/12 files + `xeway_model.json` + `README.md`, 0 mismatches; evidence
+    `/tmp/opencode/nemochonk-int3-int2-stage/upload_result.json`):
+    - `XeWay/NemoChonk-Nano-95B-A7B-AutoRound-Native-INT3` (public) rev `314265c62fe5a6314b8f15aaa42620ec6b0140cb`
+    - `XeWay/NemoChonk-Nano-95B-A7B-AutoRound-Native-INT2` (public) rev `8c35a3d871c90ca2993eed82daec87dffb7890a6`
+    Both revisions are pinned in `xeway`.

@@ -352,10 +352,15 @@ class NemoChonk(unittest.TestCase):
 
     def test_a_size_past_the_cards_spills_to_ram_and_refuses_when_ram_short(self):
         e = X.variant("nemochonk-atomicchat")
-        ft = X.fit(self.need(e, 59.05e9), self.host, 131072, 1)          # Q4_K_M: spills to host RAM (Tier 1)
+        ft = X.fit(self.need(e, 59.05e9), self.host, 131072, 1)          # Q4_K_M: partial per-layer spill (Tier 1)
         self.assertEqual((ft["tier"], ft["fits"], ft["ok"]), (1, True, True), ft)
         self.assertIn("NC_SPILL", ft["words"])
-        low_ram = {**self.host, "ram": 32 * X.GiB, "ram_use": 24 * X.GiB}
+        # Partial spill only moves the overflow layers (~5-6 GiB), so 24 GiB RAM fits whereas 2 GiB RAM is refused.
+        mid_ram = {**self.host, "ram": 32 * X.GiB, "ram_use": 24 * X.GiB}
+        ft_mid = X.fit(self.need(e, 59.05e9), mid_ram, 131072, 1)
+        self.assertEqual((ft_mid["tier"], ft_mid["fits"], ft_mid["ok"]), (1, True, True), ft_mid)
+        self.assertLess(ft_mid["over"], 10 * X.GiB)
+        low_ram = {**self.host, "ram": 8 * X.GiB, "ram_use": 2 * X.GiB}
         ft_no = X.fit(self.need(e, 59.05e9), low_ram, 131072, 1)
         self.assertFalse(ft_no["fits"] or ft_no["ok"])
         self.assertIn("RAM", ft_no["words"])
@@ -584,6 +589,8 @@ class MuseGlimmer(unittest.TestCase):
         self.assertEqual(wz.summary("params"), "4K x 1")
         badge = M.quant_fit(X, self.e, {"resident": G_PINS[G_MAIN][0]}, {"cards": 1})
         self.assertEqual((badge["short"], badge["ctx"], badge["par"]), ("1 card", 0, 0))
+        self.assertEqual(badge["sym"], "?")
+        self.assertIn("runtime memory is unmeasured", badge["words"])
         self.assertEqual(M.card_counts(X, self.e, 2), [1])
         features = dict(M.features(X, self.e))
         self.assertFalse(features["Batching"])
@@ -703,13 +710,13 @@ class DeepSeek41(unittest.TestCase):
                          ("native", True, "native-pack", "MXFP4"))
         self.assertEqual(list(e["quants"]), ["MXFP4", "INT4", "INT3", "INT2"])
         self.assertEqual((e["resident_bytes"], e["ple"], e["max_par"], e["spill_experts"]),
-                         (9770947008, 188.83, 1, True))
+                         (9770947008, 188.8331327587366, 1, True))
         rows = X.local_sizes(e)
         self.assertEqual([t["tier"] for t in rows], ["MXFP4", "INT4", "INT3", "INT2"])
         for t in rows:
             self.assertFalse(t["installed"])
             self.assertEqual(t["resident"], 9770947008)               # dense path only; experts are spilled by design
-            self.assertEqual(t["ple"], int(188.83 * X.GiB))
+            self.assertEqual(t["ple"], int(188.8331327587366 * X.GiB))
             self.assertGreater(t["experts"], 100e9)                   # estimated from the tier's catalog pack_bytes
 
     def test_its_release_is_one_with_the_runner(self):
@@ -782,3 +789,123 @@ if __name__ == "__main__":
     unittest.main()
 
     unittest.main()
+
+
+class TotalsSidecars(unittest.TestCase):
+    def test_totals_files_are_not_counted_as_installed_models(self):
+        with tempfile.TemporaryDirectory() as d:
+            configs = Path(d)
+            cfg = {"exe": "/x/strata", "args": ["--native", "/m/model.gguf"], "xeway": {"family": "ds41-unsloth"}}
+            (configs / "xeway-model.json").write_text(__import__("json").dumps(cfg))
+            (configs / "xeway-model.totals.json").write_text(__import__("json").dumps({"requests": 3}))
+            with mock.patch.object(X, "CONFIGS", configs):
+                ms = X.models()
+                self.assertEqual([m["id"] for m in ms], ["xeway-model"])
+                groups = X.model_groups(ms)
+                self.assertEqual(len(groups), 1)
+                self.assertEqual(groups[0]["base"]["id"], "xeway-model")
+
+    def test_cleanup_removes_only_sidecars_of_models_not_on_the_machine(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            configs, models = root / "configs", root / "models"
+            configs.mkdir()
+            models.mkdir()
+            present = models / "present"
+            present.mkdir()
+            missing = models / "missing"
+            # config whose model is here keeps its sidecar
+            (configs / "xeway-present.json").write_text(__import__("json").dumps(
+                {"exe": "/x/strata", "args": ["--native", str(present / "model.gguf")]}))
+            (configs / "xeway-present.totals.json").write_text("{}")
+            # config whose model files are gone loses its sidecar
+            (configs / "xeway-gone.json").write_text(__import__("json").dumps(
+                {"exe": "/x/strata", "args": ["--native", str(missing / "model.gguf")]}))
+            (configs / "xeway-gone.totals.json").write_text("{}")
+            # sidecar with no config left is removed too
+            (configs / "xeway-orphan.totals.json").write_text("{}")
+            said = []
+            with mock.patch.object(X, "CONFIGS", configs), mock.patch.object(X, "MODELS_DIR", models), \
+                    mock.patch.object(X, "PACKS_DIR", root / "packs"), \
+                    mock.patch.object(X, "servers", return_value=[]):
+                removed = X.cleanup_orphan_sidecars(say=said.append)
+            self.assertEqual(sorted(p.name for p in removed),
+                             ["xeway-gone.totals.json", "xeway-orphan.totals.json"])
+            self.assertTrue((configs / "xeway-present.totals.json").is_file())
+            self.assertFalse((configs / "xeway-gone.totals.json").exists())
+            self.assertFalse((configs / "xeway-orphan.totals.json").exists())
+            self.assertTrue(any("xeway-gone.totals.json" in line for line in said))
+
+    def test_cleanup_keeps_a_running_models_sidecar(self):
+        with tempfile.TemporaryDirectory() as d:
+            configs = Path(d)
+            (configs / "xeway-running.totals.json").write_text("{}")
+            with mock.patch.object(X, "CONFIGS", configs), \
+                    mock.patch.object(X, "servers", return_value=[{"id": "xeway-running"}]):
+                self.assertEqual(X.cleanup_orphan_sidecars(say=lambda _s: None), [])
+            self.assertTrue((configs / "xeway-running.totals.json").is_file())
+
+class ConversationCacheCleanup(unittest.TestCase):
+    def test_cleanup_removes_orphan_and_missing_model_conversation_caches(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            configs, models, state = root / "configs", root / "models", root / "state"
+            for x in (configs, models, state):
+                x.mkdir()
+            present_model = models / "present"
+            present_model.mkdir()
+            (present_model / "model.gguf").write_bytes(b"m")
+            present_cache = state / "conv-save-present"
+            present_cache.mkdir()
+            (present_cache / "a.xsc").write_bytes(b"x" * 1024)
+            (state / "conv-save-present.imgs").write_bytes(b"i")
+            missing_cache = state / "conv-save-missing"
+            missing_cache.mkdir()
+            (missing_cache / "b.xsc").write_bytes(b"y" * 2048)
+            orphan = state / "conv-save-orphan"
+            orphan.mkdir()
+            (orphan / "c.xsc").write_bytes(b"z" * 4096)
+            old_layout = state / "conv-save-present-tensor"
+            old_layout.mkdir()
+
+            def cfg(native, conv):
+                return {"exe": "/x/strata", "args": ["--native", str(native), "--conversation-save", str(conv)]}
+
+            (configs / "xeway-present.json").write_text(__import__("json").dumps(
+                cfg(present_model / "model.gguf", present_cache)))
+            (configs / "xeway-missing.json").write_text(__import__("json").dumps(
+                cfg(models / "gone" / "model.gguf", missing_cache)))
+            said = []
+            with mock.patch.object(X, "CONFIGS", configs), mock.patch.object(X, "MODELS_DIR", models), \
+                    mock.patch.object(X, "PACKS_DIR", root / "packs"), mock.patch.object(X, "STATE", state), \
+                    mock.patch.object(X, "servers", return_value=[]):
+                removed = X.cleanup_orphan_conversation_caches(say=said.append)
+            self.assertEqual(sorted(p.name for p in removed),
+                             ["conv-save-missing", "conv-save-orphan", "conv-save-present-tensor"])
+            self.assertTrue((present_cache / "a.xsc").is_file())
+            self.assertTrue((state / "conv-save-present.imgs").is_file())
+            self.assertFalse(missing_cache.exists())
+            self.assertFalse(orphan.exists())
+            self.assertFalse(old_layout.exists())
+            self.assertTrue(any("conv-save-missing" in line and "model files are not" in line for line in said))
+            self.assertTrue(any("conv-save-present-tensor" in line and "no current model config" in line
+                                for line in said))
+
+    def test_cleanup_keeps_a_running_models_conversation_cache(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            configs, state = root / "configs", root / "state"
+            configs.mkdir()
+            state.mkdir()
+            cache = state / "conv-save-running"
+            cache.mkdir()
+            (cache / "a.xsc").write_bytes(b"x")
+            (configs / "xeway-running.json").write_text(__import__("json").dumps(
+                {"exe": "/x/strata", "args": ["--native", str(root / "gone" / "m.gguf"),
+                                              "--conversation-save", str(cache)]}))
+            with mock.patch.object(X, "CONFIGS", configs), mock.patch.object(X, "STATE", state), \
+                    mock.patch.object(X, "MODELS_DIR", root / "models"), mock.patch.object(X, "PACKS_DIR", root / "packs"), \
+                    mock.patch.object(X, "servers", return_value=[{"id": "xeway-running"}]):
+                self.assertEqual(X.cleanup_orphan_conversation_caches(say=lambda _s: None), [])
+            self.assertTrue(cache.is_dir())
+

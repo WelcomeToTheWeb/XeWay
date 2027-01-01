@@ -4,6 +4,13 @@ SPDX-License-Identifier: MIT
 -->
 # XeWay 2.0 release preparation — Intel Native engine featured
 
+> **Superseded 2026-12-30 (catalog consolidation):** the Qwen4-35B-A3B AutoRound catalog entries were merged into
+> ONE entry, `qwen4-35b-autoround-native`, offering tiers **MXFP4** (default), **INT3** and **INT2**. Retired from
+> the catalog: `qwen4-35b-autoround` (GGUF), `qwen4-35b-autoround-mxfp4-native`, `qwen4-35b-autoround-vllm`, and
+> the INT4 default tier / INT8-planned tile. This document remains the historical implementation and
+> qualification record; where it names a retired entry as a current catalog offering, the catalog in `xeway`
+> and the consolidated section in `MODELS.md` are authoritative.
+
 Updated: 2026-12-28. Status: **local 2.0.0 test build** of the merged XeWay Native engine; promotion of native
 variants as release-qualified defaults stays gated on the frozen-release checks below.
 

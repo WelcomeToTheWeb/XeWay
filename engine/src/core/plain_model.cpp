@@ -69,6 +69,8 @@
 #include "strata/kernels/bf16_gemv.hpp"
 #include "strata/kernels/cvec.hpp"
 #include "strata/kernels/i8_gemm.hpp"
+#include "strata/kernels/autoround4.hpp"
+#include "strata/kernels/autoround_g64.hpp"
 #include "strata/kernels/dflash2.hpp"
 #include "strata/kernels/loop_ops.hpp"
 #include "strata/kernels/glm5.hpp"
@@ -5021,6 +5023,41 @@ bool PlainModel::open_experts(std::string& err) {
     if (const std::vector<std::string> bad = native_layer_problems(true); !bad.empty()) {
         err = "plain model: " + bad.front();
         return false;
+    }
+    if (lay.native && !lay.mixed() && !lay.fmt.empty()) {
+        static const bool mx4_on = [] {
+            const char* v = strata::env_get("ONEDNN_MXFP4");
+            return v == nullptr || std::strtol(v, nullptr, 10) != 0;
+        }();
+        static const bool ar4_on = [] {
+            const char* v = strata::env_get("ONEDNN_AR4");
+            return v == nullptr || std::strtol(v, nullptr, 10) != 0;
+        }();
+        const auto is_mx4 = [](int t) { return t == k::kNativeMxfp4 || t == k::kNativeMxfp4X4; };
+        const auto ar4_grp = [](int t) -> int64_t {
+            return t == k::autoround4::kType
+                       ? k::autoround4::kGroup
+                       : (t == k::autoround_g64::kType ? k::autoround_g64::kGroup : 0);
+        };
+        std::vector<k::Mxfp4WarmShape> mx_shapes;
+        std::vector<k::S4GroupWarmShape> ar4_shapes;
+        for (const auto& f : lay.fmt) {
+            if (k::cpu::native_mixed_gu(f)) continue;
+            const int gu_ty = !f.has_gate ? (f.up_type >= 0 ? f.up_type : f.gu_type) : f.gu_type;
+            const int64_t gu_rows = f.has_gate ? 2 * f.n_ff : f.n_ff;
+            if (mx4_on && is_mx4(gu_ty) && is_mx4(f.d_type)) {
+                mx_shapes.push_back({false, 0, gu_rows, f.n_embd});
+                mx_shapes.push_back({false, 0, f.n_embd, f.n_ff});
+            }
+            const int64_t g_gu = ar4_grp(gu_ty), g_d = ar4_grp(f.d_type);
+            if (ar4_on && g_gu > 0 && g_d > 0) {
+                ar4_shapes.push_back({false, 0, gu_rows, f.n_embd, g_gu});
+                ar4_shapes.push_back({false, 0, f.n_embd, f.n_ff, g_d});
+            }
+        }
+        const std::vector<int64_t> woq_rows = {16, 32, 48, 64, 96, 128, 160, 192, 224, 256, 320, 384, 512};
+        if (!mx_shapes.empty()) k::onednn_mxfp4_warm_async(mx_shapes, woq_rows, cs_);
+        if (!ar4_shapes.empty()) k::onednn_s4_group_warm_async(ar4_shapes, woq_rows, cs_);
     }
     // the RAM tier: every expert loaded into pinned RAM when the host has the room (the GPU reads them over PCIe and
     // the pool from RAM), else the GGUF read in place through the page cache.  The room is the resident copy's (#11,

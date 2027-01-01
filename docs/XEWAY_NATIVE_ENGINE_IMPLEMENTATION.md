@@ -1,5 +1,12 @@
 # XeWay native Intel engine + AutoRound artifact (Phase 2b)
 
+> **Superseded 2026-12-30 (catalog consolidation):** the Qwen4-35B-A3B AutoRound catalog entries were merged into
+> ONE entry, `qwen4-35b-autoround-native`, offering tiers **MXFP4** (default), **INT3** and **INT2**. Retired from
+> the catalog: `qwen4-35b-autoround` (GGUF), `qwen4-35b-autoround-mxfp4-native`, `qwen4-35b-autoround-vllm`, and
+> the INT4 default tier / INT8-planned tile. This document remains the historical implementation and
+> qualification record; where it names a retired entry as a current catalog offering, the catalog in `xeway`
+> and the consolidated section in `MODELS.md` are authoritative.
+
 Updated: 2026-12-27. This replaces the vLLM-XPU sidecar as the strategic primary runtime for Intel-native
 safetensors checkpoints. The sidecar remains a temporary reference/fallback until the native path passes the same
 quality, tool, context, MTP, vision and throughput gates.

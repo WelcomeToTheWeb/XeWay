@@ -350,7 +350,7 @@ namespace {
 // (prefill/plain_prompt.cpp) reads them through dequant_f16.
 bool iq_only(int t) {
     return t == 16 || t == 17 || t == 18 || t == 19 || t == 21 || t == 22 || t == 29 ||
-           t == kNativeMxfp4 || t == autoround4::kType || t == autoround8::kType || t == autoround3::kType ||
+           t == kNativeMxfp4 || t == kNativeMxfp4X4 || t == autoround4::kType || t == autoround8::kType || t == autoround3::kType ||
            t == autoround2::kType;
 }
 }  // namespace

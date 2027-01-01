@@ -125,5 +125,6 @@ void native_q8_0_to_rows(void* weights, int n_in, int n_out, void* stream);
 // BlockX8, 256 values in the same 136 bytes with every load aligned.  Expert rows only (native_expert_grouped, the
 // grouped int8 products); the engine's own ID, never written to a file.
 constexpr int kNativeMxfp4 = kXeTypeBase + 5;   // + 3 and + 4: iq_mmq.hpp's kBih3Planes and kBih3Code
+constexpr int kNativeMxfp4X4 = kXeTypeBase + 12; // 0x5853000C: mxfp4.hpp's BlockX4 (128 values, 68 B; for cols % 128 == 0)
 
 } // namespace strata::kernels

@@ -68,13 +68,18 @@ inline auto at(const A& a, size_t off) {
 // XeMaya: RR heads a work-group (16, or 32 where the block's heads allow): 32 load and convert each chunk's rows once
 // for the token instead of twice and give each barrier twice the products (the B70 stalled 67% of the time, 23% at
 // the barriers); RR / 8 row tiles x the 8 dim groups as sub-groups (512 work-items at 32)
-template<int RR>
+// When Q8 is true, rows are read from the INT8 MLA layout (group-64 int8 codes + FP16 scales for [0, L), FP16 rope
+// tail for [L, KD)) and dequantized directly into the FP16 SLM tile.
+template<int RR, bool Q8 = false>
 struct HyXmx {
     static constexpr int NRT = RR / TM, NSGT = NRT * NG, WGT = NSGT * SGS;
     static constexpr int KVH = 2 * RR * QS > CH * KR ? 2 * RR * QS : CH * KR;
     const float* q;
     const float* raw;
     const float* comp;
+    const int8_t* codes;
+    const uint16_t* scales;
+    const uint16_t* rope_tail;
     const int32_t* pos;
     const int32_t* ids;
     const int32_t* count;
@@ -167,17 +172,48 @@ struct HyXmx {
                 }
                 return comp + (int64_t) sel[j - nw] * comp_stride;
             };
+            auto cell_of = [&](int64_t j) -> int64_t {   // cell index for Q8 layout, or -1 past the token's
+                if (j >= width) return -1;
+                if (j < nw) {
+                    int64_t ix = base0 + j;
+                    if (ix >= ring) ix -= ring;
+                    return ix;
+                }
+                return (int64_t) sel[j - nw];
+            };
             sycl::float4 la[NIT], lb[NIT];
+            sycl::vec<half, 8> lh[NIT];
             auto issue = [&](int64_t k) {
                 for (int it = 0; it < NIT; ++it) {
                     const int i = t + it * WGT;
-                    la[it] = lb[it] = sycl::float4(0.0f);
-                    if (i < ITEMS) {
-                        const int c = i / (KD / 8), pc = i % (KD / 8);
-                        const float* src = src_of(k * CH + c);
-                        if (src != nullptr) {
-                            la[it] = *reinterpret_cast<const sycl::float4*>(src + pc * 8);
-                            lb[it] = *reinterpret_cast<const sycl::float4*>(src + pc * 8 + 4);
+                    if constexpr (Q8) {
+                        sycl::vec<half, 8> h(half(0.0f));
+                        if (i < ITEMS) {
+                            const int c = i / (KD / 8), pc = i % (KD / 8);
+                            const int64_t cell = cell_of(k * CH + c);
+                            if (cell >= 0) {
+                                if (pc < L / 8) {
+                                    const auto q8 = *reinterpret_cast<const sycl::vec<int8_t, 8>*>(
+                                        codes + cell * L + pc * 8);
+                                    const float sc =
+                                        static_cast<float>(sycl::bit_cast<half>(scales[cell * NG + (pc >> 3)]));
+                                    for (int u = 0; u < 8; ++u) h[u] = half((float) q8[u] * sc);
+                                } else {
+                                    h = *reinterpret_cast<const sycl::vec<half, 8>*>(
+                                        rope_tail + cell * (KD - L) + (pc - L / 8) * 8);
+                                }
+                            }
+                        }
+                        lh[it] = h;
+                    } else {
+                        la[it] = lb[it] = sycl::float4(0.0f);
+                        if (i < ITEMS) {
+                            const int c = i / (KD / 8), pc = i % (KD / 8);
+                            const float* src = src_of(k * CH + c);
+                            if (src != nullptr) {
+                                la[it] = *reinterpret_cast<const sycl::float4*>(src + pc * 8);
+                                lb[it] = *reinterpret_cast<const sycl::float4*>(src + pc * 8 + 4);
+                            }
                         }
                     }
                 }
@@ -188,10 +224,16 @@ struct HyXmx {
                     const int i = t + it * WGT;
                     if (i < ITEMS) {
                         const int c = i / (KD / 8), pc = i % (KD / 8);
-                        sycl::vec<half, 8> h;
-                        h[0] = half(la[it][0]); h[1] = half(la[it][1]); h[2] = half(la[it][2]); h[3] = half(la[it][3]);
-                        h[4] = half(lb[it][0]); h[5] = half(lb[it][1]); h[6] = half(lb[it][2]); h[7] = half(lb[it][3]);
-                        *reinterpret_cast<sycl::vec<half, 8>*>(at(kvq, bo + (size_t) c * KR + (size_t) pc * 8).get()) = h;
+                        if constexpr (Q8) {
+                            *reinterpret_cast<sycl::vec<half, 8>*>(
+                                at(kvq, bo + (size_t) c * KR + (size_t) pc * 8).get()) = lh[it];
+                        } else {
+                            sycl::vec<half, 8> h;
+                            h[0] = half(la[it][0]); h[1] = half(la[it][1]); h[2] = half(la[it][2]); h[3] = half(la[it][3]);
+                            h[4] = half(lb[it][0]); h[5] = half(lb[it][1]); h[6] = half(lb[it][2]); h[7] = half(lb[it][3]);
+                            *reinterpret_cast<sycl::vec<half, 8>*>(
+                                at(kvq, bo + (size_t) c * KR + (size_t) pc * 8).get()) = h;
+                        }
                     }
                 }
             };
@@ -276,11 +318,15 @@ struct HyXmx {
         } else {   // (16 heads: the first loop; the prefetched rows spilled its registers, 2.5x slower)
             for (int64_t c0 = 0; c0 < width; c0 += CH) {   // uniform over the work-group
                 const int nh = (int) sycl::min<int64_t>(CH, width - c0);
-                if (t < CH) {   // a row's place: its float offset in raw, or -(its float offset in comp) - 2; -1 none
+                if (t < CH) {   // a row's place: its float offset in raw, or -(its float offset in comp) - 2; -1 none (Q8: cell index)
                     long long r = -1;
                     if (t < nh) {
                         const int64_t j = c0 + t;
-                        r = j < nw ? ((first + j) % ring) * KD : -((long long) sel[j - nw] * comp_stride) - 2;
+                        if constexpr (Q8) {
+                            r = j < nw ? ((first + j) % ring) : (long long) sel[j - nw];
+                        } else {
+                            r = j < nw ? ((first + j) % ring) * KD : -((long long) sel[j - nw] * comp_stride) - 2;
+                        }
                     }
                     rows[t] = r;
                 }
@@ -288,18 +334,31 @@ struct HyXmx {
                 for (int i = t; i < CH * (KD / 8); i += WGT) {
                     const int c = i / (KD / 8), pc = i % (KD / 8);
                     const long long r = rows[c];
-                    // (a row that is not there reads the ring's first row and stores zeros: no address outside the buffers)
-                    const float* src = r >= 0 ? raw + r : r == -1 ? raw : comp + (-(r + 2));
-                    // (XeMaya: two 16-byte reads and one 16-byte store, not eight of each: the B70 stalled half its time
-                    //  on loads)
-                    const sycl::float4 a = *reinterpret_cast<const sycl::float4*>(src + pc * 8);
-                    const sycl::float4 b = *reinterpret_cast<const sycl::float4*>(src + pc * 8 + 4);
-                    sycl::vec<half, 8> h;
-                    if (r == -1) {
-                        h = sycl::vec<half, 8>(half(0.0f));
+                    sycl::vec<half, 8> h(half(0.0f));
+                    if constexpr (Q8) {
+                        if (r >= 0) {
+                            if (pc < L / 8) {
+                                const auto q8 = *reinterpret_cast<const sycl::vec<int8_t, 8>*>(
+                                    codes + (int64_t) r * L + pc * 8);
+                                const float sc =
+                                    static_cast<float>(sycl::bit_cast<half>(scales[(int64_t) r * NG + (pc >> 3)]));
+                                for (int u = 0; u < 8; ++u) h[u] = half((float) q8[u] * sc);
+                            } else {
+                                h = *reinterpret_cast<const sycl::vec<half, 8>*>(
+                                    rope_tail + (int64_t) r * (KD - L) + (pc - L / 8) * 8);
+                            }
+                        }
                     } else {
-                        h[0] = half(a[0]); h[1] = half(a[1]); h[2] = half(a[2]); h[3] = half(a[3]);
-                        h[4] = half(b[0]); h[5] = half(b[1]); h[6] = half(b[2]); h[7] = half(b[3]);
+                        // (a row that is not there reads the ring's first row and stores zeros: no address outside the buffers)
+                        const float* src = r >= 0 ? raw + r : r == -1 ? raw : comp + (-(r + 2));
+                        // (XeMaya: two 16-byte reads and one 16-byte store, not eight of each: the B70 stalled half its time
+                        //  on loads)
+                        const sycl::float4 a = *reinterpret_cast<const sycl::float4*>(src + pc * 8);
+                        const sycl::float4 b = *reinterpret_cast<const sycl::float4*>(src + pc * 8 + 4);
+                        if (r != -1) {
+                            h[0] = half(a[0]); h[1] = half(a[1]); h[2] = half(a[2]); h[3] = half(a[3]);
+                            h[4] = half(b[0]); h[5] = half(b[1]); h[6] = half(b[2]); h[7] = half(b[3]);
+                        }
                     }
                     *reinterpret_cast<sycl::vec<half, 8>*>(at(kvq, (size_t) c * KR + (size_t) pc * 8).get()) = h;
                 }
@@ -634,14 +693,15 @@ bool hy4flash_attn_xmx(const float* q, const float* raw, int64_t ring, const int
     auto run = [&](auto rr) {
         constexpr int RR = decltype(rr)::value;
         return queue.submit([&](sycl::handler& h) {
-            HyXmx<RR> k{q, raw, comp, pos, ids, count, sinks, ring, comp_stride, id_cap, n_heads, window, scale_log2, out,
-                        sycl::local_accessor<half, 1>(sycl::range<1>(HyXmx<RR>::KVH), h),
-                        sycl::local_accessor<long long, 1>(sycl::range<1>(CH), h),
-                        sycl::local_accessor<float, 3>(sycl::range<3>(NGK, RR, CH), h),
-                        sycl::local_accessor<half, 3>(sycl::range<3>(2, RR, CH), h),
-                        sycl::local_accessor<float, 1>(sycl::range<1>(RR), h),
-                        sycl::local_accessor<float, 1>(sycl::range<1>(RR), h),
-                        sycl::local_accessor<float, 1>(sycl::range<1>(RR), h)};
+            HyXmx<RR, false> k{q, raw, comp, nullptr, nullptr, nullptr, pos, ids, count, sinks, ring, comp_stride, id_cap,
+                               n_heads, window, scale_log2, out,
+                               sycl::local_accessor<half, 1>(sycl::range<1>(HyXmx<RR>::KVH), h),
+                               sycl::local_accessor<long long, 1>(sycl::range<1>(CH), h),
+                               sycl::local_accessor<float, 3>(sycl::range<3>(NGK, RR, CH), h),
+                               sycl::local_accessor<half, 3>(sycl::range<3>(2, RR, CH), h),
+                               sycl::local_accessor<float, 1>(sycl::range<1>(RR), h),
+                               sycl::local_accessor<float, 1>(sycl::range<1>(RR), h),
+                               sycl::local_accessor<float, 1>(sycl::range<1>(RR), h)};
             h.parallel_for(sycl::nd_range<2>({(size_t) n_tokens, (size_t) (n_heads / RR) * HyXmx<RR>::WGT},
                                              {1, (size_t) HyXmx<RR>::WGT}), k);
         });
@@ -650,6 +710,46 @@ bool hy4flash_attn_xmx(const float* q, const float* raw, int64_t ring, const int
                      queue.get_device().get_info<sycl::info::device::max_work_group_size>() >= (size_t) HyXmx<32>::WGT;
     const auto e = r32 ? run(std::integral_constant<int, 32>{}) : run(std::integral_constant<int, 16>{});
     if (!stream) core::Runtime::get().wait(e, "hy4flash_attn_xmx");
+    return true;
+}
+
+bool hy4flash_attn_xmx_q8(const float* q, const int8_t* codes, const uint16_t* scales, const uint16_t* rope_tail,
+                          int64_t ring, const int32_t* pos, int window, const int32_t* ids, const int32_t* count,
+                          int64_t id_cap, const float* sinks, float scale, int n_heads, int rank, int rope, int dim_v,
+                          int64_t n_tokens, float* out, void* stream) {
+    if (n_tokens <= 0) return true;
+    if (rank != L || rope != KD - L || dim_v != L || n_heads <= 0 || n_heads % R != 0 || window <= 0 || ring < window ||
+        n_tokens > 0x7fffffff || codes == nullptr || scales == nullptr || rope_tail == nullptr ||
+        (count != nullptr && (ids == nullptr || id_cap <= 0)))
+        return false;
+    auto& queue = core::Runtime::get().stream(stream);
+    const float scale_log2 = scale * LOG2E;
+    const size_t lm = queue.get_device().get_info<sycl::info::device::local_mem_size>();
+    if (!xmx_available(XmxType::f16) || lm < local_bytes<16>()) return false;
+    static const bool r16 = [] {
+        const char* v = std::getenv("XEMAYA_HY4FLASH_ATTN_R16");
+        return v != nullptr && std::strtol(v, nullptr, 10) != 0;
+    }();
+    auto run = [&](auto rr) {
+        constexpr int RR = decltype(rr)::value;
+        return queue.submit([&](sycl::handler& h) {
+            HyXmx<RR, true> k{q, nullptr, nullptr, codes, scales, rope_tail, pos, ids, count, sinks, ring, 0, id_cap,
+                              n_heads, window, scale_log2, out,
+                              sycl::local_accessor<half, 1>(sycl::range<1>(HyXmx<RR>::KVH), h),
+                              sycl::local_accessor<long long, 1>(sycl::range<1>(CH), h),
+                              sycl::local_accessor<float, 3>(sycl::range<3>(NGK, RR, CH), h),
+                              sycl::local_accessor<half, 3>(sycl::range<3>(2, RR, CH), h),
+                              sycl::local_accessor<float, 1>(sycl::range<1>(RR), h),
+                              sycl::local_accessor<float, 1>(sycl::range<1>(RR), h),
+                              sycl::local_accessor<float, 1>(sycl::range<1>(RR), h)};
+            h.parallel_for(sycl::nd_range<2>({(size_t) n_tokens, (size_t) (n_heads / RR) * HyXmx<RR>::WGT},
+                                             {1, (size_t) HyXmx<RR>::WGT}), k);
+        });
+    };
+    const bool r32 = !r16 && n_heads % 32 == 0 && lm >= local_bytes<32>() &&
+                     queue.get_device().get_info<sycl::info::device::max_work_group_size>() >= (size_t) HyXmx<32>::WGT;
+    const auto e = r32 ? run(std::integral_constant<int, 32>{}) : run(std::integral_constant<int, 16>{});
+    if (!stream) core::Runtime::get().wait(e, "hy4flash_attn_xmx_q8");
     return true;
 }
 

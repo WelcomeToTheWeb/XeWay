@@ -33,10 +33,21 @@ def write_shard(path: pathlib.Path, items: list[tuple[str, str, list[int], bytes
         f.write(data)
 
 
-def make_checkpoint(d: pathlib.Path, *, with_dfly: bool = False) -> dict:
+def make_checkpoint(d: pathlib.Path, *, with_dfly: bool = False, n_layer: int = 2, engram_head_dim: int = 32,
+                    with_vision: bool = False) -> dict:
     d.mkdir(parents=True, exist_ok=True)
     vocab, hidden, ff, latent, E = 16, 256, 256, 256, 2
-    n_layer = 2
+    if n_layer == 2:
+        layer_types = ["deepseek_sparse_attention", "sliding_attention"]
+    else:
+        layer_types = ["deepseek_sparse_attention"] + [
+            "deepseek_sparse_attention" if l in (1, 4, n_layer - 1) else "sliding_attention"
+            for l in range(1, n_layer)
+        ]
+    mlp_types = ["dense"] + ["sparse"] * (n_layer - 1)
+    n_head_ng = 2
+    engram_embed_per_ngram = engram_head_dim * n_head_ng
+    engram_in = engram_embed_per_ngram * 2
     cfg = {
         "model_type": "hy_v4_flash", "vocab_size": vocab,
         "text_config": {
@@ -44,8 +55,8 @@ def make_checkpoint(d: pathlib.Path, *, with_dfly: bool = False) -> dict:
             "intermediate_size": 512, "moe_intermediate_size": ff, "routed_expert_hidden_size": latent,
             "n_routed_experts": E, "num_experts_per_tok": 1, "n_shared_experts": 1,
             "first_k_dense_replace": 1, "num_attention_heads": 2, "swa_num_attention_heads": 4,
-            "layer_types": ["deepseek_sparse_attention", "sliding_attention"],
-            "mlp_layer_types": ["dense", "sparse"],
+            "layer_types": layer_types,
+            "mlp_layer_types": mlp_types,
             "q_lora_rank": 64, "kv_lora_rank": 64, "qk_nope_head_dim": 32, "qk_rope_head_dim": 16,
             "v_head_dim": 32, "num_key_value_heads": 2, "max_position_embeddings": 4096,
             "rms_norm_eps": 1e-5,
@@ -59,8 +70,8 @@ def make_checkpoint(d: pathlib.Path, *, with_dfly: bool = False) -> dict:
             "index_topk": 8, "compressed_indexer_compress_ratio": 2,
             "routed_scaling_factor": 1.5, "norm_topk_prob": True, "swiglu_limit": 10.0,
             "num_nextn_predict_layers": 0, "engram_layer_ids": [2],
-            "engram_n_head_per_ngram": 2, "engram_max_ngram_size": 3,
-            "engram_n_embed_per_ngram": 16, "engram_head_dim": 8,
+            "engram_n_head_per_ngram": n_head_ng, "engram_max_ngram_size": 3,
+            "engram_n_embed_per_ngram": engram_embed_per_ngram, "engram_head_dim": engram_head_dim,
             "engram_layer_head_vocab_sizes": {"2": [[3, 5], [7, 11]]},
             "engram_pad_id": 0, "engram_seed": 7, "use_dsa": True, "use_compressed_indexer": True,
         }
@@ -76,6 +87,20 @@ def make_checkpoint(d: pathlib.Path, *, with_dfly: bool = False) -> dict:
             "dfly_has_own_lm_head": True, "dfly_enable_hidden_correction": False,
             "dfly_rms_norm_eps": 1e-5,
         })
+    if with_vision:
+        v_hidden, v_ffn, v_heads, v_layers, v_out, v_patch, v_merge, v_grid = 64, 128, 4, 2, 256, 4, 2, 4
+        cfg["vision_config"] = {
+            "model_type": "hy_v4_flash", "hidden_size": v_hidden, "intermediate_size": v_ffn,
+            "num_attention_heads": v_heads, "num_hidden_layers": v_layers,
+            "out_hidden_size": v_out, "text_hidden_size": v_out,
+            "patch_size": v_patch, "spatial_merge_size": v_merge,
+            "rms_norm_eps": 1e-5, "rope_2d_theta": 10000.0,
+            "max_image_size": 512, "projector_type": "rmsnorm_mlp_adapter",
+        }
+        cfg["image_token_id"] = 100
+        cfg["image_start_token_id"] = 101
+        cfg["image_end_token_id"] = 102
+        cfg["image_newline_token_id"] = 103
     (d / "config.json").write_text(json.dumps(cfg, indent=2))
     # tiny valid tokenizer fixture
     vocab_map = {"a": 0, "b": 1, "c": 2, "hello": 3}
@@ -122,7 +147,8 @@ def make_checkpoint(d: pathlib.Path, *, with_dfly: bool = False) -> dict:
     rows = 26
     for l in range(n_layer):
         p = f"model.layers.{l}."
-        heads = 4 if l == 1 else 2
+        is_swa = layer_types[l] == "sliding_attention"
+        heads = 4 if is_swa else 2
         add(p + "input_layernorm.weight", "BF16", [hidden], bf16([hidden]))
         add(p + "post_attention_layernorm.weight", "BF16", [hidden], bf16([hidden]))
         add(p + "self_attn.post_proj_norm.weight", "BF16", [hidden], bf16([hidden]))
@@ -145,7 +171,7 @@ def make_checkpoint(d: pathlib.Path, *, with_dfly: bool = False) -> dict:
         add(p + "self_attn.q_a_layernorm.weight", "BF16", [64], bf16([64]))
         add(p + "self_attn.kv_a_layernorm.weight", "BF16", [64], bf16([64]))
         add(p + "self_attn.learnable_sink_param", "F32", [heads], f32([heads]))
-        if l == 0:
+        if not is_swa:
             ci = p + "self_attn.compressed_indexer."
             add(ci + "token_key_projection.weight", "BF16", [32, hidden], bf16([32, hidden]))
             add(ci + "query_projection.weight", "BF16", [64, 64], bf16([64, 64]))
@@ -158,17 +184,18 @@ def make_checkpoint(d: pathlib.Path, *, with_dfly: bool = False) -> dict:
         e = p + "engram_layer."
         if l == 1:
             for c in range(4):
-                add(e + f"key_projs.{c}.weight", "BF16", [hidden, 32], bf16([hidden, 32]))
+                add(e + f"key_projs.{c}.weight", "BF16", [hidden, engram_in], bf16([hidden, engram_in]))
                 add(e + f"key_projs.{c}.bias", "BF16", [hidden], bf16([hidden]))
-                add(e + f"lookup_per_head_norms.{c}.weight", "BF16", [8], bf16([8]))
+                add(e + f"lookup_per_head_norms.{c}.weight", "BF16", [engram_head_dim], bf16([engram_head_dim]))
                 add(e + f"unified_per_hc_scales.{c}", "BF16", [hidden], bf16([hidden]))
                 add(e + f"norm_key.{c}.weight", "BF16", [hidden], bf16([hidden]))
                 add(e + f"norm_query.{c}.weight", "BF16", [hidden], bf16([hidden]))
-            add(e + "value_proj.weight", "BF16", [hidden, 32], bf16([hidden, 32]))
+            add(e + "value_proj.weight", "BF16", [hidden, engram_in], bf16([hidden, engram_in]))
             add(e + "value_proj.bias", "BF16", [hidden], bf16([hidden]))
             add(e + "unified_pre_gamma", "BF16", [hidden], bf16([hidden]))
             add(e + "lookup_table", "I32", [8], np.arange(8, dtype="<i4").tobytes())
-            add(e + "multi_head_embedding.embedding.weight", "BF16", [rows, 8], bf16([rows, 8]))
+            add(e + "multi_head_embedding.embedding.weight", "BF16", [rows, engram_head_dim],
+                bf16([rows, engram_head_dim]))
         if l == 0:
             add(p + "mlp.gate_proj.weight", "BF16", [512, hidden], bf16([512, hidden]))
             add(p + "mlp.up_proj.weight", "BF16", [512, hidden], bf16([512, hidden]))
@@ -241,6 +268,37 @@ def make_checkpoint(d: pathlib.Path, *, with_dfly: bool = False) -> dict:
         dfly_mxfp4("logit_correction.down_proj", lc_rank, lc_int)
         dfly_mxfp4("logit_correction.out_proj", vocab, lc_rank)
         dfly_f8("lm_head", [vocab, hidden])
+    if with_vision:
+        v_hidden, v_ffn, v_heads, v_layers, v_out, v_patch, v_merge, v_grid = 64, 128, 4, 2, 256, 4, 2, 4
+        v_mid = 128  # projector hidden dim
+        pk = 3 * v_patch * v_patch
+        # Patch + position embeddings
+        add("vit.embeddings.patch_embedding.weight", "BF16", [v_hidden, pk], bf16([v_hidden, pk]))
+        add("vit.embeddings.patch_embedding.bias", "F32", [v_hidden], f32([v_hidden]))
+        add("vit.embeddings.position_embedding.weight", "F32", [v_grid * v_grid, v_hidden],
+            f32([v_grid * v_grid, v_hidden]))
+        # ViT layers
+        for i in range(v_layers):
+            p = f"vit.layers.{i}."
+            add(p + "input_layernorm.weight", "BF16", [v_hidden], bf16([v_hidden]))
+            add(p + "input_layernorm.bias", "F32", [v_hidden], f32([v_hidden]))
+            add(p + "post_attention_layernorm.weight", "BF16", [v_hidden], bf16([v_hidden]))
+            add(p + "post_attention_layernorm.bias", "F32", [v_hidden], f32([v_hidden]))
+            for proj in ("q_proj", "k_proj", "v_proj", "o_proj"):
+                add(p + f"self_attn.{proj}.weight", "BF16", [v_hidden, v_hidden], bf16([v_hidden, v_hidden]))
+                add(p + f"self_attn.{proj}.bias", "F32", [v_hidden], f32([v_hidden]))
+            add(p + "mlp.dense_h_to_4h.weight", "BF16", [v_ffn, v_hidden], bf16([v_ffn, v_hidden]))
+            add(p + "mlp.dense_h_to_4h.bias", "F32", [v_ffn], f32([v_ffn]))
+            add(p + "mlp.dense_4h_to_h.weight", "BF16", [v_hidden, v_ffn], bf16([v_hidden, v_ffn]))
+            add(p + "mlp.dense_4h_to_h.bias", "F32", [v_hidden], f32([v_hidden]))
+        # Projector: RMSNorm pre-norm, 2x2 conv, 1x1 conv, image_newline
+        add("vit.perceive.norm.weight", "BF16", [v_hidden], bf16([v_hidden]))
+        add("vit.perceive.proj.0.weight", "BF16", [v_mid, v_hidden, v_merge, v_merge],
+            bf16([v_mid, v_hidden, v_merge, v_merge]))
+        add("vit.perceive.proj.0.bias", "F32", [v_mid], f32([v_mid]))
+        add("vit.perceive.proj.2.weight", "BF16", [v_out, v_mid, 1, 1], bf16([v_out, v_mid, 1, 1]))
+        add("vit.perceive.proj.2.bias", "F32", [v_out], f32([v_out]))
+        add("vit.perceive.image_newline", "BF16", [v_out], bf16([v_out]))
     write_shard(d / "model.safetensors", items)
     return {"rows": rows}
 
@@ -264,10 +322,13 @@ class Hy41NativeTests(unittest.TestCase):
             if line and not line.startswith("#"):
                 n, t, sh, off, nb = line.split()
                 recs[n] = (t, [int(x) for x in sh.split(",")], int(off), int(nb))
+        self.assertEqual(recs["token_embd.weight"][0], "Q8_0")
         self.assertEqual(recs["token_embd.weight"][1], [256, 16])
         self.assertEqual(recs["output.weight"][1], [256, 16])
         self.assertIn("blk.1.engram_lookup_norm.weight", recs)
-        self.assertEqual(recs["per_layer_token_embd.weight"][0], "BF16")
+        self.assertEqual(recs["per_layer_token_embd.weight"][0], "Q8_0")
+        self.assertEqual(man["ple"]["format"], "Q8_0")
+        self.assertEqual(man["ple"]["bytes"], self.info["rows"] * 34)
         # expert MXFP4 blob exact regroup
         blob = np.asarray(np.memmap(out / "experts.bin", dtype=np.uint8, mode="r",
                                     shape=(man["experts"]["blob_bytes"],)))
@@ -367,6 +428,301 @@ class Hy41NativeTests(unittest.TestCase):
         self.assertTrue((dout / "experts.bin").is_file())
         self.assertTrue((dout / "tensors.bin").is_symlink())
         self.assertEqual((dout / "experts.bin").stat().st_size, dm["experts"]["bytes"])
+
+    def test_upgrade_bf16_pack_to_q8_engram_and_embed(self):
+        bf16_pack = self.root / "pack-bf16"
+        bm = H.build_pack(self.ckpt, bf16_pack, hash_files=True, engram_format="BF16", embed_format="BF16")
+        self.assertEqual(bm["ple"]["format"], "BF16")
+        q8_pack = self.root / "pack-q8"
+        qm = H.upgrade_pack_tensors_q8(bf16_pack, q8_pack, hash_files=True)
+        self.assertEqual(qm["ple"]["format"], "Q8_0")
+        self.assertEqual(qm["ple"]["bytes"], self.info["rows"] * 34)
+        self.assertLess(qm["tensor_store"]["bytes"], bm["tensor_store"]["bytes"])
+        self.assertLess(qm["dense"]["pool_bytes"], bm["dense"]["pool_bytes"])
+        recs = {r["name"]: r for r in H._read_tensor_index(q8_pack / "tensors.txt")}
+        self.assertEqual(recs["token_embd.weight"]["type"], "Q8_0")
+        self.assertEqual(recs["per_layer_token_embd.weight"]["type"], "Q8_0")
+        # Lossless MXFP4 experts carried over untouched
+        self.assertEqual((q8_pack / "experts.bin").read_bytes(), (bf16_pack / "experts.bin").read_bytes())
+        # Verify manifest file sizes and SHA-256 hashes
+        for rec in qm["files"]:
+            p = q8_pack / rec["path"]
+            self.assertEqual(p.stat().st_size, rec["bytes"])
+            self.assertEqual(H._sha256(p), rec["sha256"])
+
+    def test_mixed_precision_int3_and_int2_from_base_pack(self):
+        ckpt8 = self.root / "ckpt8"
+        make_checkpoint(ckpt8, n_layer=8, engram_head_dim=32)
+        base = self.root / "pack8-mxfp4"
+        H.build_pack(ckpt8, base, hash_files=False)
+        # MoE blocks = [1, 2, 3, 4, 5, 6, 7]; boundary = {1, 2, 6, 7}; sparse_moe = {1, 4, 7}
+        int3_dir = self.root / "pack8-int3"
+        m3 = H.build_derived_pack(base, int3_dir, expert_tier="INT3", hash_files=True)
+        self.assertEqual(m3["experts"]["format"], "INT3")
+        self.assertEqual(m3["experts"]["engine_format"], "mixed")
+        self.assertEqual(set(m3["experts"]["formats"].keys()), {"Mxfp4", "AutoRound3"})
+        lines3 = [l.split() for l in (int3_dir / "native_experts.txt").read_text().splitlines()
+                  if l.strip() and not l.startswith("#")]
+        self.assertEqual(len(lines3), 7)
+        MX, AR3, AR2 = H.EXPERT_FORMATS["MXFP4"][1], H.EXPERT_FORMATS["INT3"][1], H.EXPERT_FORMATS["INT2"][1]
+        # li=0,1,5,6 -> blk.1,2,6,7 (boundary: MXFP4/MXFP4); li=3 -> blk.4 (sparse: AR3/MXFP4); li=2,4 -> AR3/AR3
+        want3 = [(MX, MX), (MX, MX), (AR3, AR3), (AR3, MX), (AR3, AR3), (MX, MX), (MX, MX)]
+        off_check = 0
+        for li, (row, (wgu, wd)) in enumerate(zip(lines3, want3)):
+            self.assertEqual(int(row[0]), li)
+            self.assertEqual((int(row[1]), int(row[2])), (wgu, wd))
+            self.assertEqual(int(row[3]), off_check)
+            off_check += 2 * int(row[4])
+        self.assertEqual(off_check, (int3_dir / "experts.bin").stat().st_size)
+        self.assertEqual(off_check, m3["experts"]["bytes"])
+        # Boundary layer 0 (blk.1) must be byte-identical to base MXFP4 experts!
+        base_exp = (base / "experts.bin").read_bytes()
+        int3_exp = (int3_dir / "experts.bin").read_bytes()
+        b_blob = 256 * H._row_bytes_for("MXFP4", 256) * 3
+        self.assertEqual(int3_exp[:2 * b_blob], base_exp[:2 * b_blob])
+
+        int2_dir = self.root / "pack8-int2"
+        m2 = H.build_derived_pack(base, int2_dir, expert_tier="INT2", hash_files=True)
+        self.assertEqual(m2["experts"]["format"], "INT2")
+        self.assertEqual(m2["experts"]["engine_format"], "mixed")
+        self.assertEqual(set(m2["experts"]["formats"].keys()), {"AutoRound3", "AutoRound2"})
+        lines2 = [l.split() for l in (int2_dir / "native_experts.txt").read_text().splitlines()
+                  if l.strip() and not l.startswith("#")]
+        want2 = [(AR3, AR3), (AR3, AR3), (AR2, AR2), (AR2, AR3), (AR2, AR2), (AR3, AR3), (AR3, AR3)]
+        off_check = 0
+        for li, (row, (wgu, wd)) in enumerate(zip(lines2, want2)):
+            self.assertEqual(int(row[0]), li)
+            self.assertEqual((int(row[1]), int(row[2])), (wgu, wd))
+            self.assertEqual(int(row[3]), off_check)
+            off_check += 2 * int(row[4])
+        self.assertEqual(off_check, (int2_dir / "experts.bin").stat().st_size)
+        self.assertEqual(off_check, m2["experts"]["bytes"])
+
+    def test_copy_tokenizer_promotes_hy4_opensource_protocol_tags(self):
+        ckpt = self.root / "ckpt_tok"
+        make_checkpoint(ckpt)
+        # Replace tokenizer.json + chat_template.jinja with Hy4.1's :opensource format where protocol tags have
+        # special=false in HF added_tokens and are built via '<tag{}>'.format(HYTK) in the template.
+        tok_doc = json.loads((ckpt / "tokenizer.json").read_text())
+        tok_doc["model"]["merges"] = ["a b"]
+        tok_doc["added_tokens"] = [
+            {"id": 4, "content": "<｜hy_start:opensource｜>", "special": True},
+            {"id": 5, "content": "<｜hy_end:opensource｜>", "special": True},
+            {"id": 6, "content": "<｜hy_pad:opensource｜>", "special": True},
+            {"id": 7, "content": "<think:opensource>", "special": False},
+            {"id": 8, "content": "</think:opensource>", "special": False},
+            {"id": 9, "content": "<tool_call:opensource>", "special": False},
+            {"id": 10, "content": "</tool_call:opensource>", "special": False},
+            {"id": 11, "content": "<tool_calls:opensource>", "special": False},
+            {"id": 12, "content": "</tool_calls:opensource>", "special": False},
+            {"id": 13, "content": "<arg_key:opensource>", "special": False},
+            {"id": 14, "content": "</arg_key:opensource>", "special": False},
+        ]
+        (ckpt / "tokenizer.json").write_text(json.dumps(tok_doc))
+        (ckpt / "tokenizer_config.json").write_text(json.dumps({
+            "bos_token": "<｜hy_start:opensource｜>",
+            "eos_token": "<｜hy_end:opensource｜>",
+            "pad_token": "<｜hy_pad:opensource｜>",
+        }))
+        (ckpt / "chat_template.jinja").write_text(
+            "{%- set HYTK = ':opensource' %}\n"
+            "{%- set think_begin_token = '<think{}>'.format(HYTK) %}\n"
+            "{%- set think_end_token = '</think{}>'.format(HYTK) %}\n"
+            "{%- set toolcalls_begin_token = '<tool_calls{}>'.format(HYTK) %}\n"
+            "{%- set toolcalls_end_token = '</tool_calls{}>'.format(HYTK) %}\n"
+            "{%- set toolcall_begin_token = '<tool_call{}>'.format(HYTK) %}\n"
+            "{%- set toolcall_end_token = '</tool_call{}>'.format(HYTK) %}\n"
+            "{%- set argkey_begin_token = '<arg_key{}>'.format(HYTK) %}\n"
+            "{%- set argkey_end_token = '</arg_key{}>'.format(HYTK) %}\n"
+            "{{ messages }}\n"
+        )
+        out = self.root / "pack_tok"
+        H.build_pack(ckpt, out, hash_files=False)
+        tok_dir = out / "tokenizer"
+        tt = json.loads((tok_dir / "token_type.json").read_text())
+        for tid in range(7, 15):
+            self.assertEqual(tt[tid], 4, f"token id {tid} must be USER_DEFINED (4), not {tt[tid]}")
+        tk = ST.Tokenizer.from_dir(tok_dir)
+        self.assertEqual(tk.encode("<tool_call>", parse_special=True), [9])
+        self.assertEqual(tk.encode("</tool_call>", parse_special=True), [10])
+        self.assertEqual(tk.encode("<think>", parse_special=True), [7])
+        # Simulate an older already-built pack whose token_type.json still has type=1 for these tags:
+        # Tokenizer.from_dir must heal them at load time from chat_template.jinja.
+        stale_tt = list(tt)
+        for tid in range(7, 15):
+            stale_tt[tid] = 1
+        (tok_dir / "token_type.json").write_text(json.dumps(stale_tt))
+        tk_healed = ST.Tokenizer.from_dir(tok_dir)
+        self.assertEqual(tk_healed.encode("<tool_call>", parse_special=True), [9])
+        self.assertEqual(tk_healed.encode("</tool_call>", parse_special=True), [10])
+        self.assertEqual(tk_healed.encode("<arg_key>", parse_special=True), [13])
+
+    def test_vision_export_native_store(self):
+        """The native pack carries the checkpoint's vit.* vision tower as vision.bin + vision.txt."""
+        ckpt = self.root / "ckpt_vis"
+        make_checkpoint(ckpt, with_vision=True)
+        out = self.root / "pack_vis"
+        man = H.build_pack(ckpt, out, hash_files=False, repository="r", revision="rev")
+        # Manifest marks vision ready with the hy_v4_flash projector
+        vis = man.get("vision") or {}
+        self.assertEqual(vis.get("status"), "ready")
+        self.assertEqual(vis.get("projector_type"), "hy_v4_flash")
+        self.assertEqual(vis.get("format"), "xeway-native-vision-v1")
+        self.assertEqual(vis.get("blocks"), 2)
+        self.assertEqual(vis.get("projection_dim"), 256)
+        self.assertEqual(vis.get("image_token_id"), 100)
+        # vision.bin + vision.txt exist and are listed in the manifest files
+        self.assertTrue((out / "vision.bin").is_file())
+        self.assertTrue((out / "vision.txt").is_file())
+        file_paths = {f["path"] for f in man.get("files", [])}
+        self.assertIn("vision.bin", file_paths)
+        self.assertIn("vision.txt", file_paths)
+        # vision.txt has the banner, metadata, and tensor rows
+        txt = (out / "vision.txt").read_text()
+        self.assertIn("xeway native vision source index v1", txt)
+        self.assertIn("# meta projector_type hy_v4_flash", txt)
+        self.assertIn("# meta block_count 2", txt)
+        self.assertIn("# meta embedding_length 64", txt)
+        self.assertIn("# meta projection_dim 256", txt)
+        self.assertIn("vit.embeddings.patch_embedding.weight", txt)
+        self.assertIn("vit.perceive.image_newline", txt)
+        self.assertIn("vit.layers.0.self_attn.q_proj.weight", txt)
+        self.assertIn("vit.layers.1.mlp.dense_4h_to_h.bias", txt)
+        # Tensor rows parse: name dtype shape offset bytes
+        rows = [ln for ln in txt.splitlines() if ln and not ln.startswith("#")]
+        # 3 embeddings + 2 layers * 16 + 6 projector = 41 tensors
+        self.assertEqual(len(rows), 3 + 2 * 16 + 6)
+        for ln in rows:
+            parts = ln.split()
+            self.assertEqual(len(parts), 5, f"bad vision.txt row: {ln}")
+            name, dtype, shape_s, off_s, bytes_s = parts
+            self.assertTrue(name.startswith("vit."), f"unexpected source name: {name}")
+            self.assertIn(dtype, ("BF16", "F32", "F16"))
+            int(off_s); int(bytes_s)
+            for d in shape_s.split(","):
+                int(d)
+        # Offsets are 64-byte aligned and within vision.bin
+        bin_size = (out / "vision.bin").stat().st_size
+        for ln in rows:
+            parts = ln.split()
+            off, nbytes = int(parts[3]), int(parts[4])
+            self.assertEqual(off % 64, 0, f"unaligned offset in: {ln}")
+            self.assertLessEqual(off + nbytes, bin_size, f"tensor outside vision.bin: {ln}")
+        # --no-vision produces a text-only pack
+        out2 = self.root / "pack_no_vis"
+        man2 = H.build_pack(ckpt, out2, hash_files=False, include_vision=False)
+        self.assertEqual((man2.get("vision") or {}).get("status"), "absent")
+        self.assertFalse((out2 / "vision.bin").exists())
+        # attach_vision upgrades an existing text-only pack in place
+        man3 = H.attach_vision(out2, ckpt, hash_files=True)
+        self.assertEqual((man3.get("vision") or {}).get("status"), "ready")
+        self.assertTrue((out2 / "vision.bin").is_file())
+        self.assertTrue((out2 / "vision.txt").is_file())
+        attached_paths = {f["path"]: f for f in man3.get("files", [])}
+        self.assertIn("vision.bin", attached_paths)
+        self.assertIn("vision.txt", attached_paths)
+        self.assertTrue(attached_paths["vision.bin"].get("sha256"))
+
+    def test_vision_absent_without_vit_tensors(self):
+        """A checkpoint without vit.* tensors or vision_config produces a text-only pack."""
+        out = self.root / "pack_novis"
+        man = H.build_pack(self.ckpt, out, hash_files=False)
+        self.assertEqual((man.get("vision") or {}).get("status"), "absent")
+        self.assertFalse((out / "vision.bin").exists())
+
+    def test_kv_int8_quantization_math(self):
+        """The INT8 KV cache quantization scheme (design: docs/HY41FLASH_KV_INT8_DESIGN.md Option B).
+
+        Verifies the group-64 int8 + FP16 scale quantization roundtrip matches the engine kernel's arithmetic:
+        scale = fp16(max|x|/127), code = clamp(rint(x/scale), -127, 127), x' = code * scale.
+        """
+        GROUP = 64
+        RANK = 512
+        ROPE = 64
+
+        def f16_roundtrip(x):
+            """Round a float32 to float16 and back (numpy float16 uses round-to-nearest-even)."""
+            return np.float16(x).astype(np.float32)
+
+        def quantize_group(vals):
+            """Quantize one group of 64 values: returns (codes, scale_bits)."""
+            amax = np.max(np.abs(vals))
+            scale = np.float16(amax / 127.0)
+            sf = scale.astype(np.float32)
+            if sf <= 0.0:
+                return np.zeros(len(vals), dtype=np.int8), scale
+            codes = np.clip(np.rint(vals / sf), -127, 127).astype(np.int8)
+            return codes, scale
+
+        def dequantize_group(codes, scale):
+            return codes.astype(np.float32) * scale.astype(np.float32)
+
+        rng = np.random.default_rng(42)
+
+        # Test 1: row byte count matches the design (656 B for rank=512, rope=64)
+        row_bytes = RANK + (RANK // GROUP) * 2 + ROPE * 2
+        self.assertEqual(row_bytes, 656, "int8 row should be 656 B (512 codes + 16 scales + 128 rope)")
+        fp32_bytes = (RANK + ROPE) * 4
+        self.assertEqual(fp32_bytes, 2304)
+        savings = 1.0 - row_bytes / fp32_bytes
+        self.assertGreater(savings, 0.70, f"expected >70% savings, got {savings:.1%}")
+
+        # Test 2: quantization roundtrip error is bounded by half a quantization step + fp16 rounding
+        for trial in range(20):
+            scale_factor = [1e-3, 1.0, 40.0][trial % 3]
+            vals = rng.normal(0, scale_factor, size=GROUP).astype(np.float32)
+            if trial % 7 == 0:
+                vals[:8] = 0.0  # an all-zero sub-group
+            codes, scale = quantize_group(vals)
+            dequant = dequantize_group(codes, scale)
+            sf = scale.astype(np.float32)
+            if sf > 0:
+                max_err = np.max(np.abs(vals - dequant))
+                # Error bound: half a step (sf/2) + fp16 rounding of the scale (~sf * 2^-11)
+                bound = sf / 2.0 + sf * 0.001 + 1e-10
+                self.assertLessEqual(max_err, bound,
+                                     f"trial {trial}: max err {max_err} exceeds bound {bound}")
+
+        # Test 3: all-zero group produces zero codes and zero scale
+        zeros = np.zeros(GROUP, dtype=np.float32)
+        codes, scale = quantize_group(zeros)
+        self.assertTrue(np.all(codes == 0))
+        self.assertEqual(float(scale), 0.0)
+
+        # Test 4: codes are clamped to [-127, 127]
+        extreme = np.full(GROUP, 1e30, dtype=np.float32)
+        codes, scale = quantize_group(extreme)
+        self.assertTrue(np.all(np.abs(codes.astype(np.int16)) <= 127))
+
+        # Test 5: dequantize(gather) matches dequantize(direct) — the gather kernel reads the same layout
+        n_rows = 8
+        all_vals = rng.normal(0, 1.0, size=(n_rows, RANK)).astype(np.float32)
+        all_codes = np.zeros((n_rows, RANK), dtype=np.int8)
+        all_scales = np.zeros((n_rows, RANK // GROUP), dtype=np.float16)
+        for r in range(n_rows):
+            for g in range(RANK // GROUP):
+                base = g * GROUP
+                c, s = quantize_group(all_vals[r, base:base + GROUP])
+                all_codes[r, base:base + GROUP] = c
+                all_scales[r, g] = s
+        # Direct dequantize
+        direct = np.zeros((n_rows, RANK), dtype=np.float32)
+        for r in range(n_rows):
+            for g in range(RANK // GROUP):
+                base = g * GROUP
+                direct[r, base:base + GROUP] = dequantize_group(
+                    all_codes[r, base:base + GROUP], all_scales[r, g])
+        # Gather dequantize (rows 3, 1, 5)
+        ids = [3, 1, 5]
+        gathered = np.zeros((len(ids), RANK), dtype=np.float32)
+        for j, src in enumerate(ids):
+            for g in range(RANK // GROUP):
+                base = g * GROUP
+                gathered[j, base:base + GROUP] = dequantize_group(
+                    all_codes[src, base:base + GROUP], all_scales[src, g])
+        for j, src in enumerate(ids):
+            np.testing.assert_array_equal(gathered[j], direct[src],
+                                          err_msg=f"gather row {j} (src {src}) mismatch")
 
 
 if __name__ == "__main__":

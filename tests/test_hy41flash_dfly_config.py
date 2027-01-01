@@ -92,8 +92,10 @@ class Hy41DflyConfig(unittest.TestCase):
         a = cfg["args"]
         self.assertEqual(X.arg_of(cfg, "--native"), str(pack))
         self.assertEqual(X.arg_of(cfg, "--draft"), "mtp")
-        self.assertEqual(X.arg_of(cfg, "--spec"), "8")
+        self.assertEqual(X.arg_of(cfg, "--spec"), "4")
         self.assertEqual(X.arg_of(cfg, "--max-t"), "8")
+        self.assertEqual(X.arg_of(cfg, "--spec-window"), "min-p")
+        self.assertEqual(X.arg_of(cfg, "--spec-min-p"), "0.70")
         self.assertEqual(cfg["xeway"]["drafter"]["kind"], "dfly2.1")
         self.assertEqual(cfg["xeway"]["drafter"]["dir"], str(pack / "dfly"))
         self.assertTrue((self.root / "configs" / new / "tokenizer" / "vocab.json").is_file())

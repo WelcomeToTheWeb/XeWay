@@ -1,18 +1,16 @@
 #!/usr/bin/env python3
 """xeway - start, stop and switch XeWay model servers (default port 32123), as a terminal UI or as commands.
 
-    xeway                 the terminal UI (xeway_tui/). A sidebar of sections (1-6, Tab between sidebar and
-                           content): 1 Running - every server with its live state, slots, last request and cache
-                           reuse, and each card's load, VRAM, power, temperature, clock and PCIe link with history
-                           (s stop, r restart, e settings, l log); 2 Presets (Enter starts, e edits, x deletes);
-                           3 Models - the catalog as columns, family > model > quant, every quant marked as fitting
-                           this machine or not (Enter sets it up, i installs it); 4 Installed (Enter starts, s stops,
-                           e settings, p save as preset, x removes); 5 Log; 6 Bench
-                           (a benchmark, see xeway bench). n opens the setup: family > model > quant >
-                           cards > context, chats at once, KV cache, custom flags > vision and video > image generation
-                           > access (local or network, port, API key on/off) > save as a preset and/or start. A quant
-                           that is not here is downloaded at the end (checked against Hugging Face's sha256, packed,
-                           given a config; starting again resumes). ? lists every key.
+    xeway                 the Textual terminal UI (xeway_tui/). Navigation rail + Command Palette (Ctrl+P) with
+                           six sections (1-6, mouse & keyboard): 1 Dashboard - running servers, live speed/slots/cache,
+                           and a scrollable grid of every Intel Arc GPU (1..8+ cards) with load, VRAM, power, temp,
+                           clock, PCIe link and history (s stop, r restart, e settings, l log, o router); 2 Installed
+                           (Enter starts, s stops, e settings, p save preset, u update, c check Hub, x removes);
+                           3 Catalog - searchable 3-column browser (family > model > quant) with fit badges (Enter sets
+                           up, i installs, r refreshes); 4 Presets (Enter starts, e edits, x deletes); 5 Bench
+                           (split benchmark builder + comparison table); 6 Logs (tabbed viewer with wrap/filter/follow).
+                           n opens the unified 11-step setup wizard (also used when editing existing models/presets,
+                           with direct step-rail jumping). ? lists every key.
     xeway version [--check]  this XeWay's version, or its version against the latest GitHub release
     xeway self-update [--check] [--yes]
                            check GitHub Releases and update this installation through the normal upgrade path
@@ -244,6 +242,8 @@ def sidecar_vllm(cfg: dict | None) -> dict:
 def models() -> list[dict]:
     out = []
     for f in sorted(CONFIGS.glob("*.json")):
+        if f.name.endswith(".totals.json"):
+            continue                       # the server's lifetime totals beside a model's config, not a model
         try:
             cfg = json.loads(f.read_text())
         except (OSError, ValueError) as e:
@@ -251,6 +251,208 @@ def models() -> list[dict]:
             continue
         out.append({"id": f.stem, "path": f, "cfg": cfg, "error": None})
     return out
+
+
+def _config_model_present(cfg: dict) -> bool | None:
+    """Whether a config's model/pack files are on this machine: True if any referenced model path exists, False if
+    every referenced path is absent, None when the config names no inspectable model path or inspection failed."""
+    candidates: list[Path] = []
+
+    def add_path(value) -> None:
+        if isinstance(value, str) and value.strip():
+            candidates.append(Path(value).expanduser())
+
+    for flag in ("--native", "--pack", "--ple-gguf", "--engram-gguf", "--mtp-gguf"):
+        add_path(arg_of(cfg, flag))
+    vllm = cfg.get("vllm")
+    if isinstance(vllm, dict):
+        add_path(vllm.get("checkpoint"))
+    # the top model/pack folder a config names, kept as written so a symlinked model folder still counts as here
+    for a in cfg.get("args") or []:
+        if not isinstance(a, str):
+            continue
+        for root in (MODELS_DIR, PACKS_DIR):
+            pre = str(root).rstrip("/") + "/"
+            if a.startswith(pre):
+                top = a[len(pre):].split("/")[0]
+                if top:
+                    candidates.append(Path(root) / top)
+    if not candidates:
+        return None
+    seen: set[str] = set()
+    any_exists = False
+    for p in candidates:
+        key = str(p)
+        if key in seen:
+            continue
+        seen.add(key)
+        try:
+            os.stat(p)
+            any_exists = True
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return None                    # unknown state: never call the model absent
+    return any_exists if candidates else None
+
+
+def orphan_sidecars() -> list[tuple[Path, str]]:
+    """Lifetime `.totals.json` sidecars whose model config is gone or whose model files are not on this machine."""
+    if not CONFIGS.is_dir():
+        return []
+    out: list[tuple[Path, str]] = []
+    for side in sorted(CONFIGS.glob("*.totals.json")):
+        stem = side.name[:-len(".totals.json")]
+        base = CONFIGS / f"{stem}.json"
+        if not base.exists():
+            out.append((side, "its model config is not on this machine"))
+            continue
+        try:
+            cfg = json.loads(base.read_text())
+        except (OSError, ValueError):
+            continue
+        if _config_model_present(cfg) is False:
+            out.append((side, "its model files are not on this machine"))
+    return out
+
+
+def cleanup_orphan_sidecars(say=lambda line: print(line, file=sys.stderr)) -> list[Path]:
+    """Remove `.totals.json` sidecars for models no longer present (never a running model's sidecar)."""
+    found = orphan_sidecars()
+    if not found:
+        return []
+    try:
+        running_ids = {sv["id"] for sv in servers()}
+    except Exception:                      # noqa: BLE001 - if running state is unknown, leave sidecars alone
+        running_ids = set()
+    removed: list[Path] = []
+    for side, why in found:
+        stem = side.name[:-len(".totals.json")]
+        if stem in running_ids:
+            continue
+        try:
+            side.unlink()
+        except OSError as ex:
+            say(f"! could not remove sidecar configs/{side.name}: {ex}")
+            continue
+        removed.append(side)
+        say(f"removed sidecar configs/{side.name}: {why}")
+    return removed
+
+
+def _conversation_save_refs(cfg: dict) -> set[Path]:
+    """Every conversation-save folder a config names, including its layout/all-cards restore records."""
+    out: set[Path] = set()
+    cwd = cfg.get("cwd")
+
+    def add(value) -> None:
+        if not isinstance(value, str) or not value.strip():
+            return
+        p = Path(value).expanduser()
+        if not p.is_absolute() and isinstance(cwd, str) and cwd:
+            p = Path(cwd) / p
+        out.add(Path(os.path.normpath(str(p))))
+
+    def walk(value) -> None:
+        if isinstance(value, dict):
+            for k, v in value.items():
+                if k in ("conversation_save", "--conversation-save"):
+                    add(v)
+                else:
+                    walk(v)
+        elif isinstance(value, list):
+            for i, x in enumerate(value):
+                if x == "--conversation-save" and i + 1 < len(value):
+                    add(value[i + 1])
+                else:
+                    walk(x)
+
+    walk(cfg)
+    return out
+
+
+def _cache_bytes(p: Path) -> int:
+    try:
+        if p.is_dir() and not p.is_symlink():
+            return _bytes_in(p)
+        return p.lstat().st_size
+    except OSError:
+        return 0
+
+
+def orphan_conversation_caches() -> list[tuple[Path, str]]:
+    """Conversation-save cache folders/files in STATE that no present or running model config uses."""
+    try:
+        entries = [p for p in STATE.iterdir() if p.name.startswith("conv-save-")]
+    except OSError:
+        return []
+    if not entries:
+        return []
+    present_refs: set[Path] = set()
+    absent_refs: set[Path] = set()
+    configs: list[tuple[str, bool | None, set[Path]]] = []
+    for m in models():
+        if m.get("error"):
+            continue
+        cfg = m["cfg"]
+        refs = _conversation_save_refs(cfg)
+        if not refs:
+            continue
+        present = _config_model_present(cfg)
+        configs.append((m["id"], present, refs))
+        if present is False:
+            absent_refs |= refs
+        else:
+            present_refs |= refs
+
+    def kept(entry: Path) -> bool:
+        if entry in present_refs:
+            return True
+        if entry.name.endswith(".imgs") and Path(str(entry)[:-5]) in present_refs:
+            return True
+        return False
+
+    if all(kept(e) for e in entries):
+        return []
+    try:
+        running_ids = {sv["id"] for sv in servers()}
+    except Exception:                      # noqa: BLE001 - unknown running state: leave caches alone
+        return []
+    for mid, _present, refs in configs:
+        if mid in running_ids:
+            present_refs |= refs
+    found: list[tuple[Path, str]] = []
+    for entry in sorted(entries):
+        if kept(entry):
+            continue
+        base = Path(str(entry)[:-5]) if entry.name.endswith(".imgs") else entry
+        why = ("its model files are not on this machine" if base in absent_refs
+               else "no current model config uses it")
+        found.append((entry, why))
+    return found
+
+
+def cleanup_orphan_conversation_caches(say=lambda line: print(line, file=sys.stderr)) -> list[Path]:
+    """Remove conversation caches of models not on this machine or no longer referenced by any config."""
+    removed: list[Path] = []
+    for entry, why in orphan_conversation_caches():
+        state, _st = _path_state(entry)
+        if state not in ("directory", "regular"):
+            say(f"! not removing conversation cache {entry}: expected a directory or file, found {state}")
+            continue
+        size = _cache_bytes(entry)
+        try:
+            if state == "directory":
+                shutil.rmtree(entry)
+            else:
+                entry.unlink()
+        except OSError as ex:
+            say(f"! could not remove conversation cache {entry}: {ex}")
+            continue
+        removed.append(entry)
+        size_word = f"{size / GiB:.2f} GiB" if size >= GiB else f"{size / 2**20:.1f} MiB"
+        say(f"removed conversation cache {entry.name} ({size_word}): {why}")
+    return removed
 
 
 def port_of(cfg: dict) -> int:
@@ -631,9 +833,9 @@ def cards_of(cfg: dict) -> list[str]:
             arg_of(cfg, "--expert-cache-device1"):   # the helper layout's second card is "device 1": every card
         return have
     # image jobs run in the text engine's environment: a config pinned to one card (gpu_pci, launch() sets the
-    # selector) keeps them on that card unless its "images" section names a card of its own
-    if cfg.get("images") and ((cfg["images"] or {}).get("gpu_pci") or not cfg.get("gpu_pci")
-                              or arg_of(cfg, "--layer-split") not in (None, "off")):
+    # selector) keeps them on that card unless its "images" section names a card of its own.  A layer split's
+    # cards come from --split-device below, not from every card: image jobs share the text engine's selector.
+    if cfg.get("images") and ((cfg["images"] or {}).get("gpu_pci") or not cfg.get("gpu_pci")):
         return have
     idx = list(range(len(have)))
     if sel:
@@ -1057,7 +1259,10 @@ def launch_gap(m: dict) -> str | None:
                 return "vllm args may not include --moe-backend marlin (CUDA only)"
         return None
     rel = release_of(cfg)
-    for p in (rel / ".venv/bin/python", rel / "serve/server.py", Path(cfg["exe"])):
+    py = rel / ".venv/bin/python"
+    if not py.exists():
+        return f"{py} is missing (release {rel}; run ./install.sh --link to rebuild its Python venv)"
+    for p in (rel / "serve/server.py", Path(cfg["exe"])):
         if not p.exists():
             return f"{p} is missing (release {rel})"
     ver = compiler_of(cfg)
@@ -1501,9 +1706,9 @@ def start(m: dict, allow: list | None = None, say=print, wait=True) -> bool:
         try:
             gap = launch_gap(m)
         except (OSError, KeyError) as e:
-            return refuse(f"cannot start {m['id']}: {e}")
+            return refuse(f"! cannot start {m['id']}: {e}")
         if gap:
-            return refuse(f"cannot start {m['id']}: {gap}")
+            return refuse(f"! cannot start {m['id']}: {gap}")
         # Re-derived here, unconditionally and after every config change above: the room this start would have once
         # the servers it replaces have stopped is what decides, and a refusal must come before the first stop.  For
         # a family this release did not requalify it is "" and nothing changes.
@@ -1529,13 +1734,13 @@ def start(m: dict, allow: list | None = None, say=print, wait=True) -> bool:
         except (OSError, KeyError) as e:
             back = release_back(m, "-", say)
             if back is None:
-                say(f"cannot start {m['id']}: {e}")
+                say(f"! cannot start {m['id']}: {e}")
                 return False
             m = back
             try:
                 proc = launch(m)
             except (OSError, KeyError) as e2:
-                say(f"cannot start {m['id']}: {e2}")
+                say(f"! cannot start {m['id']}: {e2}")
                 return False
     finally:
         lock.close()
@@ -1558,7 +1763,7 @@ def start(m: dict, allow: list | None = None, say=print, wait=True) -> bool:
                     m = back
                     proc = launch(m)
                 except (OSError, KeyError) as e:
-                    say(f"cannot start {m['id']}: {e}")
+                    say(f"! cannot start {m['id']}: {e}")
                     return False
                 finally:
                     lock.close()
@@ -1572,7 +1777,7 @@ def start(m: dict, allow: list | None = None, say=print, wait=True) -> bool:
                 m2 = {**m, "cfg": json.loads(Path(m["path"]).read_text()), "tp_fallback": True}
                 m2.pop("moved", None)
                 return start(m2, allow, say, wait)
-            say(f"{m['id']}: the server exited (code {proc.returncode}): see {log_path(m['id'])}")
+            say(f"! {m['id']}: the server exited (code {proc.returncode}): see {log_path(m['id'])}")
             if gpu_fatal_in_log(m["id"]):
                 say("  the engine stopped on an unrecoverable GPU fault and keeps a hang marker for the card: reboot, "
                     "or once the card answers again (xeway xpu), xeway clear-hang and start it again")
@@ -1581,7 +1786,7 @@ def start(m: dict, allow: list | None = None, say=print, wait=True) -> bool:
             say(f"{m['id']} is ready on port {port} ({time.monotonic() - t0:.0f} s)")
             return True
         time.sleep(2)
-    say(f"{m['id']} is not ready after {READY_TIMEOUT_S} s: see {log_path(m['id'])}")
+    say(f"! {m['id']} is not ready after {READY_TIMEOUT_S} s: see {log_path(m['id'])}")
     return False
 
 
@@ -1880,14 +2085,6 @@ GLIMMER_DFLASH_PACK_SIZE = 1709249536       # the real header's Q4_0 matrices + 
 HY41FLASH_REPO = "AngelSlim/Hy4.1-flash-GGUF"
 HY41FLASH_REVISION = "68a67da720ac2fe79f950a713855cbf538ee4915"
 HY41FLASH_PINS = {
-    "Hy4.1-flash-IQ2_AH-00001-of-00002.gguf":
-        (71635656736, "9f4e02f2e31e933ff8f4384ca05aef548299d25f1009e5733f51dc1f09a33313"),
-    "Hy4.1-flash-IQ2_AH-00002-of-00002.gguf":
-        (63360616128, "653156720fd560fea0f2c9b9cd5d25bef4b6946008d8624709e88bd3ad693ae3"),
-    "Hy4.1-flash-IQ2_CH-00001-of-00002.gguf":
-        (62736392224, "283f4548832bbd049aaf1545ee720a39aac29398c9062b7ed921cc6d5514a360"),
-    "Hy4.1-flash-IQ2_CH-00002-of-00002.gguf":
-        (63360616128, "653156720fd560fea0f2c9b9cd5d25bef4b6946008d8624709e88bd3ad693ae3"),
     "Hy4.1-flash-Q3_K-00001-of-00002.gguf":
         (92010389536, "f254417f51860a692a5a09b3785704fc0befa26d162e21ef2f8c018a2a0ab335"),
     "Hy4.1-flash-Q3_K-00002-of-00002.gguf":
@@ -1896,16 +2093,13 @@ HY41FLASH_PINS = {
         (104986517536, "90a97ef815fa7373dc49783c30a3eaaaddc397e561904dc72ed07498047de111"),
     "Hy4.1-flash-Q4_K_M-00002-of-00002.gguf":
         (63360616128, "653156720fd560fea0f2c9b9cd5d25bef4b6946008d8624709e88bd3ad693ae3"),
-    "Hy4.1-flash-SPARK-4Bit.gguf":
-        (162509777344, "309ad26f34509d2b87e331b862e476690f093982ceaf629865231667c06d9c15"),
 }
 # Informational only (lead decision b3f40a41): the exact bytes of the pinned Q4_K_M artifact that a runner maps and
 # streams rows from, declared per shard and checked against HY41FLASH_PINS.  `per_layer_token_embd.weight` is the
 # large table; its shard keeps the 192-byte header/alignment, and the other shard keeps all 24 small `engram_*`
 # projections (100982784 B), so the remainder is every byte but the table.  Nothing here promotes by itself: only
 # the resident_streamed opt-in below lets a fit leave these bytes out, and every use re-checks this block with
-# mmap_accounting(), so a stale one raises instead of becoming an exclusion.  SPARK is Nvidia DGX Spark only and
-# declares nothing.
+# mmap_accounting(), so a stale one raises instead of becoming an exclusion.  Q3_K declares nothing.
 HY41FLASH_MMAP = {
     "Q4_K_M": {
         "Hy4.1-flash-Q4_K_M-00001-of-00002.gguf": {
@@ -1925,16 +2119,10 @@ HY41FLASH_MMAP = {
 # 168,347,133,664 B of artifact, 37.64%.
 HY41FLASH_RESIDENT_STREAMED = {"Q4_K_M": 63360615936}
 HY41FLASH_CAPABILITIES = {
-    "IQ2_AH": {"status": "blocked", "about": "Discovery only; BF16 trunk gate refused",
-               "reason": "BF16 ordinary trunk projections are refused by the host static gate; runtime support is UNVERIFIED"},
-    "IQ2_CH": {"status": "blocked", "about": "Discovery only; BF16 trunk gate refused",
-               "reason": "BF16 ordinary trunk projections are refused by the host static gate; runtime support is UNVERIFIED"},
     "Q3_K": {"status": "static", "about": "Static trunk gate passed; runtime qualification open",
              "reason": "Ordinary trunk projections pass the host static gate only; real-weight runtime is UNVERIFIED and embedded BF16 NextN stays off"},
     "Q4_K_M": {"status": "qualified", "about": "Qualified text backbone + MTP Q8e5 (xeway-1.3.2-hy41, 1-3+ cards, up to 128K ctx, max_par=1)",
                "reason": "Full capability matrix qualified on xeway-1.3.2-hy41 (1x/2x/3x Arc Pro B70, 32K-128K context, Q8e5 MTP sidecar, cold-restart .xsp restore, image generation, router, web console, soak); vision remains blocked (no pinned mmproj) and max_par=1"},
-    "SPARK": {"status": "blocked", "about": "Discovery only; Nvidia DGX Spark only",
-              "reason": "Nvidia DGX Spark only (not an Intel Arc/XPU candidate); NVFP4 expert/runtime path is UNVERIFIED"},
 }
 HY41FLASH_UNBOUND_REPO = "nokeepai/Hy4.1-flash-Unbound-v1.0-GGUF"
 HY41FLASH_UNBOUND_REVISION = "8d96ace875b6aa88e6a5e63922361092b8b846f7"
@@ -2104,48 +2292,49 @@ CATALOG = [
      "mmproj": {"repo": "huihui-ai/Huihui-Qwen3.8-Flash-Next-abliterated-GGUF",
                 "path": "mmproj-Swift-Qwen3.8-Flash-Next-BF16.gguf", "size": 907543520}},
     # ---- Qwen3.8-Flash-Next XeWay Native (one entry per family; the other GGUF variants stay as they are):
-    # built from Intel's AutoRound W4A16 checkpoint (GPTQ g128 experts + BF16 dense/PLE/vision) by
-    # tools/autoround_qwen4_native.py.  INT4 keeps the checkpoint's packed words/scales in native AutoRound4;
-    # INT3/INT2 are quantized by our native writer from that same checkpoint's INT4 experts.  PLE is Q8_0 from the
-    # checkpoint's own BF16 shards; native mtp-rt and vision.safetensors are included.  Tiers are staged privately
-    # on the Hub and fetched prebuilt by the TUI (one native entry, per-tier tiles); local-only until gates pass.
+    # built from intel-ai/Qwen3.8-Flash-Next-MXFP4-BF16Attn-PLEMXFP8-CT-AutoRound (lossless MXFP4 BlockX8/BlockX4
+    # routed experts + MXFP8 PLE decoded to Q8_0 + BF16 dense/MTP/vision) by tools/autoround_qwen4_native.py.
+    # MXFP4 is the default primary 4-bit tier (replaces former INT4); INT3/INT2 are mixed-precision derived tiers.
     {"family": "qwen38-flash-next-autoround-native", "group": "qwen38", "author": "XeWay Native",
      "title": "Qwen3.8-Flash-Next XeWay Native", "arch": "qwen",
      "kind": "native", "local": True, "local_kind": "native-pack",
      "by": "XeWay Native pack with AutoRound quantization", "engine": "qwen", "geometry": "flash_next",
-     "about": "XeWay Native pack: AutoRound INT4/INT3/INT2 routed experts, Q8_0 dense/PLE/head; native MTP drafts, vision and video",
-     "source": "Intel/Qwen3.8-Flash-Next-W4A16-AutoRound",
-     "dir": "intel-Qwen3.8-Flash-Next-AutoRound-native",
-     "id": "xeway-qwen38-flash-next-autoround-native", "tier": "INT4",
-     "ple": 50.67, "kv_token": 13.7e3, "seq_gib": 0.15, "max_ctx": 262144,
+     "about": "XeWay Native pack: lossless MXFP4 (default) or derived INT3/INT2 routed experts, Q8_0 dense/PLE/head; native MTP drafts, vision and video",
+     "source": "intel-ai/Qwen3.8-Flash-Next-MXFP4-BF16Attn-PLEMXFP8-CT-AutoRound",
+     "dir": "intel-Qwen3.8-Flash-Next-MXFP4-AutoRound-native",
+     "id": "xeway-qwen38-flash-next-autoround-native", "tier": "MXFP4",
+     "resident_bytes": 70930601472, "size_bytes": 129036605062,
+     "ple": 50.66, "kv_token": 13.7e3, "seq_gib": 0.15, "max_ctx": 262144,
      "one_card": True, "one_extra_gib": -0.85, "vision": True,
-     "match": "Qwen3.8-Flash-Next-AutoRound-native", "license": "qwen",
+     "match": "Qwen3.8-Flash-Next-MXFP4-AutoRound-native", "license": "qwen",
      "mmproj": {"path": "vision.safetensors"},
      "quants": {
-         "INT4": "AutoRound INT4 (W4A16 group-128) native AutoRound4 experts; Q8_0 dense/PLE/head; native MTP/vision",
-         "INT3": "AutoRound INT3 (group-128 affine) native AutoRound3 experts; Q8_0 dense/PLE/head; native MTP/vision",
-         "INT2": "AutoRound INT2 (group-128 affine) native AutoRound2 experts; Q8_0 dense/PLE/head; native MTP/vision"},
+         "MXFP4": "AutoRound MXFP4 (default) — lossless native MXFP4 group-32 experts (BlockX8 gate/up + BlockX4 down, 4.25 bpw), MXFP8 PLE decoded to Q8_0, Q8_0 dense/head, native MTP/vision/video",
+         "INT3": "Derived mixed INT3 — boundary + QSA down_proj lossless MXFP4, rest MSE-clipped AutoRound3 (3.41 bpw avg); Q8_0 dense/PLE/head; native MTP/vision/video",
+         "INT2": "Derived mixed INT2 — boundary + QSA down_proj MSE-clipped AutoRound3, rest MSE-clipped AutoRound2 (2.41 bpw avg); Q8_0 dense/PLE/head; native MTP/vision/video"},
      "native_pack": {
-         "repo": "Intel/Qwen3.8-Flash-Next-W4A16-AutoRound",
-         "revision": "4c67bf686b7f7fd386bae6b07ab59e8ff1d5b897",
+         "repo": "intel-ai/Qwen3.8-Flash-Next-MXFP4-BF16Attn-PLEMXFP8-CT-AutoRound",
+         "revision": "702d11040133d16544b1621400b62d164e594b94",
+         "dir": "intel-Qwen3.8-Flash-Next-MXFP4-BF16Attn-PLEMXFP8-CT-AutoRound",
+         "tier_plan": "tools/tier_plans/qwen38-flash-next-autoround-mxfp4.json",
          "converter": "tools/autoround_qwen4_native.py",
-         "checkpoint_bytes": 181239790801, "pack_bytes": 127149168097,
+         "checkpoint_bytes": 133042118947, "pack_bytes": 129036605062,
          "tiers": {
-             "INT4": {"dir": "intel-Qwen3.8-Flash-Next-AutoRound-native",
-                      "tier_plan": "tools/tier_plans/qwen38-flash-next-autoround-int4.json",
-                      "prebuilt_repo": "XeWay/Qwen3.8-Flash-Next-AutoRound-Native-INT4",
-                      "prebuilt_revision": "92f3c3ac8934a16d3faad9a24d60e38f7017e832",
-                      "pack_bytes": 127149168097},
+             "MXFP4": {"dir": "intel-Qwen3.8-Flash-Next-MXFP4-AutoRound-native",
+                       "tier_plan": "tools/tier_plans/qwen38-flash-next-autoround-mxfp4.json",
+                       "prebuilt_repo": "XeWay/Qwen3.8-Flash-Next-AutoRound-Native-MXFP4",
+                       "prebuilt_revision": "b96d0d4af34cb58d5c39ae53e75001c28d9d4bd5",
+                       "pack_bytes": 129036605062, "resident_bytes": 70930601472},
              "INT3": {"dir": "intel-Qwen3.8-Flash-Next-AutoRound-native-int3",
                       "tier_plan": "tools/tier_plans/qwen38-flash-next-autoround-int3.json",
                       "prebuilt_repo": "XeWay/Qwen3.8-Flash-Next-AutoRound-Native-INT3",
-                      "prebuilt_revision": "be01cd8ef0ddfdac92d460b3342557529f1e8be1",
-                      "pack_bytes": 113937110727},
+                      "prebuilt_revision": "376fe8d0924cc6d9950fa5ddb0b3379614f5079b",
+                      "pack_bytes": 116348835937, "resident_bytes": 58242831872},
              "INT2": {"dir": "intel-Qwen3.8-Flash-Next-AutoRound-native-int2",
                       "tier_plan": "tools/tier_plans/qwen38-flash-next-autoround-int2.json",
                       "prebuilt_repo": "XeWay/Qwen3.8-Flash-Next-AutoRound-Native-INT2",
-                      "prebuilt_revision": "903266cbd555e5ac6c3c3b2b5ad2dc55b57a40d9",
-                      "pack_bytes": 98837616321},
+                      "prebuilt_revision": "4980db8e0f62a495ce42a7fb1ab77763b3e77832",
+                      "pack_bytes": 101249341315, "resident_bytes": 43143337472},
          },
      }},
     # ---- Qwen4 (2026-12-04): Flash-Next's architecture (qwen4exp) at other sizes.
@@ -2240,180 +2429,100 @@ CATALOG = [
                 "IQ3_M": "3-bit i-quant", "IQ4_XS": "~4-bit i-quant", "Q4_K_S": "4-bit",
                 "Q4_K_M": "4-bit", "Q5_K_M": "5-bit", "Q6_K": "6-bit", "Q8_0": "8-bit"}},
     # ---- Hy4.1-Flash (AngelSlim): the pinned 43-block/1-NextN GGUFs are a separate variant, never the legacy Hy4
-    #      template's fixed split or external drafter.  All five builds are discoverable at the pinned revision and
-    #      exact live-API sizes/SHA-256 values.  Only Q3_K/Q4_K_M pass the ordinary-trunk static gate; their configs
-    #      keep embedded NextN off and record that real-weight runtime is unqualified.  The other builds are
-    #      discovery-only.  No projector is present, and full GGUF bytes (ple 0) are used for artifact-only card fit;
-    #      KV, runtime overhead, context/concurrency and production limits remain unmeasured.  Q4_K_M's Engram table
-    #      is declared per shard (mmap_streamed) and, through resident_streamed, its 63,360,615,936 B are streamed
-    #      rather than held, so the fit counts every byte but those; every other tier still counts every byte.
+    #      template's fixed split or external drafter.  Q3_K and Q4_K_M are the offered builds at the pinned revision
+    #      with exact live-API sizes/SHA-256 values (the BF16-trunk IQ2 builds and Nvidia-only SPARK are not offered).
+    #      Both pass the ordinary-trunk static gate; their configs keep embedded NextN off and record that real-weight
+    #      runtime is unqualified.  No projector is present, and full GGUF bytes (ple 0) are used for artifact-only
+    #      card fit; KV, runtime overhead, context/concurrency and production limits remain unmeasured.  Q4_K_M's
+    #      Engram table is declared per shard (mmap_streamed) and, through resident_streamed, its 63,360,615,936 B are
+    #      streamed rather than held, so the fit counts every byte but those; Q3_K still counts every byte.
     {"family": "hy41flash-angelslim", "group": "hy41flash", "author": "AngelSlim",
      "title": "Hy4.1-Flash (AngelSlim)", "arch": "hy_v4_flash", "serve_arch": "hy_v4_flash",
      "kind": "gguf", "plain": True, "by": "Tencent Hy4.1-Flash; GGUF builds by AngelSlim",
      "engine": "(XeWay: hy_v4_flash runner)", "about": "Pinned text-backbone builds (Q4_K_M qualified on xeway-1.3.2-hy41; dynamic 1..N cards)",
      "repo": HY41FLASH_REPO, "revision": HY41FLASH_REVISION, "pinned_only": True,
-     "pattern": r"^Hy4\.1-flash-(?:(?P<tier>IQ2_AH|IQ2_CH|Q3_K|Q4_K_M)-(?P<i>\d{5})-of-(?P<n>\d{5})|(?P<dir>SPARK)-4Bit)\.gguf$",
-     "dirs": {"SPARK": "SPARK"}, "dir": "angelslim-hy41flash-{tier}", "pack": None, "pack_args": [],
+     "pattern": r"^Hy4\.1-flash-(?P<tier>Q3_K|Q4_K_M)-(?P<i>\d{5})-of-(?P<n>\d{5})\.gguf$",
+     "dir": "angelslim-hy41flash-{tier}", "pack": None, "pack_args": [],
      "id": "xeway-hy41flash-angelslim-{tl}", "ple": 0, "memory_unknown": True, "artifact_bytes_fit": True,
      "max_ctx": 1048576, "vision": False, "match": "angelslim-hy41flash-", "tokenizer": "gguf",
      "tokenizer_suffix": ":6124c78e", "license": "Tencent Hy License 1.0", "args": ["--draft", "off", "--spec", "0", "--mmap-experts"],
      "needs": "hy4flash", "mtp_extract": True, "pin": HY41FLASH_PINS, "capabilities": HY41FLASH_CAPABILITIES,
      "mmap_streamed": HY41FLASH_MMAP, "resident_streamed": HY41FLASH_RESIDENT_STREAMED,
-     "quants": {"IQ2_AH": "IQ2_AH, two shards", "IQ2_CH": "IQ2_CH, two shards",
-                "Q3_K": "Q3_K, two shards", "Q4_K_M": "Q4_K_M, two shards", "SPARK": "SPARK-4Bit, one file"}},
-    # Intel AutoRound W4A16 (2026-12-26): Intel's accuracy-tuned W4A16 routed experts converted to a local Qwen4 GGUF
-    # (Q4_0 experts, Q8_0 head, BF16 dense, external BF16 PLE, mmproj).  Local-only: the artifact is prepared into
-    # MODELS_DIR/<dir> and PACKS_DIR/<pack> by tools/autoround_qwen4_pack.py; no Hugging Face download.
-    # Qualified: fixed quality 21/24 vs UD-Q4_K_XL 19/24, tools 40/40, local throughput parity (-1.4%/-1.7%, within
-    # noise; not a speed win), one-card/layer-split/replica layouts, vision and media concurrency corners.
-    # Tensor parallel is not offered yet (external PLE; halves not built/qualified): no_tensor.
-    {"family": "qwen4-35b-autoround", "group": "qwen4", "author": "Intel (AutoRound)",
-     "title": "Qwen4-35B-A3B W4A16 AutoRound (Intel)", "arch": "qwen",
-     "kind": "gguf", "by": "Intel AutoRound W4A16 experts; local BF16 PLE and converted GGUF/pack",
-     "engine": "unsloth", "geometry": "qwen4_35b_a3b", "local": True, "no_tensor": True, "no_helper": True,
-     "about": "Intel AutoRound W4A16 experts; higher fixed quality than UD-Q4_K_XL at throughput parity; vision and video",
-     "source": "intel-ai/Qwen4-35B-A3B-W4A16-BF16PLE-AutoRound",
-     "dir": "intel-Qwen4-35B-A3B-W4A16-AutoRound", "pack": "intel-qwen4-35b-a3b-autoround-w4a16",
-     "id": "xeway-qwen4-35b-a3b-autoround-w4a16", "tier": "W4A16",
-     "ple": 38.15, "ple_file": "ple-bf16.gguf", "kv_token": 11.4e3, "seq_gib": 0.09, "max_ctx": 1048576,
-     "one_card": True, "one_extra_gib": -0.85, "vision": True, "match": "AutoRound", "license": "Apache-2.0",
-     "mmproj": {"path": "mmproj-BF16.gguf"},
-     "quants": {"W4A16": "AutoRound W4A16 experts with BF16 PLE/dense and Q8_0 head"},
-     "local_files": [
-         {"name": "Qwen4-35B-A3B-W4A16-AutoRound-00001-of-00001.gguf", "size": 23856446528,
-          "sha256": "addff6e3a8f0e07cd1431355ec6b9d4e5a7f9937edb8badf9286d85a3282c82e", "role": "main"},
-         {"name": "ple-bf16.gguf", "size": 40960917824,
-          "sha256": "762cea362e502be03031fa62619a092c94a51cf4192295d4558ffa78d30cb42e", "role": "ple"},
-         {"name": "mmproj-BF16.gguf", "size": 902821856,
-          "sha256": "356c7b6f57bf119fe993cfbe94461861af1f50a196c05f1cb2a2e81a41ebfad5", "role": "mmproj"},
-     ]},
-    # Intel AutoRound W4A16 in XeWay's own GGUF-free native pack (2026-12-27): the same checkpoint as
-    # qwen4-35b-autoround, packed directly from safetensors by tools/autoround_qwen4_native.py (native AutoRound4
-    # group-128 experts, Q8_0 dense/head/PLE, native mtp-rt draft layer, native vision; Q4_0 repack optional).  Local-only: the
-    # self-contained pack directory goes in MODELS_DIR/<dir>; no GGUF weight or metadata shard, no Hub download.
+     "quants": {"Q3_K": "Q3_K, two shards", "Q4_K_M": "Q4_K_M, two shards"}},
+    # Qwen4-35B-A3B XeWay Native pack (catalog consolidated 2026-12-30): ONE entry carries every native tier.
+    # MXFP4 (default) packs the intel-ai/Qwen4-35B-A3B-MXFP4-AutoRound checkpoint's routed experts straight from
+    # safetensors by tools/autoround_qwen4_native.py (kNativeMxfp4 BlockX8: E2M1 + E8M0/32, 4.25 bpw; the MXFP8 PLE
+    # table is decoded to Q8_0; Q8_0 dense/head, native MTP drafts and vision).  INT3/INT2 are the AutoRound3/
+    # AutoRound2 group-128 tiers derived from the AutoRound INT4 experts of intel-ai/Qwen4-35B-A3B-W4A16-BF16PLE-
+    # AutoRound, offered as staged prebuilt packs (XeWay/Qwen4-35B-A3B-AutoRound-Native-INT3/-INT2).  Local-only:
+    # self-contained pack directories in MODELS_DIR; no GGUF weight or metadata shard, no Hub download for the
+    # packs themselves.  Retired from the catalog on 2026-12-30 (tools, tier plans and docs remain as history):
+    # the separate qwen4-35b-autoround GGUF entry, qwen4-35b-autoround-mxfp4-native, the qwen4-35b-autoround-vllm
+    # sidecar entry, and this entry's former INT4 default tier and INT8-planned tile.
     {"family": "qwen4-35b-autoround-native", "group": "qwen4", "author": "XeWay Native",
      "title": "Qwen4-35B-A3B XeWay Native", "arch": "qwen",
      "kind": "native", "local": True, "local_kind": "native-pack",
      "by": "XeWay Native pack with AutoRound quantization",
      "engine": "unsloth", "geometry": "qwen4_35b_a3b",
-     "about": "XeWay Native pack: AutoRound INT4/INT3/INT2 group-128 routed experts (AutoRound4/AutoRound3/AutoRound2), Q8_0 dense/PLE/head, native MTP drafts, vision and video; INT8 planned",
-     "source": "intel-ai/Qwen4-35B-A3B-W4A16-BF16PLE-AutoRound",
-     "dir": "intel-Qwen4-35B-A3B-W4A16-AutoRound-native",
-     "id": "xeway-qwen4-35b-a3b-autoround-native", "tier": "INT4",
+     "about": "XeWay Native pack: MXFP4 (default) or AutoRound INT3/INT2 group-128 routed experts, Q8_0 dense/PLE/head, native MTP drafts, vision and video",
+     "source": "intel-ai/Qwen4-35B-A3B-MXFP4-AutoRound",
+     "dir": "intel-Qwen4-35B-A3B-MXFP4-AutoRound-native",
+     "id": "xeway-qwen4-35b-a3b-autoround-native", "tier": "MXFP4",
+     "resident_bytes": 21079494144, "size_bytes": 44676106912,
      "ple": 20.27, "kv_token": 11.4e3, "seq_gib": 0.09, "max_ctx": 1048576,
      "one_card": True, "one_extra_gib": -0.85, "vision": True, "match": "AutoRound-native",
      "license": "Apache-2.0", "mmproj": {"path": "vision.safetensors"},
-     "quants": {"INT8": "AutoRound INT8 — planned (needs an AutoRound-calibrated INT8 checkpoint)",
-                "INT4": "AutoRound INT4 (W4A16) — current native pack: AutoRound4 group-128 experts (4.125 bpw), Q8_0 dense/PLE/head, native MTP/vision",
-                "INT3": "AutoRound INT3 — quantized by our native writer from the same checkpoint's AutoRound INT4 experts (AutoRound3 group-128 affine, 3.25 bpw)",
-                "INT2": "AutoRound INT2 — quantized by our native writer from the same checkpoint's AutoRound INT4 experts (AutoRound2 group-128 affine, 2.25 bpw)"},
-     "native_pack": {
-         "repo": "intel-ai/Qwen4-35B-A3B-W4A16-BF16PLE-AutoRound",
-         "revision": "98de0d6ff9b8407189f1f2c6d505c1c3243fdb3d",
-         "dir": "intel-Qwen4-35B-A3B-W4A16-BF16PLE-AutoRound",
-         "tier_plan": "tools/tier_plans/qwen4-35b-autoround-ar4.json",
-         "checkpoint_bytes": 65917522354, "pack_bytes": 44172796674,
-         "prebuilt_repo": "XeWay/Qwen4-35B-A3B-AutoRound-Native-INT4",
-         "prebuilt_revision": "64a617d17ab977a2fd406132563b4e57de79caea",
-         "tiers": {
-             "INT4": {"dir": "intel-Qwen4-35B-A3B-W4A16-AutoRound-native",
-                      "tier_plan": "tools/tier_plans/qwen4-35b-autoround-ar4.json",
-                      "prebuilt_repo": "XeWay/Qwen4-35B-A3B-AutoRound-Native-INT4",
-                      "prebuilt_revision": "64a617d17ab977a2fd406132563b4e57de79caea",
-                      "pack_bytes": 44172796674},
-             "INT3": {"dir": "intel-Qwen4-35B-A3B-AutoRound-native-int3",
-                      "tier_plan": "tools/tier_plans/qwen4-35b-autoround-int3.json",
-                      "prebuilt_repo": "XeWay/Qwen4-35B-A3B-AutoRound-Native-INT3",
-                      "prebuilt_revision": "ebbc2d0332eeeaf0f55a0102e433362056524207",
-                      "pack_bytes": 40649581590},
-             "INT2": {"dir": "intel-Qwen4-35B-A3B-AutoRound-native-int2",
-                      "tier_plan": "tools/tier_plans/qwen4-35b-autoround-int2.json",
-                      "prebuilt_repo": "XeWay/Qwen4-35B-A3B-AutoRound-Native-INT2",
-                      "prebuilt_revision": "ed71770ad557501cd1b43d56373dcc54c5f9b103",
-                      "pack_bytes": 36623049695},
-         },
-     }},
-    # Intel AutoRound MXFP4 in XeWay's own GGUF-free native pack (2026-12-27): the routed experts stay in
-    # kNativeMxfp4 BlockX8 (E2M1 + E8M0/32, 4.25 bpw), the MXFP8 PLE table is decoded to Q8_0; native MTP/vision.
-    # The TUI/xeway get downloads the public upstream checkpoint and runs tools/autoround_qwen4_native.py.
-    {"family": "qwen4-35b-autoround-mxfp4-native", "group": "qwen4", "author": "XeWay Native",
-     "title": "Qwen4-35B-A3B XeWay Native MXFP4", "arch": "qwen",
-     "kind": "native", "local": True, "local_kind": "native-pack",
-     "by": "XeWay Native pack with AutoRound MXFP4 quantization",
-     "engine": "unsloth", "geometry": "qwen4_35b_a3b",
-     "about": "XeWay Native pack: AutoRound MXFP4 E2M1 group-32 experts (4.25 bpw; MXFP8 PLE decoded to Q8_0, Q8_0 dense/head/draft); native MTP drafts, vision and video. Qualified 2026-12-27 (fixed quality 20/24 vs INT4 22/24); INT4 remains primary",
-     "source": "intel-ai/Qwen4-35B-A3B-MXFP4-AutoRound",
-     "dir": "intel-Qwen4-35B-A3B-MXFP4-AutoRound-native",
-     "id": "xeway-qwen4-35b-a3b-autoround-mxfp4-native", "tier": "MXFP4",
-     "ple": 20.27, "kv_token": 11.4e3, "seq_gib": 0.09, "max_ctx": 1048576,
-     "one_card": True, "one_extra_gib": -0.85, "vision": True, "match": "MXFP4-AutoRound-native",
-     "resident_bytes": 21079494144, "size_bytes": 44676106912,
-     "license": "Apache-2.0", "mmproj": {"path": "vision.safetensors"},
-     "quants": {"MXFP4": "AutoRound MXFP4 — native MXFP4 group-32 experts (E2M1 + E8M0/32, 4.25 bpw), Q8_0 dense/PLE/head, native MTP/vision; 20/24 fixed probe vs INT4 22/24, 155.7/202.2 tok/s c=1/c=2"},
+     "quants": {"MXFP4": "AutoRound MXFP4 (default) — native MXFP4 group-32 experts (E2M1 + E8M0/32, 4.25 bpw) packed from the MXFP4 checkpoint, MXFP8 PLE decoded to Q8_0, Q8_0 dense/head, native MTP/vision; 20/24 fixed probe, 155.7/202.2 tok/s c=1/c=2",
+                "INT3": "AutoRound INT3 — AutoRound3 group-128 affine experts (3.25 bpw) derived from the AutoRound INT4 checkpoint's experts, Q8_0 dense/PLE/head, native MTP/vision; staged prebuilt pack",
+                "INT2": "AutoRound INT2 — AutoRound2 group-128 affine experts (2.25 bpw) derived from the AutoRound INT4 checkpoint's experts, Q8_0 dense/PLE/head, native MTP/vision; staged prebuilt pack"},
      "native_pack": {
          "repo": "intel-ai/Qwen4-35B-A3B-MXFP4-AutoRound",
          "revision": "2e67c19a07784c076feb057d5dc239912941d4e1",
          "dir": "intel-Qwen4-35B-A3B-MXFP4-AutoRound",
          "tier_plan": "tools/tier_plans/qwen4-35b-autoround-mxfp4.json",
          "checkpoint_bytes": 46539536050, "pack_bytes": 44676106912,
-     }},
-    # Intel AutoRound W4A16 directly from safetensors via the stock vLLM-XPU sidecar (2026-12-27): the same checkpoint
-    # as qwen4-35b-autoround without GGUF conversion (compressed-tensors WNA16 experts, MTP-2, PLE disk_offload).
-    # Local-only: place (or symlink) the checkpoint directory in MODELS_DIR/<dir>; no Hub download.  Language-only and
-    # 32K-tested; matched XeWay-native vs vLLM-XPU A/B done 2026-12-27 (one card, 32K, local NVMe, MTP-2 vs native
-    # spec3: native 145.0 vs 96.7 tok/s c=1, 237.1 vs 242.6 c=4); real GPU xeway start/status/stop lifecycle qualified
-    # 2026-12-27 (13/13 checks, tools 40/40, 30K needle, concurrency, MTP-2 acceptance); vision and >32K remain
-    # outside this sidecar route.  memory_gb is an admission estimate; --memory is a cgroup ceiling, not pinned RAM.
-    {"family": "qwen4-35b-autoround-vllm", "group": "qwen4", "author": "Intel (AutoRound, vLLM-XPU)",
-     "title": "Qwen4-35B-A3B W4A16 AutoRound (vLLM-XPU sidecar)", "arch": "qwen",
-     "kind": "safetensors", "backend": "vllm-xpu", "local": True, "local_kind": "checkpoint",
-     "by": "Intel AutoRound W4A16 served directly by stock vLLM-XPU", "engine": "vllm-xpu",
-     "about": "Intel AutoRound W4A16 safetensors through the vLLM-XPU sidecar; language only",
-     "source": "intel-ai/Qwen4-35B-A3B-W4A16-BF16PLE-AutoRound",
-     "dir": "intel-Qwen4-35B-A3B-W4A16-BF16PLE-AutoRound",
-     "id": "xeway-qwen4-35b-a3b-autoround-vllm", "tier": "W4A16",
-     "max_ctx": 32768, "max_par": 4, "vision": False, "one_card": True, "sidecar_gpus": 2,
-     "memory_unknown": True, "resident_bytes": 13636521165, "size_bytes": 65917522354,
-     "match": "BF16PLE-AutoRound", "license": "Apache-2.0",
-     "quants": {"W4A16": "AutoRound W4A16 safetensors served by vLLM-XPU"},
-     "required_files": ["config.json", "model.safetensors.index.json"],
-     "vllm": {
-         "runtime": "docker",
-         "image": "vllm/vllm-openai-xpu",
-         "digest": "sha256:2bc19772cd5db314baa35f49767cba2feb484bda3ce8920614e99ea0f4f93e03",
-         "memory_gb": 44, "shm_size": "8g",
-         "args": ["--trust-remote-code", "--language-model-only", "--dtype", "bfloat16",
-                  "--gpu-memory-utilization", "0.92",
-                  "--engram-config", "{\"disk_offload\": true}",
-                  "--speculative-config",
-                  "{\"method\":\"mtp\",\"num_speculative_tokens\":2,\"index_share_for_mtp_iteration\":true}",
-                  "--reasoning-parser", "qwen4", "--enable-auto-tool-choice", "--tool-call-parser", "qwen4"],
+         "tiers": {
+             "MXFP4": {"dir": "intel-Qwen4-35B-A3B-MXFP4-AutoRound-native",
+                      "tier_plan": "tools/tier_plans/qwen4-35b-autoround-mxfp4.json",
+                      "pack_bytes": 44676106912, "resident_bytes": 21079494144},
+             "INT3": {"dir": "intel-Qwen4-35B-A3B-AutoRound-native-int3",
+                      "tier_plan": "tools/tier_plans/qwen4-35b-autoround-int3.json",
+                      "prebuilt_repo": "XeWay/Qwen4-35B-A3B-AutoRound-Native-INT3",
+                      "prebuilt_revision": "ebbc2d0332eeeaf0f55a0102e433362056524207",
+                      "pack_bytes": 40649581590, "resident_bytes": 17052962304},
+             "INT2": {"dir": "intel-Qwen4-35B-A3B-AutoRound-native-int2",
+                      "tier_plan": "tools/tier_plans/qwen4-35b-autoround-int2.json",
+                      "prebuilt_repo": "XeWay/Qwen4-35B-A3B-AutoRound-Native-INT2",
+                      "prebuilt_revision": "ed71770ad557501cd1b43d56373dcc54c5f9b103",
+                      "pack_bytes": 36623049695, "resident_bytes": 13026430464},
+         },
      }},
     # NemoChonk Nano AutoRound W4A16 in XeWay's own GGUF-free native pack (2026-12-28): 224 gated-delta
-    # linears in AutoRoundG64Rot128 (4.25 bpw, runtime H128 rotation), routed experts as AutoRound4/3/2
-    # group-128 derived from this checkpoint's own MXFP4 experts for the INT4/INT3/INT2 tiles, exact BF16/F32
-    # dense, combined MTP block 40, native Pixtral vision and converted tekken tokenizer.  The three public
-    # prebuilt packs are pinned per tier; the GGUF families stay selectable as the fallback route.
+    # linears in AutoRoundG64Rot128 (4.25 bpw, runtime H128 rotation), lossless checkpoint MXFP4 routed
+    # experts + block-40 MTP as the primary tier (no double-quantization), plus derived AutoRound4/3/2
+    # group-128 tiles (INT4/INT3/INT2), native Pixtral vision and converted tekken tokenizer.  The GGUF
+    # families stay selectable as the fallback route.
     {"family": "nemochonk-autoround-native", "group": "nemochonk", "author": "XeWay Native",
      "title": "NemoChonk Nano 95B-A7B XeWay Native AutoRound", "arch": "nemochonk",
      "kind": "native", "local": True, "local_kind": "native-pack",
-     "by": "XeWay Native pack with AutoRound routed experts and gated-delta linears",
+     "by": "XeWay Native pack with lossless MXFP4 experts and AutoRound rotated GDP linears",
      "engine": "(XeWay: nemochonk runner)",
-     "about": "XeWay Native pack: AutoRound4/3/2 group-128 routed experts, AutoRound W4A16 g64 rotated GDP linears, exact BF16/F32 dense, native Pixtral vision and MTP",
+     "about": "XeWay Native pack: lossless MXFP4 primary routed experts + block-40 MTP, AutoRound W4A16 g64 rotated GDP linears, derived INT4/INT3/INT2 tiers, native Pixtral vision",
      "source": "urakozz/NemoChonk-Nano-95B-A7B-Preview-W4A16-g64-AutoRound",
-     "dir": "intel-NemoChonk-Nano-95B-A7B-W4A16-AutoRound-native",
-     "id": "xeway-nemochonk-autoround-native", "tier": "INT4",
+     "dir": "intel-NemoChonk-Nano-95B-A7B-W4A16-AutoRound-native-mxfp4",
+     "id": "xeway-nemochonk-autoround-native", "tier": "MXFP4",
      "ple": 0, "kv_token": 11520, "scores_token": 2048, "seq_gib": 0.118,
      "fixed_gib": 5.8, "layers": 40, "spill_dense_gib": 5.3, "needs": "nemochonk", "split_at": 21,
      "vision": True, "mmproj": {"path": "vision.bin"},
      "vision_cfg": {"gpu": False, "max_tokens": 2116, "min_tokens": 0},
      "match": "intel-NemoChonk-Nano-95B-A7B-",
      "license": "mistral-5-ecosystem-open-weight-license",
-     "resident_bytes": 55424914752, "size_bytes": 58812868526,
+     "resident_bytes": 54018990144, "size_bytes": 57406943490,
      "quants": {
-         "INT4": "AutoRound INT4: AutoRound4 group-128 routed experts derived from this checkpoint's own MXFP4 experts (4.125 bpw), AutoRound W4A16 g64 rotated GDP linears, exact BF16/F32 dense, native Pixtral vision/MTP",
-         "INT3": "AutoRound INT3: AutoRound3 group-128 affine routed experts derived from this checkpoint's own MXFP4 experts (3.25 bpw), same AutoRound G64 linears, dense, Pixtral vision/MTP",
-         "INT2": "AutoRound INT2: AutoRound2 group-128 affine routed experts derived from this checkpoint's own MXFP4 experts (2.25 bpw), same AutoRound G64 linears, dense, Pixtral vision/MTP",
+         "MXFP4": "Lossless MXFP4 (primary): checkpoint MXFP4 routed experts + block-40 MTP (4.25 bpw, no double-quant), AutoRound W4A16 g64 rotated GDP linears, Q8_0 dense/embed/head, native Pixtral vision",
+         "INT4": "Derived INT4: AutoRound4 group-128 routed experts derived from this checkpoint's own MXFP4 experts (4.125 bpw), AutoRound W4A16 g64 rotated GDP linears, Pixtral vision/MTP",
+         "INT3": "Mixed INT3 (MSE-clipped): lossless MXFP4 MTP + 4 boundary MoE layers, MSE-clipped AutoRound3 middle layers (3.25 bpw), Q8_0 dense/embed/head, AR-g64 GDP, Pixtral vision (9/9 q0..q8, 23/40 tools)",
+         "INT2": "Mixed INT2 (MSE-clipped, low-VRAM): lossless MXFP4 MTP, MSE-clipped AutoRound3 boundary + *E down layers, MSE-clipped AutoRound2 middle layers (2.25 bpw), Q8_0 dense, AR-g64 GDP, Pixtral vision (6/9 q0..q8, 20/40 tools)",
      },
      "native_pack": {
          "repo": "urakozz/NemoChonk-Nano-95B-A7B-Preview-W4A16-g64-AutoRound",
@@ -2423,55 +2532,55 @@ CATALOG = [
          "config_file": "params.json",
          "base_repo": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
          "base_revision": "8b1fcd46eae2d962c3ccdab0d1dc929990ac2a07",
-         "checkpoint_bytes": 60447863241, "pack_bytes": 58812868526,
+         "checkpoint_bytes": 60447863241, "pack_bytes": 57406943490,
          "tiers": {
+             "MXFP4": {"dir": "intel-NemoChonk-Nano-95B-A7B-W4A16-AutoRound-native-mxfp4", "tier": "MXFP4", "prebuilt_repo": "XeWay/NemoChonk-Nano-95B-A7B-AutoRound-Native-MXFP4", "prebuilt_revision": "8e4f730b1846218af64246edf8c962ca67abe94d", "pack_bytes": 57406943490, "resident_bytes": 54018990144},
              "INT4": {"dir": "intel-NemoChonk-Nano-95B-A7B-W4A16-AutoRound-native", "tier": "INT4", "prebuilt_repo": "XeWay/NemoChonk-Nano-95B-A7B-AutoRound-Native-INT4", "prebuilt_revision": "ac677e09c4f3939bb951fdc99eb10a05d7adde93", "pack_bytes": 58812868526, "resident_bytes": 55424914752},
-             "INT3": {"dir": "intel-NemoChonk-Nano-95B-A7B-AutoRound-native-int3", "tier": "INT3", "prebuilt_repo": "XeWay/NemoChonk-Nano-95B-A7B-AutoRound-Native-INT3", "prebuilt_revision": "6f1ccab9f3c3f8306dcf4fd1ca836c14d896ed58", "pack_bytes": 48595543936, "resident_bytes": 45207590208},
-             "INT2": {"dir": "intel-NemoChonk-Nano-95B-A7B-AutoRound-native-int2", "tier": "INT2", "prebuilt_repo": "XeWay/NemoChonk-Nano-95B-A7B-AutoRound-Native-INT2", "prebuilt_revision": "a366487b350f37d87bd2e5661d5d633aadf34abb", "pack_bytes": 36918601539, "resident_bytes": 33530647872},
+             "INT3": {"dir": "intel-NemoChonk-Nano-95B-A7B-AutoRound-native-int3", "tier": "INT3", "prebuilt_repo": "XeWay/NemoChonk-Nano-95B-A7B-AutoRound-Native-INT3", "prebuilt_revision": "314265c62fe5a6314b8f15aaa42620ec6b0140cb", "pack_bytes": 47743267819, "resident_bytes": 44355313728},
+             "INT2": {"dir": "intel-NemoChonk-Nano-95B-A7B-AutoRound-native-int2", "tier": "INT2", "prebuilt_repo": "XeWay/NemoChonk-Nano-95B-A7B-AutoRound-Native-INT2", "prebuilt_revision": "8c35a3d871c90ca2993eed82daec87dffb7890a6", "pack_bytes": 37676938287, "resident_bytes": 34288984128},
          },
      }},
     # ---- Hy4.1-Flash MXFP4 AutoRound in XeWay's own GGUF-free native pack: the checkpoint's 41 MoE layers keep
-    #      their own MXFP4 experts losslessly (kNativeMxfp4); INT4/INT3/INT2 tiers are derived from the same
-    #      checkpoint's own MXFP4 experts.  Dense projections Q8_0, head Q8_0, embedding BF16, Engram BF16 table.
-    #      Text pack (native Hy4 vision adapter pending).  Scale sizes below are updated from the built pack.
+    #      their own MXFP4 experts losslessly (kNativeMxfp4, primary 4-bit tier); INT3/INT2 are sensitivity-aware
+    #      mixed-precision MSE-clipped tiers derived from the same MXFP4 experts.  Dense projections Q8_0, head Q8_0,
+    #      embedding Q8_0, streamed Engram table Q8_0, DFly2.1 drafter protected (BF16/Q8_0).  Text pack.
     {"family": "hy41flash-autoround-native", "group": "hy41flash", "author": "XeWay Native",
      "title": "Hy4.1-Flash XeWay Native", "arch": "hy_v4_flash", "serve_arch": "hy_v4_flash",
      "kind": "native", "plain": True, "local": True, "local_kind": "native-pack",
-     "by": "XeWay Native pack with MXFP4 experts and derived INT4/INT3/INT2 tiers",
-     "engine": "(XeWay: hy_v4_flash runner)",
-     "about": "XeWay Native pack: MXFP4/INT4/INT3/INT2 routed experts from this checkpoint's own weights, Q8_0 dense/head, BF16 Engram, native tokenizer; text pack",
+     "by": "XeWay Native pack with lossless MXFP4 experts, Q8_0 Engram, DFly2.1 drafter, native vision and mixed INT3/INT2 tiers",
+     "engine": "(XeWay: hy_v4_flash runner + vision)",
+     "about": "XeWay Native pack: lossless MXFP4 primary + mixed MSE-clipped INT3/INT2 routed experts, Q8_0 dense/embed/head/Engram, DFly2.1 drafter, native vit.* vision tower, native tokenizer",
      "source": "intel-ai/Hy4.1-flash-MXFP4-AutoRound",
      "dir": "intel-Hy4.1-flash-MXFP4-AutoRound-native",
      "id": "xeway-hy41flash-autoround-native", "tier": "MXFP4",
+     "resident_bytes": 86675581236, "size_bytes": 156065753704,
      "ple": 0, "kv_token": 41500, "seq_gib": 0.02, "max_ctx": 1048576, "max_par": 1, "needs": "hy4flash",
-     "vision": False, "match": "Hy4.1-flash-MXFP4-AutoRound-native", "license": "Tencent Hy License 1.0",
+     "vision": True, "match": "Hy4.1-flash-MXFP4-AutoRound-native", "license": "Tencent Hy License 1.0",
      "quants": {
-         "MXFP4": "checkpoint MXFP4 experts (E2M1 + E8M0/32, 4.25 bpw) packed losslessly; Q8_0 dense/head, BF16 Engram",
-         "INT4": "AutoRound4 group-128 experts derived from this checkpoint's MXFP4 experts; Q8_0 dense/head, BF16 Engram",
-         "INT3": "AutoRound3 group-128 affine experts derived from this checkpoint's MXFP4 experts; Q8_0 dense/head, BF16 Engram",
-         "INT2": "AutoRound2 group-128 affine experts derived from this checkpoint's MXFP4 experts; Q8_0 dense/head, BF16 Engram"},
+         "MXFP4": "Lossless MXFP4 (primary): checkpoint MXFP4 experts (E2M1 + E8M0/32, 4.25 bpw), Q8_0 dense/embed/head, Q8_0 streamed Engram (67.3 GB), DFly2.1 drafter (9/9 q0..q8)",
+         "INT3": "Mixed INT3 (MSE-clipped): lossless MXFP4 boundary layers & sparse/DFly down_proj, MSE-clipped AutoRound3 middle layers (3.25 bpw), Q8_0 dense/Engram, DFly2.1 (40/40 tools, 9/9 q0..q8)",
+         "INT2": "Mixed INT2 (MSE-clipped, low-VRAM): MSE-clipped AutoRound3 boundary & sparse/DFly down_proj, MSE-clipped AutoRound2 middle layers (2.25 bpw), Q8_0 dense/Engram, DFly2.1 (131K, 40/40 tools, 9/9 q0..q8)"},
      "native_pack": {
          "repo": "intel-ai/Hy4.1-flash-MXFP4-AutoRound",
          "revision": "ef8237b5816e966177ce025a6420dca28d3944fc",
          "converter": "tools/hy41flash_native.py",
-         "checkpoint_bytes": 217889697906, "pack_bytes": 215814327302,
+         "checkpoint_bytes": 217889697906, "pack_bytes": 156065753704,
          "tiers": {
              "MXFP4": {"dir": "intel-Hy4.1-flash-MXFP4-AutoRound-native", "tier": "MXFP4",
                        "prebuilt_repo": "XeWay/Hy4.1-Flash-AutoRound-Native-MXFP4",
-                       "prebuilt_revision": "404d24db137673f141e8a8b7521db6637cfdecc6",
-                       "checkpoint_bytes": 217889697906, "pack_bytes": 215814327302},
-             "INT4": {"dir": "intel-Hy4.1-flash-MXFP4-AutoRound-native-int4", "tier": "INT4",
-                      "prebuilt_repo": "XeWay/Hy4.1-Flash-AutoRound-Native-INT4",
-                      "prebuilt_revision": "6503d977f603cd080afa841bcdb5f589302af666",
-                      "checkpoint_bytes": 217889697906, "pack_bytes": 213492780093},
+                       "prebuilt_revision": "11bc4184ed71fdacea7798158612b078ec83ff53",
+                       "checkpoint_bytes": 217889697906, "pack_bytes": 156065753704,
+                       "resident_bytes": 86675581236},
              "INT3": {"dir": "intel-Hy4.1-flash-MXFP4-AutoRound-native-int3", "tier": "INT3",
                       "prebuilt_repo": "XeWay/Hy4.1-Flash-AutoRound-Native-INT3",
-                      "prebuilt_revision": "4232cf490974cd8cbc94b96ffb1d5e03205b037b",
-                      "checkpoint_bytes": 217889697906, "pack_bytes": 197241949244},
+                      "prebuilt_revision": "a7954cd59c68c62c9c16ed5667fbcd1fb3fb6003",
+                      "checkpoint_bytes": 217889697906, "pack_bytes": 140664270290,
+                      "resident_bytes": 71274096948},
              "INT2": {"dir": "intel-Hy4.1-flash-MXFP4-AutoRound-native-int2", "tier": "INT2",
                       "prebuilt_repo": "XeWay/Hy4.1-Flash-AutoRound-Native-INT2",
-                      "prebuilt_revision": "92b68aa1cfabadf6772a1d1902940a985bcb72a6",
-                      "checkpoint_bytes": 217889697906, "pack_bytes": 178669571129},
+                      "prebuilt_revision": "163f358782eafaf4919c7255deb03872e4ebc361",
+                      "checkpoint_bytes": 217889697906, "pack_bytes": 122091892196,
+                      "resident_bytes": 52701718836},
          },
      }},
     # ---- Hy4.1-Flash Unbound v1.0 (nokeep labs): uncensored Nokeep-Q / imatrix ladder (6 builds, all Q8_0 trunk
@@ -2741,7 +2850,8 @@ CATALOG = [
      "source": "intel-ai/DeepSeek-V4.1-Flash-1214-MXFP4-AutoRound",
      "dir": "intel-DeepSeek-V4.1-Flash-1214-MXFP4-AutoRound-native",
      "id": "xeway-ds41-autoround-native", "tier": "MXFP4",
-     "ple": 188.83, "resident_bytes": 9770947008, "kv_token": 6400, "scores_token": 16,
+     "resident_bytes": 9770947008, "size_bytes": 501312262954,
+     "ple": 188.8331327587366, "kv_token": 6400, "scores_token": 16,
      "seq_gib": 0.0, "fixed_gib": 1.0,
      "max_ctx": 1048576, "max_par": 1, "spill_experts": True, "needs": "deepseek41", "vision": False,
      "tokenizer": "pack", "license": "mit", "match": "DeepSeek-V4.1-Flash-1214-MXFP4-AutoRound-native",
@@ -2755,16 +2865,24 @@ CATALOG = [
          "repo": "intel-ai/DeepSeek-V4.1-Flash-1214-MXFP4-AutoRound",
          "revision": "e54d252f14cb0022f0b1bf67885e1fc403309cfa",
          "converter": "tools/deepseek41_native.py",
-         "checkpoint_bytes": 510536786185, "pack_bytes": 503000000000,
+         "checkpoint_bytes": 510536786185, "pack_bytes": 501312262954,
+         "prebuilt_repo": "XeWay/DeepSeek-V4.1-Flash-1214-AutoRound-Native-MXFP4",
+         "prebuilt_revision": "3baf8adde2083f10ca18f20168d1e1115ea3cece",
          "tiers": {
              "MXFP4": {"dir": "intel-DeepSeek-V4.1-Flash-1214-MXFP4-AutoRound-native", "tier": "MXFP4",
-                       "checkpoint_bytes": 510536786185, "pack_bytes": 503000000000},
+                       "checkpoint_bytes": 510536786185, "pack_bytes": 501312262954,
+                       "resident_bytes": 9770947008,
+                       "prebuilt_repo": "XeWay/DeepSeek-V4.1-Flash-1214-AutoRound-Native-MXFP4",
+                       "prebuilt_revision": "3baf8adde2083f10ca18f20168d1e1115ea3cece"},
              "INT4": {"dir": "intel-DeepSeek-V4.1-Flash-1214-MXFP4-AutoRound-native-int4", "tier": "INT4",
-                      "checkpoint_bytes": 510536786185, "pack_bytes": 493000000000},
+                      "checkpoint_bytes": 510536786185, "pack_bytes": 493000000000,
+                      "resident_bytes": 9770947008},
              "INT3": {"dir": "intel-DeepSeek-V4.1-Flash-1214-MXFP4-AutoRound-native-int3", "tier": "INT3",
-                      "checkpoint_bytes": 510536786185, "pack_bytes": 433000000000},
+                      "checkpoint_bytes": 510536786185, "pack_bytes": 433000000000,
+                      "resident_bytes": 9770947008},
              "INT2": {"dir": "intel-DeepSeek-V4.1-Flash-1214-MXFP4-AutoRound-native-int2", "tier": "INT2",
-                      "checkpoint_bytes": 510536786185, "pack_bytes": 366000000000},
+                      "checkpoint_bytes": 510536786185, "pack_bytes": 366000000000,
+                      "resident_bytes": 9770947008},
          },
      }},
 ]
@@ -2772,8 +2890,8 @@ CATALOG = [
 # 1911-1928: Inkling's step, SenseNova's, then the Qwen3.8 line; Hy4 is XeWay's).
 GROUPS = [("qwen38", "Qwen3.8-Flash-Next", "512-expert MoE, MTP drafts, vision"),
           ("ds41", "DeepSeek-V4.1-Flash-1214", "748B (16B active) MoE, up to 1M context, experts from VRAM/RAM/SSD"),
-          ("hy41flash", "Hy4.1-Flash", "512-expert MoE, pinned text-backbone builds"),
-          ("nemochonk", "NemoChonk", "95B (7B active) MoE, Pixtral vision, MTP drafts, 1..N cards, up to 16 slots"),
+          ("hy41flash", "Hy4.1-Flash", "512-expert MoE, vision, DFly2.1/MTP drafts, up to 1M"),
+          ("nemochonk", "NemoChonk Nano", "95B (7B active) MoE, Pixtral vision, MTP drafts, 1..N cards, up to 16 slots"),
           ("glimmer", "Glimmer 1.5", "30B multimodal, vision and video"),
           ("inkling", "Inkling-2-Mini", "1.8B active of 128 experts, 32K context, text only"),
           ("sensenova", "SenseNova-Loop-9B", "9B dense, 512K context, vision"),
@@ -3121,13 +3239,21 @@ def _native_pack_tier(pack: Path) -> str | None:
     except (OSError, ValueError):
         return None
     if man.get("format") == "xeway-native-nemochonk-v1":
-        if man.get("tier") in ("INT4", "INT3", "INT2"):
+        if man.get("tier") in ("MXFP4", "INT4", "INT3", "INT2"):
             return str(man["tier"])
         fmt = str((man.get("experts") or {}).get("format") or "")
-        return {"AutoRound4": "INT4", "AutoRound3": "INT3", "AutoRound2": "INT2"}.get(fmt)
-    fmt = str((man.get("experts") or {}).get("format") or "")
-    return {"AutoRound4": "INT4", "AutoRound3": "INT3", "AutoRound2": "INT2", "AutoRound8": "INT8",
-            "Mxfp4": "MXFP4", "MXFP4": "MXFP4", "Q4_0": "INT4"}.get(fmt)
+        return {"MXFP4": "MXFP4", "AutoRound4": "INT4", "AutoRound3": "INT3", "AutoRound2": "INT2"}.get(fmt)
+    exp = man.get("experts") or {}
+    tier_map = {
+        "AutoRound4": "INT4", "AutoRound3": "INT3", "AutoRound2": "INT2", "AutoRound8": "INT8",
+        "INT4": "INT4", "INT3": "INT3", "INT2": "INT2", "INT8": "INT8",
+        "Mxfp4": "MXFP4", "MXFP4": "MXFP4", "Q4_0": "INT4",
+    }
+    for key in ("format", "engine_format"):
+        got = tier_map.get(str(exp.get(key) or ""))
+        if got:
+            return got
+    return None
 
 
 def local_sizes(e: dict) -> list[dict]:
@@ -3202,7 +3328,7 @@ def local_sizes(e: dict) -> list[dict]:
             est = int(cfg.get("pack_bytes") or e.get("size_bytes") or 0)
             return {"tier": qtier, "sub": "", "label": qtier, "dir": tdir, "pack": tdir,
                     "files": files,
-                    "download": total or (est if (cfg.get("prebuilt_repo") or not missing) else 0),
+                    "download": total or est,
                     "resident": resident, "experts": experts_bytes, "ple": ple_bytes_est,
                     "about": quants.get(qtier, ""), "known": True,
                     "id": tid, "parts": [], "drafter": None, "drafter_pack": None, "drafter_path": None,
@@ -3531,8 +3657,7 @@ def model_need(m: dict) -> dict | None:
         cfg = all_cards_cfg(m["cfg"])
         conv = arg_of(cfg, "--conversation-cache-mib")
         conv = int(conv) * 2 ** 20 if conv and conv.isdigit() else 0
-        kv = None if e.get("memory_unknown") else e["kv_token"] * (
-            KV_INT8_SHARE if e["arch"] == "qwen35moe" and arg_of(cfg, "--kv") == "int8" else 1)
+        kv = kv_token_for(e, arg_of(cfg, "--kv"))
         res = arg_of(m["cfg"], "--vram-reserve-mib")
         reserve = max(0, int(res) - 512) * 2 ** 20 if res and res.isdigit() else 0
         return {"family": e, "resident": resident, "experts": expert_b, "download": total, "conv_cache": conv,
@@ -3580,9 +3705,8 @@ def model_need(m: dict) -> dict | None:
     cfg = all_cards_cfg(m["cfg"])           # the conversation cache of its full layout; one card gets a smaller one
     conv = arg_of(cfg, "--conversation-cache-mib")
     conv = int(conv) * 2 ** 20 if conv and conv.isdigit() else 0
-    # Qwen3.6's kv_token is FP16's (the engine's default); --kv int8: a byte a value and a 2-byte scale per 64
-    kv = None if e.get("memory_unknown") else e["kv_token"] * (
-        KV_INT8_SHARE if e["arch"] == "qwen35moe" and arg_of(cfg, "--kv") == "int8" else 1)
+    # Qwen3.6 / NemoChonk's kv_token is FP16's (the engine's default); --kv int8: group-64 int8 codes + FP16 scales
+    kv = kv_token_for(e, arg_of(cfg, "--kv"))
     res = arg_of(m["cfg"], "--vram-reserve-mib")       # this layout's own (images), not the full layout's
     reserve = max(0, int(res) - 512) * 2 ** 20 if res and res.isdigit() else 0
     return {"family": e, "resident": resident, "experts": experts, "download": total, "conv_cache": conv,
@@ -3908,8 +4032,30 @@ def gpu_choices(cfg: dict, need: dict | None, host: dict) -> tuple[list[int], st
                    if need is None or
                    fit(need, host_for(host, 1) if k == 1 else split_host(host, k), CONTEXTS[0], 1)["fits"]]
         return choices, ("" if choices else f"{fam['title']} does not fit this machine's VRAM")
+    if fam and fam.get("plain") and fam.get("kind") == "native":
+        n_have = host.get("cards", 0)
+        if n_have < 1:
+            return [], "no graphics card found"
+        if need is None:
+            return list(range(1, n_have + 1)), ""
+        choices = []
+        for k in range(1, n_have + 1):
+            ft = fit(need, host_for(host, 1) if k == 1 else split_host(host, k), CONTEXTS[0], 1)
+            if ft["fits"] and ft["tier"] < 3:
+                choices.append(k)
+        if choices:
+            return choices, ""
+        one = fit(need, host_for(host, 1), CONTEXTS[0], 1)
+        return [], f"{fam.get('title') or 'this model'} does not fit on this machine's cards ({one['words']})"
     if full == 1:
-        return [1], "its config has no layer split, so it always runs on one card"
+        can_split = bool(fam and (
+            (fam.get("plain") and fam.get("kind") in ("gguf", "native"))
+            or (fam.get("one_card") and fam.get("arch") == "qwen")))
+        if not can_split:
+            return [1], "its config has no layer split, so it always runs on one card"
+        n_have = host.get("cards", 0)
+        if n_have < 2:
+            return [1], "this machine has one card"
     multi = list(range(2, max(full, host.get("cards", full)) + 1))      # a split over any two or more of its cards
     if need is None:
         return multi, "one card is not offered: XeWay has no memory figures for this model"
@@ -3950,7 +4096,34 @@ def gpus_words(n: int) -> str:
     return "1 card" if n == 1 else f"{n} cards"
 
 
-KV_INT8_SHARE = 66 / 128      # an int8 KV cache's bytes against FP16's
+KV_INT8_SHARE = 66 / 128      # an int8 KV cache's bytes against FP16's (group-64 codes + FP16 scales, K and V)
+# The other --kv types' bytes against FP16's, same group-64 layout: q4_0 is 4-bit codes + FP16 scales on K and V
+# ((34 + 34) / 256); k8v4 keeps the keys at int8 and drops only the values to 4-bit ((66 + 34) / 256).
+KV_Q4_SHARE = 68 / 256
+KV_K8V4_SHARE = 100 / 256
+KV_TYPE_SHARES = {"fp16": 1.0, "int8": KV_INT8_SHARE, "q4_0": KV_Q4_SHARE, "k8v4": KV_K8V4_SHARE}
+# NemoChonk --kv int8: 9 MQA layers (8 trunk + 1 MTP) x (2 x (256 B int8 codes + 8 B FP16 scales) + 256 B FP16 indexer)
+NEMOCHONK_KV_INT8_TOKEN = 7056
+# Hy4.1-Flash --kv int8 (design: docs/HY41FLASH_KV_INT8_DESIGN.md Option B): the MLA latent row drops from
+# 576 FP32 (2,304 B) to 512 int8 codes + 8 FP16 scales + 64 FP16 rope (656 B) per layer; the indexer cache
+# (128-dim keys + gates) stays FP32.  Against the FP32 kv_token of 41,500 B the MLA-dominant share scales by
+# ~656/2304 on the MLA portion; 15,500 B is the resulting per-token estimate (fit heuristic, not a measurement).
+HY4KV_INT8_TOKEN = 15500
+
+
+def kv_token_for(e: dict | None, kv: str | None) -> float | None:
+    """Per-token KV (+ indexer) bytes for family `e` at `--kv` setting `kv` (None: the family's default)."""
+    if not e or e.get("memory_unknown") or "kv_token" not in e:
+        return None
+    base = e["kv_token"]
+    arch = e.get("arch")
+    if arch == "nemochonk":
+        return NEMOCHONK_KV_INT8_TOKEN if kv == "int8" else base
+    if arch == "hy_v4_flash":
+        return HY4KV_INT8_TOKEN if kv == "int8" else base
+    # qwen and every other arch whose kv_token is the FP16 reference: scale by the --kv type's share.
+    share = KV_TYPE_SHARES.get(kv) if kv else None
+    return base * share if share is not None else base
 
 
 def artifact_fit(need: dict, host: dict, gpus: int) -> dict:
@@ -3963,14 +4136,18 @@ def artifact_fit(need: dict, host: dict, gpus: int) -> dict:
     if resident <= vram:
         tier, over, fits = 0, 0, True
         words = "GGUF bytes fit in VRAM; runtime memory is unmeasured"
+        vram_used, ram_used = resident, 0
     elif resident <= vram + ram:
         tier, over, fits = 1, resident - vram, True
         words = "GGUF bytes need VRAM + RAM; runtime memory is unmeasured"
+        vram_used, ram_used = vram, over
     else:
         tier, over, fits = 2, resident - vram - ram, False
         words = "GGUF bytes exceed VRAM + RAM; runtime memory is unmeasured"
+        vram_used, ram_used = vram, ram
     return {"tier": tier, "over": over, "fits": fits, "ok": fits, "unknown": True, "artifact": True,
-            "words": words, "vram": vram, "ram": ram, "resident": resident}
+            "words": words, "vram": vram, "ram": ram, "resident": resident,
+            "vram_used": vram_used, "ram_used": ram_used}
 
 
 def fit(need: dict, host: dict, ctx: int, par: int) -> dict:
@@ -3982,7 +4159,8 @@ def fit(need: dict, host: dict, ctx: int, par: int) -> dict:
     e = need["family"]
     if e.get("memory_unknown") or need.get("memory_unknown"):
         return {"kv": None, "share": None, "tier": 4, "words": "KV, overhead and production limits are unmeasured",
-                "note": "", "over": None, "fits": False, "ok": False, "unknown": True}
+                "note": "", "over": None, "fits": False, "ok": False, "unknown": True,
+                "resident": None, "vram": None, "ram": None, "vram_used": None, "ram_used": None}
     if e.get("arch") == "nemochonk":
         # Exact Phase 1 memory model (docs/NEMOCHONK_IMPLEMENTATION.md):
         #   per-slot KV + indexer: 11,520 B/tok (8 trunk MQA + 1 MTP); per-slot fixed: 120.8 MiB (max_t=3);
@@ -3997,15 +4175,27 @@ def fit(need: dict, host: dict, ctx: int, par: int) -> dict:
         share = kv / card if card else 1.0
         fixed = e.get("fixed_gib", 5.8) * GiB
         resident = need["resident"] + fixed
-        # Under NC_SPILL=1, routed experts live in pinned host USM while dense weights (~5.3 GiB or 11%) + MTP/scratch stay in VRAM.
+        # Under NC_SPILL=1 (partial per-layer spill), dense weights + MTP/scratch + KV stay in VRAM, remaining VRAM
+        # fills with as many routed expert layers as fit, and only the overflow layers live in pinned host USM.
         dense_w = min(need["resident"], max(e.get("spill_dense_gib", 5.3) * GiB, need["resident"] * 0.11))
+        routed_w = max(0, need["resident"] - dense_w)
         spill_vram = dense_w + fixed
-        spill_ram = max(0, need["resident"] - dense_w) + n_cards * (128 * 1024 * 1024)
+        n_routed = 29   # 28 trunk MoE layers + 1 MTP routed layer
+        layer_w = routed_w / n_routed if routed_w else 0
+        raw_over = max(0, resident + kv - vram)
+        # Round overflow up to whole routed layers (+ 1-layer slack per extra card for split imbalance), capped at all routed weights.
+        if layer_w and raw_over > 0:
+            spill_layers = int(-(-raw_over // layer_w)) + (n_cards - 1)
+            spill_experts = min(routed_w, spill_layers * layer_w)
+        else:
+            spill_experts = 0
+        spill_ram = spill_experts + n_cards * (128 * 1024 * 1024)
         if resident + kv <= vram:
             tier, words, over, fits = 0, "all in VRAM", 0, True
         elif spill_vram + kv <= vram and spill_ram <= ram:
             tier = 1
-            words = f"VRAM + {spill_ram / GiB:.0f} GiB experts in RAM (NC_SPILL)"
+            gib = spill_ram / GiB
+            words = f"VRAM + {gib:.0f} GiB experts in RAM (NC_SPILL)" if gib >= 10 else f"VRAM + {gib:.1f} GiB experts in RAM (NC_SPILL)"
             over, fits = spill_ram, True
         elif spill_vram + kv > vram:
             tier, over, fits = 3, max(0, spill_vram + kv - vram), False
@@ -4014,8 +4204,17 @@ def fit(need: dict, host: dict, ctx: int, par: int) -> dict:
             tier, over, fits = 3, max(0, spill_ram - ram), False
             words = f"needs {spill_ram / GiB:.1f} GiB of RAM for NC_SPILL, {ram / GiB:.1f} GiB usable"
         note = "" if share <= KV_SHARE_OK else ("less expert headroom" if share <= KV_SHARE_MAX else "KV crowds VRAM")
+        # What the bar shows: VRAM actually occupied, and what spills to RAM.
+        if tier == 0:
+            vram_used, ram_used = resident + kv, 0
+        elif tier == 1:
+            vram_used, ram_used = vram, spill_ram
+        else:
+            vram_used, ram_used = min(spill_vram + kv, vram), 0
         return {"kv": kv, "share": share, "tier": tier, "words": words, "note": note, "over": over, "fits": fits,
-                "ok": tier < 2 and share <= KV_SHARE_MAX}
+                "ok": tier < 2 and share <= KV_SHARE_MAX,
+                "resident": resident, "vram": vram, "ram": ram,
+                "vram_used": vram_used, "ram_used": ram_used}
     if e.get("spill_experts"):
         # A model larger than VRAM and RAM by design (DeepSeek-V4.1-Flash: 5.7-15.7 GiB of dense weights and 100-400
         # GiB of routed experts): the dense path and the KV must be in VRAM; every expert lives in the VRAM tier's
@@ -4049,8 +4248,19 @@ def fit(need: dict, host: dict, ctx: int, par: int) -> dict:
                 tier, fits = 2, True
                 words = f"{(experts - held) / GiB:.0f} GiB of experts read from the SSD"
         note = "" if share <= KV_SHARE_OK else ("less expert room" if share <= KV_SHARE_MAX else "KV crowds VRAM")
+        # What the bar shows: VRAM actually occupied, and what spills to RAM.
+        if tier == 0:
+            vram_used, ram_used = dense + kv + experts, 0
+        elif tier == 1:
+            vram_used, ram_used = vram, over
+        elif tier == 2:
+            vram_used, ram_used = vram, ram
+        else:
+            vram_used, ram_used = min(dense + kv, vram), 0
         return {"kv": kv, "share": share, "tier": tier, "words": words, "note": note, "over": over, "fits": fits,
-                "ok": tier < 3 and share <= KV_SHARE_MAX}
+                "ok": tier < 3 and share <= KV_SHARE_MAX,
+                "resident": dense, "vram": vram, "ram": ram,
+                "vram_used": vram_used, "ram_used": ram_used}
     if e.get("one_card") and not host.get("one_card") and not host.get("split"):
         host = host_for(host, 1)                 # more cards are copies of it (replicas), unless its layers split
     kv_token = need.get("kv_token", e["kv_token"])         # an installed model's own KV format
@@ -4091,11 +4301,48 @@ def fit(need: dict, host: dict, ctx: int, par: int) -> dict:
         if share > KV_SHARE_MAX and want <= host["ram_use"] and tier < 3:
             words = f"the KV takes {share * 100:.0f}% of its VRAM, {KV_SHARE_MAX * 100:.0f}% at most"
     note = "" if share <= KV_SHARE_OK else ("less expert cache" if share <= KV_SHARE_MAX else "KV crowds the experts")
+    # What the bar shows: VRAM actually occupied, and what spills to RAM.
+    if tier == 0:
+        vram_used, ram_used = resident + kv, 0
+    elif tier == 1:
+        vram_used, ram_used = vram, over
+    elif tier == 2:
+        vram_used, ram_used = vram, ram
+    else:
+        vram_used, ram_used = vram, 0
     return {"kv": kv, "share": share, "tier": tier, "words": words, "note": note, "over": over, "fits": fits,
-            "ok": tier < 3 and share <= KV_SHARE_OK and (fits or not host.get("one_card"))}
+            "ok": tier < 3 and share <= KV_SHARE_OK and (fits or not host.get("one_card")),
+            "resident": resident, "vram": vram, "ram": ram,
+            "vram_used": vram_used, "ram_used": ram_used}
 
 
 fit_mem = fit   # the TUI's own fit() places text in a column
+
+
+def best_fit(need: dict, host: dict, spill: bool = False) -> tuple[int, int, int, dict]:
+    """The best card count, context and concurrency for a listed size on `host`: fewest cards when everything fits
+    VRAM, then the lowest tier, then the least outside VRAM.  Mirrors the TUI's quant_fit (without its labels)."""
+    n_cards = int(host.get("cards") or 0)
+    if n_cards < 1:
+        return 0, 0, 0, {"tier": 3, "fits": False, "ok": False, "over": 0, "words": "no GPU available"}
+    base = dict(host)
+    if not base.get("card_vram"):
+        base["card_vram"] = max(0, int(base.get("vram") or 0)) // n_cards
+    best = None
+    for n in range(1, n_cards + 1):
+        h = host_for(base, 1) if n == 1 else {**host_for(base, n), "split": True}
+        ctx, par = recommend(need, h)
+        ft = fit_mem(need, h, ctx, par)
+        tier = int(ft.get("tier", 3 if ft.get("fits") is False else 0))
+        fits = bool(ft.get("fits", tier < 2))
+        ok = (fits and tier < 3) if spill else (fits if n == 1 else tier < 2)
+        rank = (0 if ok else 1, tier, ft.get("over") or 0, n)
+        if best is None or rank < best[0]:
+            best = (rank, n, ctx, par, ft)
+            if ok and tier == 0:
+                break
+    _rank, n, ctx, par, ft = best
+    return n, ctx, par, ft
 
 
 def par_cap(e: dict) -> int:
@@ -4202,12 +4449,23 @@ def disk_free(path: Path) -> int:
     return st.f_bavail * st.f_frsize
 
 
-def sha256_of(path: Path) -> str:
+def sha256_of(path: Path, progress=None, label: str = "") -> str:
     import hashlib
     h = hashlib.sha256()
+    total = path.stat().st_size if progress is not None else 0
+    done, t0, last = 0, time.monotonic(), 0.0
     with open(path, "rb") as f:
         for chunk in iter(lambda: f.read(16 << 20), b""):
             h.update(chunk)
+            if progress is not None:
+                done += len(chunk)
+                now = time.monotonic()
+                if now - last >= 0.4 or done >= total:
+                    last = now
+                    pct = (100.0 * done / total) if total else 100.0
+                    rate = done / max(1e-3, now - t0)
+                    prefix = label or f"verifying {path.name}"
+                    progress(f"{prefix} {pct:.0f}% ({done / 1e9:.1f}/{total / 1e9:.1f} GB, {rate / 1e6:.0f} MB/s)")
     return h.hexdigest()
 
 
@@ -4733,14 +4991,16 @@ def _artifact_family_and_tier(cfg: dict) -> tuple[dict | None, str]:
                 return e, tier or _artifact_tier(e, cfg, native)
     low, name = native.lower(), Path(native).name
     folder = Path(low.rsplit("/", 1)[0]).name if "/" in low else ""
-    for e in CATALOG:
-        match = (e.get("match") or "").lower()
-        if match and folder and match in folder:
-            return e, _artifact_tier(e, cfg, native)
-    for e in CATALOG:
-        match = (e.get("match") or "").lower()
-        if match and (match in name.lower() or match in low):
-            return e, _artifact_tier(e, cfg, native)
+    hits = [(len(e.get("match") or ""), e) for e in CATALOG
+            if e.get("match") and folder and e["match"].lower() in folder]
+    if hits:
+        e = max(hits, key=lambda x: x[0])[1]
+        return e, _artifact_tier(e, cfg, native)
+    hits = [(len(e.get("match") or ""), e) for e in CATALOG
+            if e.get("match") and (e["match"].lower() in name.lower() or e["match"].lower() in low)]
+    if hits:
+        e = max(hits, key=lambda x: x[0])[1]
+        return e, _artifact_tier(e, cfg, native)
     return None, ""
 
 
@@ -4803,6 +5063,24 @@ def _pinned_content_tier(e: dict, native: str) -> tuple[str, str]:
 
 def _is_hy41_family(e: dict | None) -> bool:
     return bool(e and e.get("group") == "hy41flash")
+
+
+def _verified_hy41_native_pack(cfg: dict, e: dict | None) -> tuple[bool, str]:
+    """True + tier when cfg points to a real Hy4.1 native-pack directory whose manifest matches e."""
+    if not (e and _is_hy41_family(e) and e.get("local_kind") == "native-pack"):
+        return False, ""
+    pack = native_pack_dir(cfg)
+    if pack is None:
+        return False, ""
+    try:
+        man = json.loads((pack / "xeway_model.json").read_text())
+    except (OSError, ValueError):
+        return False, ""
+    arch = man.get("architecture") or ""
+    if arch not in {e.get("arch"), e.get("serve_arch")}:
+        return False, ""
+    tier = _native_pack_tier(pack) or ""
+    return bool(tier), tier
 
 
 def _hy41_content_identity(native: str, *, missing_status: str = "no-match") -> tuple[str, dict | None, str]:
@@ -4883,6 +5161,11 @@ def _lifecycle_content_needs(cfg: dict) -> tuple[str | None, str]:
     native = arg_of(cfg, "--native") or ""
     if not native:
         return result(need, "", "not-supplied", declared_e.get("family") if declared_e else None)
+    actual_e, _actual_tier = _artifact_family_and_tier(cfg)
+    ok_pack, pack_tier = _verified_hy41_native_pack(cfg, actual_e or declared_e)
+    if ok_pack:
+        pe = actual_e or declared_e
+        return result(_lifecycle_needs(pe) or need or "hy4flash", "", "match", pe["family"], pack_tier)
     screen, content_e, content_tier = _hy41_content_identity(native, missing_status="error")
     error = "the native artifact family or tier could not be verified from its content pins"
     if screen in ("error", "ambiguous"):
@@ -4954,6 +5237,17 @@ def config_capability_error(m: dict) -> str:
 
     identity_context = bool(declared_tier or recorded or declared_arch in _HY_ARCHS or
                             _hy_family(actual_e) or _hy_family(declared_e))
+    if not content_matched:
+        ok_pack, pack_tier = _verified_hy41_native_pack(cfg, actual_e)
+        if ok_pack:
+            actual_tier = pack_tier
+            content_matched = True
+            if declared_family and declared_e is not actual_e:
+                return f"config family {declared_family!r} conflicts with native artifact family {actual_e['family']!r}"
+            if declared_arch:
+                arches = {actual_e.get("arch"), actual_e.get("serve_arch")}
+                if declared_arch not in arches:
+                    return f"config arch {declared_arch!r} conflicts with native artifact family {actual_e['family']!r}"
     if not content_matched:
         pinned = [actual_e] if actual_e and actual_e.get("capabilities") else []
         if actual_e is None and identity_context:
@@ -5840,10 +6134,78 @@ def fetch_prebuilt_native_pack(e: dict, t: dict, say=print, progress=None) -> st
     missing = [x for x in files
                if not (pack_dir / x["path"]).is_file()
                or (pack_dir / x["path"]).stat().st_size != x["size"]]
-    have_parts = sum(p.stat().st_size for x in missing
-                     if (p := (pack_dir / x["path"]).with_name((pack_dir / x["path"]).name + ".part")).exists())
+    # Remove any oversized/corrupt .part files (curl -C - would get HTTP 416 forever) and finish exact-size .part files.
+    still_missing = []
+    for x in missing:
+        dst = pack_dir / x["path"]
+        part = dst.with_name(dst.name + ".part")
+        if part.is_file() and x["size"]:
+            psz = part.stat().st_size
+            if psz > x["size"]:
+                say(f"{x['path']}: removed oversized partial download ({psz} > {x['size']} bytes)")
+                part.unlink()
+            elif psz == x["size"]:
+                progress(f"verifying {x['path']} 0% (0.0/{psz / 1e9:.1f} GB)")
+                if not x["sha256"] or sha256_of(part, progress=progress, label=f"verifying {x['path']}") == x["sha256"]:
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    part.rename(dst)
+                    continue
+                part.rename(part.with_suffix(".bad"))
+                say(f"{x['path']}: partial download sha256 mismatch (kept as .bad); downloading again")
+        still_missing.append(x)
+    missing = still_missing
+
+    # Reuse identical verified files already downloaded in sibling tiers of this family (e.g. shared tensors.bin).
+    sibling_dirs = []
+    for tcfg in (ap.get("tiers") or {}).values():
+        sdir = MODELS_DIR / str(tcfg.get("dir") or "")
+        if sdir.is_dir() and sdir.resolve() != pack_dir.resolve() and sdir not in sibling_dirs:
+            sibling_dirs.append(sdir)
+    if missing and sibling_dirs:
+        pack_dir.mkdir(parents=True, exist_ok=True)
+        rem = []
+        for x in missing:
+            linked = False
+            if x["size"] and x["sha256"]:
+                for sdir in sibling_dirs:
+                    src = sdir / x["path"]
+                    if not src.is_file() or src.stat().st_size != x["size"]:
+                        continue
+                    # Fast manifest check first, then verify sha256 before linking.
+                    man_sha = None
+                    try:
+                        man = json.loads((sdir / "xeway_model.json").read_text())
+                        man_sha = next((f.get("sha256") for f in man.get("files") or []
+                                        if f.get("path") == x["path"]), None)
+                    except (OSError, ValueError):
+                        pass
+                    if man_sha and man_sha != x["sha256"]:
+                        continue
+                    progress(f"verifying shared {x['path']} 0% (0.0/{x['size'] / 1e9:.1f} GB)")
+                    if sha256_of(src, progress=progress, label=f"verifying shared {x['path']}") != x["sha256"]:
+                        continue
+                    dst = pack_dir / x["path"]
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    part = dst.with_name(dst.name + ".part")
+                    if part.is_file():
+                        part.unlink()
+                    try:
+                        os.link(src, dst)
+                        how = "hard-linked"
+                    except OSError:
+                        os.symlink(src.resolve(), dst)
+                        how = "symlinked"
+                    say(f"{x['path']}: reused identical file from {sdir.name} ({how})")
+                    linked = True
+                    break
+            if not linked:
+                rem.append(x)
+        missing = rem
+
+    have_parts = sum(min(p.stat().st_size, x["size"] or p.stat().st_size) for x in missing
+                     if (p := (pack_dir / x["path"]).with_name((pack_dir / x["path"]).name + ".part")).is_file())
     need_dl = max(0, sum(x["size"] for x in missing) - have_parts)
-    free = disk_free(pack_dir.parent if pack_dir.parent.exists() else MODELS_DIR)
+    free = disk_free(pack_dir if pack_dir.exists() else (pack_dir.parent if pack_dir.parent.exists() else MODELS_DIR))
     if need_dl + FETCH_HEADROOM > free:
         say(f"not enough disk: {need_dl / 1e9:.1f} GB staged pack download + {FETCH_HEADROOM / GiB:.0f} GiB kept free, "
             f"{free / 1e9:.1f} GB free in {pack_dir.parent} - free "
@@ -5887,7 +6249,7 @@ def fetch_prebuilt_native_pack(e: dict, t: dict, say=print, progress=None) -> st
                         errors.append(f"{x['path']}: {err or 'curl failed'}")
                     elif x["size"] and part.stat().st_size != x["size"]:
                         errors.append(f"{x['path']}: {part.stat().st_size} bytes, expected {x['size']}")
-                    elif x["sha256"] and sha256_of(part) != x["sha256"]:
+                    elif x["sha256"] and sha256_of(part, progress=progress, label=f"verifying {x['path']}") != x["sha256"]:
                         part.rename(part.with_suffix(".bad"))
                         errors.append(f"{x['path']}: sha256 mismatch (kept as .bad)")
                     else:
@@ -6263,7 +6625,7 @@ def fetch_native_pack(e: dict, t: dict, say=print, progress=None) -> str | None:
                         errors.append(f"{x['path']}: {err or 'curl failed'}")
                     elif x["size"] and part.stat().st_size != x["size"]:
                         errors.append(f"{x['path']}: {part.stat().st_size} bytes, expected {x['size']}")
-                    elif x["sha256"] and sha256_of(part) != x["sha256"]:
+                    elif x["sha256"] and sha256_of(part, progress=progress, label=f"verifying {x['path']}") != x["sha256"]:
                         part.rename(part.with_suffix(".bad"))
                         errors.append(f"{x['path']}: sha256 mismatch (kept as .bad)")
                     else:
@@ -6292,7 +6654,7 @@ def fetch_native_pack(e: dict, t: dict, say=print, progress=None) -> str | None:
     py = str(py if py.exists() else Path(sys.executable))
     if e.get("arch") == "nemochonk" or str(ap.get("converter") or "").endswith("nemochonk_native.py"):
         cmd = [py, str(script), "--model", str(ckpt_dir), "--out", str(tmp_dir),
-               "--repository", repo, "--revision", str(rev or "")]
+               "--repository", repo, "--revision", str(rev or ""), "--q8-dense"]
         if str(t.get("tier") or "") in ("INT4", "INT3", "INT2"):
             cmd += ["--expert-tier", str(t["tier"])]
         if ap.get("base_repo"):
@@ -6705,7 +7067,7 @@ def _fetch(e: dict, t: dict, say=print, progress=None) -> str | None:
             say(f"{x['name']}: no expected sha256 pin; keeping the download unused")
             return None
         try:
-            got = sha256_of(part)
+            got = sha256_of(part, progress=progress, label=f"verifying {x['name']}")
         except OSError as ex:
             say(f"{x['name']}: could not read the completed partial download {part} ({ex}); it was not used")
             return None
@@ -7362,14 +7724,36 @@ def vision_reader(e: dict, mm, cfg: dict, native) -> dict | None:
 def attachable_vision(cfg: dict, fam: dict | None = None) -> dict | None:
     """The reader a config that has no vision section could take on its first turn-on: its family names a vision
     encoder, the file sits beside the model's own, and this host knows a reader.  None when any is missing.  A
-    native pack's vision.safetensors runs as the engine's dynamic vision loan, with the pack's manifest as its model."""
+    native pack's vision.safetensors (or vision.bin/vision.txt store) runs as the engine's dynamic vision loan,
+    with the pack's manifest as its model."""
     fam = fam if fam is not None else (family_of({"cfg": cfg}) or {})
-    mm_name = (fam.get("mmproj") or {}).get("path")
-    if not mm_name:
-        return None
     if fam.get("local_kind") == "native-pack":
         pack = native_pack_dir(cfg)
         if pack is None:
+            return None
+        # Native vision store: vision.bin + vision.txt (hy_v4_flash, nemoChonk) or vision.safetensors (qwen4).
+        try:
+            manifest = json.loads((pack / "xeway_model.json").read_text())
+        except (OSError, ValueError):
+            manifest = {}
+        vis = manifest.get("vision") or {}
+        if vis.get("status") == "ready":
+            vindex = pack / str(vis.get("index") or "vision.txt")
+            vfile = pack / str(vis.get("file") or "vision.bin")
+            if not vfile.is_file():
+                vfile = pack / "vision.safetensors"
+            if vindex.is_file() and vfile.is_file():
+                own = Path(cfg.get("exe", "")).parent / "xestrata-vision"
+                exe = own if own.is_file() else vision_exe()
+                if exe is None:
+                    return None
+                return {"mode": "dynamic", "exe": str(exe), "mmproj": str(vindex),
+                        "model": str(pack / "xeway_model.json"), "gpu": False,
+                        "max_tokens": 1024, "min_tokens": 0,
+                        "fallback": {"exe": str(exe), "gpu": False, "max_tokens": 1024, "min_tokens": 0},
+                        "video": {"enabled": True, "fps": 1.0, "max_frames": 16, "frame_tokens": 256}}
+        mm_name = (fam.get("mmproj") or {}).get("path")
+        if not mm_name:
             return None
         mm = pack / Path(mm_name).name
         if not mm.is_file():
@@ -7380,7 +7764,11 @@ def attachable_vision(cfg: dict, fam: dict | None = None) -> dict | None:
             return None
         return {"mode": "dynamic", "exe": str(exe), "mmproj": str(mm),
                 "model": str(pack / "xeway_model.json"), "gpu": False, "max_tokens": 1024, "min_tokens": 0,
+                "fallback": {"exe": str(exe), "gpu": False, "max_tokens": 1024, "min_tokens": 0},
                 "video": {"enabled": True, "fps": 1.0, "max_frames": 16, "frame_tokens": 256}}
+    mm_name = (fam.get("mmproj") or {}).get("path")
+    if not mm_name:
+        return None
     native = arg_of(cfg, "--native")
     if not native:
         return None
@@ -7711,17 +8099,38 @@ def write_plain_native_config(e: dict, t: dict, say=print) -> str | None:
     drafter = manifest.get("drafter") or {}
     dfly = (isinstance(drafter, dict) and drafter.get("kind") == "dfly2.1" and
             drafter.get("format") == "xeway-dfly-native-v1" and drafter.get("status") == "ready")
+    # Native vision store (vision.bin + vision.txt, xweway-native-vision-v1): attach the dynamic vision loan
+    # when the manifest marks it ready, same as the Qwen4 native pack's vision.safetensors path.
+    vis = manifest.get("vision") or {}
+    vision_cfg = None
+    if e.get("arch") == "hy_v4_flash" and vis.get("status") == "ready":
+        vindex = pack / str(vis.get("index") or "vision.txt")
+        vbin = pack / str(vis.get("file") or "vision.bin")
+        if vindex.is_file() and vbin.is_file() and release_lists(rel, "hy4flash-vision"):
+            own = engine_dir(rel, g) / "xestrata-vision"
+            vreader = own if own.is_file() else vision_exe()
+            if vreader is not None:
+                max_tokens = int(vis.get("img_max_token_num") or 4096)
+                vision_cfg = {"mode": "dynamic", "exe": str(vreader), "mmproj": str(vindex),
+                              "model": str(pack / "xeway_model.json"), "gpu": False,
+                              "max_tokens": min(max_tokens, 4096), "min_tokens": 4,
+                              "fallback": {"exe": str(vreader), "gpu": False,
+                                           "max_tokens": min(max_tokens, 1024), "min_tokens": 0}}
     if e.get("arch") == "deepseek41":
         args = ["--native", str(pack), "--max-context", str(min(131072, e.get("max_ctx", 131072))),
                 "--mmap-experts", "--expert-cache", "auto", "--spec", "0", "--draft", "off"]
     else:
         if dfly:
-            spec = max(2, int(drafter.get("max_drafts") or 7) + 1)
-            draft_args = ["--spec", str(spec), "--max-t", str(spec), "--draft", "mtp"]
+            # DFly2.1 fuse012 anchors slots 0..2; --spec 4 with --spec-window min-p --spec-min-p 0.70
+            # raises 3-GPU INT2 decode from 24.3 tok/s (21.4% acc) to 45.1 tok/s (64.9% acc, +85.6%).
+            max_t = max(2, int(drafter.get("max_drafts") or 7) + 1)
+            spec = min(4, max_t)
+            draft_args = ["--spec", str(spec), "--max-t", str(max_t), "--draft", "mtp",
+                          "--spec-window", "min-p", "--spec-min-p", "0.70"]
         else:
             draft_args = ["--spec", "0", "--draft", "off"]
         args = ["--native", str(pack), "--max-context", "131072",
-                "--expert-cache", "auto", "--prefill", "4096", "--mmap-experts",
+                "--expert-cache", "auto", "--mmap-experts",
                 "--resident-budget-gib", "10", "--vram-reserve-mib", "512",
                 *draft_args,
                 "--conversation-cache-mib", "2048", "--conversation-cache-slots", "4",
@@ -7732,6 +8141,8 @@ def write_plain_native_config(e: dict, t: dict, say=print) -> str | None:
         prof = geometry_profile(rel, pack, save, new, say)
         if prof is not None and e.get("arch") == "hy_v4_flash":
             args += ["--expert-profile", str(prof)]
+    if vision_cfg is not None:
+        args.append("--vision")
     cfg = {"exe": str(engine_dir(rel, g) / "strata"), "args": args, "cwd": str(CONFIGS / new),
            "tokenizer": str(CONFIGS / new / "tokenizer"), "model_name": new,
            "log": str(STATE / f"{new}.engine.log"),
@@ -7742,6 +8153,8 @@ def write_plain_native_config(e: dict, t: dict, say=print) -> str | None:
                                     "STRATA_YIELDS_MAX": "2", "STRATA_YIELD_AFTER_S": "0",
                                     "STRATA_ADMIT_FRESH": "1", "XESTRATA_YIELD_DRAIN": "1"},
                      "hf": {"local": True, "tier": t["tier"], "sub": t["sub"], "path": str(pack)}}}
+    if vision_cfg is not None:
+        cfg["vision"] = vision_cfg
     if dfly:
         cfg["xeway"]["drafter"] = {
             "kind": "dfly2.1", "status": "experimental: native pack sidecar; target layers 25..41 must stay on the "
@@ -8368,6 +8781,8 @@ def vision_modes(cfg: dict) -> tuple[list[str], str]:
     if v is None:
         if fam.get("arch") == "hy4":
             return ["off"], "Hy4-Flash reads no pictures (it has no vision tower)"
+        if fam.get("local_kind") == "native-pack" and fam.get("vision") and native_pack_dir(cfg) is not None:
+            return ["off"], "this native pack has no vision store (rebuild or update the pack for vision)"
         return ["off"], "no picture reader in this config (no \"vision\" section with an mmproj)"
     mm = v.get("mmproj")
     if isinstance(mm, str) and mm and not Path(mm).exists():
@@ -8683,6 +9098,10 @@ def remove_model(m: dict, with_files: bool, say=print, besides: set | frozenset 
     Path(m["path"]).unlink(missing_ok=True)
     if plan.get("totals"):
         plan["totals"].unlink(missing_ok=True)   # the server's lifetime totals go with the config
+    try:
+        cleanup_orphan_conversation_caches(say=say)
+    except OSError as ex:
+        say(f"! conversation cache cleanup: {ex}")
     say(f"{m['id']} removed" + (f": {freed / 1e9:.1f} GB freed" if freed else " (its model files are kept)"))
     return True
 
@@ -8750,10 +9169,21 @@ def apply_settings(m: dict, p: dict, say=None, progress=None) -> None:
         apply_sidecar_settings(m, p)
         return
     cards = card_list(p["cards"]) if p.get("cards") else None
-    if any(k in p for k in ("context", "concurrency", "gpus", "card", "cards", "layout", "split_at")):
+    kv_in = p.get("kv")
+    if any(k in p for k in ("context", "concurrency", "gpus", "card", "cards", "layout", "split_at", "kv")):
         cfg = json.loads(Path(m["path"]).read_text())
         e = family_of({**m, "cfg": cfg})
         if e and e.get("arch") == "nemochonk":
+            if kv_in is not None:
+                if kv_in in ("", "default"):
+                    set_arg(cfg, "--kv", None)
+                else:
+                    allowed, why = kv_types_for(e, cfg)
+                    if not allowed:
+                        raise ValueError(why or f"{m['id']} does not support XeWay --kv settings")
+                    if kv_in not in allowed:
+                        raise ValueError(f"the KV cache type is one of {', '.join(allowed)}")
+                    set_arg(cfg, "--kv", kv_in)
             need = model_need({**m, "cfg": cfg})
             requested_gpus = p.get("gpus") or (len(cards) if cards else None)
             err = nemochonk_settings_error(
@@ -8768,6 +9198,12 @@ def apply_settings(m: dict, p: dict, say=None, progress=None) -> None:
         raise ValueError(next(x for x in miss if TP_ENGINE in x))
     if miss and not m.get("preview"):                       # (minutes: a preview only shows what would be written)
         make_tp_halves(m, say or (lambda *a, **k: None), progress)
+    # Apply KV reduction (--kv int8) before layout/context checks so switching up into an int8-only shape succeeds,
+    # while switching back to fp16/default runs after context/concurrency reductions below.
+    kv_done = False
+    if kv_in == "int8":
+        save_extras(m, kv=kv_in)
+        kv_done = True
     if p.get("layout"):
         if layout_style(m["cfg"]) == "split" and p["layout"] != "tensor":    # Flash-Next's own split: the cards
             if arg_of(m["cfg"], "--tp-device"):                              # setting, then the points
@@ -8804,7 +9240,7 @@ def apply_settings(m: dict, p: dict, say=None, progress=None) -> None:
     if clash:
         raise ValueError(f"custom flags {', '.join(clash)}: set them on the Engine options step instead")
     if any(k in p for k in ("api_key", "kv", "extra_args")):
-        save_extras(m, api_key=p.get("api_key"), kv=p.get("kv"), extra=p.get("extra_args"))
+        save_extras(m, api_key=p.get("api_key"), kv=None if kv_done else p.get("kv"), extra=p.get("extra_args"))
     if p.get("options"):
         save_options(m, p["options"])
     if p.get("layout") == "split" and p.get("split_at") and layout_style(m["cfg"]) == "split" and gpus > 1:
@@ -8857,7 +9293,10 @@ def model_layers(cfg: dict) -> int | None:
             if man.get("format") == "xeway-native-nemochonk-v1":
                 return int((man.get("geometry") or {}).get("trunk_blocks") or
                            (man.get("config") or {})["num_hidden_layers"])
-            return int(man["config"]["num_hidden_layers"])
+            layers = (man.get("config") or {}).get("num_hidden_layers")
+            if layers is None:
+                layers = (man.get("geometry") or {}).get("num_hidden_layers")
+            return int(layers) if layers is not None else None
         except (OSError, ValueError, KeyError, TypeError):
             return None
     gguf = arg_of(cfg, "--native")
@@ -8889,6 +9328,28 @@ def layout_style(cfg: dict) -> str:
     if rs:
         return rs.get("base") or "any"
     return "split" if gpus_of(all_cards_cfg(cfg)) > 1 else "any"
+
+
+def hy4_dfly_min_target(cfg: dict) -> int | None:
+    """The lowest layer Hy4.1's DFly2.1 drafter reads from the trunk, when its native pack carries the ready sidecar;
+    that layer and all later layers must stay on the last split stage (plain_model.cpp checks the targets)."""
+    pack = native_pack_dir(cfg)
+    if pack is None:
+        return None
+    try:
+        man = json.loads((pack / "xeway_model.json").read_text())
+    except (OSError, ValueError):
+        return None
+    drafter = man.get("drafter") or {}
+    if not (isinstance(drafter, dict) and drafter.get("kind") == "dfly2.1" and
+            drafter.get("format") == "xeway-dfly-native-v1" and drafter.get("status") == "ready"):
+        return None
+    targets = drafter.get("target_kv_layers") or drafter.get("target_index_layers") or []
+    try:
+        values = [int(x) for x in targets]
+    except (TypeError, ValueError):
+        return None
+    return min(values) if values else None
 
 
 def layout_of(cfg: dict) -> dict:
@@ -8956,7 +9417,7 @@ def layout_choices(m: dict) -> tuple[list[str], str]:
             return ["one", "split", "tensor"], "a Flash-Next config: one card, its layer split or tensor parallel"
         return ["one", "split"], "a Flash-Next config: one card or its layer split" + \
             (" (tensor parallel: from a release with its engine)" if tp_family(e) else "")
-    if e and e.get("plain") and e.get("kind") == "gguf":
+    if e and e.get("plain") and e.get("kind") in ("gguf", "native"):
         return ["one", "split"], "the plain engine: one card or a layer split"
     if not (e and e.get("one_card") and e.get("arch") == "qwen"):
         return ["one"], "more cards are offered for the Qwen4-35B-A3B and Qwen3.6-35B-A3B families"
@@ -9376,10 +9837,23 @@ def layout_cfg(cfg: dict, layout: str, split_at=None, helper_mib: int | None = N
         else:
             if not n:
                 raise ValueError("the model's layer count cannot be read, so no split point can be checked")
-            pts = split_list(split_at) or even_split(n, len(cards))
+            given = split_list(split_at)
+            if given:
+                pts = given
+            else:
+                pts = even_split(n, len(cards))
+                target = hy4_dfly_min_target(cfg)
+                if target is not None and pts and pts[-1] > target:
+                    # keep the DFly2.1 target layers on the last stage: distribute the layers before the target
+                    # across the earlier cards and start the last card at the target layer
+                    pts = even_split(target, len(cards) - 1) + [target] if len(cards) > 2 else [target]
             err = split_error(pts, n, len(cards))
             if err:
                 raise ValueError(err)
+            target = hy4_dfly_min_target(cfg)
+            if target is not None and pts and pts[-1] > target:
+                raise ValueError(f"Hy4.1's DFly2.1 drafter needs layers {target}..{n - 1} on the last card: "
+                                 f"the last split point must be {target} or earlier, not {pts[-1]}")
         arg("--layer-split", split_words(pts))
         arg("--split-device", ",".join(cards[1:]))
         key("layer_split", split_words(pts))
@@ -9800,6 +10274,30 @@ def save_ple(m: dict, mode: str) -> None:
 
 
 KV_TYPES = ("int8", "fp16", "q4_0", "k8v4")      # the engine's --kv choices
+NEMOCHONK_KV_TYPES = ("int8", "fp16")
+
+
+def kv_types_for(e: dict | None, cfg: dict | None = None) -> tuple[tuple[str, ...], str]:
+    """The `--kv` types offered for family `e` / config `cfg`, and why none apply when empty."""
+    if (cfg is not None and is_sidecar(cfg)) or (e or {}).get("backend") == SIDECAR_BACKEND:
+        return (), "a vLLM-XPU sidecar config has no XeWay --kv setting"
+    if e is None and cfg is not None:
+        e = family_of({"cfg": cfg})
+    if e is None:
+        return KV_TYPES, ""
+    arch = e.get("arch")
+    if arch in ("qwen", "qwen35moe"):
+        return KV_TYPES, ""
+    if arch == "nemochonk":
+        if cfg is not None:
+            if cfg.get("exe") and not release_has(cfg, "nemochonk-kv-int8"):
+                return (), "NemoChonk's --kv int8 needs a release with nemochonk-kv-int8"
+            return NEMOCHONK_KV_TYPES, ""
+        rel = release_for(e)
+        if rel is not None and not release_lists(rel, "nemochonk-kv-int8"):
+            return (), "NemoChonk's --kv int8 needs a release with nemochonk-kv-int8"
+        return NEMOCHONK_KV_TYPES, ""
+    return (), f"{e.get('title') or arch or 'this model'} sets its own KV cache format"
 # what each KV type costs in accuracy (the setup's KV cache row; the labels are ACCURACY's)
 KV_ACCURACY = {"fp16": "exact", "int8": "lossy", "q4_0": "lossy", "k8v4": "lossy"}
 KV_LABEL = {"fp16": "same answers", "int8": "very slightly less accurate", "q4_0": "less accurate",
@@ -9942,6 +10440,18 @@ ENGINE_OPTIONS = [
      "words": {"auto": "auto (the largest the VRAM can lend)"},
      "about": "How many prompt tokens are read in one pass. Larger reads long prompts sooner; with several chats the "
               "others wait longer between their words while a chunk is read (4096 is XeWay's default)."},
+    {"key": "onednn_mxfp4", "env": "XESTRATA_ONEDNN_MXFP4", "title": "oneDNN native MXFP4 prefill",
+     "needs": "mxfp4", "accuracy": "bits", "values": [None, "0"],
+     "words": {None: "on (default)", "0": "off (FP16 dequant + XMX)"},
+     "about": "Uses oneDNN 3.14's native MXFP4 (E2M1 + E8M0) matmul during prompt prefill on supported Intel Arc GPUs "
+              "instead of dequantizing MXFP4 expert weights to FP16 first. Faster with 4x less weight staging VRAM; "
+              "falls back automatically where unsupported, or turn off to force FP16 dequant + XMX."},
+    {"key": "onednn_ar4", "env": "XESTRATA_ONEDNN_AR4", "title": "oneDNN native AutoRound4 prefill",
+     "needs": "mxfp4", "accuracy": "bits", "values": [None, "0"],
+     "words": {None: "on (default)", "0": "off (FP16 dequant + XMX)"},
+     "about": "Uses oneDNN 3.14's native signed INT4 group-scale matmul during prompt prefill for AutoRound4 experts "
+              "on supported Intel Arc GPUs instead of dequantizing weights to FP16 first. Faster with 4x less weight "
+              "staging VRAM; falls back automatically where unsupported, or turn off to force FP16 dequant + XMX."},
     {"key": "decode_share", "env": "XESTRATA_BATCH_DECODE_SHARE", "old_env": "STRATA_BATCH_DECODE_SHARE",
      "title": "Chats' share while a prompt is read", "needs": "batch", "accuracy": "bits",
      "values": [None, "0.25", "0.75"], "words": {None: "half (default)", "0.25": "a quarter (prompts sooner)",
@@ -9956,6 +10466,13 @@ ENGINE_OPTIONS = [
      "values": [None, "auto"], "words": {None: "where they start (default)", "auto": "spare cores"},
      "about": "Moves the engine's helper threads (expert swaps, prompt helpers, the GPU runtime's) to cores the CPU "
               "expert workers do not use. Threads only, never a result."},
+    {"key": "low_power_wait", "env": "XESTRATA_LOW_POWER_WAIT", "title": "Sleeping host GPU waits",
+     "accuracy": "exact", "values": [None, "all", "off"],
+     "words": {None: "long waits only (default)", "all": "all waits (lower CPU, slight decode latency)",
+               "off": "off (busy-spin)"},
+     "about": "Yields the host CPU thread during long GPU waits (prefill drains, image steps, queue drains) instead "
+              "of busy-spinning inside Level Zero, freeing CPU cores for expert workers and prefetchers. Host wait "
+              "policy only, never changes outputs."},
     {"key": "gpu_compiler", "compiler": True, "title": "GPU compiler", "accuracy": "bits", "values": [None],
      "words": {None: "the system's (default)"},
      "about": "Which installed version of Intel's graphics compiler builds the engine's GPU programs. Worth a try when "
@@ -9977,8 +10494,11 @@ def option_words(o: dict, v) -> str:
 def engine_options(cfg: dict) -> list[dict]:
     """The ENGINE_OPTIONS that apply to config `cfg`, each with its "current" value (one the list lacks is added)."""
     a = cfg.get("args") or []
+    fam = family_of({"cfg": cfg})
+    is_plain = bool(fam and fam.get("plain"))
     need = {"mtp": "--mtp" in a or "--spec" in a or "--draft" in a,
-            "native": "--native" in a or native_pack_dir(cfg) is not None,
+            "native": ("--native" in a or native_pack_dir(cfg) is not None) and not is_plain,
+            "mxfp4": native_pack_dir(cfg) is not None,
             "mmap": "--mmap-experts" in a, "batch": par_of(cfg) > 1, None: True}
     try:
         listed = release_flags(release_of(undo_layout(cfg)), config_geometry(undo_layout(cfg)))
@@ -10067,9 +10587,20 @@ def save_extras(m: dict, api_key: bool | str | None = None, kv: str | None = Non
     elif api_key is False:
         cfg.pop("api_key", None)
     if kv is not None:
-        if kv not in KV_TYPES:
-            raise ValueError(f"the KV cache type is one of {', '.join(KV_TYPES)}")
-        set_arg(cfg, "--kv", kv)
+        e = family_of({**m, "cfg": cfg})
+        if kv in ("", "default"):
+            set_arg(cfg, "--kv", None)
+        else:
+            allowed, why = kv_types_for(e, cfg)
+            if not allowed:
+                raise ValueError(why or f"{m['id']} does not support XeWay --kv settings")
+            if kv not in allowed:
+                raise ValueError(f"the KV cache type is one of {', '.join(allowed)}")
+            set_arg(cfg, "--kv", kv)
+        if e and e.get("arch") == "nemochonk":
+            err = nemochonk_settings_error({**m, "cfg": cfg}, cfg, model_need({**m, "cfg": cfg}), host_memory())
+            if err:
+                raise ValueError(err)
     if extra is not None:
         try:
             toks = shlex.split(extra)
@@ -10119,6 +10650,11 @@ def save_extras(m: dict, api_key: bool | str | None = None, kv: str | None = Non
 # ---- image generation (Qwen-Image-2.1-Turbo on the release's xestrata-image)
 IMAGE_RESERVE_MIB = 5632      # VRAM kept for the image engine on its card (beside Flash-Next and Qwen4-35B-A3B)
 IMAGE_QUANTS = ("Q4_K_M", "Q6_K", "Q8_0")
+# The image engine's measured NEED for one 1024x1024 image (qimage.py's probe; tests/test_image_vram.py): what
+# --image-vram streamed and resident keep free on the text model's card, each plus the 512 MiB reserve.  Used by the
+# TUI's fit check before the image engine is installed and its NEED can be asked.
+IMAGE_STREAMED_MIB = 2714 + 512    # least_mib (layers streamed) + the engine's reserve
+IMAGE_RESIDENT_MIB = 12619 + 512   # full_mib (every DiT block resident) + the engine's reserve
 
 
 def images_supported(cfg: dict | None = None, e: dict | None = None) -> str:
@@ -10228,9 +10764,10 @@ IMG_VRAM_WORDS = {
     "none": "an image job takes the VRAM when it runs: the text model is unloaded for it when the image does not fit "
             "beside it, then loaded again after",
     "streamed": "the text model stays loaded; the image works in the VRAM that is free and streams the rest from RAM "
-                "(slower images, no reload)",
+                "(slower images, no reload; an image the free VRAM cannot take is refused, not made by unloading the "
+                "model)",
     "resident": "the image model's need stays free on its card beside the text model (full-speed images, that much "
-                "less expert cache)",
+                "less expert cache; an image beyond it is refused, not made by unloading the model)",
 }
 _IMG_NEED: dict[str, dict | None] = {}      # an images section's key -> the engine's NEED, asked once a run
 
@@ -10277,6 +10814,17 @@ def image_vram_of(cfg: dict) -> str:
     secs = image_sections(cfg)
     choice = str((secs[0].get("keep_vram") if secs else "") or "")
     return choice if choice in IMG_VRAM else "none"
+
+
+def image_reserve_mib_for(choice: str | None) -> int:
+    """The VRAM (MiB) an --image-vram `choice` keeps free on the text model's card, as the TUI's fit check estimates
+    it before the image engine is installed: 0 for none (the policy ladder unloads the text model when it must),
+    IMAGE_STREAMED_MIB for streamed, IMAGE_RESIDENT_MIB for resident.  None reads as "none" (the TUI's default)."""
+    if choice == "streamed":
+        return IMAGE_STREAMED_MIB
+    if choice == "resident":
+        return IMAGE_RESIDENT_MIB
+    return 0
 
 
 def image_reserve_of(cfg: dict) -> int:
@@ -10612,7 +11160,9 @@ def l0_cards(max_age: float = 30.0) -> list[dict]:
             out.append({"pci": pci if pci and pci != "?" else f"l0:{d.get('ordinal', len(out))}",
                         "name": " ".join(str(d.get("name") or "Intel GPU").replace("Intel(R) ", "").replace("(TM)", "")
                                          .replace(" Graphics", "").split()),
-                        "total": d.get("total_bytes"), "free": d.get("free_bytes")})
+                        "total": d.get("total_bytes"), "free": d.get("free_bytes"),
+                        "ip_version": str(d.get("ip_version") or ""),
+                        "xe_gen": str(d.get("xe_gen") or "")})
     _L0_CACHE[:] = [now, out]
     return out
 
@@ -11185,9 +11735,31 @@ def self_update_cli(argv: list[str], say=print) -> int:
     return 0 if ok else 1
 
 
+def _tui_python() -> Path | None:
+    """Find a Python interpreter with Textual installed (prefers HERE/.tui-venv)."""
+    cand = HERE / ".tui-venv/bin/python"
+    if cand.is_file() and os.access(cand, os.X_OK):
+        return cand
+    return None
+
+
 def tui() -> int:
-    """The terminal interface: the xeway_tui package beside this file (sidebar of sections, the model catalog with
-    fit badges, the setup wizard, live monitoring).  It calls back into this module for everything it does."""
+    """The terminal interface: the Textual xeway_tui package beside this file (1 Dashboard, 2 Installed, 3 Catalog,
+    4 Presets, 5 Bench, 6 Logs, plus the unified setup wizard).  It calls back into this module for everything it does."""
+    try:
+        import textual  # noqa: F401
+    except ImportError:
+        py = _tui_python()
+        if py is not None and Path(sys.prefix).resolve() != py.parents[1].resolve():
+            os.execv(str(py), [str(py), str(Path(__file__).resolve()), *sys.argv[1:]])
+        req = HERE / "xeway_tui/requirements.txt"
+        print("xeway: the terminal UI requires Textual (not installed in this Python).", file=sys.stderr)
+        print(f"  Install it into {HERE / '.tui-venv'} with:", file=sys.stderr)
+        print(f"    python3 -m venv {HERE / '.tui-venv'} && "
+              f"{HERE / '.tui-venv/bin/python'} -m pip install -r {req}", file=sys.stderr)
+        print("  CLI commands (xeway status, xeway list, xeway start, xeway help) still work without it.",
+              file=sys.stderr)
+        return 2
     sys.path.insert(0, str(HERE))
     from xeway_tui import app
     return app.run(sys.modules[__name__])
@@ -11197,6 +11769,11 @@ def main(argv: list[str]) -> int:
     cmd = argv[1] if len(argv) > 1 else ("tui" if sys.stdout.isatty() else "status")
     if cmd not in ("version", "--version", "-V", "help", "--help", "-h"):
         migrate_old_name()
+        try:
+            cleanup_orphan_sidecars()
+            cleanup_orphan_conversation_caches()
+        except OSError as ex:
+            print(f"! sidecar/cache cleanup: {ex}", file=sys.stderr)
     if cmd in ("version", "--version", "-V"):
         if "--check" in argv:
             try:
@@ -11266,6 +11843,8 @@ def main(argv: list[str]) -> int:
             except OSError as e:
                 print(f"could not remove {p}: {e}")
         print(f"cleared {gone} GPU hang marker(s); the next start opens the card(s) without the probe")
+        print("tip: if a GPU fault recurs, re-run with SYCL_LAUNCH_BLOCKING=1 (oneAPI 2026.3+ / UR validation) "
+              "and XESTRATA_TRACE=1 to pinpoint the faulting kernel")
         return 0 if gone == len(marks) else 1
     if cmd == "stop":
         only = None
@@ -11348,12 +11927,11 @@ def main(argv: list[str]) -> int:
                         print(f"  {t['label']:<17} {t['download'] / 1e9:6.1f} GB  {what}; runtime memory and "
                               f"production limits unmeasured  {state}")
                         continue
-                    c, par = recommend(need, host)
-                    f = fit_mem(need, host, c, par)
+                    n, c, par, f = best_fit(need, host, spill=bool(e.get("spill_experts")))
                     needs = (f"{t['resident'] / GiB:5.1f} GiB dense + {t['experts'] / 1e9:5.0f} GB experts"
                              if e.get("spill_experts") else f"{t['resident'] / GiB:5.1f} GiB")
                     print(f"  {t['label']:<23} {want / 1e9:6.1f} GB  {needs:<31} "
-                          f"{gpus_words(host['cards']) + ': ' + f['words']:<38} {fmt_ctx(c)} x{par}  {state}")
+                          f"{gpus_words(n) + ': ' + f['words']:<38} {fmt_ctx(c)} x{par}  {state}")
                 except (OSError, ValueError, KeyError, TypeError) as ex:
                     label = (t.get("label") or "?") if isinstance(t, dict) else "?"
                     print(f"  {label}: cannot inspect this size or its installed state: {ex}")
@@ -11595,7 +12173,7 @@ def main(argv: list[str]) -> int:
                                             "release", "ple", "compiler"):
             print("usage: xeway set ID port N | alias NAME[,NAME..] | alias - | access local|network | context N | "
                   "concurrency N | gpus N | card xeN | cards xe0,xe2[,..] | vision off|images|video | "
-                  "apikey on|off | images on|off [Q4_K_M|Q6_K|Q8_0] | kv int8|fp16|q4_0|k8v4 | "
+                  "apikey on|off | images on|off [Q4_K_M|Q6_K|Q8_0] | kv int8|fp16|q4_0|k8v4|default | "
                   "flags \"--flag value ...\"|- | layout one|replicas|split[:LAYER[,LAYER..]|auto]|tensor|helper[:MiB] | shared on|off | "
                   "release pin|follow | ple disk|ram | compiler default|VERSION")
             return 2

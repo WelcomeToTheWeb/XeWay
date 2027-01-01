@@ -2,6 +2,7 @@
 Run: python3 -m unittest tests/test_deepseek41_native.py"""
 from __future__ import annotations
 
+import errno
 import json
 import pathlib
 import shutil
@@ -9,6 +10,7 @@ import struct
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 import numpy as np
 
@@ -266,6 +268,20 @@ class DeepSeek41NativeTests(unittest.TestCase):
             self.assertEqual(dm["experts"]["type_id"], type_id)
             self.assertTrue((dout / "tensors.bin").is_symlink())
             self.assertEqual(dm["experts"]["bytes"], 2 * 2 * dm["experts"]["blob_bytes"])
+
+    def test_derived_pack_copies_shared_files_when_symlinks_are_unsupported(self):
+        self.info = make_checkpoint(self.ckpt)
+        base = self.root / "base-pack"
+        bm = D.build_pack(self.ckpt, base, hash_files=True)
+        dout = self.root / "derived-nosymlink"
+        with mock.patch.object(D.os, "symlink", side_effect=OSError(errno.EOPNOTSUPP, "no symlinks")):
+            dm = D.build_derived(base, dout, expert_tier="INT2", hash_files=True)
+        self.assertFalse((dout / "tensors.bin").is_symlink())
+        self.assertTrue((dout / "tensors.bin").is_file())
+        base_sha = {f["path"]: f.get("sha256") for f in bm["files"]}
+        derived_sha = {f["path"]: f.get("sha256") for f in dm["files"]}
+        for name in ("tensors.bin", "tensors.txt", "model.meta"):
+            self.assertEqual(derived_sha[name], base_sha[name])
 
     def test_streaming_shards_deleted(self):
         copy = self.root / "stream-ckpt"

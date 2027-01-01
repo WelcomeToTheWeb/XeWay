@@ -19,6 +19,7 @@ self-contained pack directory:
 | `native_experts.txt` | xs1 layout (`expert_embd`/`expert_ff` in the header, one layer per line) |
 | `tokenizer/` | engine tokenizer export from the checkpoint's own `tokenizer.json` and `chat_template.jinja` |
 | `dfly/tensors.bin` / `tensors.txt` / `config.txt` | optional DFly2.1 drafter sidecar (`xeway-dfly-native-v1`, 97 tensors / 2,064,383,232 B): F32 vectors, BF16 drafter projections, Q8_0 per-head split `k_b`/`v_b` and Q8_0 private `lm_head`, plus the checkpoint's `dfly_*` geometry |
+| `vision.bin` / `vision.txt` | native vision store (`xeway-native-vision-v1`): the checkpoint's own `vit.*` vision tower (27-layer ViT + rmsnorm_mlp_adapter projector) as raw source tensors with `hy_v4_flash` config metadata; `--no-vision` skips it |
 
 Quantization decisions:
 
@@ -51,8 +52,14 @@ Quantization decisions:
   `--attach-dfly --model <shards> --out <pack>` adds that sidecar to a pack built earlier without
   re-reading the trunk; derived tiers reuse the same sidecar through `--reuse-pack`.
 
-The pack is text-only in this step: `model.meta` carries no vision tensors and the manifest marks
-`vision.status = absent` ("native Hy4.1 vision adapter not wired yet; text pack").
+The pack carries the checkpoint's own `vit.*` vision tower as a native vision store
+(`vision.bin` + `vision.txt`, `xeway-native-vision-v1`): 441 raw source tensors (27-layer ViT
+with LayerNorm blocks + rmsnorm_mlp_adapter projector) with `hy_v4_flash` config metadata.
+The engine's `Vision::read_xeway_vision` maps the `vit.*` source names through
+`hy4_vision_canonical_name()` and builds the same graph the GGUF mmproj loader builds for
+`clip.projector_type = "hy_v4_flash"` — including the `mm.0` 2x2 conv permutation from
+PyTorch `[oc][ic][kh][kw]` to the engine's merge-order `[oc][kh][kw][ic]`. Pass `--no-vision`
+for a text-only pack.
 
 CLI:
 
@@ -89,17 +96,32 @@ python3 tools/hy41flash_native.py --model <checkpoint-dir> --out <pack-int4> \
   `min(--spec - 1, 7)` tokens per block (`--draft off` still disables drafting). The private
   `lm_head` base-logit projection quantizes its activation rows into `g_xq_` before the Q8_0
   matvec.
+- **Native vision store (`Vision::read_xeway_vision`, `build_hy4_vit`):** the pack's `vision.bin` +
+  `vision.txt` (`xeway-native-vision-v1`, `projector_type = hy_v4_flash`) loads through the same
+  `Vision` struct the GGUF mmproj path uses. `hy4_vision_canonical_name()` maps the checkpoint's
+  `vit.*` source names to the canonical `v.patch_embd.*`, `v.blk.N.*`, `mm.*` and `v.image_newline`
+  names; `build_hy4_vit()` reads them with the Hy4 graph semantics (LayerNorm weight+bias ViT
+  blocks, separate Q/K/V concatenated into QKV, learned 2D position embeddings, RMSNorm
+  `mm.pre_norm` → permuted 2x2 conv `mm.0` → GELU(erf) → 1x1 conv `mm.2` → `v.image_newline` row
+  append). CPU, GPU and Dynamic Vision Loan modes all work without a GGUF reader.
+- **INT8 KV cache (`--kv int8`, `hy4flash_kv_store_q8` / `hy4flash_mla_attn_q8` / `ds41_sink_attn_q8`):**
+  the MLA latent row (512 content + 64 RoPE dims) is stored as group-64 int8 codes + FP16 scales
+  for the content dims and FP16 for the RoPE tail — 656 B/row vs 2,304 B FP32 (71.5% smaller).
+  The attention kernels dequantize inline; the DFly drafter gathers through dequantizing variants.
+  See [`HY41FLASH_KV_INT8_DESIGN.md`](HY41FLASH_KV_INT8_DESIGN.md) for the full design.
 
 ## Catalog / TUI wiring
 
 One XeWay Native family entry (`hy41flash-autoround-native`, group `hy41flash`) has
 `author: "XeWay Native"`, `kind: "native"`, `local: true`, `local_kind: "native-pack"`,
-`tier: "MXFP4"` and `quants` `MXFP4`, `INT4`, `INT3`, `INT2`; the existing GGUF families in the
+`tier: "MXFP4"`, `vision: True` and `quants` `MXFP4`, `INT4`, `INT3`, `INT2`; the existing GGUF families in the
 same group are untouched. `xeway` accepts `xeway-native-plain-v1` manifests in `local_sizes()`,
 computes resident bytes from `dense.pool_bytes + experts.bytes` (PLE streamed separately) and
 writes a plain-engine config for the pack directory (`--native <pack>`, `--spec 0`,
-`--mmap-experts`). The TUI card-count logic includes `hy_v4_flash`/plain native families for
-multi-card layouts.
+`--mmap-experts`). When the manifest marks `vision.status = ready` and the release lists
+`hy4flash-vision`, `write_plain_native_config` emits `--vision` plus a dynamic-loan vision
+section pointing at the pack's `vision.txt`/`vision.bin`. The TUI card-count logic includes
+`hy_v4_flash`/plain native families for multi-card layouts.
 
 ## Built artifact (2026-12-28, local storage)
 
@@ -174,7 +196,11 @@ verifies:
   Engram table BF16);
 - MXFP4 expert bytes are the exact lossless regroup of the source packed/scales;
 - derived INT4/INT3/INT2 packs write the expected engine formats and reuse the base dense store;
-- the exported tokenizer declares `hy_v4`, the padded vocabulary and special ids.
+- the exported tokenizer declares `hy_v4`, the padded vocabulary and special ids;
+- **vision export:** a checkpoint with `vit.*` tensors produces `vision.bin` + `vision.txt`
+  (`xeway-native-vision-v1`, `projector_type = hy_v4_flash`) with the banner, config metadata,
+  64-byte-aligned tensor rows and manifest `vision.status = ready`; `--no-vision` and
+  no-`vit.*` checkpoints produce `vision.status = absent` with no vision files.
 
 `python3 -m unittest tests/test_hy41flash_native.py` passes. A host C++ smoke test compiled from
 the branch headers parses the synthetic `model.meta` into `ModelSpec` and validates the tensor
@@ -185,11 +211,65 @@ through the iq dequant kernels. Real-weight qualification is still pending.
 
 ## Open items
 
-- Staging the built pack and its derived tiers to private HF repos and removing the local source
-  artifacts after verification (catalog prebuilt repos not yet pinned).
-- Real-weight GPU qualification on 1/2/3+ Arc cards and any speed figures on Intel Arc; the 3-GPU
-  INT2 DFly run above is a functional benchmark with low acceptance on the derived INT2 target.
-- Tune/qualify DFly draft acceptance and window policy (e.g. smaller windows when acceptance is
-  low) and consider BF16 `k_b`/`v_b` per-head kernels to match the reference DFly2.1 precision.
-- Native Hy4.1 vision adapter in the native pack.
-- The source checkpoint's tokenizer/template parity test against the reference prompt protocol.
+- Real-weight GPU qualification on 1/2/4/6/8 Arc cards, Alchemist / smaller-VRAM shapes, and the full 24-question sampled+greedy quality probe.
+- Rebuild frozen `release/xeway-2.0.0` (or next release) to pick up the two C++ fixes landed in source: `plain_hy4flash.cpp` (`hy4df_draft` early-exit below `min-p`) and `plain_generate.cpp` (`default_eos` reading `tokenizer/tokenizer.json` `special_ids` on native packs so `json_schema` xgrammar works without empty `override_stop_tokens`).
+- Resolve the open 3-card `dev=2` spilled-expert batched-prompt stall in `plain_prompt.cpp` (affects `MXFP4` with DFly2.1 `--layer-split 12,25` on 3× 32 GB cards; workaround is `XEMAYA_HY4FLASH_PROMPT=windows` or `--spec 0 --layer-split 14,28`).
+- Native vision store GPU qualification: encode parity vs the GGUF mmproj reference, dynamic vision loan attach/detach, and multi-image/video paths on real weights.
+- KV INT8 for the MLA latent cache — implemented in source (kernels, cache allocation, attention path, DFly, snapshot/restore); GPU qualification pending. Design: [`HY41FLASH_KV_INT8_DESIGN.md`](HY41FLASH_KV_INT8_DESIGN.md).
+
+## Intel Quantization Playbook upgrade, frozen `xeway-2.0.0` gate & DFly2.1 tuning (2026-12-29)
+
+Updated `tools/hy41flash_native.py`, the `hy41flash-autoround-native` catalog entry in `xeway`, and all three public Hugging Face repositories to comply with [INTEL_QUANTIZATION_PLAYBOOK.md](INTEL_QUANTIZATION_PLAYBOOK.md):
+
+1. **Streamed Engram & embedding compressed to `Q8_0` (Playbook Rules #2 & #3):**
+   - `per_layer_token_embd.weight` (`660,006,416 × 96`): `BF16` (`126.72 GB`) → **`Q8_0`** (`102 B/row`, **`67,320,654,432 B` / `62.7 GiB`**, saving **59.40 GB** disk and ~2× SSD streaming bandwidth).
+   - `token_embd.weight` (`120,832 × 3072`): `BF16` (`742.4 MB`) → **`Q8_0`** (`394.4 MB`, saving **348 MB** disk and host RAM).
+   - `tools/hy41flash_native.py` defaults to `--engram-format Q8_0 --embed-format Q8_0` on both `--model` builds and `--from-pack --expert-tier MXFP4` upgrades (`upgrade_pack_tensors_q8`, parallel `fork` workers).
+2. **Sensitivity-aware mixed-precision MSE-clipped `INT3` & `INT2` (Playbook Rule #5):**
+   - Replaced uniform naive min-max RTN with vectorized per-block MSE-optimal clipping + closed-form least-squares `(scale, bias)` (`tools/autoround_qwen4_native.py::_autoround_small_rows`) plus per-layer / per-role `expert_role_tier()` in `tools/hy41flash_native.py` (`xs1` layout):
+     - **Mixed `INT3`:** 4 boundary MoE layers (`blk.1, 2, 40, 41`) and `down_proj` on the 9 interior sparse-attention / DFly-target layers (`blk.5, 9, 13, 17, 21, 25, 29, 33, 37`, 21 roles / `13.48 GB`) stay in **lossless `MXFP4`** (verbatim carry-over); remaining 102 roles (`50.05 GB`) use MSE-clipped `AutoRound3`.
+     - **Mixed `INT2`:** same 21 protected roles (`10.31 GB`) use MSE-clipped `AutoRound3`; remaining 102 sliding-window middle roles (`34.65 GB`) use MSE-clipped `AutoRound2`.
+   - Protected the **DFly2.1** drafter sidecar (`2,064,383,232 B`, `BF16` projections + `Q8_0` `k_b`/`v_b`/`lm_head`) unchanged across all tiers (Playbook Rule #4).
+3. **Removed double-quantized `INT4` from catalog (Playbook Rule #1):**
+   - Removed the `MXFP4 → RTN AutoRound4` tile from `hy41flash-autoround-native` in `xeway` (lossless `MXFP4` is the primary 4-bit tier); `--expert-tier INT4` remains in `tools/hy41flash_native.py` for CLI compatibility.
+
+### Rebuilt artifacts & verified Hugging Face revisions (2026-12-29)
+
+All three packs carry zero `.gguf` files, materialized shared files, and updated Basalt model cards; 14/14 manifest files + `xeway_model.json` + `README.md` verified against remote sizes & LFS SHA-256 (0 mismatches; evidence `/tmp/opencode/hy41-playbook-stage/upload_result.json`):
+
+| Tier | Hugging Face Repo & Revision | Total Pack (Delta) | Resident (Dense + Experts) | Manifest SHA-256 |
+|---|---|---:|---:|---|
+| **`MXFP4`** (primary) | `XeWay/Hy4.1-Flash-AutoRound-Native-MXFP4` @ `11bc4184ed71fdacea7798158612b078ec83ff53` | **156,065,753,704 B** (−59.75 GB) | 86,675,581,236 B | `11eea34d…` |
+| **`INT3`** (mixed) | `XeWay/Hy4.1-Flash-AutoRound-Native-INT3` @ `a7954cd59c68c62c9c16ed5667fbcd1fb3fb6003` | **140,664,270,290 B** (−56.58 GB) | 71,274,096,948 B | `ffaa6874…` |
+| **`INT2`** (mixed) | `XeWay/Hy4.1-Flash-AutoRound-Native-INT2` @ `163f358782eafaf4919c7255deb03872e4ebc361` | **122,091,892,196 B** (−56.58 GB) | 52,701,718,836 B | `6b63b188…` |
+
+### Frozen `release/xeway-2.0.0` 3-GPU gate (2026-12-29)
+
+- **Identity:** 3× Intel Arc Pro B70 32 GB (`xe0` + `xe1` + `xe2`), 91.7 GiB RAM, local SATA SSD (`MXFP4`) / NVMe (`INT3`, `INT2`), frozen `release/xeway-2.0.0` (`engine/xestrata-engine` SHA-256 `6924dd8e5814532721ccb598651c8050e3befc8498bb6d34165e53bae493ae5b`, `-DXEWAY_INTEL_ONLY=ON`), `--layer-split 12,25 --split-device 1,2 --mmap-experts --spec 8 --max-t 8 --draft mtp`. Evidence: `/tmp/opencode/hy41-playbook-gate/all_summary.json` (`systemd-run --user --unit=xeway-hy41-playbook-gate`).
+
+| Tier (Context / Prompt) | Load | Needles & Boundary | Tools (40) | `q0..q8` | Decode `c=1` (agg / chat) | DFly2.1 Acc (`--spec 8`) |
+|---|---:|---|---|---|---:|---:|
+| **`MXFP4`** (32K, `windows`, `--resident-budget-gib 10`) | 184.1 s | 2.5K + 8K + 400 PASS | 35/40 (`get_weather` 20/20, `add_numbers` 15/20) | **9/9 PASS** | 23.1 / 27.1 tok/s | 22.9% (2,504 / 10,953) |
+| **`INT3`** (32K, batched, 100% VRAM, `--vram-reserve-mib 256`) | 92.0 s | 8K + 28K + 400 PASS | **40/40 PASS** | **9/9 PASS** | 25.6 / 29.2 tok/s | 22.5% (2,492 / 11,051) |
+| **`INT2`** (131K, batched, 100% VRAM `20,992/20,992`) | 66.0 s | 8K + 32K + **120K** (117,685 tok, 135.6 s) + 400 PASS | **40/40 PASS** | **9/9 PASS** | 29.0 / 34.0 tok/s | 22.7% (2,497 / 10,980) |
+
+(`json_schema` returned HTTP 400 on frozen `release/xeway-2.0.0` due to `plain_generate.cpp:201-204` returning empty `default_eos` for non-NemoChonk native packs — fixed in source for the next release.)
+
+### DFly2.1 speculative window tuning (2026-12-29)
+
+15-arm A/B sweep on `INT2` (3× Arc Pro B70, 32K, 100% VRAM, frozen `release/xeway-2.0.0`, 4 writing prompts × 384 tokens, thinking off; evidence `/tmp/opencode/hy41-dfly-tune/results.json`):
+
+| Policy | Agg tok/s | Per-Chat tok/s | Drafts Acc / Offered | Accept % | vs old `spec8_all` | vs `spec0` (off) |
+|---|---:|---:|---|---:|---:|---:|
+| `off_spec0` (DFly off) | 33.5 | 34.1 | 0 / 0 | — | +37.9% | baseline |
+| `spec8_all` (old default) | 24.3 | 27.0 | 913 / 4,265 | 21.4% | baseline | −27.5% |
+| `spec8_auto` | 31.2 | 33.5 | 751 / 1,190 | 63.1% | +28.4% | −6.9% |
+| `spec8_minp_065` | 40.5 | 42.1 | 811 / 1,527 | 53.1% | +66.7% | +20.9% |
+| `spec4_all` | 41.9 | 45.0 | 853 / 2,013 | 42.4% | +72.4% | +25.1% |
+| `spec4_minp_045` | 44.0 | 46.1 | 806 / 1,536 | 52.5% | +81.1% | +31.3% |
+| `spec4_minp_060` | 44.4 | 46.1 | 771 / 1,315 | 58.6% | +82.7% | +32.5% |
+| **`spec4_minp_070` (new default)** | **45.1** | **47.8** | **759 / 1,169** | **64.9%** | **+85.6%** | **+34.6%** |
+| `spec5_minp_060` | 44.4 | 46.6 | 821 / 1,466 | 56.0% | +82.7% | +32.5% |
+| `spec3_all` | 43.1 | 44.8 | 761 / 1,528 | 49.8% | +77.4% | +28.7% |
+
+`xeway` (`write_native_config`) now emits `--spec 4 --max-t 8 --draft mtp --spec-window min-p --spec-min-p 0.70` for DFly2.1 packs (matching `fuse012`'s 3 anchored slots + confidence-head floor), and `engine/src/core/plain_hy4flash.cpp` (`hy4df_draft`) now early-exits the sequential logit-correction GPU→CPU copy loop once `dprob_` falls below the `min-p` floor. Post-window `python3 xeway status` confirmed `stopped`, all three Arc Pro B70 cards idle.

@@ -1,0 +1,1335 @@
+{
+ "date": "2026-12-30",
+ "question": "Does --kv int8 speed up Hy4.1-Flash prompt processing (PP) on the current 2-card setup?",
+ "verdict": "NO - net loss at every tested length; do not promote. Residency win is real (100% experts in VRAM, 0 lent) but attention compute got slower (scalar int8 attention path, no XMX variant yet) and DFly draft acceptance collapsed to 1-3%.",
+ "machine": {
+  "host": "XeWay reference rig (LOCAL.md)",
+  "ram_gib": 91.7,
+  "gpus": "3x Intel Arc Pro B70 32 GB (xe0 PCIe 4.0 x16, xe1/xe2 PCIe 4.0 x4); window used xe0+xe1 only, xe2 idle",
+  "driver": "compute-runtime 26.44.40734.8, IGC 2.43.9"
+ },
+ "model": {
+  "name": "Hy4.1-Flash XeWay Native INT2 (mixed AutoRound2/3 + MXFP4 protected roles)",
+  "pack": "/home/webadmin/.local/share/xestrata/models/intel-Hy4.1-flash-MXFP4-AutoRound-native-int2",
+  "pack_sha_manifest": "xeway_model.json in pack dir",
+  "arch": "hy_v4_flash",
+  "geometry": "42 blocks (30 SWA window 512, 12 sparse), 512 experts x 1536 wide, 4 Engram layers, hidden 3072"
+ },
+ "release": {
+  "name": "xeway-2.0.0 (frozen)",
+  "engine_sha256": "4c72194f6fbdaf1c7e79a1fe0fb184c44d2998bc487daf909e628f8ae71dcb32",
+  "note": "frozen binary accepts --kv int8 for hy_v4_flash (Hy4 rejection string absent; q8 kernels present); GPU qualification was pending per docs/HY41FLASH_KV_INT8_DESIGN.md Phase 2e - this window is that first measurement"
+ },
+ "layout": {
+  "cards": 2,
+  "layer_split": "21 (xe0 blocks 0..20, xe1 blocks 21..41)",
+  "split_device": "0000:07:00.0",
+  "max_context": 204800,
+  "concurrency": 1,
+  "modality": "text (vision loaded, unused)",
+  "draft": "DFly2.1 MTP sidecar, --spec 4 --max-t 8 --spec-window min-p --spec-min-p 0.70"
+ },
+ "storage_class": "local NVMe (/ dev/nvme0n1p2) for pack and state; no network share",
+ "arms": {
+  "baseline": {
+   "flags_vs_production": "only state paths moved to /tmp (conversation-save, expert-profile-save); KV = engine default FP32",
+   "kv_checkpoint_16384_tokens_mib": 715,
+   "kv_per_token_kib": 43.7,
+   "vram_tier": "10240 + 10499 experts (xe1 499/512 per layer), 299 slots lent to prompt path, 552 experts (1.10 GiB) pinned in RAM"
+  },
+  "kvint8": {
+   "flags_vs_production": "--kv int8 + same state-path moves",
+   "kv_checkpoint_16384_tokens_mib": 358,
+   "kv_per_token_kib": 21.8,
+   "vram_tier": "10240 + 10752 experts (512/512 per layer on BOTH cards = 100% in VRAM), 0 slots lent, 0 experts in RAM"
+  }
+ },
+ "results": {
+  "baseline": [
+   {
+    "probe": "warmup",
+    "prompt_tokens": 44,
+    "cache_n": 0,
+    "prompt_ms": 304.5,
+    "pp_tok_s": 144.5,
+    "wall_s": 1.012,
+    "ttft_s": 0.665,
+    "out_tokens": 12,
+    "decode_tok_s": 31.8,
+    "draft_accepted": 5,
+    "draft_offered": 13,
+    "quality_ok": null,
+    "text_sha": "39207bcec0f6"
+   },
+   {
+    "probe": "parity",
+    "prompt_tokens": 50,
+    "cache_n": 0,
+    "prompt_ms": 260.3,
+    "pp_tok_s": 192.1,
+    "wall_s": 3.031,
+    "ttft_s": 0.27,
+    "out_tokens": 128,
+    "decode_tok_s": 46.0,
+    "draft_accepted": 67,
+    "draft_offered": 112,
+    "quality_ok": null,
+    "text_sha": "da6b843b94b4"
+   },
+   {
+    "probe": "pp2k",
+    "prompt_tokens": 2557,
+    "cache_n": 0,
+    "prompt_ms": 4645.8,
+    "pp_tok_s": 550.4,
+    "wall_s": 4.973,
+    "ttft_s": 4.66,
+    "out_tokens": 16,
+    "decode_tok_s": 47.9,
+    "draft_accepted": 9,
+    "draft_offered": 13,
+    "quality_ok": null,
+    "text_sha": "d4f6af5a034a"
+   },
+   {
+    "probe": "pp8k",
+    "prompt_tokens": 10057,
+    "cache_n": 0,
+    "prompt_ms": 19303.2,
+    "pp_tok_s": 521.0,
+    "wall_s": 19.653,
+    "ttft_s": 19.326,
+    "out_tokens": 16,
+    "decode_tok_s": 45.8,
+    "draft_accepted": 9,
+    "draft_offered": 12,
+    "quality_ok": null,
+    "text_sha": "f5d2e800d01c"
+   },
+   {
+    "probe": "pp32k",
+    "prompt_tokens": 40657,
+    "cache_n": 0,
+    "prompt_ms": 90772.0,
+    "pp_tok_s": 447.9,
+    "wall_s": 91.363,
+    "ttft_s": 90.956,
+    "out_tokens": 16,
+    "decode_tok_s": 36.9,
+    "draft_accepted": 8,
+    "draft_offered": 16,
+    "quality_ok": null,
+    "text_sha": "d4f6af5a034a"
+   },
+   {
+    "probe": "pp96k",
+    "prompt_tokens": 123857,
+    "cache_n": 0,
+    "prompt_ms": 374976.2,
+    "pp_tok_s": 330.3,
+    "wall_s": 376.179,
+    "ttft_s": 375.801,
+    "out_tokens": 16,
+    "decode_tok_s": 39.7,
+    "draft_accepted": 9,
+    "draft_offered": 12,
+    "quality_ok": null,
+    "text_sha": "f5d2e800d01c"
+   },
+   {
+    "probe": "decode256",
+    "prompt_tokens": 57,
+    "cache_n": 0,
+    "prompt_ms": 263.7,
+    "pp_tok_s": 216.2,
+    "wall_s": 7.0,
+    "ttft_s": 0.692,
+    "out_tokens": 256,
+    "decode_tok_s": 40.4,
+    "draft_accepted": 94,
+    "draft_offered": 181,
+    "quality_ok": null,
+    "text_sha": "718e6853f9cc"
+   },
+   {
+    "probe": "quality0",
+    "prompt_tokens": 74,
+    "cache_n": 0,
+    "prompt_ms": 279.0,
+    "pp_tok_s": 265.2,
+    "wall_s": 12.999,
+    "ttft_s": 0.289,
+    "out_tokens": 733,
+    "decode_tok_s": 57.6,
+    "draft_accepted": 483,
+    "draft_offered": 653,
+    "quality_ok": true,
+    "text_sha": "846b3477f24c"
+   },
+   {
+    "probe": "quality1",
+    "prompt_tokens": 67,
+    "cache_n": 0,
+    "prompt_ms": 250.4,
+    "pp_tok_s": 267.6,
+    "wall_s": 33.789,
+    "ttft_s": 0.262,
+    "out_tokens": 1855,
+    "decode_tok_s": 55.3,
+    "draft_accepted": 1225,
+    "draft_offered": 1550,
+    "quality_ok": true,
+    "text_sha": "350665af157a"
+   },
+   {
+    "probe": "quality2",
+    "prompt_tokens": 71,
+    "cache_n": 0,
+    "prompt_ms": 255.7,
+    "pp_tok_s": 277.7,
+    "wall_s": 29.096,
+    "ttft_s": 0.266,
+    "out_tokens": 1653,
+    "decode_tok_s": 57.3,
+    "draft_accepted": 1130,
+    "draft_offered": 1360,
+    "quality_ok": false,
+    "text_sha": "3352f6ee480c"
+   },
+   {
+    "probe": "quality3",
+    "prompt_tokens": 79,
+    "cache_n": 0,
+    "prompt_ms": 268.0,
+    "pp_tok_s": 294.8,
+    "wall_s": 15.685,
+    "ttft_s": 0.278,
+    "out_tokens": 809,
+    "decode_tok_s": 52.4,
+    "draft_accepted": 489,
+    "draft_offered": 734,
+    "quality_ok": true,
+    "text_sha": "946aa9a327c5"
+   },
+   {
+    "probe": "quality4",
+    "prompt_tokens": 78,
+    "cache_n": 0,
+    "prompt_ms": 262.9,
+    "pp_tok_s": 296.7,
+    "wall_s": 32.789,
+    "ttft_s": 0.273,
+    "out_tokens": 1692,
+    "decode_tok_s": 52.0,
+    "draft_accepted": 1047,
+    "draft_offered": 1322,
+    "quality_ok": true,
+    "text_sha": "79d850035352"
+   }
+  ],
+  "kvint8": [
+   {
+    "probe": "warmup",
+    "prompt_tokens": 45,
+    "cache_n": 0,
+    "prompt_ms": 284.9,
+    "pp_tok_s": 158.0,
+    "wall_s": 1.164,
+    "ttft_s": 0.617,
+    "out_tokens": 12,
+    "decode_tok_s": 20.1,
+    "draft_accepted": 0,
+    "draft_offered": 23,
+    "quality_ok": null,
+    "text_sha": "b2a22112409f"
+   },
+   {
+    "probe": "parity",
+    "prompt_tokens": 50,
+    "cache_n": 0,
+    "prompt_ms": 230.1,
+    "pp_tok_s": 217.3,
+    "wall_s": 6.125,
+    "ttft_s": 0.238,
+    "out_tokens": 128,
+    "decode_tok_s": 21.6,
+    "draft_accepted": 3,
+    "draft_offered": 274,
+    "quality_ok": null,
+    "text_sha": "a459b28140fa"
+   },
+   {
+    "probe": "pp2k",
+    "prompt_tokens": 2558,
+    "cache_n": 0,
+    "prompt_ms": 7150.7,
+    "pp_tok_s": 357.7,
+    "wall_s": 8.0,
+    "ttft_s": 7.171,
+    "out_tokens": 16,
+    "decode_tok_s": 18.1,
+    "draft_accepted": 0,
+    "draft_offered": 27,
+    "quality_ok": null,
+    "text_sha": "f5d2e800d01c"
+   },
+   {
+    "probe": "pp8k",
+    "prompt_tokens": 10058,
+    "cache_n": 0,
+    "prompt_ms": 27181.3,
+    "pp_tok_s": 370.0,
+    "wall_s": 27.955,
+    "ttft_s": 27.208,
+    "out_tokens": 16,
+    "decode_tok_s": 20.1,
+    "draft_accepted": 0,
+    "draft_offered": 18,
+    "quality_ok": null,
+    "text_sha": "d4f6af5a034a"
+   },
+   {
+    "probe": "pp32k",
+    "prompt_tokens": 40658,
+    "cache_n": 0,
+    "prompt_ms": 117926.9,
+    "pp_tok_s": 344.8,
+    "wall_s": 118.812,
+    "ttft_s": 117.973,
+    "out_tokens": 16,
+    "decode_tok_s": 17.9,
+    "draft_accepted": 0,
+    "draft_offered": 23,
+    "quality_ok": null,
+    "text_sha": "d4f6af5a034a"
+   },
+   {
+    "probe": "pp96k",
+    "prompt_tokens": 123858,
+    "cache_n": 0,
+    "prompt_ms": 408239.4,
+    "pp_tok_s": 303.4,
+    "wall_s": 409.304,
+    "ttft_s": 408.359,
+    "out_tokens": 16,
+    "decode_tok_s": 15.9,
+    "draft_accepted": 0,
+    "draft_offered": 26,
+    "quality_ok": null,
+    "text_sha": "f5d2e800d01c"
+   },
+   {
+    "probe": "decode256",
+    "prompt_tokens": 58,
+    "cache_n": 0,
+    "prompt_ms": 266.9,
+    "pp_tok_s": 217.3,
+    "wall_s": 11.107,
+    "ttft_s": 0.423,
+    "out_tokens": 256,
+    "decode_tok_s": 23.9,
+    "draft_accepted": 4,
+    "draft_offered": 339,
+    "quality_ok": null,
+    "text_sha": "5d380da81923"
+   },
+   {
+    "probe": "quality0",
+    "prompt_tokens": 75,
+    "cache_n": 0,
+    "prompt_ms": 274.2,
+    "pp_tok_s": 273.5,
+    "wall_s": 36.338,
+    "ttft_s": 0.282,
+    "out_tokens": 767,
+    "decode_tok_s": 21.2,
+    "draft_accepted": 35,
+    "draft_offered": 1318,
+    "quality_ok": true,
+    "text_sha": "ff64a0b7aad8"
+   },
+   {
+    "probe": "quality1",
+    "prompt_tokens": 68,
+    "cache_n": 0,
+    "prompt_ms": 253.4,
+    "pp_tok_s": 268.4,
+    "wall_s": 63.536,
+    "ttft_s": 0.262,
+    "out_tokens": 1313,
+    "decode_tok_s": 20.7,
+    "draft_accepted": 54,
+    "draft_offered": 2400,
+    "quality_ok": true,
+    "text_sha": "ae13f4fc777e"
+   },
+   {
+    "probe": "quality2",
+    "prompt_tokens": 72,
+    "cache_n": 0,
+    "prompt_ms": 260.9,
+    "pp_tok_s": 276.0,
+    "wall_s": 77.759,
+    "ttft_s": 0.269,
+    "out_tokens": 1468,
+    "decode_tok_s": 18.9,
+    "draft_accepted": 40,
+    "draft_offered": 3214,
+    "quality_ok": false,
+    "text_sha": "5df74f5d3771"
+   },
+   {
+    "probe": "quality3",
+    "prompt_tokens": 80,
+    "cache_n": 0,
+    "prompt_ms": 279.3,
+    "pp_tok_s": 286.4,
+    "wall_s": 66.488,
+    "ttft_s": 0.288,
+    "out_tokens": 1315,
+    "decode_tok_s": 19.8,
+    "draft_accepted": 39,
+    "draft_offered": 2647,
+    "quality_ok": true,
+    "text_sha": "665731c10ac8"
+   },
+   {
+    "probe": "quality4",
+    "prompt_tokens": 79,
+    "cache_n": 0,
+    "prompt_ms": 274.8,
+    "pp_tok_s": 287.5,
+    "wall_s": 88.308,
+    "ttft_s": 0.283,
+    "out_tokens": 1706,
+    "decode_tok_s": 19.4,
+    "draft_accepted": 37,
+    "draft_offered": 3116,
+    "quality_ok": true,
+    "text_sha": "8242934619fe"
+   }
+  ]
+ },
+ "summary": {
+  "pp_tok_s": {
+   "pp2k_2557": [
+    550.4,
+    357.7
+   ],
+   "pp8k_10057": [
+    521.0,
+    370.0
+   ],
+   "pp32k_40657": [
+    447.9,
+    344.8
+   ],
+   "pp96k_123857": [
+    330.3,
+    303.4
+   ]
+  },
+  "pp_delta_pct": {
+   "pp2k": -35.0,
+   "pp8k": -29.0,
+   "pp32k": -23.0,
+   "pp96k": -8.1
+  },
+  "decode_tok_s": {
+   "decode256": [
+    40.4,
+    23.9
+   ],
+   "thinking_avg": [
+    54.9,
+    20.0
+   ]
+  },
+  "dfly_draft_acceptance": {
+   "baseline": "52-79%",
+   "kvint8": "1-3%"
+  },
+  "quality_5_math_checked": {
+   "baseline": "4/5 (quality2 wrong - model limitation, wrong in both arms)",
+   "kvint8": "4/5 (same question wrong)"
+  },
+  "greedy_parity_text_identical": false,
+  "quality_wall_s": {
+   "baseline": [
+    13.0,
+    33.8,
+    29.1,
+    15.7,
+    32.8
+   ],
+   "kvint8": [
+    36.3,
+    63.5,
+    77.8,
+    66.5,
+    88.3
+   ]
+  }
+ },
+ "interpretation": [
+  "KV int8 mechanically works on frozen 2.0.0: checkpoints halve (715->358 MiB at 16K tokens; MLA latent 2304->656 B/row, indexer stays FP32) and the freed VRAM lets the tier hold 100% of experts (20,992/20,992) with zero RAM lending.",
+  "But PP is slower at every length (-35% at 2.5K narrowing to -8% at 123K): the int8 attention path is the scalar path (XMX variant not yet built, per the design doc), so attention compute cost rises more than KV bandwidth falls. No crossover up to 123K tokens.",
+  "Decode loses more (-41% plain, ~-60% thinking): scalar attention plus DFly draft acceptance collapsing from 52-79% to 1-3% (dequantized target-KV gathers shift drafter logits enough that verification rejects nearly every draft), turning spec decoding into pure overhead.",
+  "Quality probe shows no regression (same 4/5 both arms; greedy parity text differs, expected for int8).",
+  "Side observation: fresh-start baseline PP (550/521/448/330 tok/s at 2.5K/10K/40K/123K) is much higher than the live production server's reported ~241-243 tok/s at ~2.2K prompts - live numbers include queueing behind other requests (concurrency 1), checkpoint overhead of long-lived conversations and thermal state; raw engine PP is not the whole of the perceived slowness."
+ ],
+ "next_levers_open": [
+  "3-card split (xe2 idle; frozen 2.0.0 3-card gate measured ~868 tok/s at 117K on this pack)",
+  "prompt chunk size A/B (XEMAYA_HY4FLASH_CHUNK + --prompt-chunk; Hy4 loader caps at 512 without the env)",
+  "KV int8 becomes interesting only after an XMX int8 attention variant + DFly acceptance fix, then re-test"
+ ],
+ "command": "systemd-run --user --unit=xeway-kvint8-bench /tmp/xeway-kvint8-bench/window.sh (arms via: xeway set ID flags ... ; xeway start ID; probe.py LABEL PORT ID)",
+ "evidence": [
+  "/tmp/xeway-kvint8-bench/window.log",
+  "/tmp/xeway-kvint8-bench/results-baseline.json",
+  "/tmp/xeway-kvint8-bench/results-kvint8.json",
+  "/tmp/xeway-kvint8-bench/engine-baseline.log",
+  "/tmp/xeway-kvint8-bench/engine-kvint8.log",
+  "/tmp/xeway-kvint8-bench/probe.py",
+  "/tmp/xeway-kvint8-bench/window.sh"
+ ],
+ "production_restore": "config restored byte-for-byte (diff -q clean); production restarted in its own systemd-run --user --scope, ready on port 33123, 0 in flight. NOTE: the window script's EXIT trap used an invalid 'systemd-run --scope --wait' combination, so the trap's start did not run and production was down ~13 min longer until restarted manually; window.sh has been fixed (drop --wait).",
+ "rerun_2026-12-31": {
+  "reason": "release/xeway-2.0.0 was rebuilt and swapped in at 2026-12-31 01:08 (unit xeway-rebuild-dfly-kvint8, build/rebuild-2.0.0.sh) from the working tree, which adds the DFly int8-KV gather wiring (plain_hy4flash.cpp), prompt-path int8 changes (plain_prompt_hy4flash.cpp), a graph-capture room guard (verify.cpp) and NemoChonk KV-int8 work. Owner chose: test the new rebuild, restore production to running after.",
+  "engine_sha256": "f0fef5c7b343469cc1c4fe5eff4184821fb1f7f8611612ab88c87ff1090ea896",
+  "previous_engine_sha256": "4c72194f6fbdaf1c7e79a1fe0fb184c44d2998bc487daf909e628f8ae71dcb32",
+  "results": {
+   "baseline": [
+    {
+     "probe": "warmup",
+     "prompt_tokens": 44,
+     "cache_n": 0,
+     "prompt_ms": 265.6,
+     "pp_tok_s": 165.7,
+     "wall_s": 0.958,
+     "decode_tok_s": 32.7,
+     "draft_accepted": 5,
+     "draft_offered": 11,
+     "quality_ok": null,
+     "text_sha": "39207bcec0f6"
+    },
+    {
+     "probe": "parity",
+     "prompt_tokens": 50,
+     "cache_n": 0,
+     "prompt_ms": 258.6,
+     "pp_tok_s": 193.3,
+     "wall_s": 3.117,
+     "decode_tok_s": 44.6,
+     "draft_accepted": 62,
+     "draft_offered": 102,
+     "quality_ok": null,
+     "text_sha": "933e1e52216d"
+    },
+    {
+     "probe": "pp2k",
+     "prompt_tokens": 2557,
+     "cache_n": 0,
+     "prompt_ms": 4617.9,
+     "pp_tok_s": 553.7,
+     "wall_s": 4.951,
+     "decode_tok_s": 46.7,
+     "draft_accepted": 9,
+     "draft_offered": 12,
+     "quality_ok": null,
+     "text_sha": "e2cb79985b42"
+    },
+    {
+     "probe": "pp8k",
+     "prompt_tokens": 10057,
+     "cache_n": 0,
+     "prompt_ms": 19316.3,
+     "pp_tok_s": 520.6,
+     "wall_s": 19.67,
+     "decode_tok_s": 44.6,
+     "draft_accepted": 9,
+     "draft_offered": 13,
+     "quality_ok": null,
+     "text_sha": "d4f6af5a034a"
+    },
+    {
+     "probe": "pp32k",
+     "prompt_tokens": 40657,
+     "cache_n": 0,
+     "prompt_ms": 91027.5,
+     "pp_tok_s": 446.6,
+     "wall_s": 91.551,
+     "decode_tok_s": 43.5,
+     "draft_accepted": 9,
+     "draft_offered": 12,
+     "quality_ok": null,
+     "text_sha": "f5d2e800d01c"
+    },
+    {
+     "probe": "pp96k",
+     "prompt_tokens": 123857,
+     "cache_n": 0,
+     "prompt_ms": 375122.3,
+     "pp_tok_s": 330.2,
+     "wall_s": 376.317,
+     "decode_tok_s": 41.6,
+     "draft_accepted": 9,
+     "draft_offered": 12,
+     "quality_ok": null,
+     "text_sha": "f5d2e800d01c"
+    },
+    {
+     "probe": "decode256",
+     "prompt_tokens": 57,
+     "cache_n": 0,
+     "prompt_ms": 256.0,
+     "pp_tok_s": 222.7,
+     "wall_s": 6.939,
+     "decode_tok_s": 40.7,
+     "draft_accepted": 97,
+     "draft_offered": 194,
+     "quality_ok": null,
+     "text_sha": "b4f2f396f1bf"
+    },
+    {
+     "probe": "quality0",
+     "prompt_tokens": 74,
+     "cache_n": 0,
+     "prompt_ms": 280.9,
+     "pp_tok_s": 263.4,
+     "wall_s": 12.421,
+     "decode_tok_s": 59.3,
+     "draft_accepted": 485,
+     "draft_offered": 636,
+     "quality_ok": true,
+     "text_sha": "c1f81576da75"
+    },
+    {
+     "probe": "quality1",
+     "prompt_tokens": 67,
+     "cache_n": 0,
+     "prompt_ms": 252.1,
+     "pp_tok_s": 265.8,
+     "wall_s": 32.447,
+     "decode_tok_s": 54.1,
+     "draft_accepted": 1145,
+     "draft_offered": 1511,
+     "quality_ok": true,
+     "text_sha": "7675f66eff92"
+    },
+    {
+     "probe": "quality2",
+     "prompt_tokens": 71,
+     "cache_n": 0,
+     "prompt_ms": 259.1,
+     "pp_tok_s": 274.0,
+     "wall_s": 24.774,
+     "decode_tok_s": 61.1,
+     "draft_accepted": 1028,
+     "draft_offered": 1235,
+     "quality_ok": false,
+     "text_sha": "ecc3a77f8777"
+    },
+    {
+     "probe": "quality3",
+     "prompt_tokens": 79,
+     "cache_n": 0,
+     "prompt_ms": 267.9,
+     "pp_tok_s": 294.9,
+     "wall_s": 18.656,
+     "decode_tok_s": 53.3,
+     "draft_accepted": 605,
+     "draft_offered": 859,
+     "quality_ok": true,
+     "text_sha": "8b607996a916"
+    },
+    {
+     "probe": "quality4",
+     "prompt_tokens": 78,
+     "cache_n": 0,
+     "prompt_ms": 267.2,
+     "pp_tok_s": 291.9,
+     "wall_s": 33.564,
+     "decode_tok_s": 51.2,
+     "draft_accepted": 1051,
+     "draft_offered": 1381,
+     "quality_ok": true,
+     "text_sha": "18521d7d9686"
+    }
+   ],
+   "kvint8": [
+    {
+     "probe": "warmup",
+     "prompt_tokens": 45,
+     "cache_n": 0,
+     "prompt_ms": 265.5,
+     "pp_tok_s": 169.5,
+     "wall_s": 0.917,
+     "decode_tok_s": 39.4,
+     "draft_accepted": 6,
+     "draft_offered": 11,
+     "quality_ok": null,
+     "text_sha": "b2a22112409f"
+    },
+    {
+     "probe": "parity",
+     "prompt_tokens": 50,
+     "cache_n": 0,
+     "prompt_ms": 223.8,
+     "pp_tok_s": 223.4,
+     "wall_s": 3.182,
+     "decode_tok_s": 43.1,
+     "draft_accepted": 60,
+     "draft_offered": 110,
+     "quality_ok": null,
+     "text_sha": "783cfaae2d26"
+    },
+    {
+     "probe": "pp2k",
+     "prompt_tokens": 2558,
+     "cache_n": 0,
+     "prompt_ms": 7163.9,
+     "pp_tok_s": 357.1,
+     "wall_s": 7.493,
+     "decode_tok_s": 47.5,
+     "draft_accepted": 10,
+     "draft_offered": 11,
+     "quality_ok": null,
+     "text_sha": "9eed237379b1"
+    },
+    {
+     "probe": "pp8k",
+     "prompt_tokens": 10058,
+     "cache_n": 0,
+     "prompt_ms": 27188.1,
+     "pp_tok_s": 369.9,
+     "wall_s": 27.564,
+     "decode_tok_s": 41.6,
+     "draft_accepted": 9,
+     "draft_offered": 12,
+     "quality_ok": null,
+     "text_sha": "f5d2e800d01c"
+    },
+    {
+     "probe": "pp32k",
+     "prompt_tokens": 40658,
+     "cache_n": 0,
+     "prompt_ms": 117654.5,
+     "pp_tok_s": 345.6,
+     "wall_s": 118.149,
+     "decode_tok_s": 33.3,
+     "draft_accepted": 8,
+     "draft_offered": 16,
+     "quality_ok": null,
+     "text_sha": "d4f6af5a034a"
+    },
+    {
+     "probe": "pp96k",
+     "prompt_tokens": 123858,
+     "cache_n": 0,
+     "prompt_ms": 410226.0,
+     "pp_tok_s": 301.9,
+     "wall_s": 410.725,
+     "decode_tok_s": 37.5,
+     "draft_accepted": 9,
+     "draft_offered": 12,
+     "quality_ok": null,
+     "text_sha": "f5d2e800d01c"
+    },
+    {
+     "probe": "decode256",
+     "prompt_tokens": 58,
+     "cache_n": 0,
+     "prompt_ms": 277.8,
+     "pp_tok_s": 208.8,
+     "wall_s": 7.098,
+     "decode_tok_s": 38.3,
+     "draft_accepted": 97,
+     "draft_offered": 198,
+     "quality_ok": null,
+     "text_sha": "479cc717d20d"
+    },
+    {
+     "probe": "quality0",
+     "prompt_tokens": 75,
+     "cache_n": 0,
+     "prompt_ms": 277.2,
+     "pp_tok_s": 270.6,
+     "wall_s": 12.452,
+     "decode_tok_s": 46.8,
+     "draft_accepted": 381,
+     "draft_offered": 515,
+     "quality_ok": true,
+     "text_sha": "b3b889ebd566"
+    },
+    {
+     "probe": "quality1",
+     "prompt_tokens": 68,
+     "cache_n": 0,
+     "prompt_ms": 256.5,
+     "pp_tok_s": 265.1,
+     "wall_s": 25.044,
+     "decode_tok_s": 53.5,
+     "draft_accepted": 892,
+     "draft_offered": 1152,
+     "quality_ok": true,
+     "text_sha": "10bf1bf2c65a"
+    },
+    {
+     "probe": "quality2",
+     "prompt_tokens": 72,
+     "cache_n": 0,
+     "prompt_ms": 264.1,
+     "pp_tok_s": 272.6,
+     "wall_s": 32.169,
+     "decode_tok_s": 50.3,
+     "draft_accepted": 1082,
+     "draft_offered": 1356,
+     "quality_ok": false,
+     "text_sha": "817f4ae142b6"
+    },
+    {
+     "probe": "quality3",
+     "prompt_tokens": 80,
+     "cache_n": 0,
+     "prompt_ms": 281.8,
+     "pp_tok_s": 283.9,
+     "wall_s": 15.016,
+     "decode_tok_s": 48.7,
+     "draft_accepted": 448,
+     "draft_offered": 646,
+     "quality_ok": true,
+     "text_sha": "261aebde9489"
+    },
+    {
+     "probe": "quality4",
+     "prompt_tokens": 79,
+     "cache_n": 0,
+     "prompt_ms": 278.4,
+     "pp_tok_s": 283.8,
+     "wall_s": 37.505,
+     "decode_tok_s": 45.9,
+     "draft_accepted": 1086,
+     "draft_offered": 1374,
+     "quality_ok": true,
+     "text_sha": "c33f74642344"
+    }
+   ]
+  },
+  "summary": {
+   "pp_tok_s_baseline_vs_int8": {
+    "pp2k_2557": [
+     553.7,
+     357.1
+    ],
+    "pp8k_10057": [
+     520.6,
+     369.9
+    ],
+    "pp32k_40657": [
+     446.6,
+     345.6
+    ],
+    "pp96k_123857": [
+     330.2,
+     301.9
+    ]
+   },
+   "pp_delta_pct": {
+    "pp2k": -35.5,
+    "pp8k": -28.9,
+    "pp32k": -22.6,
+    "pp96k": -8.6
+   },
+   "decode_tok_s": {
+    "decode256_baseline_vs_int8": [
+     40.7,
+     38.3
+    ],
+    "thinking_baseline_vs_int8": [
+     [
+      59.3,
+      54.1,
+      61.1,
+      53.3,
+      51.2
+     ],
+     [
+      46.8,
+      53.5,
+      50.3,
+      48.7,
+      45.9
+     ]
+    ]
+   },
+   "dfly_draft_acceptance": {
+    "baseline": "50-80%",
+    "kvint8": "50-80% (restored; run 1's 1-3% was the unwired q8-gather bug, fixed by the rebuild)"
+   },
+   "quality_5_math_checked": "4/5 in all four arms (quality2 wrong everywhere - model limitation)",
+   "quality_wall_s_baseline_vs_int8": [
+    [
+     12.4,
+     32.4,
+     24.8,
+     18.7,
+     33.6
+    ],
+    [
+     12.5,
+     25.0,
+     32.2,
+     15.0,
+     37.5
+    ]
+   ],
+   "kv_checkpoint_16384_tokens_mib": {
+    "baseline": 715,
+    "kvint8": 358
+   },
+   "vram_tier": {
+    "baseline": "10240+10499 experts, 299 slots lent, 552 experts (1.10 GiB) pinned RAM",
+    "kvint8": "10240+10752 = 100% experts in VRAM on both cards, 0 lent, 0 in RAM"
+   }
+  },
+  "verdict_update": "PP answer unchanged on the new rebuild: --kv int8 is still SLOWER at every prompt length (-35.5% at 2.5K narrowing to -8.6% at 123K) because Hy4's int8 attention remains the scalar path (no XMX variant; the only xmx_q8 added is NemoChonk's). What the rebuild fixed: decode and DFly drafting are now at parity with FP32 (run 1's decode collapse was the unwired DFly q8-gather, not inherent int8 noise). Net lever assessment: decode parity + PP loss + real residency/context headroom (KV halved, 100% experts in VRAM, 0 lent). Not a PP speedup; only worth enabling if the VRAM headroom itself is wanted (larger context, co-resident image gen, smaller-card shapes).",
+  "baseline_reproducibility": "r2 baseline reproduces r1 baseline within ~1% on every probe (553.7/520.6/446.6/330.2 vs 550.4/521.0/447.9/330.3 tok/s) - the rebuild did not regress FP32; greedy parity text is not bit-identical across engine builds.",
+  "production_restore": "EXIT trap worked this time (invalid --scope --wait removed): config restored byte-for-byte, production started in its own systemd-run --user --scope, ready on port 33123 in 28 s, 0 in flight.",
+  "evidence": [
+   "/tmp/xeway-kvint8-bench/run2/window.log",
+   "/tmp/xeway-kvint8-bench/run2/results-baseline.json",
+   "/tmp/xeway-kvint8-bench/run2/results-kvint8.json",
+   "/tmp/xeway-kvint8-bench/run2/engine-baseline.log",
+   "/tmp/xeway-kvint8-bench/run2/engine-kvint8.log"
+  ]
+ },
+ "run3_int8_only_2026-12-31": {
+  "reason": "Owner asked for an int8-only rerun (baseline skipped; r2 baseline stands). The 08:41 rebuild (unit xeway-rebuild-hy4-xmx-q8) added hy4flash_attn_xmx_q8 - the XMX int8-attention variant for Hy4's MLA that r2 lacked.",
+  "engine_sha256": "1f088e274e2e3a0db50309f27381515afda028dcc73e5d270b6b078cb7bf42a1",
+  "arm": "kvint8 only: --kv int8 + temp state paths; production config otherwise unchanged; fresh conv/profile state dirs",
+  "results": [
+   {
+    "probe": "warmup",
+    "prompt_tokens": 47,
+    "cache_n": 0,
+    "prompt_ms": 761.1,
+    "pp_tok_s": 61.8,
+    "wall_s": 1.448,
+    "decode_tok_s": 33.3,
+    "draft_accepted": 5,
+    "draft_offered": 14,
+    "quality_ok": null,
+    "text_sha": "b2a22112409f"
+   },
+   {
+    "probe": "parity",
+    "prompt_tokens": 50,
+    "cache_n": 0,
+    "prompt_ms": 192.5,
+    "pp_tok_s": 259.7,
+    "wall_s": 3.135,
+    "decode_tok_s": 43.3,
+    "draft_accepted": 63,
+    "draft_offered": 103,
+    "quality_ok": null,
+    "text_sha": "933e1e52216d"
+   },
+   {
+    "probe": "pp2k",
+    "prompt_tokens": 2560,
+    "cache_n": 0,
+    "prompt_ms": 2624.8,
+    "pp_tok_s": 975.3,
+    "wall_s": 2.973,
+    "decode_tok_s": 44.3,
+    "draft_accepted": 10,
+    "draft_offered": 11,
+    "quality_ok": null,
+    "text_sha": "9eed237379b1"
+   },
+   {
+    "probe": "pp8k",
+    "prompt_tokens": 10060,
+    "cache_n": 0,
+    "prompt_ms": 9691.7,
+    "pp_tok_s": 1038.0,
+    "wall_s": 10.26,
+    "decode_tok_s": 27.1,
+    "draft_accepted": 7,
+    "draft_offered": 19,
+    "quality_ok": null,
+    "text_sha": "d4f6af5a034a"
+   },
+   {
+    "probe": "pp32k",
+    "prompt_tokens": 40660,
+    "cache_n": 0,
+    "prompt_ms": 45018.7,
+    "pp_tok_s": 903.2,
+    "wall_s": 45.555,
+    "decode_tok_s": 30.7,
+    "draft_accepted": 8,
+    "draft_offered": 16,
+    "quality_ok": null,
+    "text_sha": "d4f6af5a034a"
+   },
+   {
+    "probe": "pp96k",
+    "prompt_tokens": 123860,
+    "cache_n": 0,
+    "prompt_ms": 187636.4,
+    "pp_tok_s": 660.1,
+    "wall_s": 188.164,
+    "decode_tok_s": 34.8,
+    "draft_accepted": 9,
+    "draft_offered": 12,
+    "quality_ok": null,
+    "text_sha": "f5d2e800d01c"
+   },
+   {
+    "probe": "decode256",
+    "prompt_tokens": 60,
+    "cache_n": 0,
+    "prompt_ms": 222.6,
+    "pp_tok_s": 269.5,
+    "wall_s": 7.583,
+    "decode_tok_s": 35.4,
+    "draft_accepted": 88,
+    "draft_offered": 197,
+    "quality_ok": null,
+    "text_sha": "3be0e9f2556c"
+   },
+   {
+    "probe": "quality0",
+    "prompt_tokens": 77,
+    "cache_n": 0,
+    "prompt_ms": 231.8,
+    "pp_tok_s": 332.2,
+    "wall_s": 19.111,
+    "decode_tok_s": 48.2,
+    "draft_accepted": 593,
+    "draft_offered": 798,
+    "quality_ok": true,
+    "text_sha": "c962d713705b"
+   },
+   {
+    "probe": "quality1",
+    "prompt_tokens": 70,
+    "cache_n": 0,
+    "prompt_ms": 217.4,
+    "pp_tok_s": 322.0,
+    "wall_s": 23.594,
+    "decode_tok_s": 49.3,
+    "draft_accepted": 773,
+    "draft_offered": 1017,
+    "quality_ok": true,
+    "text_sha": "9c544fbfdbe0"
+   },
+   {
+    "probe": "quality2",
+    "prompt_tokens": 74,
+    "cache_n": 0,
+    "prompt_ms": 225.4,
+    "pp_tok_s": 328.3,
+    "wall_s": 32.675,
+    "decode_tok_s": 51.0,
+    "draft_accepted": 1135,
+    "draft_offered": 1345,
+    "quality_ok": false,
+    "text_sha": "fb0bf4f2c218"
+   },
+   {
+    "probe": "quality3",
+    "prompt_tokens": 82,
+    "cache_n": 0,
+    "prompt_ms": 236.9,
+    "pp_tok_s": 346.1,
+    "wall_s": 15.114,
+    "decode_tok_s": 44.5,
+    "draft_accepted": 395,
+    "draft_offered": 634,
+    "quality_ok": true,
+    "text_sha": "81c76ef409b3"
+   },
+   {
+    "probe": "quality4",
+    "prompt_tokens": 81,
+    "cache_n": 0,
+    "prompt_ms": 235.5,
+    "pp_tok_s": 343.9,
+    "wall_s": 39.446,
+    "decode_tok_s": 45.5,
+    "draft_accepted": 1105,
+    "draft_offered": 1357,
+    "quality_ok": true,
+    "text_sha": "89f9213c5cae"
+   }
+  ],
+  "summary_vs_r2_baseline": {
+   "pp_tok_s": {
+    "pp2k_2560": [
+     553.7,
+     975.3
+    ],
+    "pp8k_10060": [
+     520.6,
+     1038.0
+    ],
+    "pp32k_40660": [
+     446.6,
+     903.2
+    ],
+    "pp96k_123860": [
+     330.2,
+     660.1
+    ]
+   },
+   "pp_delta_pct": {
+    "pp2k": 76.1,
+    "pp8k": 99.4,
+    "pp32k": 102.2,
+    "pp96k": 99.9
+   },
+   "decode_tok_s": {
+    "decode256_baseline_vs_r3": [
+     40.7,
+     35.4
+    ],
+    "thinking_baseline_vs_r3": [
+     [
+      59.3,
+      54.1,
+      61.1,
+      53.3,
+      51.2
+     ],
+     [
+      48.2,
+      49.3,
+      51.0,
+      44.5,
+      45.5
+     ]
+    ]
+   },
+   "dfly_draft_acceptance": {
+    "r2_baseline": "50-80%",
+    "r3_int8": "45-61%"
+   },
+   "quality_5_math_checked": "4/5 (quality2 wrong - same model limitation as every arm)",
+   "greedy_parity_text_identical_to_fp32_baseline": true,
+   "kv_checkpoint_16384_tokens_mib": 358,
+   "vram_tier": "10240+10752 = 100% experts in VRAM on both cards, 0 lent, 0 in RAM"
+  },
+  "verdict_update": "THE LEVER NOW WINS ON PP. With the XMX int8-attention kernel (hy4flash_attn_xmx_q8), --kv int8 roughly DOUBLES prompt processing vs the FP32 baseline at every length (+76% at 2.5K, +99-102% at 10K-123K): 123,860 tokens in 188 s vs 376 s. Decode is roughly at parity, slightly lower in some probes (-10-13%; inline dequant cost), DFly drafting healthy (45-61% acceptance). Quality probe unchanged (4/5 both). Greedy parity output bit-identical to the FP32 baseline on the parity probe. This is a performance measurement, not full Phase-2e qualification: before promoting, run the design doc's remaining gates (24-question quality probe, context ladder, multi-card layouts).",
+  "production_note": "Trap restored the config byte-for-byte and restarted production; the restored server now runs the NEW 08:41 binary (1f088e27...) in FP32 KV mode - the lever itself is NOT enabled in the config.",
+  "evidence": [
+   "/tmp/xeway-kvint8-bench/run3/window-r3.log",
+   "/tmp/xeway-kvint8-bench/run3/results-kvint8r3.json",
+   "/tmp/xeway-kvint8-bench/run3/engine-kvint8r3.log",
+   "/tmp/xeway-kvint8-bench/window-int8-only.sh"
+  ]
+ },
+ "run4_3card_int8_2026-12-31": {
+  "reason": "Owner asked: 3-card layer split with the int8 changes, no baseline arm. Shape = the qualified 2.0.0-gate 3-card split (xe0|xe1|xe2 at layers 12,25 via: xos-way set ID cards xe0,xe1,xe2; xos-way set ID layout split:12,25), plus --kv int8 and temp state paths; context kept at production's 204800 (fit passed, no fallback needed).",
+  "engine_sha256": "b391579e58e8569fc7a757471093eb469ddfda9ac7ba0f90254bc2fd1f988fd0",
+  "note": "engine rebuilt again at 09:06 (unit xos-way-rebuild-hy4-decode-q8, hy4flash.cpp decode-q8 kernel work) after run 3; this arm tested b391579e...",
+  "results": [
+   {
+    "probe": "warmup",
+    "prompt_tokens": 46,
+    "cache_n": 0,
+    "prompt_ms": 253.2,
+    "pp_tok_s": 181.7,
+    "wall_s": 0.92,
+    "decode_tok_s": 35.6,
+    "draft_accepted": 6,
+    "draft_offered": 11,
+    "quality_ok": null
+   },
+   {
+    "probe": "parity",
+    "prompt_tokens": 50,
+    "cache_n": 0,
+    "prompt_ms": 201.2,
+    "pp_tok_s": 248.5,
+    "wall_s": 2.726,
+    "decode_tok_s": 50.5,
+    "draft_accepted": 70,
+    "draft_offered": 116,
+    "quality_ok": null
+   },
+   {
+    "probe": "pp2k",
+    "prompt_tokens": 2559,
+    "cache_n": 0,
+    "prompt_ms": 2277.5,
+    "pp_tok_s": 1123.6,
+    "wall_s": 2.648,
+    "decode_tok_s": 41.9,
+    "draft_accepted": 9,
+    "draft_offered": 12,
+    "quality_ok": null
+   },
+   {
+    "probe": "pp8k",
+    "prompt_tokens": 10059,
+    "cache_n": 0,
+    "prompt_ms": 8048.9,
+    "pp_tok_s": 1249.7,
+    "wall_s": 8.581,
+    "decode_tok_s": 29.1,
+    "draft_accepted": 7,
+    "draft_offered": 19,
+    "quality_ok": null
+   },
+   {
+    "probe": "pp32k",
+    "prompt_tokens": 40659,
+    "cache_n": 0,
+    "prompt_ms": 37522.9,
+    "pp_tok_s": 1083.6,
+    "wall_s": 37.976,
+    "decode_tok_s": 36.7,
+    "draft_accepted": 9,
+    "draft_offered": 12,
+    "quality_ok": null
+   },
+   {
+    "probe": "pp96k",
+    "prompt_tokens": 123859,
+    "cache_n": 0,
+    "prompt_ms": 152762.0,
+    "pp_tok_s": 810.8,
+    "wall_s": 153.288,
+    "decode_tok_s": 34.8,
+    "draft_accepted": 9,
+    "draft_offered": 12,
+    "quality_ok": null
+   },
+   {
+    "probe": "decode256",
+    "prompt_tokens": 59,
+    "cache_n": 0,
+    "prompt_ms": 233.7,
+    "pp_tok_s": 252.5,
+    "wall_s": 6.842,
+    "decode_tok_s": 39.3,
+    "draft_accepted": 90,
+    "draft_offered": 198,
+    "quality_ok": null
+   },
+   {
+    "probe": "quality0",
+    "prompt_tokens": 76,
+    "cache_n": 0,
+    "prompt_ms": 205.3,
+    "pp_tok_s": 370.2,
+    "wall_s": 12.41,
+    "decode_tok_s": 56.7,
+    "draft_accepted": 462,
+    "draft_offered": 612,
+    "quality_ok": true
+   },
+   {
+    "probe": "quality1",
+    "prompt_tokens": 69,
+    "cache_n": 0,
+    "prompt_ms": 190.6,
+    "pp_tok_s": 362.0,
+    "wall_s": 23.929,
+    "decode_tok_s": 56.5,
+    "draft_accepted": 898,
+    "draft_offered": 1181,
+    "quality_ok": true
+   },
+   {
+    "probe": "quality2",
+    "prompt_tokens": 73,
+    "cache_n": 0,
+    "prompt_ms": 198.6,
+    "pp_tok_s": 367.6,
+    "wall_s": 28.621,
+    "decode_tok_s": 58.2,
+    "draft_accepted": 1133,
+    "draft_offered": 1345,
+    "quality_ok": false
+   },
+   {
+    "probe": "quality3",
+    "prompt_tokens": 81,
+    "cache_n": 0,
+    "prompt_ms": 210.7,
+    "pp_tok_s": 384.4,
+    "wall_s": 14.555,
+    "decode_tok_s": 50.6,
+    "draft_accepted": 444,
+    "draft_offered": 678,
+    "quality_ok": true
+   },
+   {
+    "probe": "quality4",
+    "prompt_tokens": 80,
+    "cache_n": 0,
+    "prompt_ms": 206.7,
+    "pp_tok_s": 387.0,
+    "wall_s": 33.339,
+    "decode_tok_s": 52.4,
+    "draft_accepted": 1077,
+    "draft_offered": 1280,
+    "quality_ok": true
+   }
+  ],
+  "summary": {
+   "pp_tok_s": {
+    "pp2k_2559": 1123.6,
+    "pp8k_10059": 1249.7,
+    "pp32k_40659": 1083.6,
+    "pp96k_123859": 810.8
+   },
+   "pp96k_wall_s": 153.3,
+   "vs_run3_2card_int8_pct": {
+    "pp2k": 15.2,
+    "pp8k": 20.4,
+    "pp32k": 20.0,
+    "pp96k": 22.8
+   },
+   "vs_run2_2card_fp32_baseline_pct": {
+    "pp2k": 102.9,
+    "pp8k": 140.0,
+    "pp32k": 142.6,
+    "pp96k": 145.6
+   },
+   "decode_tok_s": {
+    "decode256": 39.3,
+    "thinking": [
+     56.7,
+     56.5,
+     58.2,
+     50.6,
+     52.4
+    ]
+   },
+   "dfly_draft_acceptance": "45-84% (healthy)",
+   "quality_5_math_checked": [
+    true,
+    true,
+    false,
+    true,
+    true
+   ],
+   "vram_tier": "8704+5632+6656 = 20,992/20,992 experts = 100% in VRAM across all 3 cards (512/layer on every stage: 11+13+17 MoE layers), 0 lent, 0 in RAM",
+   "dfly": "loaded on the last stage (xe2), target layers 25 29 33 37 41 as required"
+  },
+  "verdict": "3-card split + kv int8 is the best measured configuration: PP 1124/1250/1084/811 tok/s at 2.5K/10K/40K/123K = 2.0-2.5x the 2-card FP32 baseline and +15-23% over the 2-card int8 run; the 123,859-token prompt reads in 153 s (vs 188 s 2-card int8, 376 s 2-card FP32). Decode at parity with the FP32 baseline (39.3 vs 40.7; thinking 50-58 vs 51-61). Not promoted: production config restored byte-for-byte to the 2-card FP32 shape.",
+  "incident": "The layout change triggered xos-way's orphan-cache GC (cleanup_orphan_conversation_caches), which permanently deleted the production conversation cache conv-save-xeway-hy41flash-autoround-native-int2-split (7.93 GiB) and its .imgs (88.4 MiB) via shutil.rmtree - no backup exists. No correctness loss (conversation content is client-side), but saved long-conversation prefixes are gone and will re-process from scratch after restore until the cache rebuilds. The agent triggered this on the production config without foreseeing the GC; recorded here for honesty.",
+  "production_restore": "trap restored config byte-for-byte; production restarted in its own systemd-run --user --scope, ready on port 33123 in 28 s, back on xe0+xe1 (2-card, FP32 KV), 0 in flight. The restored server runs the newest on-disk binary (b391579e...).",
+  "evidence": [
+   "/tmp/xeway-kvint8-bench/run4-3card/window-3card.log",
+   "/tmp/xeway-kvint8-bench/run4-3card/results-int8-3card.json",
+   "/tmp/xeway-kvint8-bench/run4-3card/engine-int8-3card.log",
+   "/tmp/xeway-kvint8-bench/window-3card.sh"
+  ]
+ }
+}

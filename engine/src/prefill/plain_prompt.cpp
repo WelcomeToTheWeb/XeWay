@@ -47,6 +47,8 @@
 #include "strata/kernels/flash_attn.hpp"
 #include "strata/kernels/glm5.hpp"
 #include "strata/kernels/i8_gemm.hpp"
+#include "strata/kernels/autoround4.hpp"
+#include "strata/kernels/autoround_g64.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/iq_mmq.hpp"
 #include "strata/kernels/iqr.hpp"
@@ -305,8 +307,9 @@ bool PlainModel::prompt_return(std::string& err) {
     const bool lent = borrow_first_ < n;
     if (lent) short_prefill_graphs_.clear(cs_);   // W0-4 §2.3 B.2: borrowed tier slots released
     const auto& lay = k::cpu::expert_layout();
-    const bool compute = strata::gpu::stream_sync(cs_);
-    const bool copies = !lent || !prompt_gemm_ || !prompt_gemm_->xs || strata::gpu::stream_sync(prompt_gemm_->xs);
+    const bool compute = strata::gpu::stream_sync_sleep(cs_, "plain prompt return compute");
+    const bool copies = !lent || !prompt_gemm_ || !prompt_gemm_->xs ||
+                        strata::gpu::stream_sync_sleep(prompt_gemm_->xs, "plain prompt return copy");
     if (!compute || !copies) { err = std::string("plain prompt: ") + strata::gpu::last_error(); return false; }
     for (int64_t s = borrow_first_; s < n; ++s) free_[(size_t) slot_layer_[(size_t) s]].push_back((int32_t) s);
     borrow_first_ = -1;
@@ -341,7 +344,7 @@ bool PlainModel::prompt_return(std::string& err) {
         }
     }
     borrowed_res_.clear();
-    if (!strata::gpu::stream_sync(cs_)) { err = std::string("plain prompt: ") + strata::gpu::last_error(); return false; }
+    if (!strata::gpu::stream_sync_sleep(cs_, "plain prompt refill drain")) { err = std::string("plain prompt: ") + strata::gpu::last_error(); return false; }
     return true;
 }
 
@@ -1849,10 +1852,37 @@ bool PlainModel::prompt_routed(int64_t ml, int64_t T, bool cpu_share, bool large
         for (int q = 0; q < G; ++q) maxr = std::max<int64_t>(maxr, count[(size_t) experts[g0 + (size_t) q]]);
         // a group of at most direct_most rows an expert: its products straight from the blobs (cache slots, staging)
         const bool grp_direct = maxr <= direct_most;
+        static const bool onednn_mxfp4_on = [] {
+            const char* v = strata::env_get("ONEDNN_MXFP4");
+            return v == nullptr || std::strtol(v, nullptr, 10) != 0;
+        }();
+        static const bool onednn_ar4_on = [] {
+            const char* v = strata::env_get("ONEDNN_AR4");
+            return v == nullptr || std::strtol(v, nullptr, 10) != 0;
+        }();
+        const int gu_ty = !f.has_gate ? (f.up_type >= 0 ? f.up_type : f.gu_type) : f.gu_type;
+        const auto is_mx4 = [](int t) { return t == k::kNativeMxfp4 || t == k::kNativeMxfp4X4; };
+        const auto ar4_grp = [](int t) -> int64_t {
+            return t == k::autoround4::kType
+                       ? k::autoround4::kGroup
+                       : (t == k::autoround_g64::kType ? k::autoround_g64::kGroup : 0);
+        };
+        const bool use_onednn_mxfp4 =
+            onednn_mxfp4_on && !grp_direct && f.tail_off == 0 && !k::cpu::native_mixed_gu(f) &&
+            is_mx4(gu_ty) && is_mx4(f.d_type) && (!f.has_gate || f.up_off == (size_t) FF * f.gu_row) &&
+            G <= k::kIqDequantBatchMax && k::onednn_mxfp4_ok(cs, false);
+        const int64_t ar4_g_gu = ar4_grp(gu_ty), ar4_g_d = ar4_grp(f.d_type);
+        const bool use_onednn_ar4 =
+            !use_onednn_mxfp4 && onednn_ar4_on && !grp_direct && f.tail_off == 0 && !k::cpu::native_mixed_gu(f) &&
+            ar4_g_gu > 0 && ar4_g_d > 0 && (N % ar4_g_gu) == 0 && (FF % ar4_g_d) == 0 &&
+            (!f.has_gate || f.up_off == (size_t) FF * f.gu_row) && G <= k::kIqDequantBatchMax &&
+            k::onednn_s4_group_ok(cs, ar4_g_gu, false) &&
+            (ar4_g_d == ar4_g_gu || k::onednn_s4_group_ok(cs, ar4_g_d, false));
         fgu.clear();
         fd.clear();
         const void* batch_blobs[k::kIqDequantBatchMax];
-        const bool batch_il = !grp_direct && il && G <= k::kIqDequantBatchMax;
+        const uint8_t* woq_blobs[k::kIqDequantBatchMax];
+        const bool batch_il = !grp_direct && !use_onednn_mxfp4 && !use_onednn_ar4 && il && G <= k::kIqDequantBatchMax;
         for (int q = 0; q < G; ++q) {   // each expert's weights, then FP16
             const int32_t e = experts[g0 + (size_t) q];
             const int32_t sl = res_[(size_t) (ml * E + e)];
@@ -1872,6 +1902,10 @@ bool PlainModel::prompt_routed(int64_t ml, int64_t T, bool cpu_share, bool large
             if (grp_direct) {
                 fgu.push_back(blob);
                 fd.push_back(blob + f.down_off);
+                continue;
+            }
+            if (use_onednn_mxfp4 || use_onednn_ar4) {
+                woq_blobs[q] = blob;
                 continue;
             }
             if (batch_il) {
@@ -1909,6 +1943,77 @@ bool PlainModel::prompt_routed(int64_t ml, int64_t T, bool cpu_share, bool large
             return false;
         }
         const int64_t gu_rows = f.has_gate ? 2 * FF : FF;
+        if (use_onednn_mxfp4) {
+            // Reuse P.dq_gu / P.dq_d (4x smaller than FP16 dequant) for contiguous oneDNN f4_e2m1 + e8m0 scales.
+            auto* w_gu = reinterpret_cast<uint8_t*>(P.dq_gu);
+            uint8_t* s_gu = w_gu + ((size_t) gu_rows * (size_t) (N / 2) + 63u) / 64u * 64u;
+            for (int q = 0; q < G; ++q) {
+                const int64_t mq = hbnd[q + 1] - hbnd[q];
+                if (mq <= 0) continue;
+                const uint8_t* src_gu = woq_blobs[q] + (!f.has_gate ? f.up_off : 0);
+                if (!k::mxfp4_blocks_to_onednn(gu_ty, src_gu, gu_rows, N, w_gu, s_gu, cs) ||
+                    !k::onednn_mxfp4_gemm(false, P.xs16 + (size_t) hbnd[q] * (size_t) N, w_gu, s_gu,
+                                          P.gu + (size_t) hbnd[q] * (size_t) gu_rows, 0, mq, gu_rows, N, gu_rows,
+                                          false, cs)) {
+                    err = "plain prompt: onednn_mxfp4_gemm failed on gate/up";
+                    return false;
+                }
+            }
+            prefill::mmq::swiglu(P.gu + r0 * gu_rows, P.hh + r0 * FF, r1 - r0, FF, false, cs, false, f.act,
+                                 f.situ_beta, f.situ_linear_beta);
+            kernels::f32_to_f16_bulk(P.hh + r0 * FF, P.h16 + r0 * FF, (r1 - r0) * FF, cs);
+            auto* w_d = reinterpret_cast<uint8_t*>(P.dq_d);
+            uint8_t* s_d = w_d + ((size_t) N * (size_t) (FF / 2) + 63u) / 64u * 64u;
+            for (int q = 0; q < G; ++q) {
+                const int64_t mq = hbnd[q + 1] - hbnd[q];
+                if (mq <= 0) continue;
+                if (!k::mxfp4_blocks_to_onednn(f.d_type, woq_blobs[q] + f.down_off, N, FF, w_d, s_d, cs) ||
+                    !k::onednn_mxfp4_gemm(false, P.h16 + (size_t) hbnd[q] * (size_t) FF, w_d, s_d,
+                                          P.dm + (size_t) hbnd[q] * (size_t) N, 0, mq, N, FF, N, false, cs)) {
+                    err = "plain prompt: onednn_mxfp4_gemm failed on down";
+                    return false;
+                }
+            }
+            continue;
+        }
+        if (use_onednn_ar4) {
+            // Reuse P.dq_gu / P.dq_d (4x smaller than FP16 dequant) for contiguous oneDNN s4 + f16 group scales.
+            static std::once_flag logged_plain_ar4;
+            std::call_once(logged_plain_ar4, [] {
+                std::fprintf(stderr, "plain prompt: XESTRATA_ONEDNN_AR4=1 active (oneDNN native s4 group WOQ)\n");
+            });
+            auto* w_gu = reinterpret_cast<uint8_t*>(P.dq_gu);
+            auto* s_gu = reinterpret_cast<uint16_t*>(w_gu + ((size_t) gu_rows * (size_t) (N / 2) + 63u) / 64u * 64u);
+            for (int q = 0; q < G; ++q) {
+                const int64_t mq = hbnd[q + 1] - hbnd[q];
+                if (mq <= 0) continue;
+                const uint8_t* src_gu = woq_blobs[q] + (!f.has_gate ? f.up_off : 0);
+                if (!k::autoround4_blocks_to_onednn(gu_ty, src_gu, gu_rows, N, w_gu, s_gu, cs) ||
+                    !k::onednn_s4_group_gemm(false, P.xs16 + (size_t) hbnd[q] * (size_t) N, w_gu, s_gu,
+                                             P.gu + (size_t) hbnd[q] * (size_t) gu_rows, 0, mq, gu_rows, N, gu_rows,
+                                             ar4_g_gu, false, cs)) {
+                    err = "plain prompt: onednn_s4_group_gemm failed on gate/up";
+                    return false;
+                }
+            }
+            prefill::mmq::swiglu(P.gu + r0 * gu_rows, P.hh + r0 * FF, r1 - r0, FF, false, cs, false, f.act,
+                                 f.situ_beta, f.situ_linear_beta);
+            kernels::f32_to_f16_bulk(P.hh + r0 * FF, P.h16 + r0 * FF, (r1 - r0) * FF, cs);
+            auto* w_d = reinterpret_cast<uint8_t*>(P.dq_d);
+            auto* s_d = reinterpret_cast<uint16_t*>(w_d + ((size_t) N * (size_t) (FF / 2) + 63u) / 64u * 64u);
+            for (int q = 0; q < G; ++q) {
+                const int64_t mq = hbnd[q + 1] - hbnd[q];
+                if (mq <= 0) continue;
+                if (!k::autoround4_blocks_to_onednn(f.d_type, woq_blobs[q] + f.down_off, N, FF, w_d, s_d, cs) ||
+                    !k::onednn_s4_group_gemm(false, P.h16 + (size_t) hbnd[q] * (size_t) FF, w_d, s_d,
+                                             P.dm + (size_t) hbnd[q] * (size_t) N, 0, mq, N, FF, N, ar4_g_d, false,
+                                             cs)) {
+                    err = "plain prompt: onednn_s4_group_gemm failed on down";
+                    return false;
+                }
+            }
+            continue;
+        }
         if (grp_direct)
             k::iq_gemm_grouped_f16(f.gu_type, P.xs16, fgu.data(), il ? FF : 0, P.gu, 2 * FF, dbnd, G, maxr, 2 * FF, N,
                                    cs);
@@ -4244,13 +4349,14 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
             if (!prompt_taps_deliver(ptap_dev_, T_real, p0, cs, err)) return false;   // the chunk's DFlash2 taps
             if (enc_out_ != nullptr) {   // encode: every row through the final norm (or as it is), to the host
                 if (enc_norm_) k::native_qsa_rms_norm_weighted(P.x, out_norm_, P.hn, (int) N, (int) T_real, eps, cs);
-                if (!strata::gpu::stream_sync(cs) ||
+                if (!strata::gpu::stream_sync_sleep(cs, "plain prompt encode drain") ||
                     !strata::gpu::copy(enc_out_ + (c0 - c_begin) * N, enc_norm_ ? P.hn : P.x, (size_t) (T_real * N) * 4)) {
                     err = std::string("plain prompt: the encoder's rows: ") + strata::gpu::last_error();
                     return false;
                 }
             } else if (cpu_tail_ != nullptr) {   // --gpu-layers: the CPU's blocks over the chunk's rows, the head here
-                if (!strata::gpu::copy_async(hand_host_, P.x, (size_t) (T_real * N) * 4, cs) || !strata::gpu::stream_sync(cs)) {
+                if (!strata::gpu::copy_async(hand_host_, P.x, (size_t) (T_real * N) * 4, cs) ||
+                    !strata::gpu::stream_sync_sleep(cs, "plain prompt cpu-tail drain")) {
                     err = std::string("plain prompt: the rows to the CPU: ") + strata::gpu::last_error();
                     return false;
                 }
@@ -4284,7 +4390,7 @@ bool PlainModel::prompt_chunks(const int32_t* tokens, int64_t n, int64_t pos, in
         err = std::string("plain prompt: ") + e.what();
         return false;
     }
-    if (!strata::gpu::stream_sync(cs)) {
+    if (!strata::gpu::stream_sync_sleep(cs, "plain prompt final drain")) {
         err = std::string("plain prompt: ") + strata::gpu::last_error();
         return false;
     }

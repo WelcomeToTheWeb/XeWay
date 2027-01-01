@@ -221,7 +221,13 @@ bool PlainModel::prompt_chunks_hy4flash(const int32_t* tokens, int64_t n, int64_
             f32(hn, N, b.idx_proj, P.g_iw, IH, T);
             k::scale_inplace(P.g_iw, T * IH, 1.0f / std::sqrt((float) (ID * IH)), cs);
         }
-        k::hy4flash_kv_store(P.h_kvr, b.kv_a_norm, eps, mpos, rq.freq_base, h_kv_[(size_t) l], ring, R, RP, T, cs);
+        if (opt_.kv_int8) {
+            k::hy4flash_kv_store_q8(P.h_kvr, b.kv_a_norm, eps, mpos, rq.freq_base,
+                                    h_kv_q8_codes_[(size_t) l], h_kv_q8_scales_[(size_t) l],
+                                    h_kv_q8_rope_[(size_t) l], ring, R, RP, T, cs);
+        } else {
+            k::hy4flash_kv_store(P.h_kvr, b.kv_a_norm, eps, mpos, rq.freq_base, h_kv_[(size_t) l], ring, R, RP, T, cs);
+        }
         k::native_qsa_rms_norm_weighted(P.g_qa, b.q_a_norm, P.g_qr, (int) QL, (int) T, eps, cs);
         dense(b.q_b, P.g_qr, P.h_q, T);
         if (b.idx) f32(P.g_qr, QL, b.idx_q_b, P.g_iq, IH * ID, T);
@@ -267,23 +273,39 @@ bool PlainModel::prompt_chunks_hy4flash(const int32_t* tokens, int64_t n, int64_
                 k::hy4flash_expand_sel(h_pids_, h_pcnt_, mpos + t0, (int) KP, h_pool_cap_, P.h_sel + t0 * h_sel_cap_,
                                        P.h_selcnt + t0, h_sel_cap_, w, cs);
             }
-        // the attention: the chunk at once on the matrix engines (hy4flash_attn_xmx), else a window's tokens at a
-        // time (the window's scratch)
-        const float* comp = b.idx ? h_kv_[(size_t) l] : nullptr;
+        // the attention: the chunk at once on the matrix engines (hy4flash_attn_xmx / hy4flash_attn_xmx_q8), else a
+        // window's tokens at a time (the window's scratch).
+        const float* comp = (!opt_.kv_int8 && b.idx) ? h_kv_[(size_t) l] : nullptr;
         const int win = b.idx ? 1 : (int) WIN;
         auto window_attn = [&](float* att) {
             for (int64_t t0 = 0; t0 < T; t0 += MT) {
                 const int64_t w = std::min<int64_t>(MT, T - t0);
-                k::hy4flash_mla_attn(P.h_qf + t0 * H * KW, h_kv_[(size_t) l], ring, mpos + t0, win, comp, b.idx ? KW : 0,
-                                     b.idx ? P.h_sel + t0 * h_sel_cap_ : nullptr, b.idx ? P.h_selcnt + t0 : nullptr,
-                                     b.idx ? h_sel_cap_ : 0, b.sinks, scale, (int) H, (int) KW, (int) R, w,
-                                     att + t0 * H * KW, h_mla_scratch_, cs);
+                if (opt_.kv_int8) {
+                    k::hy4flash_mla_attn_q8(P.h_qf + t0 * H * KW, h_kv_q8_codes_[(size_t) l],
+                                            h_kv_q8_scales_[(size_t) l], h_kv_q8_rope_[(size_t) l],
+                                            ring, mpos + t0, win,
+                                            b.idx ? P.h_sel + t0 * h_sel_cap_ : nullptr,
+                                            b.idx ? P.h_selcnt + t0 : nullptr,
+                                            b.idx ? h_sel_cap_ : 0, b.sinks, scale, (int) H, (int) R, (int) RP,
+                                            (int) R, w, att + t0 * H * KW, h_mla_scratch_, cs);
+                } else {
+                    k::hy4flash_mla_attn(P.h_qf + t0 * H * KW, h_kv_[(size_t) l], ring, mpos + t0, win, comp, b.idx ? KW : 0,
+                                         b.idx ? P.h_sel + t0 * h_sel_cap_ : nullptr, b.idx ? P.h_selcnt + t0 : nullptr,
+                                         b.idx ? h_sel_cap_ : 0, b.sinks, scale, (int) H, (int) KW, (int) R, w,
+                                         att + t0 * H * KW, h_mla_scratch_, cs);
+                }
             }
         };
-        const bool fast = xmx_attn && k::hy4flash_attn_xmx(P.h_qf, h_kv_[(size_t) l], ring, mpos, win, comp, KW,
-                                                           b.idx ? P.h_sel : nullptr, b.idx ? P.h_selcnt : nullptr,
-                                                           b.idx ? h_sel_cap_ : 0, b.sinks, scale, (int) H, (int) KW,
-                                                           (int) R, T, P.h_att, cs);
+        const bool fast = xmx_attn && (opt_.kv_int8
+            ? k::hy4flash_attn_xmx_q8(P.h_qf, h_kv_q8_codes_[(size_t) l], h_kv_q8_scales_[(size_t) l],
+                                      h_kv_q8_rope_[(size_t) l], ring, mpos, win,
+                                      b.idx ? P.h_sel : nullptr, b.idx ? P.h_selcnt : nullptr,
+                                      b.idx ? h_sel_cap_ : 0, b.sinks, scale, (int) H, (int) R, (int) RP,
+                                      (int) R, T, P.h_att, cs)
+            : k::hy4flash_attn_xmx(P.h_qf, h_kv_[(size_t) l], ring, mpos, win, comp, KW,
+                                   b.idx ? P.h_sel : nullptr, b.idx ? P.h_selcnt : nullptr,
+                                   b.idx ? h_sel_cap_ : 0, b.sinks, scale, (int) H, (int) KW,
+                                   (int) R, T, P.h_att, cs));
         if (!fast) window_attn(P.h_att);
         sub(fast ? "attention (xmx)" : "attention (window kernel)");
         if (fast && check_attn) {   // XEMAYA_HY4FLASH_CHECK=1: the window kernel on the same rows, compared

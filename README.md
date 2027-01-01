@@ -23,12 +23,12 @@ Version **2.0.0** · Linux · Intel Arc only (Battlemage and Alchemist) · [mode
 - **Big models on desktop GPUs.** Mixture-of-experts models from 6 GB up to 94 GB: the experts that don't fit in VRAM
   sit in RAM, and the most used ones are cached on the card. Example: Qwen3.8 Flash-Next (an 84 GB model) decodes at
   about 75 tok/s on a single 32 GB Arc Pro B70.
-- **Intel-native quantization.** XeWay Native carries the GGUF-free AutoRound packs for **Qwen4-35B-A3B** (AutoRound
-  W4A16 INT4: higher fixed quality than UD-Q4_K_XL, 21/24 vs 19/24, at throughput parity; INT3/INT2 staged privately)
-  and **Qwen3.8-Flash-Next** (one **XeWay Native** model entry with INT4/INT3/INT2, built from Intel's own AutoRound
+- **Intel-native quantization.** XeWay Native carries the GGUF-free AutoRound packs for **Qwen4-35B-A3B** (one
+  **XeWay Native** model entry with MXFP4/INT3/INT2 tiers; MXFP4 qualified 20/24 fixed probe at 155.7/202.2 tok/s
+  c=1/c=2 on one B70) and **Qwen3.8-Flash-Next** (one **XeWay Native** model entry with INT4/INT3/INT2, built from Intel's own AutoRound
   checkpoint; one-card measured: basic 5/5, quality 19/24 vs matched Unsloth UD-Q4_K_XL 20/24, decode 38.2/40.9 vs
   29.6/30.5 tok/s c=1/c=2). Keep the packs on local NVMe/SSD; the TUI/`xeway get` downloads the staged private packs
-  prebuilt (private Hub token). See [MODELS.md](MODELS.md#qwen4-35b-a3b-w4a16-autoround-intel-local) and
+  prebuilt (private Hub token). See [MODELS.md](MODELS.md#qwen4-35b-a3b-xeway-native-autoround-local) and
   [MODELS.md](MODELS.md#qwen38-flash-next-xeway-native-autoround-int4int3int2-staged).
 - **Fast decoding.** Speculative decoding with each model's MTP draft layer: about 125 tok/s on Qwen4-35B-A3B on one
   card.
@@ -182,10 +182,9 @@ all four reasoning efforts (`none`/`low`/`high`/`max` + 400), sync/streamed/forc
 (`Qwen-Image-2.1-Turbo` Q8_0 via `xestrata-image`, 21.5 s inference beside Hy4.1-Flash without unloading), normal
 `xeway` config/start/status/stop/restart + router (`:32123`) + Web Console (3-card stage board & live 42×512 expert
 heat grid), failure injection, and a **24/24 mixed soak** (0 B service swap). Explicit limitations: **Q3_K** passes
-the static trunk gate only (unmeasured at runtime); **IQ2_AH** and **IQ2_CH** remain blocked (BF16 ordinary trunk
-projections); **SPARK** is blocked as Nvidia DGX Spark-only; raw embedded BF16 NextN stays refused unless converted via
-`hy4flash_mtp_q8.py`; vision/video remain blocked (the pinned GGUF repository ships no `mmproj` projector); audio/other
-modalities are `N/A`; and `max_par=1`. See [MODELS.md](MODELS.md#hy41-flash-angelslim) and
+the static trunk gate only (unmeasured at runtime); the blocked IQ2 builds and Nvidia-only SPARK build are not offered
+in the catalog; raw embedded BF16 NextN stays refused unless converted via `hy4flash_mtp_q8.py`; vision/video remain
+blocked (the pinned GGUF repository ships no `mmproj` projector); audio/other modalities are `N/A`; and `max_par=1`. See [MODELS.md](MODELS.md#hy41-flash-angelslim) and
 [docs/HY41FLASH_IMPLEMENTATION.md](docs/HY41FLASH_IMPLEMENTATION.md).
 
 ### The terminal UI
@@ -390,7 +389,7 @@ model.
 ```text
 XeWay/
 ├── xeway            the control program (CLI; starts the terminal UI)
-├── xeway_tui/       the terminal UI (stdlib curses: theme, canvas, state, views, app)
+├── xeway_tui/       the terminal UI (Textual: theme, styles, state, widgets, screens, app)
 ├── xeway_router.py  the router: one address for every running model (xeway router on)
 ├── tests/            headless tests: the UI, layouts, the router (python3 -m unittest discover -s tests)
 ├── install.sh        checks the machine, builds the compiler and engine, links xeway

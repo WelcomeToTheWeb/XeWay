@@ -316,12 +316,36 @@ class SidecarLifecycle(unittest.TestCase):
 
 class SidecarCatalog(unittest.TestCase):
     def test_local_checkpoint_generation_and_existing_config(self):
+        """The qwen4-35b-autoround-vllm catalog entry was retired on 2026-12-30 (catalog consolidated to the one
+        XeWay Native entry); the vLLM-XPU sidecar config writer stays covered here through a synthetic entry
+        shaped like the retired one."""
+        e = {"family": "qwen4-35b-autoround-vllm", "group": "qwen4", "author": "Intel (AutoRound, vLLM-XPU)",
+             "title": "Qwen4-35B-A3B W4A16 AutoRound (vLLM-XPU sidecar)", "arch": "qwen",
+             "kind": "safetensors", "backend": "vllm-xpu", "local": True, "local_kind": "checkpoint",
+             "by": "Intel AutoRound W4A16 served directly by stock vLLM-XPU", "engine": "vllm-xpu",
+             "source": "intel-ai/Qwen4-35B-A3B-W4A16-BF16PLE-AutoRound",
+             "dir": "intel-Qwen4-35B-A3B-W4A16-BF16PLE-AutoRound",
+             "id": "xeway-qwen4-35b-a3b-autoround-vllm", "tier": "W4A16",
+             "max_ctx": 32768, "max_par": 4, "vision": False, "one_card": True, "sidecar_gpus": 2,
+             "memory_unknown": True, "resident_bytes": 13636521165, "size_bytes": 65917522354,
+             "match": "BF16PLE-AutoRound", "license": "Apache-2.0",
+             "quants": {"W4A16": "AutoRound W4A16 safetensors served by vLLM-XPU"},
+             "required_files": ["config.json", "model.safetensors.index.json"],
+             "vllm": {"runtime": "docker", "image": "vllm/vllm-openai-xpu",
+                      "digest": "sha256:2bc19772cd5db314baa35f49767cba2feb484bda3ce8920614e99ea0f4f93e03",
+                      "memory_gb": 44, "shm_size": "8g",
+                      "args": ["--trust-remote-code", "--language-model-only", "--dtype", "bfloat16",
+                               "--gpu-memory-utilization", "0.92",
+                               "--engram-config", "{\"disk_offload\": true}",
+                               "--speculative-config",
+                               "{\"method\":\"mtp\",\"num_speculative_tokens\":2,\"index_share_for_mtp_iteration\":true}",
+                               "--reasoning-parser", "qwen4", "--enable-auto-tool-choice", "--tool-call-parser", "qwen4"]}}
+        self.assertIsNone(X.variant("qwen4-35b-autoround-vllm"))  # retired from the catalog
         with tempfile.TemporaryDirectory() as td:
             td = Path(td)
             models, configs, state = td / "models", td / "configs", td / "state"
             for d in (models, configs, state):
                 d.mkdir()
-            e = X.variant("qwen4-35b-autoround-vllm")
             ckpt = models / e["dir"]
             ckpt.mkdir()
             (ckpt / "config.json").write_text("{}")

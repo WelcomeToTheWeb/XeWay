@@ -307,42 +307,48 @@ class RouterOnlyShows(unittest.TestCase):
 
 class TuiSection(unittest.TestCase):
     def test_bench_section_draws_and_starts(self):
+        import asyncio
         try:
             from tests.test_tui import fake_backend
         except ModuleNotFoundError:
             from test_tui import fake_backend
-        from xeway_tui import app as A, views as V
-        from xeway_tui.canvas import Canvas
+        from textual.widgets import Select
+        from xeway_tui import app as A
+        from xeway_tui.screens.bench import BenchPane
         from xeway_tui.theme import Glyphs
+        from xeway_tui.widgets.dialogs import ConfirmModal
+
         tmp = Path(tempfile.mkdtemp())
         old, B.DIR = B.DIR, tmp / "bench"
         try:
             X = fake_backend(True, True)
             X.HERE = Path(__file__).resolve().parents[1]
-            app = A.App(X, Glyphs(True))
-            app.live.poll()
-            app.tick()
             spawned = []
             orig_start = B.start
             B.start = lambda X_, spec: spawned.append(spec) or "job-x"
+
+            async def run():
+                for size in ((80, 24), (120, 36)):
+                    app = A.XeWayApp(X, Glyphs(True), start_live=False)
+                    app.live.poll()
+                    async with app.run_test(size=size) as pilot:
+                        await pilot.pause()
+                        await pilot.press("5")
+                        await pilot.pause()
+                        self.assertEqual(app.section, "bench")
+                        pane = app.query_one("#bench", BenchPane)
+                        self.assertIn("setting", pane.plan_summary())
+                        if size == (120, 36):
+                            pane.query_one("#bench-test", Select).value = 1  # prompt
+                            await pilot.pause()
+                            await pilot.click("#bench-btn-start")
+                            await pilot.pause()
+                            self.assertIsInstance(app.screen, ConfirmModal)
+                            await pilot.click("#btn-go")
+                            await pilot.pause()
+
             try:
-                app.key("6")
-                for w, h in ((80, 24), (120, 36)):
-                    cv = Canvas(size=(h, w), glyphs=app.g)
-                    V.draw(app, cv)
-                    out = cv.text()
-                    self.assertIn("BENCHMARK", out)
-                    self.assertIn("Decode speed", out)
-                    self.assertIn("? help", out)
-                app.key("DOWN")
-                app.key("RIGHT")                                   # test: long prompts
-                for _ in range(5):
-                    app.key("DOWN")
-                self.assertEqual(app.bench["row"], app.BENCH_START)      # Values skipped: nothing compared
-                app.key("ENTER")
-                self.assertEqual(app.overlay["kind"], "confirm")
-                app.key("RIGHT")
-                app.key("ENTER")
+                asyncio.run(run())
                 self.assertEqual(spawned[0]["test"], "prompt")
                 self.assertEqual(spawned[0]["at_once"], [1, 2, 4])
             finally:

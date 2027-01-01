@@ -4,6 +4,10 @@ SPDX-License-Identifier: MIT
 -->
 # Hy4.1-Flash capability contract & qualification record
 
+> **Catalog note (2026-12-28):** The blocked `IQ2_AH`, `IQ2_CH`, and Nvidia DGX Spark-only `SPARK` builds were removed
+> from the XeWay catalog; the offered AngelSlim builds are `Q3_K` (static-only, runtime unverified) and `Q4_K_M`
+> (qualified). Historical rows below are kept for provenance.
+
 > **2026-12-26 Full-Release Capability Matrix COMPLETE (`PASS` / `N/A` / explicitly documented limitations) for Q4_K_M on `release/xeway-1.3.2-hy41`.**
 > This update supersedes earlier Phase 0 / R7–R14T "no runtime support / no installed release" status banners for
 > **Q4_K_M** on the final frozen release `xeway-1.3.2-hy41` (installed in `/home/webadmin/XeWay/release/xeway-1.3.2-hy41`,

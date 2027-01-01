@@ -155,10 +155,26 @@ void ar64_rows_cpu(const uint8_t* rows, size_t row_bytes, int n, const void* con
     }
 }
 
-// Native MXFP4 (mxfp4.hpp BlockX8): 8 sub-blocks of 32 values, each 16 split_half code bytes and one E8M0 scale.
-bool is_mxfp4_native(int type) noexcept { return type == kNativeMxfp4; }
+// Native MXFP4 (mxfp4.hpp BlockX8: 256 values; BlockX4: 128 values): sub-blocks of 32 values, each 16 split_half code
+// bytes and one E8M0 scale.
+bool is_mxfp4_native(int type) noexcept { return type == kNativeMxfp4 || type == kNativeMxfp4X4; }
 
-void mxfp4_row_to_float(const uint8_t* row, float* dst, int64_t n) {
+void mxfp4_row_to_float(int type, const uint8_t* row, float* dst, int64_t n) {
+    if (type == kNativeMxfp4X4) {
+        const size_t blocks = (size_t) n / 128;
+        for (size_t b = 0; b < blocks; ++b) {
+            const auto* blk = reinterpret_cast<const mxfp4::BlockX4*>(row) + b;
+            for (int i = 0; i < 4; ++i) {
+                const float s = mxfp4::e8m0(blk->e[i]);
+                const uint8_t* q = blk->qs + i * 16;
+                for (int j = 0; j < 16; ++j) {
+                    dst[b * 128 + (size_t) i * 32 + (size_t) j] = mxfp4::kE2M1[q[j] & 0x0F] * s;
+                    dst[b * 128 + (size_t) i * 32 + (size_t) j + 16] = mxfp4::kE2M1[q[j] >> 4] * s;
+                }
+            }
+        }
+        return;
+    }
     const size_t blocks = (size_t) n / 256;
     for (size_t b = 0; b < blocks; ++b) {
         const auto* blk = reinterpret_cast<const mxfp4::BlockX8*>(row) + b;
@@ -173,23 +189,28 @@ void mxfp4_row_to_float(const uint8_t* row, float* dst, int64_t n) {
     }
 }
 
-void mxfp4_rows_cpu(const uint8_t* rows, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,
+void mxfp4_rows_cpu(int type, const uint8_t* rows, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,
                     int r0, int r1) {
-    const int blocks = n / 256;
+    const bool x4 = (type == kNativeMxfp4X4);
+    const int nsub = x4 ? 4 : 8;
+    const int blocks = n / (x4 ? 128 : 256);
     for (int r = r0; r < r1; ++r) {
         const uint8_t* row = rows + (size_t) r * row_bytes;
         for (int t = 0; t < nt; ++t) {
             const uint8_t* a = static_cast<const uint8_t*>(act[t]);
             float total = 0.0f;
             for (int b = 0; b < blocks; ++b) {
-                const auto* blk = reinterpret_cast<const mxfp4::BlockX8*>(row) + b;
-                for (int i = 0; i < 8; ++i) {
-                    const uint8_t* ab = a + (size_t) (b * 8 + i) * 34;
+                const uint8_t* e_ptr = x4 ? (reinterpret_cast<const mxfp4::BlockX4*>(row) + b)->e
+                                          : (reinterpret_cast<const mxfp4::BlockX8*>(row) + b)->e;
+                const uint8_t* qs_ptr = x4 ? (reinterpret_cast<const mxfp4::BlockX4*>(row) + b)->qs
+                                           : (reinterpret_cast<const mxfp4::BlockX8*>(row) + b)->qs;
+                for (int i = 0; i < nsub; ++i) {
+                    const uint8_t* ab = a + (size_t) (b * nsub + i) * 34;
                     const uint16_t ah = (uint16_t) (ab[0] | ((uint16_t) ab[1] << 8));
                     const float da = strata::fp16_to_fp32(ah);
                     const int8_t* q = reinterpret_cast<const int8_t*>(ab + 2);
-                    const float s = mxfp4::e8m0(blk->e[i]);
-                    const uint8_t* qw = blk->qs + i * 16;
+                    const float s = mxfp4::e8m0(e_ptr[i]);
+                    const uint8_t* qw = qs_ptr + i * 16;
                     float sum = 0.0f;
                     for (int j = 0; j < 16; ++j) {
                         sum += mxfp4::kE2M1[qw[j] & 0x0F] * (float) q[j] +
@@ -329,7 +350,8 @@ size_t native_row_bytes(int type, int64_t n) {
     if (type == (int) kNativeMxfp8Rows) return (n > 0 && n % 32 == 0) ? (size_t) (n / 32) * 33 : 0;
     if (type == autoround4::kType) return autoround4::row_bytes(n);
     if (is_ar64_native(type)) return autoround_g64::row_bytes(n);
-    if (is_mxfp4_native(type)) return (n > 0 && n % 256 == 0) ? (size_t) (n / 256) * sizeof(mxfp4::BlockX8) : 0;
+    if (type == kNativeMxfp4) return (n > 0 && n % 256 == 0) ? (size_t) (n / 256) * sizeof(mxfp4::BlockX8) : 0;
+    if (type == kNativeMxfp4X4) return (n > 0 && n % 128 == 0) ? (size_t) (n / 128) * sizeof(mxfp4::BlockX4) : 0;
     if (is_autoround_tier(type)) return ar_tier_row_bytes(type, n);
     if (type == 142) return (n > 0 && n % 128 == 0) ? (size_t) (n / 128) * 34 : 0;
     if (type < 0 || type >= GGML_TYPE_COUNT || n <= 0 || n % ggml_blck_size((ggml_type) type)) return 0;
@@ -371,7 +393,7 @@ void native_vec_rows(int type, const uint8_t* rows, size_t row_bytes, int64_t n,
         else if (is_ar64_native(type))
             ar64_rows_cpu(rows, row_bytes, (int) n, acts, 1, out, (int) r0, (int) r1);
         else if (is_mxfp4_native(type))
-            mxfp4_rows_cpu(rows, row_bytes, (int) n, acts, 1, out, (int) r0, (int) r1);
+            mxfp4_rows_cpu(type, rows, row_bytes, (int) n, acts, 1, out, (int) r0, (int) r1);
         else
             ar_tier_rows_cpu(type, rows, row_bytes, (int) n, acts, 1, out, (int) r0, (int) r1);
         return;
@@ -397,7 +419,7 @@ bool native_row_to_float(int type, const void* src, float* dst, int64_t n) {
     if (type == autoround4::kType || is_ar64_native(type) || is_autoround_tier(type) || is_mxfp4_native(type)) {
         if (type == autoround4::kType) ar4_row_to_float(static_cast<const uint8_t*>(src), dst, n);
         else if (is_ar64_native(type)) ar64_row_to_float(static_cast<const uint8_t*>(src), dst, n);
-        else if (is_mxfp4_native(type)) mxfp4_row_to_float(static_cast<const uint8_t*>(src), dst, n);
+        else if (is_mxfp4_native(type)) mxfp4_row_to_float(type, static_cast<const uint8_t*>(src), dst, n);
         else ar_tier_row_to_float(type, static_cast<const uint8_t*>(src), dst, n);
         return true;
     }
@@ -468,7 +490,8 @@ bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt
     const auto tblock = [](int t) {
         if (is_ar64_native(t)) return 64;
         if (is_autoround_tier(t)) return 128;
-        if (is_mxfp4_native(t)) return 256;
+        if (t == kNativeMxfp4) return 256;
+        if (t == kNativeMxfp4X4) return 128;
         if (tq_supported(t)) return kTqBlock;
         return (int) ggml_blck_size((ggml_type) t);
     };
@@ -489,7 +512,8 @@ bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt
     const auto row_bytes_of = [](int t, int64_t n) -> size_t {
         if (t == autoround4::kType) return autoround4::row_bytes(n);
         if (is_ar64_native(t)) return autoround_g64::row_bytes(n);
-        if (is_mxfp4_native(t)) return (n > 0 && n % 256 == 0) ? (size_t) (n / 256) * sizeof(mxfp4::BlockX8) : 0;
+        if (t == kNativeMxfp4) return (n > 0 && n % 256 == 0) ? (size_t) (n / 256) * sizeof(mxfp4::BlockX8) : 0;
+        if (t == kNativeMxfp4X4) return (n > 0 && n % 128 == 0) ? (size_t) (n / 128) * sizeof(mxfp4::BlockX4) : 0;
         if (is_autoround_tier(t)) return ar_tier_row_bytes(t, n);
         if (tq_supported(t)) return (size_t) (n / kTqBlock) * tq_block_bytes(t);
         return ggml_row_size((ggml_type) t, n);
@@ -729,7 +753,7 @@ void part_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void* 
     if (type == autoround4::kType || is_ar64_native(type) || is_autoround_tier(type) || is_mxfp4_native(type)) {
         if (type == autoround4::kType) ar4_rows_cpu(w, row_bytes, n, act, nt, out, r0, r1);
         else if (is_ar64_native(type)) ar64_rows_cpu(w, row_bytes, n, act, nt, out, r0, r1);
-        else if (is_mxfp4_native(type)) mxfp4_rows_cpu(w, row_bytes, n, act, nt, out, r0, r1);
+        else if (is_mxfp4_native(type)) mxfp4_rows_cpu(type, w, row_bytes, n, act, nt, out, r0, r1);
         else ar_tier_rows_cpu(type, w, row_bytes, n, act, nt, out, r0, r1);
         return;
     }
@@ -908,7 +932,7 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
         else if (is_ar64_native(f.d_type))
             ar64_rows_cpu(blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
         else if (is_mxfp4_native(f.d_type))
-            mxfp4_rows_cpu(blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
+            mxfp4_rows_cpu(f.d_type, blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
         else
             ar_tier_rows_cpu(f.d_type, blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
         return;

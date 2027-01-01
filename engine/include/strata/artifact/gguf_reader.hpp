@@ -122,6 +122,8 @@ inline const char* ggml_type_name(uint32_t t) {
         return "MXFP8Rows";
     case 0x5853000A:   // XeWay: NemoChonk AutoRound W4A16 g64 pre-rotated dense (kernels/autoround_g64.hpp)
         return "AutoRoundG64Rot128";
+    case 0x5853000C:   // XeWay: 128-value MXFP4 BlockX4 (4 E8M0 scales + 64 split_half code bytes)
+        return "MXFP4X4";
     // PrismML group-128 Q2_0 (Bonsai ternary checkpoints) and Agention's APR trellis expert types (docs/GYRO.md)
     case 142:
         return "PQ2_0";
@@ -265,6 +267,10 @@ inline bool block_geometry(uint32_t t, int& elems, int& bytes) {
     case 0x5853000A:   // AutoRound W4A16 group-64 pre-rotated dense: 32 code bytes + fp16 scale per 64 values
         elems = 64;
         bytes = 34;
+        return true;
+    case 0x5853000C:   // MXFP4 BlockX4: 128 values = 4 E8M0 scales + 64 split_half code bytes
+        elems = 128;
+        bytes = 68;
         return true;
     case 40:   // NVFP4: 64 values = 4 UE4M3 scales (one for each 16) + 32 bytes of E2M1 codes (kernels/nvfp4.hpp)
         elems = 64;

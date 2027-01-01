@@ -557,15 +557,35 @@ bool PlainModel::hy4df_draft(int32_t anchor, int64_t pos, int src_row, std::stri
         // as a one-row window); the drafter's reference selection includes it, so add it here after
         // the selected cells, then the block's own rows.
         const int nctx = nctx_d + 1;
-        const float* kv_cells = h_kv_[(size_t) d.kv_layers[(size_t) i]];
-        if (kv_cells == nullptr) { err = "plain model: DFly target KV cache missing"; return false; }
-        if (nctx_d > 0) {
-            const int32_t* ids = d.tap_ids + ((size_t) i * (size_t) opt_.max_t + (size_t) src_row) * (size_t) d.sel_cap;
-            k::hy4flash_gather_rows(kv_cells, ids, nctx_d, KW, KW, d.ctx, cs_);
+        if (opt_.kv_int8) {
+            const int64_t dl = d.kv_layers[(size_t) i];
+            const int8_t* qc = h_kv_q8_codes_[(size_t) dl];
+            const uint16_t* qs = h_kv_q8_scales_[(size_t) dl];
+            const uint16_t* qr = h_kv_q8_rope_[(size_t) dl];
+            if (qc == nullptr) { err = "plain model: DFly target INT8 KV cache missing"; return false; }
+            const int64_t NG = RL / k::HY4KV_Q8_GROUP;
+            if (nctx_d > 0) {
+                const int32_t* ids = d.tap_ids + ((size_t) i * (size_t) opt_.max_t + (size_t) src_row) * (size_t) d.sel_cap;
+                k::hy4flash_gather_rows_q8(qc, qs, qr, ids, nctx_d, RL, P, d.ctx, cs_);
+            }
+            if (src_pos < 0 || src_pos >= opt_.max_cells) { err = "plain model: DFly source position out of range"; return false; }
+            // Dequantize the single source row into d.ctx at nctx_d
+            k::hy4flash_kv_dequant_q8(qc + (size_t) src_pos * (size_t) RL,
+                                      qs + (size_t) src_pos * (size_t) NG,
+                                      qr + (size_t) src_pos * (size_t) P,
+                                      RL, P, 1, d.ctx + (size_t) nctx_d * (size_t) KW, cs_);
+            k::hy4flash_copy_f32(d.kvtmp, d.ctx + (size_t) nctx * (size_t) KW, (int64_t) R * (int64_t) KW, cs_);
+        } else {
+            const float* kv_cells = h_kv_[(size_t) d.kv_layers[(size_t) i]];
+            if (kv_cells == nullptr) { err = "plain model: DFly target KV cache missing"; return false; }
+            if (nctx_d > 0) {
+                const int32_t* ids = d.tap_ids + ((size_t) i * (size_t) opt_.max_t + (size_t) src_row) * (size_t) d.sel_cap;
+                k::hy4flash_gather_rows(kv_cells, ids, nctx_d, KW, KW, d.ctx, cs_);
+            }
+            if (src_pos < 0 || src_pos >= opt_.max_cells) { err = "plain model: DFly source position out of range"; return false; }
+            k::hy4flash_copy_f32(kv_cells + (size_t) src_pos * (size_t) KW, d.ctx + (size_t) nctx_d * (size_t) KW, KW, cs_);
+            k::hy4flash_copy_f32(d.kvtmp, d.ctx + (size_t) nctx * (size_t) KW, (int64_t) R * (int64_t) KW, cs_);
         }
-        if (src_pos < 0 || src_pos >= opt_.max_cells) { err = "plain model: DFly source position out of range"; return false; }
-        k::hy4flash_copy_f32(kv_cells + (size_t) src_pos * (size_t) KW, d.ctx + (size_t) nctx_d * (size_t) KW, KW, cs_);
-        k::hy4flash_copy_f32(d.kvtmp, d.ctx + (size_t) nctx * (size_t) KW, (int64_t) R * (int64_t) KW, cs_);
         std::vector<int32_t> cnt_h((size_t) R);
         for (int r = 0; r < R; ++r) cnt_h[(size_t) r] = nctx + r + 1;
         if (!strata::gpu::copy(d.cnt, cnt_h.data(), cnt_h.size() * 4)) {
@@ -601,6 +621,9 @@ bool PlainModel::hy4df_draft(int32_t anchor, int64_t pos, int src_row, std::stri
     dprob_.clear();
     drafts_.reserve((size_t) R);
     dprob_.reserve((size_t) R);
+    const float min_p_floor = req_spec_min_p_ >= 0.0
+        ? (float) req_spec_min_p_
+        : (opt_.spec_window == "min-p" ? (float) opt_.spec_min_p : -1.0f);
     for (int j = 0; j < R; ++j) {
         if (j > 0) {
             if (!embed(drafts_[(size_t) j - 1], -1, d.host_emb.data()) ||
@@ -634,7 +657,10 @@ bool PlainModel::hy4df_draft(int32_t anchor, int64_t pos, int src_row, std::stri
             dot += (double) d.conf_w[(size_t) e] * (double) d.host_z[(size_t) j * (size_t) E + (size_t) e];
         for (int e = 0; e < rank; ++e)
             dot += (double) d.conf_w[(size_t) (E + e)] * (double) d.host_corr[(size_t) e];
-        dprob_.push_back((float) (1.0 / (1.0 + std::exp(-dot))));
+        const float conf = (float) (1.0 / (1.0 + std::exp(-dot)));
+        dprob_.push_back(conf);
+        // Early-exit remaining sequential logit-correction copies once confidence drops below the min-p floor.
+        if (min_p_floor > 0.0f && conf < min_p_floor) break;
     }
     return true;
 }
@@ -642,7 +668,6 @@ bool PlainModel::hy4df_draft(int32_t anchor, int64_t pos, int src_row, std::stri
 bool PlainModel::load_hy4flash(std::string& err) {
     const ModelSpec& s = spec_;
     hy_ = true;
-    if (opt_.kv_int8) { err = "plain model: --kv int8 is not available for Hy4-flash"; return false; }
     if (opt_.batch_slots > 0) { err = "plain model: --batch is not supported for Hy4-flash"; return false; }
     const int64_t N = s.n_embd, QL = s.q_lora_rank, R = s.kv_lora_rank, P = s.rope_dims, QK = s.key_length_mla,
                   VD = s.value_length_mla, ID = s.idx_key_length, IH = s.idx_n_head, E = s.n_expert,
@@ -875,6 +900,9 @@ bool PlainModel::load_hy4flash(std::string& err) {
     h_kv_.assign((size_t) L + 1, nullptr);   // index L: the MTP block's
     h_icache_.assign((size_t) L + 1, nullptr);
     h_pooled_.assign((size_t) L + 1, nullptr);
+    h_kv_q8_codes_.assign((size_t) L + 1, nullptr);
+    h_kv_q8_scales_.assign((size_t) L + 1, nullptr);
+    h_kv_q8_rope_.assign((size_t) L + 1, nullptr);
     auto dalloc = [&](float*& p, uint64_t floats, const char* what) {
         void* d = nullptr;
         if (!strata::gpu::alloc_device(&d, (size_t) floats * 4) || !strata::gpu::memset(d, 0, (size_t) floats * 4)) {
@@ -885,10 +913,38 @@ bool PlainModel::load_hy4flash(std::string& err) {
         p = (float*) d;
         return true;
     };
+    // INT8 KV cache allocation (design: docs/HY41FLASH_KV_INT8_DESIGN.md Option B)
+    auto dalloc_q8 = [&](int8_t*& codes, uint16_t*& scales, uint16_t*& rope_t, uint64_t rows, const char* what) {
+        const int64_t R = s.kv_lora_rank, P = s.rope_dims;
+        const int64_t NG = R / k::HY4KV_Q8_GROUP;
+        void* dc = nullptr; void* ds = nullptr; void* dr = nullptr;
+        if (!strata::gpu::alloc_device(&dc, (size_t) (rows * R)) ||
+            !strata::gpu::alloc_device(&ds, (size_t) (rows * NG * 2)) ||
+            !strata::gpu::alloc_device(&dr, (size_t) (rows * P * 2)) ||
+            !strata::gpu::memset(dc, 0, (size_t) (rows * R)) ||
+            !strata::gpu::memset(ds, 0, (size_t) (rows * NG * 2)) ||
+            !strata::gpu::memset(dr, 0, (size_t) (rows * P * 2))) {
+            err = std::string("plain model: no VRAM for ") + what;
+            return false;
+        }
+        allocs_.push_back(dc); allocs_.push_back(ds); allocs_.push_back(dr);
+        codes = (int8_t*) dc; scales = (uint16_t*) ds; rope_t = (uint16_t*) dr;
+        return true;
+    };
     for (int64_t l = lb_; l < le_ + (has_mtp_ ? 1 : 0); ++l) {
         const HBlock& b = hblocks_[(size_t) (l < le_ ? l : L)];
         if (l >= le_) l = L;   // the MTP block's state
-        if (!dalloc(h_kv_[(size_t) l], (uint64_t) ((b.swa ? h_ring_ : cells) * KW), "the MLA cells")) return false;
+        const uint64_t rows = (uint64_t) (b.swa ? h_ring_ : cells);
+        if (opt_.kv_int8) {
+            if (R % k::HY4KV_Q8_GROUP != 0) {
+                err = "plain model: --kv int8 needs kv_lora_rank a multiple of 64";
+                return false;
+            }
+            if (!dalloc_q8(h_kv_q8_codes_[(size_t) l], h_kv_q8_scales_[(size_t) l], h_kv_q8_rope_[(size_t) l],
+                           rows, "the INT8 MLA cells")) return false;
+        } else {
+            if (!dalloc(h_kv_[(size_t) l], rows * KW, "the MLA cells")) return false;
+        }
         if (b.idx && (!dalloc(h_icache_[(size_t) l], (uint64_t) (cells * 2 * ID), "the indexer's rows") ||
                       !dalloc(h_pooled_[(size_t) l], (uint64_t) (h_pools_ * ID), "the indexer's pools")))
             return false;
@@ -1023,8 +1079,18 @@ std::vector<PlainModel::StatePart> PlainModel::hy4flash_recurrent_parts() const 
     std::vector<StatePart> parts;
     if (!hy_) return parts;
     const int64_t KW = spec_.kv_lora_rank + spec_.rope_dims;
+    const int64_t R = spec_.kv_lora_rank, P = spec_.rope_dims;
+    const int64_t NG = R / k::HY4KV_Q8_GROUP;
     for (int64_t l = lb_; l < le_; ++l)
-        if (hblocks_[(size_t) l].swa) parts.push_back({h_kv_[(size_t) l], (size_t) (h_ring_ * KW) * 4});
+        if (hblocks_[(size_t) l].swa) {
+            if (opt_.kv_int8) {
+                parts.push_back({h_kv_q8_codes_[(size_t) l], (size_t) (h_ring_ * R)});
+                parts.push_back({h_kv_q8_scales_[(size_t) l], (size_t) (h_ring_ * NG * 2)});
+                parts.push_back({h_kv_q8_rope_[(size_t) l], (size_t) (h_ring_ * P * 2)});
+            } else {
+                parts.push_back({h_kv_[(size_t) l], (size_t) (h_ring_ * KW) * 4});
+            }
+        }
     return parts;
 }
 
@@ -1032,11 +1098,19 @@ std::vector<PlainModel::StatePart> PlainModel::hy4flash_parts(int64_t tokens) co
     std::vector<StatePart> parts = hy4flash_recurrent_parts();
     const ModelSpec& s = spec_;
     const int64_t KW = s.kv_lora_rank + s.rope_dims, ID = s.idx_key_length;
+    const int64_t R = s.kv_lora_rank, P = s.rope_dims;
+    const int64_t NG = R / k::HY4KV_Q8_GROUP;
     const int64_t pools = std::min<int64_t>(h_pools_, tokens / std::max<int64_t>(1, s.idx_kpool) + 1);
     for (int64_t l = lb_; l < le_; ++l) {
         const HBlock& b = hblocks_[(size_t) l];
         if (b.swa) continue;
-        parts.push_back({h_kv_[(size_t) l], (size_t) (tokens * KW) * 4});
+        if (opt_.kv_int8) {
+            parts.push_back({h_kv_q8_codes_[(size_t) l], (size_t) (tokens * R)});
+            parts.push_back({h_kv_q8_scales_[(size_t) l], (size_t) (tokens * NG * 2)});
+            parts.push_back({h_kv_q8_rope_[(size_t) l], (size_t) (tokens * P * 2)});
+        } else {
+            parts.push_back({h_kv_[(size_t) l], (size_t) (tokens * KW) * 4});
+        }
         if (b.idx) {
             parts.push_back({h_icache_[(size_t) l], (size_t) (tokens * 2 * ID) * 4});
             parts.push_back({h_pooled_[(size_t) l], (size_t) (pools * ID) * 4});
@@ -1044,7 +1118,13 @@ std::vector<PlainModel::StatePart> PlainModel::hy4flash_parts(int64_t tokens) co
     }
     if (has_mtp_) {   // the MTP block's cells, indexer rows and pools
         const int64_t L = s.n_layer;
-        parts.push_back({h_kv_[(size_t) L], (size_t) (tokens * KW) * 4});
+        if (opt_.kv_int8) {
+            parts.push_back({h_kv_q8_codes_[(size_t) L], (size_t) (tokens * R)});
+            parts.push_back({h_kv_q8_scales_[(size_t) L], (size_t) (tokens * NG * 2)});
+            parts.push_back({h_kv_q8_rope_[(size_t) L], (size_t) (tokens * P * 2)});
+        } else {
+            parts.push_back({h_kv_[(size_t) L], (size_t) (tokens * KW) * 4});
+        }
         if (h_icache_[(size_t) L] != nullptr) {
             parts.push_back({h_icache_[(size_t) L], (size_t) (tokens * 2 * ID) * 4});
             parts.push_back({h_pooled_[(size_t) L], (size_t) (pools * ID) * 4});
@@ -1058,16 +1138,31 @@ bool PlainModel::reset_hy4flash(std::string& err) {
     bool ok = true;
     const ModelSpec& s = spec_;
     const int64_t KW = s.kv_lora_rank + s.rope_dims, ID = s.idx_key_length, cells = opt_.max_cells;
+    const int64_t R = s.kv_lora_rank, P = s.rope_dims;
+    const int64_t NG = R / k::HY4KV_Q8_GROUP;
     for (int64_t l = lb_; l < le_; ++l) {
         const HBlock& b = hblocks_[(size_t) l];
-        ok = ok && strata::gpu::memset(h_kv_[(size_t) l], 0, (size_t) ((b.swa ? h_ring_ : cells) * KW) * 4);
+        const int64_t rows = b.swa ? h_ring_ : cells;
+        if (opt_.kv_int8) {
+            ok = ok && strata::gpu::memset(h_kv_q8_codes_[(size_t) l], 0, (size_t) (rows * R)) &&
+                 strata::gpu::memset(h_kv_q8_scales_[(size_t) l], 0, (size_t) (rows * NG * 2)) &&
+                 strata::gpu::memset(h_kv_q8_rope_[(size_t) l], 0, (size_t) (rows * P * 2));
+        } else {
+            ok = ok && strata::gpu::memset(h_kv_[(size_t) l], 0, (size_t) (rows * KW) * 4);
+        }
         if (b.idx)
             ok = ok && strata::gpu::memset(h_icache_[(size_t) l], 0, (size_t) (cells * 2 * ID) * 4) &&
                  strata::gpu::memset(h_pooled_[(size_t) l], 0, (size_t) (h_pools_ * ID) * 4);
     }
     if (has_mtp_) {
         const int64_t L = s.n_layer;
-        ok = ok && strata::gpu::memset(h_kv_[(size_t) L], 0, (size_t) (cells * KW) * 4);
+        if (opt_.kv_int8) {
+            ok = ok && strata::gpu::memset(h_kv_q8_codes_[(size_t) L], 0, (size_t) (cells * R)) &&
+                 strata::gpu::memset(h_kv_q8_scales_[(size_t) L], 0, (size_t) (cells * NG * 2)) &&
+                 strata::gpu::memset(h_kv_q8_rope_[(size_t) L], 0, (size_t) (cells * P * 2));
+        } else {
+            ok = ok && strata::gpu::memset(h_kv_[(size_t) L], 0, (size_t) (cells * KW) * 4);
+        }
         if (h_icache_[(size_t) L] != nullptr)
             ok = ok && strata::gpu::memset(h_icache_[(size_t) L], 0, (size_t) (cells * 2 * ID) * 4) &&
                  strata::gpu::memset(h_pooled_[(size_t) L], 0, (size_t) (h_pools_ * ID) * 4);
@@ -1196,7 +1291,14 @@ void PlainModel::record_hattn(const HBlock& b, int64_t l, int T, strata::gpu::St
     // the K row: the latent normed, the tail rotated; into the layer's cells (a ring for a sliding-window layer)
     const int64_t ring = b.swa ? h_ring_ : opt_.max_cells;
     const bool fused = !h_ref_ && !h_ref_gemv_ && !h_nofuse_;   // the fused kernels (XEMAYA_HY4FLASH_REF: the first ones)
-    if (fused) {
+    if (opt_.kv_int8) {
+        // INT8 KV store: the fused kernel does RMSNorm + RoPE + group-64 int8 quantization in one pass.
+        // The unfused debug path (XEMAYA_HY4FLASH_NOFUSE) uses the same kernel; there is no separate
+        // finish/rope/ring_store int8 chain.
+        k::hy4flash_kv_store_q8(d_kvr_, b.kv_a_norm, eps, pos, rq.freq_base,
+                                h_kv_q8_codes_[(size_t) l], h_kv_q8_scales_[(size_t) l],
+                                h_kv_q8_rope_[(size_t) l], ring, R, P, T, cs);
+    } else if (fused) {
         k::hy4flash_kv_store(d_kvr_, b.kv_a_norm, eps, pos, rq.freq_base, h_kv_[(size_t) l], ring, R, P, T, cs);
     } else {
         k::hy4flash_kv_finish(d_kvr_, b.kv_a_norm, eps, d_kv_, R, P, T, cs);
@@ -1292,14 +1394,34 @@ void PlainModel::record_hattn(const HBlock& b, int64_t l, int T, strata::gpu::St
         }
         dprof(2, cs);
         // the token's own cell (a window of one) and the selected cells, with the sink
-        if (h_ref_)
+        if (opt_.kv_int8) {
+            if (h_ref_)
+                k::ds41_sink_attn_q8(h_qf_, h_kv_q8_codes_[(size_t) l], h_kv_q8_scales_[(size_t) l],
+                                     h_kv_q8_rope_[(size_t) l], ring, pos, 1, d_ids_, d_cnt_, h_sel_cap_,
+                                     b.sinks, scale, (int) H, (int) R, (int) P, T, h_att_, cs);
+            else
+                k::hy4flash_mla_attn_q8(h_qf_, h_kv_q8_codes_[(size_t) l], h_kv_q8_scales_[(size_t) l],
+                                        h_kv_q8_rope_[(size_t) l], ring, pos, 1, d_ids_, d_cnt_,
+                                        h_sel_cap_, b.sinks, scale, (int) H, (int) R, (int) P, (int) R, T,
+                                        h_att_, h_mla_scratch_, cs);
+        } else if (h_ref_)
             k::ds41_sink_attn(h_qf_, h_kv_[(size_t) l], ring, pos, 1, h_kv_[(size_t) l], KW, d_ids_, d_cnt_, h_sel_cap_,
                               b.sinks, scale, (int) H, (int) KW, T, h_att_, cs);
         else
             k::hy4flash_mla_attn(h_qf_, h_kv_[(size_t) l], ring, pos, 1, h_kv_[(size_t) l], KW, d_ids_, d_cnt_,
                                  h_sel_cap_, b.sinks, scale, (int) H, (int) KW, (int) R, T, h_att_, h_mla_scratch_, cs);
     } else {
-        if (h_ref_)
+        if (opt_.kv_int8) {
+            if (h_ref_)
+                k::ds41_sink_attn_q8(h_qf_, h_kv_q8_codes_[(size_t) l], h_kv_q8_scales_[(size_t) l],
+                                     h_kv_q8_rope_[(size_t) l], ring, pos, (int) s.sliding_window, nullptr,
+                                     nullptr, 0, b.sinks, scale, (int) H, (int) R, (int) P, T, h_att_, cs);
+            else
+                k::hy4flash_mla_attn_q8(h_qf_, h_kv_q8_codes_[(size_t) l], h_kv_q8_scales_[(size_t) l],
+                                        h_kv_q8_rope_[(size_t) l], ring, pos, (int) s.sliding_window, nullptr,
+                                        nullptr, 0, b.sinks, scale, (int) H, (int) R, (int) P, (int) R, T,
+                                        h_att_, h_mla_scratch_, cs);
+        } else if (h_ref_)
             k::ds41_sink_attn(h_qf_, h_kv_[(size_t) l], ring, pos, (int) s.sliding_window, nullptr, 0, nullptr,
                               nullptr, 0, b.sinks, scale, (int) H, (int) KW, T, h_att_, cs);
         else
@@ -1307,7 +1429,16 @@ void PlainModel::record_hattn(const HBlock& b, int64_t l, int T, strata::gpu::St
                                  nullptr, 0, b.sinks, scale, (int) H, (int) KW, (int) R, T, h_att_, h_mla_scratch_, cs);
     }
     if (h_check_ != nullptr && dprof_on_ && !h_ref_) {   // the two attentions on the same rows, compared
-        if (b.idx)
+        if (opt_.kv_int8) {
+            if (b.idx)
+                k::ds41_sink_attn_q8(h_qf_, h_kv_q8_codes_[(size_t) l], h_kv_q8_scales_[(size_t) l],
+                                     h_kv_q8_rope_[(size_t) l], ring, pos, 1, d_ids_, d_cnt_, h_sel_cap_,
+                                     b.sinks, scale, (int) H, (int) R, (int) P, T, h_check_, cs);
+            else
+                k::ds41_sink_attn_q8(h_qf_, h_kv_q8_codes_[(size_t) l], h_kv_q8_scales_[(size_t) l],
+                                     h_kv_q8_rope_[(size_t) l], ring, pos, (int) s.sliding_window, nullptr,
+                                     nullptr, 0, b.sinks, scale, (int) H, (int) R, (int) P, T, h_check_, cs);
+        } else if (b.idx)
             k::ds41_sink_attn(h_qf_, h_kv_[(size_t) l], ring, pos, 1, h_kv_[(size_t) l], KW, d_ids_, d_cnt_, h_sel_cap_,
                               b.sinks, scale, (int) H, (int) KW, T, h_check_, cs);
         else

@@ -118,6 +118,7 @@ private:
             {"AutoRound3", 0x58530008}, {"AutoRound2", 0x58530009},
             {"AutoRoundG64Rot128", 0x5853000A},
             {"MXFP8Rows", (int) kNativeMxfp8Rows},
+            {"MXFP4X4", 0x5853000C},
         };
         const auto it = ids.find(s);
         if (it == ids.end())

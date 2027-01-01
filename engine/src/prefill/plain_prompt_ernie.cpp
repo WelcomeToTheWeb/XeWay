@@ -15,16 +15,20 @@
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/ernie5_5.hpp"
 #include "strata/kernels/expert_act.hpp"
+#include "strata/kernels/i8_gemm.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/native_moe.hpp"
 #include "strata/kernels/qsa.hpp"
+#include "strata/platform/env.hpp"
 
 #include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <numeric>
 #include <stdexcept>
 #include <string>
@@ -73,6 +77,51 @@ void PlainModel::ErnieState::compute_expert_prefill_mxfp4(const uint8_t* blob, c
         k::ernie5_5_mxfp4_down_gemv(as, IF, w2_c, w2_s, ys, LT, LT, IF, m, nullptr, false, cs);
         k::ernie5_5_moe_scatter_add(ys, d_tok_idx, d_w, m, LT, r, cs);
         return;
+    }
+    static const bool onednn_mxfp4_on = [] {
+        const char* v = strata::env_get("ONEDNN_MXFP4");
+        return v == nullptr || std::strtol(v, nullptr, 10) != 0;
+    }();
+    // ERNIE 5.5 MXFP4 codes (w1_c+w3_c contiguous [2*IF, LT/2], w2_c [LT, IF/2]) are already in even_low f4_e2m1,
+    // matching oneDNN format_tag::ba directly. Only the E8M0 scales need a lightweight [N, K/32] -> [K/32, N]
+    // transpose (64x smaller than BF16 weight dequantization).
+    if (onednn_mxfp4_on && (LT % 32) == 0 && (IF % 32) == 0 && k::onednn_mxfp4_ok(cs, /*a_bf16=*/true)) {
+        auto* sc_buf = reinterpret_cast<uint8_t*>(w16.bind(prefill::ActDtype::BF16, 3 * IF, LT).as_bf16());
+        const size_t s_gu_bytes = ((size_t) (2 * IF) * (size_t) (LT / 32) + 63u) / 64u * 64u;
+        uint8_t* s_gu = sc_buf;
+        uint8_t* s_d = sc_buf + s_gu_bytes;
+        if (k::mxfp4_scales_to_onednn(w1_s, 2 * IF, LT, s_gu, cs) &&
+            k::mxfp4_scales_to_onednn(w2_s, LT, IF, s_d, cs)) {
+            bool ok = true;
+            for (int64_t r0 = 0; r0 < m; r0 += EXP_MICRO) {
+                const int64_t rm = std::min<int64_t>(EXP_MICRO, m - r0);
+                k::ernie5_5_gather_rows(lat, d_tok_idx + r0, rm, LT, xs, cs);
+                const auto x_bf16 = x16.bind(prefill::ActDtype::BF16, rm, LT);
+                if (act_fp8) k::ernie5_5_fp8_act_quant_bf16(xs, x_bf16.as_bf16(), rm, LT, cs);
+                else k::ernie5_5_f32_to_bf16(xs, x_bf16.as_bf16(), rm * LT, cs);
+                if (!k::onednn_mxfp4_gemm(true, x_bf16.as_bf16(), w1_c, s_gu, gus, 0, rm, 2 * IF, LT, 2 * IF, false,
+                                          cs)) {
+                    ok = false;
+                    break;
+                }
+                k::ernie5_5_situ_glu(gus, as, IF, rm, situ_beta, situ_linear_beta, cs);
+                const auto a_bf16 = x16.bind(prefill::ActDtype::BF16, rm, IF);
+                if (act_fp8) k::ernie5_5_fp8_act_quant_bf16(as, a_bf16.as_bf16(), rm, IF, cs);
+                else k::ernie5_5_f32_to_bf16(as, a_bf16.as_bf16(), rm * IF, cs);
+                if (!k::onednn_mxfp4_gemm(true, a_bf16.as_bf16(), w2_c, s_d, ys, 0, rm, LT, IF, LT, false, cs)) {
+                    ok = false;
+                    break;
+                }
+                k::ernie5_5_moe_scatter_add(ys, d_tok_idx + r0, d_w + r0, rm, LT, r, cs);
+            }
+            if (ok) {
+                static std::once_flag logged_ernie_mx4;
+                std::call_once(logged_ernie_mx4, [] {
+                    std::fprintf(stderr, "ernie5_5 prefill: XESTRATA_ONEDNN_MXFP4=1 active (oneDNN native MXFP4)\n");
+                });
+                return;
+            }
+        }
     }
     auto* weights = w16.bind(prefill::ActDtype::BF16, 3 * IF, LT).as_bf16();
     uint16_t* w1_b = weights;
@@ -937,6 +986,24 @@ bool PlainModel::ernie_prompt_warm(std::string& err) {
     if (!ernie_ || !prefill::other_prefill_matrix(ernie_->cs)) return true;
     ErnieState& e = *ernie_;
     try {
+        bool has_mxfp4 = false;
+        for (const auto& layer : e.layers) {
+            if (layer.experts_mxfp4) {
+                has_mxfp4 = true;
+                break;
+            }
+        }
+        static const bool onednn_mxfp4_on = [] {
+            const char* v = strata::env_get("ONEDNN_MXFP4");
+            return v == nullptr || std::strtol(v, nullptr, 10) != 0;
+        }();
+        const bool warm_mx4 = has_mxfp4 && onednn_mxfp4_on && (e.d.latent % 32) == 0 && (e.d.expert_ffn % 32) == 0 &&
+                              k::onednn_mxfp4_ok(e.cs, /*a_bf16=*/true);
+        if (warm_mx4) {
+            k::onednn_mxfp4_warm_async(
+                {{true, 0, 2 * e.d.expert_ffn, e.d.latent}, {true, 0, e.d.latent, e.d.expert_ffn}},
+                {16, 32, 48, 64, 96, 128, 160, 192, 224, 256, 320, 384, 512}, e.cs);
+        }
         // Use a real resident projection and the normal GEMM tuner. Its shape/bucket and workspace keys
         // persist the measured selection; a fresh process still submits the product to load its kernels.
         for (const auto& layer : e.layers) {
@@ -947,11 +1014,13 @@ bool PlainModel::ernie_prompt_warm(std::string& err) {
                 if (rows <= 8) continue;
                 const auto x = e.x16.bind(prefill::ActDtype::FP16, rows, w->n_in);
                 if (e.gemm.native_warm(x.as_f16(), w->ggml_type, w->quant, e.x_pack, rows, w->n_out, w->n_in,
-                                       w->n_out) && !gpu::stream_sync(e.cs))
+                                       w->n_out) && !gpu::stream_sync_sleep(e.cs, "ernie5_5 warm drain"))
                     throw std::runtime_error(gpu::last_error());
+                if (warm_mx4) k::onednn_dense_warm_wait();
                 return true;
             }
         }
+        if (warm_mx4) k::onednn_dense_warm_wait();
         return true;
     } catch (const std::exception& ex) {
         err = std::string("ernie5_5: prefill warm-up: ") + ex.what();

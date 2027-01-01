@@ -408,6 +408,23 @@ class ManyCards(unittest.TestCase):
         three = X.layout_cfg(base_cfg(), "replicas", cards=[A, B, C])
         self.assertEqual(len(three["replicas"]), 3)
 
+    def test_cards_of_split_with_images_keeps_the_split_cards(self):
+        """Regression: cards_of used to return every card for a layer-split config with image generation
+        (the images + --layer-split clause short-circuited to `have`), so a 2-card split on a 3+ card
+        machine reported all cards.  Image jobs share the text engine's selector; the split cards
+        from --split-device + gpu_pci are the ones in use."""
+        cfg = X.layout_cfg(base_cfg(images=True), "split", cards=[A, B], split_at=20)
+        self.assertEqual(X.arg_of(cfg, "--layer-split"), "20")
+        self.assertEqual(X.arg_of(cfg, "--split-device"), B)
+        self.assertEqual(X.cards_of(cfg), [A, B])            # not all four cards
+        # A one-card config with images and no layer split still reports just its card.
+        one = dict(base_cfg(images=True))
+        self.assertEqual(X.cards_of(one), [A])
+        # Images naming a card of their own still counts as every card (cannot know which one a job takes).
+        own = dict(base_cfg(images=True), gpu_pci=None)
+        own["images"] = {"quant": "Q8_0", "gpu_pci": C}
+        self.assertEqual(X.cards_of(own), [A, B, C, D])
+
     def tensor_cfg(self, cards=None, gpu=A):
         miss, need = X.tp_missing, X.model_need
         X.tp_missing, X.model_need = (lambda cfg: []), (lambda m: {"resident": 20 * GiB})

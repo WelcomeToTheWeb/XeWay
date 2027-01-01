@@ -1,7 +1,10 @@
 {
   "version": 1,
-  "name": "qwen38-flash-next-autoround-int2-v1",
-  "description": "All 48 routed-expert layers of Qwen3.8-Flash-Next in XeWay native AutoRound2 group-128 layout (2-bit affine codes + fp16 scale/bias per 128, derived from the AutoRound INT4 expert weights).",
+  "name": "qwen38-flash-next-autoround-int2-v2",
+  "description": "Sensitivity-ranked mixed INT2 plan for Qwen3.8-Flash-Next (48 layers, 2.410 bpw avg): 4 boundary layers (0, 1, 46, 47) and interior full-attention (QSA) down_proj roles stay in MSE-optimal clipped AutoRound3 (3.25 bpw); remaining roles use MSE-optimal clipped AutoRound2 group-128 affine (2.25 bpw) derived from the MXFP4 checkpoint.",
   "default": {"gate": "AutoRound2", "up": "AutoRound2", "down": "AutoRound2"},
-  "layers": []
+  "layers": [
+    {"layers": [0, 1, 46, 47], "gate": "AutoRound3", "up": "AutoRound3", "down": "AutoRound3"},
+    {"layers": [3, 7, 11, 15, 19, 23, 27, 31, 35, 39, 43], "down": "AutoRound3"}
+  ]
 }

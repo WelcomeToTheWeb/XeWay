@@ -591,7 +591,8 @@ class NemoChonkNativeTest(unittest.TestCase):
             man = N.derive_tier_pack(base, out, tier, hash_files=False)
             self.assertEqual(man["tier"], tier)
             self.assertEqual(man["experts"]["format"], tier)
-            self.assertEqual(man["experts"]["engine_format"], name)
+            self.assertEqual(man["experts"]["primary_format"], name)
+            self.assertEqual(man["experts"]["mtp_format"], "MXFP4")
             self.assertEqual(man["experts"]["ggml_type"], type_id)
             self.assertEqual(man["experts"]["bits"], N.EXPERT_TIERS[tier]["bits"])
             self.assertEqual(man["experts"]["layers"], 2)   # block 1 and MTP block 2
@@ -601,7 +602,9 @@ class NemoChonkNativeTest(unittest.TestCase):
             self.assertEqual(exp[2], [128, 128, 2])
             per_expert = 128 * (128 // 128) * block_bytes
             self.assertEqual(exp[4], per_expert * 2)
-            self.assertEqual(rows["blk.2.ffn_down_exps.weight"][1], name)
+            # MTP block experts are protected in lossless MXFP4 across every tier
+            self.assertEqual(rows["blk.2.ffn_up_exps.weight"][1], "MXFP4")
+            self.assertEqual(rows["blk.2.ffn_down_exps.weight"][1], "MXFP4")
             self.assertEqual(rows["token_embd.weight"][1], "BF16")
             # non-expert bytes are unchanged
             tok = rows["token_embd.weight"]
@@ -609,7 +612,7 @@ class NemoChonkNativeTest(unittest.TestCase):
                                        base_rows["token_embd.weight"][3] + base_rows["token_embd.weight"][4]].tobytes(),
                              np.asarray(np.memmap(out / "tensors.bin", dtype=np.uint8, mode="r",
                                                   offset=tok[3], shape=tok[4])).tobytes())
-            # expert bytes are exactly the tier quantization of the base pack's own MXFP4 experts
+            # trunk expert bytes are the tier quantization; MTP expert bytes are byte-exact MXFP4
             out_blob = np.memmap(out / "tensors.bin", dtype=np.uint8, mode="r")
             up_base = base_rows["blk.1.ffn_up_exps.weight"]
             bper = up_base[4] // 2
@@ -619,11 +622,29 @@ class NemoChonkNativeTest(unittest.TestCase):
                 want = N.quantize_expert_rows(tier, w).tobytes()
                 got = out_blob[exp[3] + e * per_expert: exp[3] + (e + 1) * per_expert].tobytes()
                 self.assertEqual(got, want)
+            mtp_b = base_rows["blk.2.ffn_down_exps.weight"]
+            mtp_o = rows["blk.2.ffn_down_exps.weight"]
+            self.assertEqual(base_blob[mtp_b[3]:mtp_b[3] + mtp_b[4]].tobytes(),
+                             out_blob[mtp_o[3]:mtp_o[3] + mtp_o[4]].tobytes())
             # shared files are the same bytes
             self.assertEqual((out / "vision.bin").read_bytes(), (base / "vision.bin").read_bytes())
             self.assertEqual((out / "tokenizer" / "vocab.json").read_bytes(),
                              (base / "tokenizer" / "vocab.json").read_bytes())
             self.assertEqual(man["files"], [f for f in man["files"]])
+        # Verify mixed-precision boundary + *E down_proj policy on real 40-block NemoChonk geometry
+        pat = "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-"
+        real_geom = N.parse_geometry({**_quant_params(), "n_layers": 72, "hybrid_layer_pattern": pat})
+        trunk_moe = [i for i, k in enumerate(real_geom.blocks) if "E" in k]
+        attn_moe = {i for i, k in enumerate(real_geom.blocks) if "*" in k and "E" in k}
+        self.assertEqual(N.expert_role_tier("INT3", 40, "down", mtp_block=40, trunk_moe_blocks=trunk_moe, attn_moe_blocks=attn_moe), "MXFP4")
+        self.assertEqual(N.expert_role_tier("INT3", 3, "up", mtp_block=40, trunk_moe_blocks=trunk_moe, attn_moe_blocks=attn_moe), "MXFP4")
+        self.assertEqual(N.expert_role_tier("INT3", 37, "down", mtp_block=40, trunk_moe_blocks=trunk_moe, attn_moe_blocks=attn_moe), "MXFP4")
+        self.assertEqual(N.expert_role_tier("INT3", 12, "up", mtp_block=40, trunk_moe_blocks=trunk_moe, attn_moe_blocks=attn_moe), "INT3")
+        self.assertEqual(N.expert_role_tier("INT2", 40, "up", mtp_block=40, trunk_moe_blocks=trunk_moe, attn_moe_blocks=attn_moe), "MXFP4")
+        self.assertEqual(N.expert_role_tier("INT2", 3, "up", mtp_block=40, trunk_moe_blocks=trunk_moe, attn_moe_blocks=attn_moe), "INT3")
+        self.assertEqual(N.expert_role_tier("INT2", 12, "down", mtp_block=40, trunk_moe_blocks=trunk_moe, attn_moe_blocks=attn_moe), "INT3")
+        self.assertEqual(N.expert_role_tier("INT2", 12, "up", mtp_block=40, trunk_moe_blocks=trunk_moe, attn_moe_blocks=attn_moe), "INT2")
+        self.assertEqual(N.expert_role_tier("INT2", 14, "down", mtp_block=40, trunk_moe_blocks=trunk_moe, attn_moe_blocks=attn_moe), "INT2")
         # A direct source build with --expert-tier produces the same expert bytes as the derived tier.
         src_out = self.tmp / "tier-int3-source"
         src_man = N.build_native_pack(model, src_out, hash_files=False, expert_tier="INT3")
@@ -640,6 +661,51 @@ class NemoChonkNativeTest(unittest.TestCase):
                                                    mode="r", offset=b[3], shape=b[4])).tobytes())
         with self.assertRaises(ValueError):
             N.derive_tier_pack(self.tmp / "tier-int2", self.tmp / "bad-derive", "INT4", hash_files=False)
+
+    def test_q8_dense_source_and_from_pack_preserve_mxfp4_and_vec_tensors(self):
+        model = self.tmp / "q8model"
+        model.mkdir()
+        params = _quant_params()
+        (model / "params.json").write_text(json.dumps(params), encoding="utf-8")
+        _write_safetensors(model / "consolidated-00001-of-00001.safetensors", _tiny_tensors(params, quantize_gdp=True))
+        base = self.tmp / "q8base"
+        base_man = N.build_native_pack(model, base, hash_files=False)
+        src_q8 = self.tmp / "q8src"
+        src_man = N.build_native_pack(model, src_q8, hash_files=False, q8_dense=True)
+        drv_q8 = self.tmp / "q8drv"
+        drv_man = N.derive_tier_pack(base, drv_q8, "MXFP4", q8_dense=True, hash_files=False)
+
+        for man, pdir in ((src_man, src_q8), (drv_man, drv_q8)):
+            self.assertEqual(man["tier"], "MXFP4")
+            self.assertEqual(man["experts"]["format"], "MXFP4")
+            self.assertEqual(man["dense"]["format"], "Q8_0")
+            self.assertGreater(man["dense"]["q8_0_tensors"], 0)
+            rows = {r[0]: r for r in N._parse_tensor_index(pdir / "tensors.txt")}
+            # Eligible dense/embed/head tensors are Q8_0
+            self.assertEqual(rows["token_embd.weight"][1], "Q8_0")
+            self.assertEqual(rows["output.weight"][1], "Q8_0")
+            self.assertEqual(rows["blk.1.attn_q.weight"][1], "Q8_0")
+            self.assertEqual(rows["blk.1.ffn_latent_down.weight"][1], "Q8_0")
+            self.assertEqual(rows["blk.2.nextn.eh_proj.weight"][1], "Q8_0")
+            # AutoRoundG64Rot128 GDP linears, MXFP4 experts, and vec() tensors are untouched
+            self.assertEqual(rows["blk.0.attn_q.weight"][1], N.AUTOROUND_G64_TYPE)
+            self.assertEqual(rows["blk.1.ffn_up_exps.weight"][1], "MXFP4")
+            self.assertEqual(rows["blk.2.ffn_down_exps.weight"][1], "MXFP4")
+            self.assertEqual(rows["blk.0.attn_norm.weight"][1], "BF16")
+            self.assertEqual(rows["blk.1.ffn_gate_inp.weight"][1], "BF16")
+            self.assertEqual(rows["output_norm.weight"][1], "BF16")
+        # Direct source build and --from-pack derivation produce byte-identical tensors.bin
+        self.assertEqual((src_q8 / "tensors.bin").read_bytes(), (drv_q8 / "tensors.bin").read_bytes())
+        # MXFP4 expert bytes are byte-exact to the base pack
+        b_rows = {r[0]: r for r in N._parse_tensor_index(base / "tensors.txt")}
+        d_rows = {r[0]: r for r in N._parse_tensor_index(drv_q8 / "tensors.txt")}
+        b_mm = np.memmap(base / "tensors.bin", dtype=np.uint8, mode="r")
+        d_mm = np.memmap(drv_q8 / "tensors.bin", dtype=np.uint8, mode="r")
+        for nm in ("blk.1.ffn_up_exps.weight", "blk.1.ffn_down_exps.weight", "blk.0.attn_q.weight"):
+            self.assertEqual(b_mm[b_rows[nm][3]:b_rows[nm][3] + b_rows[nm][4]].tobytes(),
+                             d_mm[d_rows[nm][3]:d_rows[nm][3] + d_rows[nm][4]].tobytes())
+        with self.assertRaises(ValueError):
+            N.derive_tier_pack(base, self.tmp / "bad-mxfp4-noop", "MXFP4", q8_dense=False, hash_files=False)
 
     def test_autoround_g64_refuses_non_symmetric_qzeros(self):
         d = self.tmp / "arbad"

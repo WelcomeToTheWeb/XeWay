@@ -8,9 +8,12 @@
 // block is checked against llama.cpp's own run of the model.
 #include "strata/kernels/hy4flash.hpp"
 #include "strata/kernels/mrope.hpp"
+#include "strata/kernels/f16_bits.hpp"
 #include "strata/core/runtime.hpp"
 #define STRATA_DEVICE_ARCH_TAG_TU xe_hy4flash
 #include "strata/kernels/device_arch_tag.hpp"
+
+#include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -520,6 +523,286 @@ void hy4flash_mla_attn(const float* q, const float* raw, int64_t ring, const int
     sync_if_needed(stream, ev2, "hy4flash_mla_attn");
 }
 
+struct HyMlaAttnQ8 {
+    static constexpr int WG = 256, G = kMlaG, W = kMlaWarp;
+    const float* q;
+    const int8_t* codes;
+    const uint16_t* scales;
+    const uint16_t* rope_tail;
+    const int32_t* pos;
+    const int32_t* ids;
+    const int32_t* count;
+    int64_t ring, id_cap, cmax, PW;
+    int n_heads, HG, S, window, D, DV, NDV, DH, QS, R, RP, NG;
+    float scale;
+    float* scratch;
+    sycl::local_accessor<float, 1> q_l;
+    sycl::local_accessor<float, 1> s_l;
+    sycl::local_accessor<sycl::float4, 1> k_l;
+
+    void operator()(sycl::nd_item<1> it) const {
+        const sycl::sub_group sg = it.get_sub_group();
+        const int64_t wg = (int64_t) it.get_group(0);
+        const int s = (int) (wg % S), hg = (int) ((wg / S) % HG);
+        const int64_t t = wg / ((int64_t) S * HG);
+        const int lid = (int) it.get_local_id(0), lane = (int) sg.get_local_linear_id();
+        const int sgi = (int) sg.get_group_linear_id(), n_sg = (int) sg.get_group_linear_range();
+        const int64_t p = pos[t];
+        const int64_t first = sycl::max<int64_t>(0, p - window + 1);
+        const int64_t nw = p - first + 1, nk = nw + (count ? count[t] : 0);
+        const int Se = mla_live_splits(nk, S);
+        if (s >= Se) return;
+        for (int i = lid; i < G * D; i += WG) q_l[(i / D) * QS + i % D] = q[(t * n_heads + hg * G + i / D) * D + i % D];
+        const int64_t C = (nk + Se - 1) / Se, j0 = sycl::min<int64_t>(nk, (int64_t) s * C);
+        const int64_t n = sycl::min<int64_t>(nk, j0 + C) - j0;
+        const auto cell_of = [&](int64_t j) -> int64_t {
+            return j < nw ? ((first + j) % ring) : (int64_t) ids[t * id_cap + (j - nw)];
+        };
+        sycl::group_barrier(it.get_group());
+        const int g = lane % G, half = lane / G;
+        const sycl::float4* qg4 = reinterpret_cast<const sycl::float4*>(&q_l[g * QS + half * DH]);
+        sycl::float4* kb4 = &k_l[(size_t) sgi * (D / 4)];
+        const sycl::float4* kh4 = kb4 + half * (DH / 4);
+        const int R4 = R / 4, RP4 = RP / 4;
+        for (int64_t jj = sgi; jj < n; jj += n_sg) {
+            const int64_t cell = cell_of(j0 + jj);
+            // Load all NG scales for this row once (NG=8 <= W=32) and broadcast via sub-group shuffle
+            const float my_sc =
+                (lane < NG) ? static_cast<float>(sycl::bit_cast<sycl::half>(scales[cell * NG + lane])) : 0.0f;
+            for (int i = lane; i < R4; i += W) {
+                const int32_t p4 = *reinterpret_cast<const int32_t*>(codes + cell * R + i * 4);
+                const float sc = NG <= W
+                    ? sycl::select_from_group(sg, my_sc, (uint32_t) (i >> 4))
+                    : static_cast<float>(sycl::bit_cast<sycl::half>(scales[cell * NG + (i >> 4)]));
+                kb4[i] = sycl::float4((float) (int8_t) (p4) * sc, (float) (int8_t) (p4 >> 8) * sc,
+                                      (float) (int8_t) (p4 >> 16) * sc, (float) (int8_t) (p4 >> 24) * sc);
+            }
+            for (int i = lane; i < RP4; i += W) {
+                const auto h4 = *reinterpret_cast<const sycl::vec<sycl::half, 4>*>(rope_tail + cell * RP + i * 4);
+                kb4[R4 + i] = sycl::float4((float) h4[0], (float) h4[1], (float) h4[2], (float) h4[3]);
+            }
+            sycl::group_barrier(sg);
+            float dot = 0.0f;
+#pragma unroll 8
+            for (int d4 = 0; d4 < DH / 4; ++d4) {
+                const sycl::float4 a = qg4[d4], b = kh4[d4];
+                dot += a.x() * b.x() + a.y() * b.y() + a.z() * b.z() + a.w() * b.w();
+            }
+            dot += sycl::permute_group_by_xor(sg, dot, G);
+            if (half == 0) s_l[g * cmax + jj] = dot * scale;
+            sycl::group_barrier(sg);
+        }
+        sycl::group_barrier(it.get_group());
+        float* part = scratch + ((t * HG + hg) * S + s) * (int64_t) G * PW;
+        for (int hh = sgi; hh < G; hh += n_sg) {
+            float m = -INFINITY;
+            for (int64_t jj = lane; jj < n; jj += W) m = sycl::fmax(m, s_l[hh * cmax + jj]);
+            m = sycl::reduce_over_group(sg, m, sycl::maximum<float>());
+            float l = 0.0f;
+            for (int64_t jj = lane; jj < n; jj += W) {
+                const float e = sycl::exp(s_l[hh * cmax + jj] - m);
+                s_l[hh * cmax + jj] = e;
+                l += e;
+            }
+            l = sycl::reduce_over_group(sg, l, sycl::plus<float>());
+            if (lane == 0) {
+                part[hh * PW + DV] = n > 0 ? m : -INFINITY;
+                part[hh * PW + DV + 1] = l;
+            }
+        }
+        sycl::group_barrier(it.get_group());
+        // Values: every 32-lane sub-group shares one scale group (g0 = lid/64, g1 = (lid+256)/64); broadcast from lane 0
+        const int g0 = lid / HY4KV_Q8_GROUP;
+        const int g1 = (lid + 256) / HY4KV_Q8_GROUP;
+        float acc[G][2];
+        for (int hh = 0; hh < G; ++hh) acc[hh][0] = acc[hh][1] = 0.0f;
+        if (DV <= R) {
+#pragma unroll 4
+            for (int64_t jj = 0; jj < n; ++jj) {
+                const int64_t cell = cell_of(j0 + jj);
+                const float s0 = sycl::group_broadcast(
+                    sg, lane == 0 ? static_cast<float>(sycl::bit_cast<sycl::half>(scales[cell * NG + g0])) : 0.0f, 0);
+                const float s1 = NDV > 1
+                    ? sycl::group_broadcast(
+                          sg, lane == 0 ? static_cast<float>(sycl::bit_cast<sycl::half>(scales[cell * NG + g1])) : 0.0f,
+                          0)
+                    : 0.0f;
+                const float k0 = (float) codes[cell * R + lid] * s0;
+                const float k1 = NDV > 1 ? (float) codes[cell * R + lid + 256] * s1 : 0.0f;
+                for (int hh = 0; hh < G; ++hh) {
+                    const float pj = s_l[hh * cmax + jj];
+                    acc[hh][0] += pj * k0;
+                    acc[hh][1] += pj * k1;
+                }
+            }
+        } else {
+            const bool c0 = lid < R;
+            const bool c1 = NDV > 1 && (lid + 256) < R;
+#pragma unroll 4
+            for (int64_t jj = 0; jj < n; ++jj) {
+                const int64_t cell = cell_of(j0 + jj);
+                const float k0 = c0
+                    ? (float) codes[cell * R + lid] *
+                          static_cast<float>(sycl::bit_cast<sycl::half>(scales[cell * NG + g0]))
+                    : static_cast<float>(sycl::bit_cast<sycl::half>(rope_tail[cell * RP + (lid - R)]));
+                const float k1 = NDV > 1
+                    ? (c1 ? (float) codes[cell * R + lid + 256] *
+                                static_cast<float>(sycl::bit_cast<sycl::half>(scales[cell * NG + g1]))
+                          : static_cast<float>(sycl::bit_cast<sycl::half>(rope_tail[cell * RP + (lid + 256 - R)])))
+                    : 0.0f;
+                for (int hh = 0; hh < G; ++hh) {
+                    const float pj = s_l[hh * cmax + jj];
+                    acc[hh][0] += pj * k0;
+                    acc[hh][1] += pj * k1;
+                }
+            }
+        }
+        for (int hh = 0; hh < G; ++hh) {
+            part[hh * PW + lid] = acc[hh][0];
+            if (NDV > 1) part[hh * PW + lid + 256] = acc[hh][1];
+        }
+    }
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<256>,
+            sycl::ext::oneapi::experimental::sub_group_size<W>};
+    }
+};
+
+void hy4flash_mla_attn_q8(const float* q, const int8_t* codes, const uint16_t* scales, const uint16_t* rope_tail,
+                          int64_t ring, const int32_t* pos, int window, const int32_t* ids, const int32_t* count,
+                          int64_t id_cap, const float* sinks, float scale, int n_heads, int rank, int rope,
+                          int dim_v, int64_t n_tokens, float* out, float* scratch, void* stream) {
+    if (n_tokens <= 0) return;
+    const int64_t dim = rank + rope;
+    if (n_heads % kMlaG != 0 || dim_v % 256 != 0 || dim_v > 512 || dim_v > dim || dim % 2 != 0 || window <= 0 ||
+        ring < window || rank % HY4KV_Q8_GROUP != 0 || rope % 4 != 0)
+        throw core::DeviceError("hy4flash_mla_attn_q8: " + std::to_string(n_heads) + " heads, rank " +
+                                std::to_string(rank) + ", rope " + std::to_string(rope) + ", value " +
+                                std::to_string(dim_v) + ", window " + std::to_string(window));
+    constexpr int WG = 256, G = kMlaG, W = kMlaWarp;
+    const int HG = n_heads / G;
+    const int64_t max_keys = window + (count ? id_cap : 0);
+    const int S = mla_splits(n_tokens, n_heads, max_keys);
+    const int64_t cmax = (max_keys + S - 1) / S;
+    if (dim % 8 != 0) throw core::DeviceError("hy4flash_mla_attn_q8: dim " + std::to_string(dim));
+    const int D = (int) dim, DV = dim_v, NDV = dim_v / 256, DH = (int) dim / 2, QS = (int) dim + 4;
+    const int R = rank, RP = rope, NG = R / HY4KV_Q8_GROUP;
+    const int64_t PW = DV + 2;
+    auto& qu = queue_for(stream);
+    qu.submit([&](sycl::handler& h) {
+        HyMlaAttnQ8 k{q, codes, scales, rope_tail, pos, ids, count, ring, id_cap, cmax, PW,
+                      n_heads, HG, S, window, D, DV, NDV, DH, QS, R, RP, NG, scale, scratch,
+                      sycl::local_accessor<float, 1>(sycl::range<1>((size_t) G * QS), h),
+                      sycl::local_accessor<float, 1>(sycl::range<1>((size_t) G * std::max<int64_t>(cmax, 1)), h),
+                      sycl::local_accessor<sycl::float4, 1>(sycl::range<1>((size_t) (WG / W) * (D / 4)), h)};
+        h.parallel_for(sycl::nd_range<1>((size_t) n_tokens * HG * S * WG, WG), k);
+    });
+    // the merge: identical to hy4flash_mla_attn
+    const auto ev2 = qu.submit([&](sycl::handler& h) {
+        h.parallel_for(sycl::nd_range<1>((size_t) n_tokens * n_heads * WG, WG), [=](sycl::nd_item<1> it) {
+            const int64_t th = (int64_t) it.get_group(0);
+            const int64_t t = th / n_heads;
+            const int hh = (int) (th % n_heads), hg = hh / G, g = hh % G;
+            const int lid = (int) it.get_local_id(0);
+            const int64_t p = pos[t];
+            const int64_t nk = p - sycl::max<int64_t>(0, p - window + 1) + 1 + (count ? count[t] : 0);
+            const int Se = mla_live_splits(nk, S);
+            const float sink = sinks[hh];
+            float m = sink;
+            for (int s = 0; s < Se; ++s) m = sycl::fmax(m, scratch[(((t * HG + hg) * S + s) * G + g) * PW + DV]);
+            float den = sycl::exp(sink - m);
+            for (int s = 0; s < Se; ++s) {
+                const float* pt = scratch + (((t * HG + hg) * S + s) * G + g) * PW;
+                den += pt[DV + 1] * sycl::exp(pt[DV] - m);
+            }
+            const float inv = 1.0f / den;
+            for (int d = lid; d < DV; d += WG) {
+                float o = 0.0f;
+                for (int s = 0; s < Se; ++s) {
+                    const float* pt = scratch + (((t * HG + hg) * S + s) * G + g) * PW;
+                    o += pt[d] * sycl::exp(pt[DV] - m);
+                }
+                out[th * D + d] = o * inv;
+            }
+        });
+    });
+    sync_if_needed(stream, ev2, "hy4flash_mla_attn_q8");
+}
+
+void ds41_sink_attn_q8(const float* q, const int8_t* codes, const uint16_t* scales, const uint16_t* rope_tail,
+                       int64_t ring, const int32_t* pos, int window, const int32_t* ids, const int32_t* count,
+                       int64_t id_cap, const float* sinks, float scale, int n_heads, int rank, int rope,
+                       int64_t n_tokens, float* out, void* stream) {
+    if (n_tokens <= 0) return;
+    const int64_t dim = rank + rope;
+    if (n_heads <= 0 || dim <= 0 || window <= 0 || ring < window || rank % HY4KV_Q8_GROUP != 0)
+        throw core::DeviceError("ds41_sink_attn_q8: heads, width, rank " + std::to_string(rank) +
+                                ", a window of " + std::to_string(window) + " in a ring of " +
+                                std::to_string(ring));
+    constexpr int WG = 256, WARP = 32;
+    const int64_t max_keys = window + (count ? id_cap : 0);
+    const int R = rank, RP = rope, NG = R / HY4KV_Q8_GROUP, D = (int) dim;
+    const auto event = queue_for(stream).submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> q_l(sycl::range<1>((size_t) dim), h);
+        sycl::local_accessor<float, 1> p_l(sycl::range<1>((size_t) std::max<int64_t>(max_keys, 1)), h);
+        h.parallel_for(sycl::nd_range<1>((size_t) n_tokens * n_heads * WG, WG),
+                       [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP)]] {
+            const auto grp = it.get_group();
+            const sycl::sub_group sg = it.get_sub_group();
+            const int64_t th = (int64_t) it.get_group(0);
+            const int64_t t = th / n_heads;
+            const int hh = (int) (th % n_heads);
+            const int lid = (int) it.get_local_id(0);
+            const int lane = (int) sg.get_local_linear_id(), sgi = (int) sg.get_group_linear_id();
+            const int n_sg = (int) sg.get_group_linear_range();
+            const float* qt = q + th * dim;
+            for (int d = lid; d < dim; d += WG) q_l[d] = qt[d];
+            sycl::group_barrier(it.get_group());
+            const int64_t p = pos[t];
+            const int64_t first = sycl::max<int64_t>(0, p - window + 1);
+            const int64_t nw = p - first + 1;
+            const int64_t nc = count ? count[t] : 0;
+            const int64_t nk = nw + nc;
+            const auto cell_of = [&](int64_t j) -> int64_t {
+                return j < nw ? ((first + j) % ring) : (int64_t) ids[t * id_cap + (j - nw)];
+            };
+            const auto dequant1 = [&](int64_t cell, int d) -> float {
+                if (d < R) return (float) codes[cell * R + d] * f32_from_f16(scales[cell * NG + d / HY4KV_Q8_GROUP]);
+                return f32_from_f16(rope_tail[cell * RP + (d - R)]);
+            };
+            for (int64_t j = sgi; j < nk; j += n_sg) {
+                const int64_t cell = cell_of(j);
+                float dot = 0.0f;
+                for (int d = lane; d < dim; d += WARP) dot += q_l[d] * dequant1(cell, d);
+                dot = sycl::reduce_over_group(sg, dot, sycl::plus<float>());
+                if (lane == 0) p_l[j] = dot * scale;
+            }
+            sycl::group_barrier(it.get_group());
+            const float sink = sinks[hh];
+            float m = sink;
+            for (int64_t j = lid; j < nk; j += WG) m = sycl::fmax(m, p_l[j]);
+            m = sycl::reduce_over_group(grp, m, sycl::maximum<float>());
+            float sum = 0.0f;
+            for (int64_t j = lid; j < nk; j += WG) {
+                const float e = sycl::exp(p_l[j] - m);
+                p_l[j] = e;
+                sum += e;
+            }
+            sum = sycl::reduce_over_group(grp, sum, sycl::plus<float>()) + sycl::exp(sink - m);
+            sycl::group_barrier(it.get_group());
+            const float inv = 1.0f / sum;
+            for (int d = lid; d < dim; d += WG) {
+                float acc = 0.0f;
+                for (int64_t j = 0; j < nk; ++j) acc += p_l[j] * dequant1(cell_of(j), d);
+                out[th * dim + d] = acc * inv;
+            }
+        });
+    });
+    sync_if_needed(stream, event, "ds41_sink_attn_q8");
+}
+
 void hy4flash_heads_gemv_q8_0(const void* w, bool rows, int64_t K, int64_t R, int64_t H, const float* x, int64_t xs_t,
                               int64_t xs_h, float* y, int64_t ys_t, int64_t ys_h, int64_t n_tokens, void* stream) {
     if (n_tokens <= 0) return;
@@ -716,6 +999,133 @@ void hy4flash_kv_store(const float* raw, const float* w, float eps, const int32_
             }
         });
     sync_if_needed(stream, event, "hy4flash_kv_store");
+}
+
+// ---- INT8 KV cache (design: docs/HY41FLASH_KV_INT8_DESIGN.md, Option B) ----
+
+void hy4flash_kv_store_q8(const float* raw, const float* w, float eps, const int32_t* pos, float freq_base,
+                          int8_t* codes, uint16_t* scales, uint16_t* rope_tail, int64_t ring, int64_t rank,
+                          int64_t rope, int64_t n_tokens, void* stream) {
+    if (n_tokens <= 0) return;
+    if (rope <= 0 || (rope & 1)) throw core::DeviceError("hy4flash_kv_store_q8: rope " + std::to_string(rope));
+    if (rank % HY4KV_Q8_GROUP != 0)
+        throw core::DeviceError("hy4flash_kv_store_q8: rank " + std::to_string(rank) + " not a multiple of " +
+                                std::to_string(HY4KV_Q8_GROUP));
+    constexpr int WG = 256;
+    const int64_t R = rank, Wd = rank + rope;
+    const int64_t NG = R / HY4KV_Q8_GROUP;   // scale groups per row
+    const float theta_scale = std::pow(freq_base, -2.0f / (float) rope);
+    const MRope mtab = mrope_for((int) rope);
+    const auto event = queue_for(stream).parallel_for(
+        sycl::nd_range<1>((size_t) n_tokens * WG, WG), [=](sycl::nd_item<1> it) {
+            const int64_t t = (int64_t) it.get_group(0);
+            const int lid = (int) it.get_local_id(0);
+            const float* r = raw + t * Wd;
+            const int64_t p = pos[t];
+            const int64_t cell = p % ring;
+            int8_t* c_out = codes + cell * R;
+            uint16_t* s_out = scales + cell * NG;
+            uint16_t* rp_out = rope_tail + cell * rope;
+            // RMSNorm over the rank content dims (same as hy4flash_kv_store)
+            float ss = 0.0f;
+            for (int64_t i = lid; i < R; i += WG) ss += r[i] * r[i];
+            ss = sycl::reduce_over_group(it.get_group(), ss, sycl::plus<float>());
+            const float inv = 1.0f / sycl::sqrt(ss / (float) R + eps);
+            // Quantize each group of 64 content dims: find max|x|, scale = fp16(max/127), code = clamp(rint(x/scale))
+            for (int64_t g = lid; g < NG; g += WG) {
+                const int64_t base = g * HY4KV_Q8_GROUP;
+                float amax = 0.0f;
+                for (int i = 0; i < HY4KV_Q8_GROUP; ++i) {
+                    const float v = r[base + i] * inv * w[base + i];
+                    amax = sycl::fmax(amax, sycl::fabs(v));
+                }
+                const uint16_t sbits = f16_from_f32(amax / 127.0f);
+                const float sf = f32_from_f16(sbits);
+                s_out[g] = sbits;
+                for (int i = 0; i < HY4KV_Q8_GROUP; ++i) {
+                    const float v = r[base + i] * inv * w[base + i];
+                    int q = 0;
+                    if (sf > 0.0f) {
+                        q = (int) sycl::rint(v / sf);
+                        q = q < -127 ? -127 : (q > 127 ? 127 : q);
+                    }
+                    c_out[base + i] = (int8_t) q;
+                }
+            }
+            // RoPE tail: same rotation as hy4flash_kv_store, stored as FP16
+            for (int64_t i = lid; i < rope / 2; i += WG) {
+                float ct, st;
+                rope_cs((float) mrope_pos(mtab, (int) p, (int) i), (int) (2 * i), theta_scale, ct, st);
+                const float x0 = r[R + 2 * i], x1 = r[R + 2 * i + 1];
+                rp_out[2 * i] = f16_from_f32(x0 * ct - x1 * st);
+                rp_out[2 * i + 1] = f16_from_f32(x0 * st + x1 * ct);
+            }
+        });
+    sync_if_needed(stream, event, "hy4flash_kv_store_q8");
+}
+
+void hy4flash_kv_dequant_q8(const int8_t* codes, const uint16_t* scales, const uint16_t* rope_tail,
+                            int64_t rank, int64_t rope, int64_t n_rows, float* out, void* stream) {
+    if (n_rows <= 0) return;
+    if (rank <= 0 || rank % HY4KV_Q8_GROUP != 0)
+        throw core::DeviceError("hy4flash_kv_dequant_q8: rank " + std::to_string(rank) + " not a multiple of " +
+                                std::to_string(HY4KV_Q8_GROUP));
+    const int64_t R = rank, NG = R / HY4KV_Q8_GROUP, W = R + rope;
+    const auto event = queue_for(stream).parallel_for(sycl::range<1>((size_t) (n_rows * W)), [=](sycl::id<1> id) {
+        const int64_t i = (int64_t) id[0];
+        const int64_t row = i / W, d = i % W;
+        if (d < R) {
+            const float s = f32_from_f16(scales[row * NG + d / HY4KV_Q8_GROUP]);
+            out[i] = (float) codes[row * R + d] * s;
+        } else {
+            out[i] = f32_from_f16(rope_tail[row * rope + (d - R)]);
+        }
+    });
+    sync_if_needed(stream, event, "hy4flash_kv_dequant_q8");
+}
+
+void hy4flash_gather_rows_q8(const int8_t* codes, const uint16_t* scales, const uint16_t* rope_tail,
+                             const int32_t* ids, int64_t n, int64_t rank, int64_t rope, float* out, void* stream) {
+    if (n <= 0) return;
+    if (rank <= 0 || rank % HY4KV_Q8_GROUP != 0)
+        throw core::DeviceError("hy4flash_gather_rows_q8: rank " + std::to_string(rank) + " not a multiple of " +
+                                std::to_string(HY4KV_Q8_GROUP));
+    const int64_t R = rank, NG = R / HY4KV_Q8_GROUP, W = R + rope;
+    if (rope % 4 == 0) {
+        const int64_t R4 = R / 4, W4 = W / 4;
+        const auto event = queue_for(stream).parallel_for(
+            sycl::range<2>((size_t) n, (size_t) W4), [=](sycl::id<2> id) {
+                const int64_t j = (int64_t) id[0], d4 = (int64_t) id[1];
+                const int64_t src = ids[j];
+                sycl::float4 v;
+                if (d4 < R4) {
+                    const int32_t p4 = *reinterpret_cast<const int32_t*>(codes + src * R + d4 * 4);
+                    const float sc =
+                        static_cast<float>(sycl::bit_cast<sycl::half>(scales[src * NG + (d4 >> 4)]));
+                    v = sycl::float4((float) (int8_t) (p4) * sc, (float) (int8_t) (p4 >> 8) * sc,
+                                     (float) (int8_t) (p4 >> 16) * sc, (float) (int8_t) (p4 >> 24) * sc);
+                } else {
+                    const auto h4 = *reinterpret_cast<const sycl::vec<sycl::half, 4>*>(
+                        rope_tail + src * rope + (d4 - R4) * 4);
+                    v = sycl::float4((float) h4[0], (float) h4[1], (float) h4[2], (float) h4[3]);
+                }
+                *reinterpret_cast<sycl::float4*>(out + (j * W4 + d4) * 4) = v;
+            });
+        sync_if_needed(stream, event, "hy4flash_gather_rows_q8");
+        return;
+    }
+    const auto event = queue_for(stream).parallel_for(sycl::range<1>((size_t) (n * W)), [=](sycl::id<1> id) {
+        const int64_t i = (int64_t) id[0];
+        const int64_t j = i / W, d = i % W;
+        const int64_t src = ids[j];
+        if (d < R) {
+            const float s = static_cast<float>(sycl::bit_cast<sycl::half>(scales[src * NG + d / HY4KV_Q8_GROUP]));
+            out[i] = (float) codes[src * R + d] * s;
+        } else {
+            out[i] = static_cast<float>(sycl::bit_cast<sycl::half>(rope_tail[src * rope + (d - R)]));
+        }
+    });
+    sync_if_needed(stream, event, "hy4flash_gather_rows_q8");
 }
 
 void hy4flash_q_tail(const float* q, const int32_t* pos, float freq_base, float* qf, int64_t heads, int64_t nope,

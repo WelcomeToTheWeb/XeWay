@@ -6,6 +6,22 @@ capability is incomplete or untested), `FAIL` (required and currently failing), 
 `N/A` (evidence-backed absence or agreed out-of-scope). `PARTIAL`, `FAIL` and `UNKNOWN` block the advertisement of the
 row they belong to and keep the optimization gate locked.
 
+**Update 2026-12-28 — XeWay Native pack built and smoke-run:** the GGUF rows below remain the record for the
+Unsloth/ISTA/AtomicChat GGUF artifacts. A GGUF-free XeWay Native pack was built from
+`intel-ai/DeepSeek-V4.1-Flash-1214-MXFP4-AutoRound` and staged in the private Hub repository
+`XeWay/DeepSeek-V4.1-Flash-1214-AutoRound-Native-MXFP4` revision
+`3baf8adde2083f10ca18f20168d1e1115ea3cece` (**501,312,262,954 B**). On `xeway-2.0.0` (engine SHA-256
+`eca3a8c996320470f65995455311b831c5d407b62088924165425da8ebe78dd4`, local SATA SSD, 32K context,
+`--mmap-experts --expert-cache auto --spec 0 --draft off`) the MXFP4 pack loaded and answered the short
+prompt with `Paris.` on **one** Arc Pro B70 (load 188.05 s; 18-token prompt TTFT 48.25 s; decode **0.368 tok/s**)
+and on **two** Arc Pro B70s (`--layer-split 20 --split-device 1`, load 302.09 s; TTFT 38.67 s; decode
+**0.367 tok/s**). The **3-card** layout (`--layer-split 13,26 --split-device 1,2`) became ready in 242–302 s
+but every first 18-token prompt failed with the engine's GPU-copy `watchdog_stall` (exit 3, no tokens),
+also with `--vram-reserve-mib 1024`; 3-card prompt-path support is open and unqualified. Derived
+INT4/INT3/INT2 tiers are being built and staged separately; no fixed quality probe, long-context needle, derived-tier
+runtime, GGUF 1214 run or Alchemist/smaller-VRAM run is recorded. Details and evidence:
+[`DEEPSEEK41_NATIVE_PACK.md`](DEEPSEEK41_NATIVE_PACK.md).
+
 **Where this record stands (2026-12-24):** phase 0 (contract) is written and phase 3 has started on the product side —
 the XeWay catalog, fetch plan, per-machine fit and config writer — while four engine rows are still open (`E1`-`E4`
 below).  No DeepSeek-V4.1-Flash-1214 file has been run on this machine: the smallest offered build is 217 GB (unsloth

@@ -123,11 +123,11 @@ class EngramAccounting(unittest.TestCase):
             self.assertEqual(s["bytes"], X.HY41FLASH_PINS[s["file"]][0])
 
     def test_unknown_and_unverified_artifacts_get_no_declaration(self):
-        for tier in ("IQ2_AH", "IQ2_CH", "Q3_K", "SPARK", "Q9_K_M"):
+        for tier in ("Q3_K", "Q9_K_M"):
             with self.subTest(tier=tier):
                 self.assertIsNone(X.mmap_accounting(self.e, tier))
-        self.assertEqual(list(X.HY41FLASH_MMAP), ["Q4_K_M"])     # SPARK is DGX Spark only: no Intel declaration
-        self.assertEqual(set(self.tiers), {"IQ2_AH", "IQ2_CH", "Q3_K", "Q4_K_M", "SPARK"})
+        self.assertEqual(list(X.HY41FLASH_MMAP), ["Q4_K_M"])
+        self.assertEqual(set(self.tiers), {"Q3_K", "Q4_K_M"})
 
     def test_invalid_present_declarations_raise(self):
         self.assertEqual(X.mmap_accounting(self.e, "Q4_K_M")["streamed"], TABLE)     # the shipped one holds
@@ -181,7 +181,7 @@ class EngramAccounting(unittest.TestCase):
         plain.pop("resident_streamed")
         again = {x["tier"]: x for x in X.hf_sizes(plain)}["Q4_K_M"]
         self.assertEqual(again["resident"], ARTIFACT)            # no opt-in: the whole artifact, exactly as before
-        for tier in ("IQ2_AH", "IQ2_CH", "Q3_K", "SPARK"):
+        for tier in ("Q3_K",):
             with self.subTest(tier=tier):
                 self.assertEqual(self.tiers[tier]["resident"], self.tiers[tier]["download"])
 

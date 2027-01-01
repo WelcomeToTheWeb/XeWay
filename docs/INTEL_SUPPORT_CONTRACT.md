@@ -1,5 +1,12 @@
 # Intel-only support contract
 
+> **Superseded 2026-12-30 (catalog consolidation):** the Qwen4-35B-A3B AutoRound catalog entries were merged into
+> ONE entry, `qwen4-35b-autoround-native`, offering tiers **MXFP4** (default), **INT3** and **INT2**. Retired from
+> the catalog: `qwen4-35b-autoround` (GGUF), `qwen4-35b-autoround-mxfp4-native`, `qwen4-35b-autoround-vllm`, and
+> the INT4 default tier / INT8-planned tile. This document remains the historical implementation and
+> qualification record; where it names a retired entry as a current catalog offering, the catalog in `xeway`
+> and the consolidated section in `MODELS.md` are authoritative.
+
 Status: **Phase 0 contract, frozen 2026-12-26.** This document defines what XeWay supports, how its Intel artifact
 tiers work, and what evidence a qualification or benchmark must carry. It is the root contract that model records and
 release gates refer to; it is not evidence that any particular model or hardware shape has been qualified.

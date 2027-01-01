@@ -4,6 +4,11 @@
 model goes through correctness bring-up, capability completion, and release qualification **before** performance
 optimization starts.
 
+This process covers both artifact tiers in [INTEL_SUPPORT_CONTRACT.md](INTEL_SUPPORT_CONTRACT.md): **Tier B GGUF**
+and **Tier A XeWay Native** (`kind: native`, `local_kind: native-pack`).  New Intel-native model work should target
+the XeWay Native Engine path in section 2A unless the capability contract records a specific reason for a GGUF-only
+or sidecar phase.
+
 This is a reusable process document.  The NemoChonk section at the end is a dated example, not a new benchmark or a
 claim about the currently running production server.
 
@@ -72,15 +77,131 @@ that fact; if a vision variant or mmproj exists, vision is an implementation row
 | XeWay surface | Catalog, template/config generation, CLI and TUI setup/review/status, router/API behavior, read-only console, and `MODELS.md`/`README.md` documentation. |
 | Reliability | Soak, stop/start/restart, update/rollback, missing or corrupt artifacts, resource exhaustion, and GPU-window restoration. |
 
+## 2A. XeWay Native Engine implementation path
+
+A XeWay Native model is not "a GGUF with a different extension."  It is a first-class **GGUF-free artifact** with a
+converter, manifest, engine loader, quantization contract, fit model, catalog/TUI entry, and release/qualification
+evidence.  Use the existing native families as precedents (`Qwen4`, `Qwen3.8-Flash-Next`, `NemoChonk`, `Hy4.1-Flash`,
+`DeepSeek-V4.1-Flash-1214`) and read
+[XEWAY_NATIVE_ENGINE_IMPLEMENTATION.md](XEWAY_NATIVE_ENGINE_IMPLEMENTATION.md),
+[INTEL_QUANTIZATION_PLAYBOOK.md](INTEL_QUANTIZATION_PLAYBOOK.md),
+[AUTOROUND4_NATIVE_FORMAT.md](AUTOROUND4_NATIVE_FORMAT.md),
+[NATIVE_TIERED_EXPERTS.md](NATIVE_TIERED_EXPERTS.md), and the model's native-pack record before coding.
+
+### 2A.1 Artifact and converter contract
+
+- **One source checkpoint, one family.** Every tensor, tokenizer, vision tower, drafter, and PLE/Engram table must
+  come from the pinned checkpoint revision (or be explicitly derived from that same checkpoint's own quantized
+  weights).  Record the upstream repo/revision/license and the reference implementation/version used for parity.
+  Never mix another model's weights, PLE table, tokenizer, or quantized experts into a pack.
+- **No GGUF weight or metadata shard** may be hidden in the native pack.  Choose and record the pack manifest format
+  (`xeway-native-auto-round-v1`, `xeway-native-plain-v1`, `xeway-native-nemochonk-v1`, or a new versioned format with
+  a reviewed contract):
+  - `xeway_model.json`: format/version, source repo/revision, architecture/geometry, config summary, quantization
+    recipe and tier plan, file inventory with bytes and SHA-256, and sidecar status (`mtp`, `vision`, `drafter`,
+    tokenizer).
+  - `model.meta`: text key/type/value metadata consumed by the engine's `XewayMetaView` / existing `read_*`
+    validators (same semantic geometry as the GGUF path, including layer/block counts, KV/indexer/Engram constants,
+    recurrent/attention pattern, and any architecture-specific fields).
+  - Dense/aux tensors: a self-contained native store (`dense.bin` + `index.txt` or `tensors.bin` + `tensors.txt`)
+    with canonical tensor names, exact shapes, engine type IDs, offsets, and alignment.
+  - Routed experts: `experts.bin` + `native_experts.txt` in the engine's xs1/xs3 layout, with one accepted native
+    format per layer/role (`AutoRound4/3/2/8`, `MXFP4`/`BlockX8`, `AutoRoundG64Rot128`, or a reviewed additive format ID).
+  - Streamed tables: PLE/Engram tables stored in their own native file or tensor store and explicitly marked
+    `streamed` in the manifest; their bytes must not be counted as resident VRAM/RAM unless the implementation
+    actually holds them resident.
+  - Optional sidecars: native `mtp-rt/` or `dfly/` drafter, native `vision.safetensors` or `vision.bin` + index,
+    and `tokenizer/` with the exact chat-template/tokenizer normalization rules.
+- **Quantization is an artifact gate, not a post-processing afterthought.** Preserve the source checkpoint's own
+  quantized experts where possible (for example lossless MXFP4 regrouping or AutoRound4's packed words + FP16 scale
+  per 128 values); any derived tier (INT3/INT2/INT8/Q8_0 dense/PLE) must state its source, group size, symmetric vs
+  affine rule, bit cost, and exact byte-size expectation.  Record the tier plan (e.g. `tools/tier_plans/*.json`) and
+  reject stale or mismatched plans.  Quantization quality is compared against the reference/GGUF baseline before a
+  tier is advertised as qualified.
+- **Converter deliverables:** add `tools/<model>_native.py` (or extend a shared converter), a synthetic-checkpoint
+  host test that writes a tiny pack without network/GPU, and a host C++/Python check that parses the pack's
+  `model.meta`, validates every tensor record, manifest size/SHA-256, expert blob byte counts, and round-trip
+  dequantization/parity for every new format ID.  The converter must support derived tiers from the base pack
+  without reading external weights; where a base/derived pack shares files locally, the staged upload must materialize
+  complete files (hardlinks/copies) so each prebuilt repo is self-contained.
+- **Large-checkpoint builds:** if the checkpoint and pack cannot coexist on the target disk, support streaming and
+  shard deletion (`--stream-shards --delete-shards` or equivalent) and gate disk use on
+  `pack_bytes + max_source_shard + headroom` (or the exact streaming minimum); never leave an unverified partial pack
+  advertised as ready.  Use local storage for qualification and record any network-storage fetch separately.
+
+### 2A.2 Engine loader and runtime contract
+
+- Route `model.meta` through the existing architecture validators (`XewayMetaView`, `read_*`) and reject geometry,
+  dtype/type, or missing-tensor mismatches at load time with explicit errors.
+- Wire `NativeTensorStore` / `WeightSource` into the dense/head/embedding/PLE/Engram readers and the existing
+  `open_experts()` / `ExpertSource` path into routed experts.  A native pack must load through the normal engine
+  command path without requiring a GGUF `--native` shard; keep any legacy GGUF compatibility path separate and
+  never silently select it for a native config.
+- Register every new tensor/expert format in the shared type/row registry, GPU decode/MMQ paths, CPU fallback,
+  layout validation, and the native parity test (CPU vs GPU vs reference) before advertising the tier.  New formats
+  are additive; existing family behavior must remain byte-identical unless a model record says otherwise.
+- Native sidecars must use the same server/API/vision/drafting paths as the rest of XeWay: `NativeHead`/draft loader
+  for MTP/DFly, native vision store/reader with the same dynamic vision loan rules, and the same tokenizer/template
+  normalization contract as the GGUF family.  If the architecture's split layout has sidecar placement constraints
+  (e.g. DFly targets must remain on the last split stage), encode and test that constraint in the layout/config
+  writer, not in a comment.
+- Every offered layout (`one`, `split`, `tensor` where the geometry has a TP build, `replicas`, `helper` where
+  supported) must be wired in config/layout selection, fit, and engine launch.  Tensor-parallel native packs use
+  the derived half packs/`native_pack_half.py` path; do not fake a tensor layout by falling back to a single-card
+  engine.
+- Release gating: family/catalog `needs` features in `BUILDINFO` (for example `hy4flash`, `nemochonk`,
+  `deepseek41`, `hy4flash-vision`) must match the engine/geometry build.  A release without the family's runner,
+  vision, or drafter feature must refuse before download/config/start, not after stopping another server.
+
+### 2A.3 Fit, memory accounting, and catalog/TUI integration
+
+- Add the family's memory model from the manifest, not from file size alone.  `model_need()` must expose at least:
+  dense/resident weight bytes, routed-expert bytes (separate when the runner supports VRAM/RAM/SSD spill),
+  streamed PLE/Engram bytes, KV/indexer/recurrent state per slot, fixed scratch/draft/vision overhead, conversation
+  cache, and reserves.  For `spill_experts` families split `dense.pool_bytes` from `experts.bytes`; for
+  non-spill families state whether experts are resident or streamed and account for each.
+- **Fit and tier metadata are required, never defaulted to zero.** Give every offered tier its `resident_bytes`
+  (or exact dense/expert split), `pack_bytes`, `size_bytes`, and native manifest geometry before install; derive the
+  same values from `xeway_model.json` once installed.  Uninstalled sizes must not report `0 GiB` or claim “fits on
+  1 card” based on missing metadata.  Verify the fit across 1..N cards and VRAM/RAM classes, including offload
+  tiers; prefer the fewest cards that hold all weights in VRAM, then least spill.
+- Keep the two unmeasured cases honest: runtime-unmeasured families use the artifact-bytes-only fit with
+  “runtime memory is unmeasured”; `memory_unknown` families show `?`/unmeasured rather than a runtime checkmark.
+  Documentation and UI must distinguish measured runtime fit from artifact-byte placement.
+- Add one XeWay Native catalog entry per family (not one per tier) with `author: "XeWay Native"`,
+  `kind: "native"`, `local: true`, `local_kind: "native-pack"`, `local`/`geometry`, default `tier`, `quants`, native
+  manifest fields, and per-tier **prebuilt repo + pinned revision** or converter/checkpoint source.  Planned tiers
+  are marked planned, never offered as downloadable.  Pin `native_pack.checkpoint_bytes`/`pack_bytes` and per-tier
+  sizes from the verified pack; update them from the real manifest in the same change that builds/freezes the pack.
+  Update catalog docs/model cards and tests for `local_sizes`/`hf_sizes`, missing-pack detection, prebuilt fetch,
+  derived-tier fetch, disk headroom, config writing, and vision/drafter toggles.
+- Config writers: emit the family's normal native config (`--pack`/`--native` pack directory, context/concurrency,
+  cache/offload flags, sidecars), copy tokenizer files beside the config, and never emit a GGUF shard flag when the
+  pack is native.  `xeway sizes`, `xeway list`, `xeway families`, the TUI cards/quants pane, and model cards must
+  agree on tier names, sizes, resident accounting, fit, and release gates.
+
+### 2A.4 Native qualification must include
+
+- manifest/file hashes and missing/corrupt/extra-file refusal;
+- synthetic converter tests plus byte-exact quant/dequant/parity checks for every new format and tier;
+- loader/metadata/geometry tests and logits/token parity against the reference/GGUF baseline on the frozen engine;
+- fit-accounting unit tests for dense/expert/PLE/Engram/draft/vision/cache terms across 1..8 cards and smaller/larger
+  VRAM/RAM shapes (labelled measured vs host-tested vs unmeasured);
+- native config/start/stop/restart, missing sidecar refusal, release-feature refusal, disk-headroom refusal, and
+  update/rollback behavior;
+- model-card, catalog, `MODELS.md`/`README.md`, CLI/TUI, and API parity for one family entry with tier tiles;
+- local-storage qualification evidence for every advertised quant/layout/context/concurrency corner, with the
+  identity fields in section 4.  A converter smoke or single token is Phase 2 evidence, never release qualification.
+
 ## 3. Implementation phases and exit gates
 
 | Phase | Work | Exit gate |
 |---|---|---|
 | **0. Contract** | Inventory the model and artifacts; choose the advertised capability matrix and target context/concurrency/layouts; write the acceptance tests. | Every row has an owner, target, and test.  Unknowns are resolved or explicitly block the affected advertisement. |
-| **1. Reference and artifacts** | Pin the reference implementation and model revision; inspect GGUF/config metadata; build a host/reference path; dump hidden states/logits and tokenizer behavior; account for all auxiliary artifacts and estimate memory. | Reference outputs are reproducible, artifact pins verify, and the implementation has a correctness oracle. |
-| **2. Correctness vertical slice** | Implement the model spec, loader, required kernels, tokenizer/template, prefill, and decode for one request.  Compare per-layer values and final logits against the reference; compare prompt-read and decode paths. | Short-prompt and decode parity pass, greedy output is repeatable, and known numerical differences are explained.  This is an internal milestone, not public support. |
-| **3. Capability completion** | Implement every contracted row across engine, server, config/catalog, CLI/TUI, and docs: context ladder, concurrency, modalities, layouts, quants, MTP, cache/restore, and product APIs. | Every contracted row passes on the integration build, or is evidence-backed N/A.  No required row remains PARTIAL, FAIL, or UNKNOWN.  Optimization tickets stay locked. |
-| **4. Release qualification** | Build the actual frozen release; install/configure through the normal XeWay path; run the full advertised matrix and reliability tests; verify docs and catalog match behavior. | The signed qualification report records PASS/N/A for every advertised row on the release binary.  No advertised capability requires a hidden prototype flag. |
+| **1. Reference and artifacts** | Pin the reference implementation and model revision; select the artifact route (section 2A for XeWay Native) and pack manifest/converter; inspect config/metadata; build a host/reference path; dump hidden states/logits and tokenizer behavior; account for all auxiliary artifacts (including streamed PLE/Engram and sidecars) and estimate memory. | Reference outputs are reproducible, artifact/manifest pins verify, and the implementation has a correctness oracle. |
+| **2. Correctness vertical slice** | Implement the model spec/loader, required kernels, tokenizer/template, prefill, and decode for one request; for native, implement `model.meta`/native-store/expert reader and converter synthetic tests.  Compare per-layer values and final logits against the reference; compare prompt-read and decode paths. | Short-prompt and decode parity pass, greedy output is repeatable, and known numerical differences are explained.  This is an internal milestone, not public support. |
+| **3. Capability completion** | Implement every contracted row across engine, server, config/catalog, CLI/TUI, native conversion/quant tiers, and docs: context ladder, concurrency, modalities, layouts, quants, MTP/cache/restore, sidecars, and product APIs. | Every contracted row passes on the integration build, or is evidence-backed N/A.  No required row remains PARTIAL, FAIL, or UNKNOWN.  Optimization tickets stay locked. |
+| **4. Release qualification** | Build the actual frozen release (including native engine/geometry builds and sidecars); stage/pin native packs and model cards where applicable; install/configure through the normal XeWay path; run the full advertised matrix and reliability tests; verify docs, catalog, and fit accounting match behavior. | The signed qualification report records PASS/N/A for every advertised row on the release binary.  No advertised capability requires a hidden prototype flag or an unpinned native pack. |
 | **5. Optimization** | Capture a full-capability baseline, profile, change one variable at a time, and A/B against that baseline with correctness, quality, and performance gates. | A measured improvement lands with parity evidence, updated docs in the same step, and a repeated qualification run. |
 | **6. Maintenance** | Requalify when the model, quant, engine, layout, context, concurrency, or modality support changes. | A regression reopens phase 3 or 4; the catalog and docs are corrected in the same change. |
 
@@ -113,10 +234,11 @@ experiment and must be labelled as such.
 
 The fit calculation must include more than weights and a single KV cache:
 
-- weights and quant-specific dense/expert copies;
+- weights and quant-specific dense/expert copies (for native packs: `dense.pool_bytes`, `experts.bytes`, and any
+  PLE/Engram table marked streamed);
 - KV and recurrent state per slot;
 - indexer/top-k state and attention scratch;
-- MTP/drafter state per slot;
+- MTP/drafter state per slot (including DFly/native sidecar targets);
 - vision encoder, media preprocessing, and media tokens;
 - prompt buffers, rollback/checkpoint state, and conversation cache;
 - per-card reserves, fragmentation, host RAM, and any disk/offload tier.
@@ -136,7 +258,8 @@ Copy this into the model's qualification report:
 - [ ] Supported hardware is Intel Arc only (Alchemist and Battlemage); advertised shapes follow
   [INTEL_SUPPORT_CONTRACT.md](INTEL_SUPPORT_CONTRACT.md), with measured vs. host-tested vs. unmeasured shapes labelled
   and scalable fit/layout logic for smaller and larger card/VRAM counts.
-- [ ] The artifact tier and runtime path are recorded (Tier A Intel-native safetensors, sidecar-first; or Tier B GGUF).
+- [ ] The artifact tier and runtime path are recorded (Tier A Intel-native: XeWay Native pack or vLLM-XPU sidecar; or
+  Tier B GGUF), with the native pack manifest/quantization contract and engine/geometry release recorded when applicable.
 - [ ] Every benchmark/qualification number records local storage (no CIFS/SMB/NFS) and the required identity fields
   from section 4; no NVIDIA/AMD support is claimed.
 - [ ] Every advertised artifact and quant is pinned, fetched, loaded, and tested; unsupported quants are not listed as supported.
@@ -150,6 +273,14 @@ Copy this into the model's qualification report:
 - [ ] Fresh install, normal `xeway` config generation, start/stop/restart, update, and rollback pass on the frozen release.
 - [ ] Soak and failure-injection tests pass; the production service is restored after each GPU window and `xeway status` is checked.
 - [ ] Catalog, templates, `MODELS.md`, `README.md`, and console/TUI claims match the tested behavior.
+- [ ] For XeWay Native models: the pack is GGUF-free, its manifest/source pins/per-file hashes and quantization
+  provenance verify, every derived tier comes only from the same checkpoint, and staged repos are self-contained.
+- [ ] For XeWay Native models: converter synthetic tests, native loader/metadata tests, expert/tensor format parity
+  tests, and fit accounting across dense/expert/PLE/Engram/draft/vision/cache terms pass for every offered tier,
+  including 1..N-card and Alchemist/Battlemage host-test coverage where not hardware-measured.
+- [ ] For XeWay Native models: prebuilt repo/revision pins, pack download/derived build, disk-headroom refusal,
+  missing/corrupt pack refusal, config writing, one family entry with tier tiles, and update/rollback behavior pass
+  through the normal XeWay CLI/TUI and are reflected in `xeway sizes`/`families` and docs.
 - [ ] No advertised capability depends on an undocumented environment variable or an unqualified prototype path.
 - [ ] The optimization backlog is still locked until every applicable box above is checked.
 
@@ -178,6 +309,10 @@ the row that motivated the change.
 
 This is a snapshot of the inspected tree on 2026-12-21, included to show how the gate prevents the current pattern.
 It is not a request to flip settings before the tests exist.
+
+> **Update:** NemoChonk also has a GGUF-free Tier A native-pack path (`docs/NEMOCHONK_NATIVE_PACK.md`).  Its pack,
+> converter, native loader, vision/quantization tiers, and remaining qualification items are examples of the
+> section 2A process, not a waiver of it.
 
 ### What is visible now
 
@@ -243,6 +378,23 @@ normal serving path still has untested state, memory, or modality gaps.
 | Catalog, template, CLI/TUI, router, and console |  |  |  |  |
 | Fresh install, update, rollback, and soak |  |  |  |  |
 | Documentation and advertised limits |  |  |  |  |
+
+For Tier A / XeWay Native models, attach these checks to the rows above rather than dropping them:
+
+- **Main artifacts and every offered quant:** native pack format/manifest, source pins, file hashes, converter
+  synthetic tests, quant provenance, and derived-tier same-checkpoint proof.
+- **Text prefill and decode parity:** native `model.meta`/geometry parsing, tensor/expert format registration and
+  CPU/GPU/reference parity.
+- **Each offered multi-GPU layout:** native config/layout writer, pack half/replica/helper support, and sidecar
+  target-layer constraints (for example DFly split placement).
+- **Native and advertised context / memory limits:** manifest-based dense/expert/PLE/Engram accounting, tier
+  `resident_bytes`/`pack_bytes`, fit across 1..N cards and VRAM/RAM shapes, and honest measured vs artifact-only
+  wording.
+- **Conversation cache and save/restore:** native config cache/save paths and cleanup/update behavior.
+- **Catalog, template, CLI/TUI, router, and console:** one native family entry with tier tiles, prebuilt repo/revision
+  pins, fetch/build disk gates, missing/corrupt pack refusal, and `xeway sizes`/TUI fit agreement.
+- **Fresh install, update, rollback, and soak:** native pack install/update/rollback and staged-pack integrity on
+  local storage.
 
 ## 9. Keeping the plan honest
 

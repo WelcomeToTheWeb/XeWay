@@ -19,8 +19,8 @@ as F8_E4M3 codes with F8_E8M0 scales per 32 values.  This converter writes:
 The source checkpoint is 510 GB and the base pack is about 500 GB; `--stream-shards` lets a downloader feed the
 safetensors shards in file order (waiting for each) while `--delete-shards` unlinks each shard as soon as its needed
 tensors are in the pack, so the disk holds the pack and only one shard at a time.  A derived INT tier can be built
-from an existing MXFP4 pack with `--from-pack` (its dense/PLE/tokenizer files are reused through symlinks), which
-needs no source checkpoint at all.
+from an existing MXFP4 pack with `--from-pack` (its dense/PLE/tokenizer files are reused through symlinks, with a
+hardlink or copy fallback on filesystems that do not support symlinks), which needs no source checkpoint at all.
 
 No GGUF weight or metadata shard is written and no other model's weights, quantization or Engram table are used.
 """
@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import errno
 import gc
 import hashlib
 import json
@@ -1154,7 +1155,16 @@ class PackWriter:
             dst = self.out / name
             if dst.exists() or dst.is_symlink():
                 dst.unlink()
-            os.symlink(src.resolve(), dst)
+            src = src.resolve()
+            try:
+                os.symlink(src, dst)
+            except OSError as e:
+                if e.errno not in (errno.EOPNOTSUPP, errno.EPERM, errno.ENOSYS, errno.EACCES):
+                    raise
+                try:
+                    os.link(src, dst)
+                except OSError:
+                    shutil.copyfile(src, dst)
         tok_src = base / "tokenizer"
         tok_dst = self.out / "tokenizer"
         if tok_src.is_dir():
@@ -1243,6 +1253,14 @@ class PackWriter:
         # Both joyai-llm and hy_v4 share the DeepSeek-V3 pre-tokenizer patterns; DeepSeek-V4.1 uses joyai-llm.
         tk.pre = "joyai-llm"
         tk.ignore_merges = ST.PRE_TYPES["joyai-llm"][1]
+        tpl = None
+        if (self.dir / "chat_template.jinja").is_file():
+            tpl = (self.dir / "chat_template.jinja").read_text(encoding="utf-8")
+        elif (self.dir / "tokenizer_config.json").is_file():
+            tc = json.loads((self.dir / "tokenizer_config.json").read_text(encoding="utf-8"))
+            if isinstance(tc.get("chat_template"), str):
+                tpl = tc["chat_template"]
+        A.promote_template_specials(tk, tpl)
         if len(tk.tokens) > self.vocab:
             raise ValueError(f"tokenizer vocab {len(tk.tokens)} exceeds model vocab_size {self.vocab}")
         for i in range(len(tk.tokens), self.vocab):
@@ -1256,16 +1274,6 @@ class PackWriter:
             v = cfg.get(field)
             if isinstance(v, int) and not isinstance(v, bool):
                 tk.special_ids[f"tokenizer.ggml.{key}_token_id"] = v
-        tpl_path = self.dir / "chat_template.jinja"
-        if not tpl_path.is_file():
-            tpl_path = self.dir / "tokenizer_config.json"
-        tpl = None
-        if (self.dir / "chat_template.jinja").is_file():
-            tpl = (self.dir / "chat_template.jinja").read_text(encoding="utf-8")
-        elif (self.dir / "tokenizer_config.json").is_file():
-            tc = json.loads((self.dir / "tokenizer_config.json").read_text(encoding="utf-8"))
-            if isinstance(tc.get("chat_template"), str):
-                tpl = tc["chat_template"]
         ST.write_bpe(tk, tok, tpl)
         files = sorted(p.name for p in tok.iterdir() if p.is_file())
         self.tokenizer_info = {"status": "ready", "dir": "tokenizer", "files": files}
@@ -1284,9 +1292,11 @@ class PackWriter:
                     rec["sha256"] = self.tensors_sha256
                 elif p.name == "experts.bin" and self.expert_sha256:
                     rec["sha256"] = self.expert_sha256
-                elif p.is_symlink() and man:
+                elif man:
+                    # Derived packs reuse the base dense/PLE files unchanged whether they were symlinked,
+                    # hardlinked or copied (a filesystem without symlink support gets the copy fallback).
                     for old in man.get("files") or []:
-                        if old.get("path") == p.name:
+                        if old.get("path") == p.name and old.get("bytes") == rec["bytes"]:
                             if old.get("sha256"):
                                 rec["sha256"] = old["sha256"]
                             break

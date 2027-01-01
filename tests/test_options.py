@@ -150,6 +150,36 @@ class Options(unittest.TestCase):
         self.assertEqual(X.preset_of(m)["options"]["prefill"], "2048")
         self.assertIn("options", X.PRESET_KEYS)
 
+    def test_low_power_wait_option(self):
+        m = self.model(["--pack", "/p"], par=1)
+        o = next(o for o in X.engine_options(m["cfg"]) if o["key"] == "low_power_wait")
+        self.assertEqual(o["accuracy"], "exact")
+        self.assertEqual(o["values"], [None, "all", "off"])
+        X.save_options(m, {"low_power_wait": "all"})
+        self.assertEqual(json.loads(self.path.read_text())["env"], {"XESTRATA_LOW_POWER_WAIT": "all"})
+        X.save_options(m, {"low_power_wait": None})
+        self.assertEqual(json.loads(self.path.read_text())["env"], {})
+
+    def test_l0_cards_parses_ip_version_and_xe_gen(self):
+        sample = json.dumps({
+            "ordinal": 0, "name": "Intel(R) Arc(TM) Pro B70 Graphics", "backend": "Level Zero",
+            "vendor_id": 0x8086, "device_id": 0xe223, "pci": "0000:0d:00.0",
+            "total_bytes": 32 << 30, "free_bytes": 30 << 30, "integrated": False,
+            "compute_units": 32, "arch": "", "ip_version": "20.2.0", "ip_version_raw": 0x05008000,
+            "xe_gen": "xe2",
+        }) + "\n"
+        fake_res = mock.Mock(stdout=sample, returncode=0)
+        saved_cache = list(X._L0_CACHE)
+        try:
+            X._L0_CACHE[:] = [0.0, None]
+            with mock.patch.object(X.subprocess, "run", return_value=fake_res):
+                cards = X.l0_cards(max_age=0.0)
+            self.assertEqual(len(cards), 1)
+            self.assertEqual(cards[0]["ip_version"], "20.2.0")
+            self.assertEqual(cards[0]["xe_gen"], "xe2")
+        finally:
+            X._L0_CACHE[:] = saved_cache
+
 
 if __name__ == "__main__":
     unittest.main()

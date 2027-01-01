@@ -286,17 +286,17 @@ class Hy41FlashIntegration(unittest.TestCase):
         self.assertIn("xeway-hyflash41-fetch.service", contract)
         self.assertIn("2026-12-25T02:25:50.262176+00:00", contract)
 
-    def test_all_five_builds_and_exact_nine_files_are_pinned(self):
-        self.assertEqual(set(self.tiers), {"IQ2_AH", "IQ2_CH", "Q3_K", "Q4_K_M", "SPARK"})
+    def test_the_two_offered_builds_and_exact_four_files_are_pinned(self):
+        self.assertEqual(set(self.tiers), {"Q3_K", "Q4_K_M"})
         found = {f["path"]: f for t in self.tiers.values() for f in t["files"]}
         self.assertEqual(set(found), set(X.HY41FLASH_PINS))
-        self.assertEqual(len(found), 9)
+        self.assertEqual(len(found), 4)
         for name, (size, sha) in X.HY41FLASH_PINS.items():
             self.assertEqual((found[name]["size"], found[name]["sha256"]), (size, sha))
         for tier, t in self.tiers.items():
             self.assertEqual(t["download"], sum(f["size"] for f in t["files"]))
             self.assertFalse(t["known"])
-            expected_status = "qualified" if tier == "Q4_K_M" else "static" if tier == "Q3_K" else "blocked"
+            expected_status = "qualified" if tier == "Q4_K_M" else "static"
             self.assertEqual(t["capability"]["status"], expected_status)
         self.assertTrue(all(revision == X.HY41FLASH_REVISION for _repo, _refresh, revision in self.calls))
         url = X.hf_url(self.e["repo"], "Hy4.1-flash-Q4_K_M-00001-of-00002.gguf", self.e["revision"])
@@ -792,7 +792,7 @@ class Hy41FlashIntegration(unittest.TestCase):
     def test_stale_readme_names_and_projector_are_not_discovered(self):
         found = {f["path"] for t in self.tiers.values() for f in t["files"]}
         self.assertTrue(set(STALE_NAMES).isdisjoint(found))
-        self.assertIn("IQ2_CH", self.tiers)       # the stale README omits this live build
+        self.assertEqual(set(self.tiers), {"Q3_K", "Q4_K_M"})   # removed IQ2/SPARK builds are not discovered
         self.assertFalse(self.e.get("vision"))
         self.assertNotIn("mmproj", self.e)
         cfg = {"arch": "hy_v4_flash", "xeway": {"family": self.e["family"]}}
@@ -805,69 +805,78 @@ class Hy41FlashIntegration(unittest.TestCase):
         img_bin.write_bytes(b"#!/bin/sh\n")
         self.assertEqual(X.images_supported(cfg, self.e), "")
 
-    def test_blocked_builds_cannot_fetch_or_write_config(self):
-        for tier in ("IQ2_AH", "IQ2_CH", "SPARK"):
-            with self.subTest(tier=tier):
-                t = self.tiers[tier]
-                with mock.patch.object(X, "fetch_plan", side_effect=AssertionError("fetch planned")):
-                    self.assertIsNone(X.fetch(self.e, t, say=lambda _s: None))
-                with mock.patch.object(X, "template_for", side_effect=AssertionError("template selected")):
-                    self.assertIsNone(X.write_config(self.e, t, say=lambda _s: None))
-                self.assertIn("UNVERIFIED", X.capability_error(self.e, t))
-                forged = dict(t, capability={"status": "static", "reason": ""})
-                self.assertIn("UNVERIFIED", X.capability_error(self.e, forged))
-                with mock.patch.object(X, "fetch_plan", side_effect=AssertionError("fetch planned")):
-                    self.assertIsNone(X.fetch(self.e, forged, say=lambda _s: None))
-                with mock.patch.object(X, "template_for", side_effect=AssertionError("template selected")):
-                    self.assertIsNone(X.write_config(self.e, forged, say=lambda _s: None))
+    def test_blocked_tiers_cannot_fetch_or_write_config(self):
+        blocked_cap = {"status": "blocked", "about": "Discovery only; test gate",
+                       "reason": "BF16 ordinary trunk projections are refused by the host static gate; runtime support is UNVERIFIED"}
+        caps = {**self.e["capabilities"], "IQ2_AH": blocked_cap}
+        t = dict(self.tiers["Q3_K"], tier="IQ2_AH", label="IQ2_AH",
+                 id="xeway-hy41flash-angelslim-iq2-ah", capability=blocked_cap)
+        with mock.patch.dict(self.e, {"capabilities": caps}):
+            with mock.patch.object(X, "fetch_plan", side_effect=AssertionError("fetch planned")):
+                self.assertIsNone(X.fetch(self.e, t, say=lambda _s: None))
+            with mock.patch.object(X, "template_for", side_effect=AssertionError("template selected")):
+                self.assertIsNone(X.write_config(self.e, t, say=lambda _s: None))
+            self.assertIn("UNVERIFIED", X.capability_error(self.e, t))
+            forged = dict(t, capability={"status": "static", "reason": ""})
+            self.assertIn("UNVERIFIED", X.capability_error(self.e, forged))
+            with mock.patch.object(X, "fetch_plan", side_effect=AssertionError("fetch planned")):
+                self.assertIsNone(X.fetch(self.e, forged, say=lambda _s: None))
+            with mock.patch.object(X, "template_for", side_effect=AssertionError("template selected")):
+                self.assertIsNone(X.write_config(self.e, forged, say=lambda _s: None))
         unknown = dict(self.tiers["Q4_K_M"], tier="Q9_K_M", capability={"status": "static", "reason": ""})
         self.assertIn("could not be verified", X.capability_error(self.e, unknown))
 
     def test_blocked_configs_cannot_plan_or_start(self):
-        spark = self.tiers["SPARK"]
-        native = spark["dir"] / spark["files"][0]["name"]
+        blocked_cap = {"status": "blocked", "about": "Discovery only; test gate",
+                       "reason": "test-blocked; runtime support is UNVERIFIED"}
+        native, pins = self.tiny_pinned_native("Q3_K", b"tiny blocked Q3_K capability control")
+        caps = {**self.e["capabilities"], "Q3_K": blocked_cap}
         catalog_cfg = {"exe": self.feature_exe,
                        "args": ["--native", str(native), "--max-context", "32768"],
-                       "xeway": {"family": self.e["family"], "hf": {"tier": "SPARK"}}}
+                       "xeway": {"family": self.e["family"], "hf": {"tier": "Q3_K"}}}
         recorded_cfg = {"exe": self.feature_exe, "args": ["--native", str(native)],
                         "xeway": {"family": self.e["family"],
-                                  "capability": {"status": "blocked", "detail": "SPARK is blocked"}}}
+                                  "capability": {"status": "blocked", "detail": "Q3_K is blocked"}}}
         handwritten_cfg = {"exe": self.feature_exe, "args": ["--native", str(native)]}
         malformed_cfg = {"exe": self.feature_exe, "args": ["--native", str(native)],
                          "xeway": "hand-written metadata"}
         conflicting_tier_cfg = {"exe": self.feature_exe, "args": ["--native", str(native)],
-                                "xeway": {"family": self.e["family"], "hf": {"tier": "Q3_K"},
+                                "xeway": {"family": self.e["family"], "hf": {"tier": "Q4_K_M"},
                                           "capability": {"status": "static", "runtime_support": "UNVERIFIED"}}}
         conflicting_family_cfg = {"exe": self.feature_exe, "args": ["--native", str(native)],
                                   "xeway": {"family": "swift", "hf": {"tier": "Q4_K_M"}}}
-        for cfg in (catalog_cfg, recorded_cfg, handwritten_cfg, malformed_cfg,
-                    conflicting_tier_cfg, conflicting_family_cfg):
-            with self.subTest(config=cfg):
-                m = {"id": spark["id"], "path": str(self.root / "configs" / f"{spark['id']}.json"), "cfg": cfg}
-                self.assertTrue(X.config_capability_error(m))
-                with mock.patch.object(X, "servers", side_effect=AssertionError("server discovery")):
-                    plan = X.start_plan(m)
-                self.assertIn("discovery only", plan["error"])
-                with mock.patch.object(X, "_lock", side_effect=AssertionError("start lock")), \
-                        mock.patch.object(X, "follow_release", side_effect=AssertionError("release change")), \
-                        mock.patch.object(X, "launch", side_effect=AssertionError("GPU launch")):
-                    self.assertFalse(X.start(m, say=lambda _s: None))
-        unknown_native = native.with_name("Hy4.1-flash-Q9_K_M-00001-of-00002.gguf")
-        unknown_cfg = {"exe": self.feature_exe, "args": ["--native", str(unknown_native)],
-                       "xeway": {"family": self.e["family"]}}
-        self.assertIn("could not be verified", X.config_capability_error({"id": "unknown", "cfg": unknown_cfg}))
-        static_native, pins = self.tiny_pinned_native("Q3_K", b"tiny static Q3_K capability control")
+        with pins, mock.patch.dict(self.e, {"capabilities": caps}):
+            for cfg in (catalog_cfg, recorded_cfg, handwritten_cfg, malformed_cfg,
+                        conflicting_tier_cfg, conflicting_family_cfg):
+                with self.subTest(config=cfg):
+                    m = {"id": "blocked", "path": str(self.root / "configs" / "blocked.json"), "cfg": cfg}
+                    self.assertTrue(X.config_capability_error(m))
+                    with mock.patch.object(X, "servers", side_effect=AssertionError("server discovery")):
+                        plan = X.start_plan(m)
+                    self.assertIn("discovery only", plan["error"])
+                    with mock.patch.object(X, "_lock", side_effect=AssertionError("start lock")), \
+                            mock.patch.object(X, "follow_release", side_effect=AssertionError("release change")), \
+                            mock.patch.object(X, "launch", side_effect=AssertionError("GPU launch")):
+                        self.assertFalse(X.start(m, say=lambda _s: None))
+            unknown_native = native.with_name("Hy4.1-flash-Q9_K_M-00001-of-00002.gguf")
+            unknown_cfg = {"exe": self.feature_exe, "args": ["--native", str(unknown_native)],
+                           "xeway": {"family": self.e["family"]}}
+            self.assertIn("could not be verified", X.config_capability_error({"id": "unknown", "cfg": unknown_cfg}))
+        static_native, static_pins = self.tiny_pinned_native("Q4_K_M", b"tiny static Q4_K_M capability control")
         static_cfg = {"exe": self.feature_exe, "args": ["--native", str(static_native)],
-                      "xeway": {"family": self.e["family"], "hf": {"tier": "Q3_K"}}}
-        with pins:
+                      "xeway": {"family": self.e["family"], "hf": {"tier": "Q4_K_M"}}}
+        with static_pins:
             self.assertEqual(X.config_capability_error({"id": "static", "cfg": static_cfg}), "")
 
     def test_pinned_capability_aliases_use_content_not_pathnames(self):
-        spark_name = self.tiers["SPARK"]["files"][0]["name"]
+        q3_name = self.tiers["Q3_K"]["files"][0]["name"]
         safe_name = self.tiers["Q4_K_M"]["files"][0]["name"]
         blocked_bytes, safe_bytes = b"A" * 64, b"B" * 64
-        pins = {spark_name: (len(blocked_bytes), hashlib.sha256(blocked_bytes).hexdigest()),
+        pins = {q3_name: (len(blocked_bytes), hashlib.sha256(blocked_bytes).hexdigest()),
                 safe_name: (len(safe_bytes), hashlib.sha256(safe_bytes).hexdigest())}
+        blocked_cap = {"status": "blocked", "about": "Discovery only; test gate",
+                       "reason": "test-blocked; runtime support is UNVERIFIED"}
+        caps = {**self.e["capabilities"], "Q3_K": blocked_cap}
 
         def artifact(folder: str, name: str, payload: bytes | None = None, source: Path | None = None,
                      symlink: bool = False) -> Path:
@@ -881,28 +890,28 @@ class Hy41FlashIntegration(unittest.TestCase):
                 path.write_bytes(payload)
             return path
 
-        blocked = artifact("blocked-source", spark_name, blocked_bytes)
+        blocked = artifact("blocked-source", q3_name, blocked_bytes)
         blocked_aliases = [blocked,
                            artifact("blocked-hardlink", safe_name, source=blocked),
                            artifact("blocked-symlink", safe_name, source=blocked, symlink=True)]
         safe = artifact("safe-source", safe_name, safe_bytes)
         safe_aliases = [safe,
-                        artifact("safe-hardlink", spark_name, source=safe),
-                        artifact("safe-symlink", spark_name, source=safe, symlink=True)]
+                        artifact("safe-hardlink", q3_name, source=safe),
+                        artifact("safe-symlink", q3_name, source=safe, symlink=True)]
 
         def cfg(native: Path, tier: str) -> dict:
             return {"exe": self.feature_exe, "arch": "hy_v4_flash",
                     "args": ["--native", str(native)],
                     "xeway": {"family": self.e["family"], "hf": {"tier": tier}}}
 
-        with mock.patch.dict(self.e, {"pin": pins}):
-            blocked_gates = [X.config_capability_error({"id": "blocked-alias", "cfg": cfg(path, "SPARK")})
+        with mock.patch.dict(self.e, {"pin": pins, "capabilities": caps}):
+            blocked_gates = [X.config_capability_error({"id": "blocked-alias", "cfg": cfg(path, "Q3_K")})
                              for path in blocked_aliases]
             self.assertTrue(all(blocked_gates))
             self.assertEqual(len(set(blocked_gates)), 1)  # the pathname cannot change the content decision
-            self.assertIn("NVFP4", blocked_gates[0])
+            self.assertIn("test-blocked", blocked_gates[0])
             for path in blocked_aliases:
-                m = {"id": "blocked-alias", "cfg": cfg(path, "SPARK")}
+                m = {"id": "blocked-alias", "cfg": cfg(path, "Q3_K")}
                 with mock.patch.object(X, "servers", side_effect=AssertionError("server discovery")):
                     self.assertIn("discovery only", X.start_plan(m)["error"])
                 with mock.patch.object(X, "_lock", side_effect=AssertionError("start lock")), \
@@ -914,7 +923,7 @@ class Hy41FlashIntegration(unittest.TestCase):
                           for path in safe_aliases]
             self.assertEqual(safe_gates, ["", "", ""])  # valid bytes stay valid under every alias name
             self.assertIn("conflicts with native artifact tier",
-                          X.config_capability_error({"id": "tier-conflict", "cfg": cfg(safe, "SPARK")}))
+                          X.config_capability_error({"id": "tier-conflict", "cfg": cfg(safe, "Q3_K")}))
             unknown = artifact("unknown", safe_name, b"C" * 64)
             self.assertIn("could not be verified",
                           X.config_capability_error({"id": "unknown-pin", "cfg": cfg(unknown, "Q4_K_M")}))
@@ -925,8 +934,8 @@ class Hy41FlashIntegration(unittest.TestCase):
                 self.assertIn("could not be verified",
                               X.config_capability_error({"id": "unreadable", "cfg": cfg(safe, "Q4_K_M")}))
 
-            q3_name = self.tiers["Q3_K"]["files"][0]["name"]
-            ambiguous_pins = {q3_name: (len(safe_bytes), hashlib.sha256(safe_bytes).hexdigest()),
+            q3_name_alt = self.tiers["Q3_K"]["files"][0]["name"]
+            ambiguous_pins = {q3_name_alt: (len(safe_bytes), hashlib.sha256(safe_bytes).hexdigest()),
                               safe_name: (len(safe_bytes), hashlib.sha256(safe_bytes).hexdigest())}
             with mock.patch.dict(self.e, {"pin": ambiguous_pins}):
                 self.assertIn("could not be verified",
@@ -937,17 +946,19 @@ class Hy41FlashIntegration(unittest.TestCase):
             self.assertEqual(X.config_capability_error({"id": "generic", "cfg": generic}), "")
 
     def test_hy41_content_screen_is_independent_of_pathname_and_context(self):
-        spark_name = self.tiers["SPARK"]["files"][0]["name"]
+        blocked_name = self.tiers["Q3_K"]["files"][0]["name"]
         safe_name = self.tiers["Q4_K_M"]["files"][0]["name"]
         second_names = [name for name in X.HY41FLASH_PINS if "00002-of-00002.gguf" in name]
         blocked_bytes, safe_bytes, shared_bytes = b"B" * 64, b"S" * 64, b"H" * 64
-        pins = {spark_name: (64, hashlib.sha256(blocked_bytes).hexdigest()),
+        pins = {blocked_name: (64, hashlib.sha256(blocked_bytes).hexdigest()),
                 safe_name: (64, hashlib.sha256(safe_bytes).hexdigest())}
         pins.update({name: (64, hashlib.sha256(shared_bytes).hexdigest()) for name in second_names})
+        blocked_cap = {"status": "blocked", "about": "Discovery only; test gate",
+                       "reason": "test-blocked; runtime support is UNVERIFIED"}
         generic_name = "NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL.gguf"
         cases = (
-            ("unknown-no-metadata", "renamed.gguf", blocked_bytes, None, None, "NVFP4"),
-            ("generic-no-metadata", generic_name, blocked_bytes, None, None, "NVFP4"),
+            ("unknown-no-metadata", "renamed.gguf", blocked_bytes, None, None, "test-blocked"),
+            ("generic-no-metadata", generic_name, blocked_bytes, None, None, "test-blocked"),
             ("generic-declared", generic_name, blocked_bytes, {"family": "nemochonk-unsloth"}, None, "conflicts"),
             ("unknown-generic-arch", "renamed.gguf", blocked_bytes, None, "nemochonk", "conflicts"),
             ("generic-shared-second", generic_name, shared_bytes, None, None, "could not be verified"),
@@ -965,7 +976,7 @@ class Hy41FlashIntegration(unittest.TestCase):
                 self.assertFalse(X.start(m, say=lambda _s: None))
             return gate
 
-        with mock.patch.dict(self.e, {"pin": pins}):
+        with mock.patch.dict(self.e, {"pin": pins, "capabilities": {**self.e["capabilities"], "Q3_K": blocked_cap}}):
             for label, filename, payload, xp, arch, expected in cases:
                 with self.subTest(label=label):
                     native = self.root / "contexts" / label / filename
@@ -978,11 +989,11 @@ class Hy41FlashIntegration(unittest.TestCase):
                         cfg["arch"] = arch
                     self.assertIn(expected, refused({"id": label, "cfg": cfg}))
 
-            blocked = self.root / "contexts" / spark_name
+            blocked = self.root / "contexts" / blocked_name
             blocked.write_bytes(blocked_bytes)
             blocked_cfg = {"exe": self.feature_exe, "arch": "hy_v4_flash",
                            "args": ["--native", str(blocked)]}
-            self.assertIn("NVFP4", refused({"id": "blocked-control", "cfg": blocked_cfg}))
+            self.assertIn("test-blocked", refused({"id": "blocked-control", "cfg": blocked_cfg}))
 
             for label, filename, xp in (("valid-hy-name", safe_name,
                                           {"family": self.e["family"], "hf": {"tier": "Q4_K_M"}}),
@@ -1025,9 +1036,9 @@ class Hy41FlashIntegration(unittest.TestCase):
 
     def test_duplicate_scalar_args_fail_before_start_boundaries(self):
         safe = self.tiers["Q4_K_M"]
-        blocked = self.tiers["SPARK"]
+        other = self.tiers["Q3_K"]
         safe_native = str(safe["dir"] / safe["files"][0]["name"])
-        blocked_native = str(blocked["dir"] / blocked["files"][0]["name"])
+        blocked_native = str(other["dir"] / other["files"][0]["name"])
         for first, second in ((safe_native, blocked_native), (blocked_native, safe_native)):
             with self.subTest(first=first, second=second):
                 cfg = {"exe": self.feature_exe, "arch": "hy_v4_flash",
@@ -2299,16 +2310,19 @@ class Hy41FlashIntegration(unittest.TestCase):
                             self.assertTrue(error, (layout, gpus))
 
     def test_blocked_tui_quant_has_no_card_or_finish_path(self):
-        t = self.tiers["IQ2_AH"]
-        fit = M.quant_fit(X, self.e, t, host(2))
-        self.assertEqual((fit["sym"], fit["gpus"]), ("no", 0))
-        wz = object.__new__(M.Wizard)
-        wz.X, wz.e, wz.m, wz.t = X, self.e, None, t
-        wz.f, wz.host, wz.cards, wz.snaps = {"name": ""}, host(2), [], []
-        wz.go = lambda _step: None
-        wz.take_quant(t)
-        self.assertEqual(wz.f["gpus"], 0)
-        self.assertIn("discovery only", wz.check())
+        blocked_cap = {"status": "blocked", "about": "Discovery only; test gate",
+                       "reason": "test-blocked; runtime support is UNVERIFIED"}
+        t = dict(self.tiers["Q3_K"], capability=blocked_cap)
+        with mock.patch.dict(self.e, {"capabilities": {**self.e["capabilities"], "Q3_K": blocked_cap}}):
+            fit = M.quant_fit(X, self.e, t, host(2))
+            self.assertEqual((fit["sym"], fit["gpus"]), ("no", 0))
+            wz = object.__new__(M.Wizard)
+            wz.X, wz.e, wz.m, wz.t = X, self.e, None, t
+            wz.f, wz.host, wz.cards, wz.snaps = {"name": ""}, host(2), [], []
+            wz.go = lambda _step: None
+            wz.take_quant(t)
+            self.assertEqual(wz.f["gpus"], 0)
+            self.assertIn("discovery only", wz.check())
 
     def test_unmeasured_family_advertises_no_batch_or_modality(self):
         features = dict(M.features(X, self.e))

@@ -473,9 +473,26 @@ class TokenizerHelpers(unittest.TestCase):
         tk.special_ids = {"<think>": 1, "</think>": 2, "<unused>": 3}
         got = A.promote_template_specials(tk, "<think>x</think>")
         self.assertEqual(got, ["<think>", "</think>"])
-        self.assertEqual(tk.token_types, [1, 3, 3, 1])
+        self.assertEqual(tk.token_types, [1, 4, 4, 1])
         self.assertEqual(A.promote_template_specials(tk, None), [])
-        self.assertEqual(tk.token_types, [1, 3, 3, 1])
+        self.assertEqual(tk.token_types, [1, 4, 4, 1])
+
+    def test_promote_template_specials_expands_jinja_format_vars(self):
+        class T:
+            pass
+        tk = T()
+        tk.tokens = ["a", "<tool_call:opensource>", "</tool_call:opensource>", "<arg_key:opensource>", "<unused>"]
+        tk.token_types = [1, 1, 1, 1, 1]
+        tk.special_ids = {t: i for i, t in enumerate(tk.tokens) if i > 0}
+        tmpl = (
+            "{%- set HYTK = ':opensource' %}\n"
+            "{%- set toolcall_begin_token = '<tool_call{}>'.format(HYTK) %}\n"
+            "{%- set toolcall_end_token = '</tool_call{}>'.format(HYTK) %}\n"
+            "{%- set argkey_begin_token = '<arg_key{}>'.format(HYTK) %}\n"
+        )
+        got = A.promote_template_specials(tk, tmpl)
+        self.assertEqual(got, ["<tool_call:opensource>", "</tool_call:opensource>", "<arg_key:opensource>"])
+        self.assertEqual(tk.token_types, [1, 4, 4, 4, 1])
 
 
 class PackBuild(unittest.TestCase):
@@ -1087,6 +1104,88 @@ class NativePackBuild(PackBuild):
         order = list(qr)
         for prev, nxt in zip(order, order[1:]):
             self.assertEqual(int(qr[nxt][5]), (int(qr[prev][5]) + int(qr[prev][6]) + 63) // 64 * 64)
+
+    def test_qwen38_mixed_int3_int2_tier_plans(self):
+        plans_dir = ROOT / "tools" / "tier_plans"
+        boundary = {0, 1, 46, 47}
+        interior_qsa = {3, 7, 11, 15, 19, 23, 27, 31, 35, 39, 43}
+        # Qwen3.8-Flash-Next geometry: 48 layers, 512 experts, 2560x640 gate/up and 640x2560 down
+        mxfp4_plan = N.load_expert_tier_plan(plans_dir / "qwen38-flash-next-autoround-mxfp4.json", 48)
+        mxfp4_total = 0
+        for layer in range(48):
+            f = mxfp4_plan["formats"][layer]
+            self.assertEqual((f["gate"], f["up"], f["down"]), ("Mxfp4", "Mxfp4", "Mxfp4X4"))
+            mxfp4_total += (N.expert_matrix_bytes(f["gate"], 2560, 640)
+                            + N.expert_matrix_bytes(f["up"], 2560, 640)
+                            + N.expert_matrix_bytes(f["down"], 640, 2560)) * 512
+        self.assertEqual(mxfp4_total, 64_172_851_200)
+
+        for fname, primary, prot_gu, prot_d, want_experts_bytes in (
+            ("qwen38-flash-next-autoround-int3.json", "AutoRound3", "Mxfp4", "Mxfp4X4", 51_485_081_600),
+            ("qwen38-flash-next-autoround-int2.json", "AutoRound2", "AutoRound3", "AutoRound3", 36_385_587_200),
+        ):
+            plan = N.load_expert_tier_plan(plans_dir / fname, 48)
+            fmts = plan["formats"]
+            self.assertEqual(len(fmts), 48)
+            total = 0
+            for layer in range(48):
+                g, u, d = fmts[layer]["gate"], fmts[layer]["up"], fmts[layer]["down"]
+                self.assertEqual(g, u, f"{fname} layer {layer}: gate/up should stay matched for xs1")
+                if layer in boundary:
+                    self.assertEqual((g, u, d), (prot_gu, prot_gu, prot_d), f"{fname} layer {layer}")
+                elif layer in interior_qsa:
+                    self.assertEqual((g, u, d), (primary, primary, prot_d), f"{fname} layer {layer}")
+                else:
+                    self.assertEqual((g, u, d), (primary, primary, primary), f"{fname} layer {layer}")
+                total += (N.expert_matrix_bytes(g, 2560, 640)
+                          + N.expert_matrix_bytes(u, 2560, 640)
+                          + N.expert_matrix_bytes(d, 640, 2560)) * 512
+            self.assertEqual(total, want_experts_bytes, fname)
+
+        # Verify Mxfp4X4 BlockX4 regrouping matches mxfp4_dequant_rows on a 640-wide matrix.
+        rng = np.random.default_rng(13)
+        p = rng.integers(0, 256, size=(8, 320), dtype=np.uint8)
+        s = rng.integers(120, 134, size=(8, 20), dtype=np.uint8)
+        x4 = N.mxfp4_packed_to_blocks_x4(p, s)
+        self.assertEqual(x4.shape, (8, 5 * 68))
+        dec = N.mxfp4_dequant_rows(p, s)
+        self.assertEqual(dec.shape, (8, 640))
+        # Decode BlockX4 manually and confirm bit-exact match against mxfp4_dequant_rows.
+        x4v = x4.reshape(8, 5, 68)
+        rec = np.empty((8, 640), dtype=np.float32)
+        for b in range(5):
+            e_sc = np.ldexp(np.float32(1.0), x4v[:, b, :4].astype(np.int32) - 127)
+            qs = x4v[:, b, 4:].reshape(8, 4, 16)
+            for i in range(4):
+                lo = N._MXFP4_E2M1_LUT[qs[:, i, :] & 0x0F] * e_sc[:, i:i + 1]
+                hi = N._MXFP4_E2M1_LUT[qs[:, i, :] >> 4] * e_sc[:, i:i + 1]
+                rec[:, b * 128 + i * 32:b * 128 + i * 32 + 16] = lo
+                rec[:, b * 128 + i * 32 + 16:b * 128 + i * 32 + 32] = hi
+        np.testing.assert_array_equal(rec, dec)
+
+        # Verify the native writer builds a mixed AutoRound4+AutoRound3 xs1 pack from an AutoRound INT4 checkpoint.
+        plan_path = self.tmp / "mixed_ar3.json"
+        plan_path.write_text(json.dumps({
+            "version": 1, "name": "tiny-mixed-ar3",
+            "default": {"gate": "AutoRound3", "up": "AutoRound3", "down": "AutoRound3"},
+            "layers": [
+                {"layers": [0, 3], "gate": "AutoRound4", "up": "AutoRound4", "down": "AutoRound4"},
+                {"layers": [1], "down": "AutoRound4"},
+            ],
+        }), encoding="utf-8")
+        out = self.tmp / "native_mixed_ar3"
+        m = N.build_native_pack(self.tmp, out, expert_tiers=plan_path, tier_model=self.tmp)
+        self.assertEqual(m["experts"]["format"], "mixed")
+        self.assertEqual(m["experts"]["layout_version"], "xs1")
+        self.assertEqual(m["experts"]["formats"]["AutoRound4"]["roles"], 7)
+        self.assertEqual(m["experts"]["formats"]["AutoRound3"]["roles"], 5)
+        lines = [l for l in (out / "native_experts.txt").read_text().splitlines() if l and not l.startswith("#")]
+        self.assertEqual(len(lines), 4)
+        ar4_t, ar3_t = N.EXPERT_FORMATS["AutoRound4"][0], N.EXPERT_FORMATS["AutoRound3"][0]
+        self.assertEqual(tuple(map(int, lines[0].split()[:3])), (0, ar4_t, ar4_t))
+        self.assertEqual(tuple(map(int, lines[1].split()[:3])), (1, ar3_t, ar4_t))
+        self.assertEqual(tuple(map(int, lines[2].split()[:3])), (2, ar3_t, ar3_t))
+        self.assertEqual(tuple(map(int, lines[3].split()[:3])), (3, ar4_t, ar4_t))
 
 
 if __name__ == "__main__":

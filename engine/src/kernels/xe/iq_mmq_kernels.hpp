@@ -101,7 +101,7 @@ struct Product {
 #define STRATA_IQ_MMQ_TYPES_5(X) X(kNativeQ6KRows) X(kNativeQ8Rows) X(kBih3Planes)
 #define STRATA_IQ_MMQ_TYPES_6(X) X(kBih3Code) X(20) X(21)
 #define STRATA_IQ_MMQ_TYPES_7(X) X(22) X(23) X(29)
-#define STRATA_IQ_MMQ_TYPES_8(X) X(19) X(42) X(40) X(kNativeMxfp4)
+#define STRATA_IQ_MMQ_TYPES_8(X) X(19) X(42) X(40) X(kNativeMxfp4) X(kNativeMxfp4X4)
 #define STRATA_IQ_MMQ_TYPES_9(X) X(kIqMmqFx + 20) X(kIqMmqFx + 21) X(kIqMmqFx + 22)
 #define STRATA_IQ_MMQ_TYPES_10(X) X(kIqMmqFx + 42) X(kStrataSk + 2) X(kStrataSk + 3)
 #define STRATA_IQ_MMQ_TYPES_11(X) X(kStrataSk + 4) X(kStrataSk + 5) X(kStrataSk + 6)
@@ -785,6 +785,21 @@ template<> struct Dec<kNativeMxfp4> {
     static Sub get(const uint8_t* row, int sb, [[maybe_unused]] size_t row_bytes) {
         const auto* b = reinterpret_cast<const mxfp4::BlockX8*>(row) + sb / 8;
         const int i = sb % 8;
+        Sub r;
+        for (int k = 0; k < 4; ++k) {
+            const Int2 a = nvfp4_unpack(get_int_b4(b->qs, 4 * i + k));
+            r.v[k] = (uint32_t) a.x;
+            r.v[4 + k] = (uint32_t) a.y;
+        }
+        r.s0 = r.s1 = mxfp4::e8m0_half(b->e[i]);
+        return r;
+    }
+};
+template<> struct Dec<kNativeMxfp4X4> {
+    static constexpr int QK = 128, BSZ = (int) sizeof(mxfp4::BlockX4);
+    static Sub get(const uint8_t* row, int sb, [[maybe_unused]] size_t row_bytes) {
+        const auto* b = reinterpret_cast<const mxfp4::BlockX4*>(row) + sb / 4;
+        const int i = sb % 4;
         Sub r;
         for (int k = 0; k < 4; ++k) {
             const Int2 a = nvfp4_unpack(get_int_b4(b->qs, 4 * i + k));

@@ -2104,6 +2104,12 @@ private:
     // per-sequence state (device), per layer of this stage: the K rows ([cells or ring][R + P] F32), a sparse layer's
     // indexer rows ([cells][2 Di]: value | gate) and pooled keys ([cells / kpool + 1][Di])
     std::vector<float*> h_kv_, h_icache_, h_pooled_;
+    // INT8 KV cache (--kv int8, design: docs/HY41FLASH_KV_INT8_DESIGN.md Option B): per layer, the MLA latent row
+    // stored as rank group-64 int8 codes + FP16 scales + rope FP16 tail.  When opt_.kv_int8, h_kv_[l] stays null
+    // and these hold the cache instead.
+    std::vector<int8_t*> h_kv_q8_codes_;
+    std::vector<uint16_t*> h_kv_q8_scales_;
+    std::vector<uint16_t*> h_kv_q8_rope_;
     int64_t h_ring_ = 0, h_pools_ = 0, h_sel_cap_ = 0, h_pool_cap_ = 0;
     static constexpr int kHyMeta = 2;   ///< d_meta_ rows (max_t ints each): the positions, the visible pools
     std::vector<int64_t> h_eng_local_;  ///< the stage's Engram layers

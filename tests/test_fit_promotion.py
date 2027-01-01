@@ -39,58 +39,58 @@ SD = 63360616128
 FS = 104986517536
 
 # SHA-256 of the fit snapshot of every tier but Q4_K_M, captured with resident_streamed opted out
-# (re-baselined after updating SPARK's blocked reason text to lead with Nvidia DGX Spark device scope).
+# (re-baselined after removing the IQ2/SPARK AngelSlim tiers from the catalog).
 # It is the byte-identical proof: the promotion must reproduce these digests exactly, so any accidental
 # change to an undeclared tier, a count, a word or a fit tier fails here.
 GOLDEN = {
-    '1c-12g-0r': '8d72766f3c07740de1909a6a0875d585c9ae5b19b2de7d50552c73c26416af52',
-    '1c-24g-64r': 'a962231e097bb3874a599719a539e07fb823375f65b073f8e060b9538e9efbbf',
-    '1c-32g-0r': '2ae3fdabb3e51b7631f8b1b95641e56b7386c7e9ebe45842dded9bcb85ad936a',
-    '1c-32g-256r': 'ab4e18dac57a0cd482e0577d9f2d2f32b44e886da9eeb01fd6ee79be950fd718',
-    '1c-48g-512r': 'b5d9bfda2f20948c61a61eedfe8bb2b5a66db73b5e9527e33c8c206b2372cfa8',
-    '1c-96g-1024r': '239f04a710a5274f618263738a7d188ab4b5c443e3994d4376d4d41bf3a6972b',
-    '2c-12g-0r': 'f4e081211129ffcbc0befb59a4a76e66dd91fb0d2779cc94b3b6c303c78a2fdb',
-    '2c-24g-64r': '5554858a487290514f4e927ffb97cd8122742eb86f3627da19ac8ae63cd59428',
-    '2c-32g-0r': 'caad2ed51ae2d82a4351bed3c23c007b3c61e720939ebfcf1850551124ceab3f',
-    '2c-32g-256r': '93a4e684767425413ef9c8904f0cf69080a3853a1ad21ae44ff7a610f65b708c',
-    '2c-48g-512r': '888c175a1cf4424276eceebc332dd27a2d3d7ececc422676cd36dff931b1cb45',
-    '2c-96g-1024r': 'c9793b2f6e112c48d36bcf1b9e630b9fa79c09646ce8c91916ffdc6cfe299488',
-    '3c-12g-0r': 'd9d2dd878ac5cc8eee8ff030f87e98d350c378c04fe40eb7696ff38be2672b07',
-    '3c-24g-64r': 'ece90d186fd93c4c45a1b40fde62c63ee6f88e5735593857fbdc54d6237b2f85',
-    '3c-32g-0r': 'd56915249d482f06801ac131ab263e0195780ec977d6aa2c6a29eb58c24ffae1',
-    '3c-32g-256r': '9bd9bdbfdda00c74b26345f43dc0689d9f9858acddd6cffbd87d99a771eefb28',
-    '3c-48g-512r': '89b97793b21deff51119416d35b3f57320b10071450ba4a5d96f0ffbcb9f4d1f',
-    '3c-96g-1024r': '70a6d827a32418986418710bb8fdf73d3b791b798f1a2cdbc8985d49f88b6d1e',
-    '4c-12g-0r': 'a3fecd4254e710c10cb036e25cc96051d785456dcd886c76f18d239b926dd48f',
-    '4c-24g-64r': '52c7499b8c0d5ed62b43e93356a7b5a026c8f0a70f140db974b54fa07fab7a1e',
-    '4c-32g-0r': '21bd49723f626c8174df38236969f90a42238676238681125d39252a54bebbc4',
-    '4c-32g-256r': '58884c943ac7b4e477724957e6efa09306045978cc2980d6957244d3017c2b04',
-    '4c-48g-512r': 'dea8e79e85a61a6994abb9963735b2da0f6077aca088285425c5648a5d94739a',
-    '4c-96g-1024r': '1b98082f966b6e43da0bac744c33db8c91fdfea6c8c8b84d9166c8f38e69dcb4',
-    '5c-12g-0r': 'b8a24a56ae7c2b81477d39d5707016de4dbcae9a05bb477b7e94578363cee506',
-    '5c-24g-64r': 'db5a8452d2eb7638e257b7d1db6ae37b11c940e8053fac4e2193f8f3716fc197',
-    '5c-32g-0r': '98464e6faca9637c92c708a1fd05b07ad52507f09b3353eeb7962d60e6498797',
-    '5c-32g-256r': 'fecb9cba6f85e4935c18f5a972469925c858386458aedea432c02d3e52bc5bb2',
-    '5c-48g-512r': 'bcfcca82b86490478582ac6e11bf93b582c02dc585b69a41e58d0cea86b32dd3',
-    '5c-96g-1024r': '9fedb23e75037a2604ecd29b29529e003deb5dc7579c33b3ff118e6058915022',
-    '6c-12g-0r': 'b159306ab258b9c5cc15dfb48b56f446946aa308a5548a185dd4da7070538d86',
-    '6c-24g-64r': '3f2def7c939c7b9e939dd10745c7772a8ea4953d7277c42a18f1b63de4823a38',
-    '6c-32g-0r': '8964f13ea3fa7252759560fb76edfac90334e72db7c46890cf82c8a1754c394e',
-    '6c-32g-256r': '94a3e404ef2f1f9e5d56459723b2738a4ea134255a1398745f0a2703be59382e',
-    '6c-48g-512r': 'c4dfa6e22452eaaf64d029068fbdead34346833c54d6f694a050f2cf89a67302',
-    '6c-96g-1024r': '4be5b3aa35fdfeb9a07d720aef71627983b4380f8ecda2d45a176a13b9840fda',
-    '7c-12g-0r': 'a6fbfc7f61fb1cd9add27df187f6f332d2fad9b38541c6c9a69d29471b970838',
-    '7c-24g-64r': '852f615522037ed924210737fe4b5c261ba06b9b0067e128661ef4e86408f0f4',
-    '7c-32g-0r': 'c1455225de8cd7e044b6674838ac4c1bf50641aeb4015c8478780c97b4caaaff',
-    '7c-32g-256r': '9959bd1901af7b6c588429cfb6c5611c336ecea5f291f4882db9ed6b4efb8855',
-    '7c-48g-512r': '53aa3a9b8d469244d082cfbebdd0f664c4b5cddf34543aa97d52e144426858f6',
-    '7c-96g-1024r': '8312addf5f28ac05120c7a6ba3e25c3b8a8c7303f352dc8b775be93ea573c590',
-    '8c-12g-0r': '58def2766ee3339435ee7e774e48e265a665014a5c91d23d68513d0250c676ab',
-    '8c-24g-64r': '17e18922a7372a3d4656bb7ea5cea129cdc445639a18f6ac80b6f1b6e13a8c73',
-    '8c-32g-0r': '2dc91a1cd97ae91ee02b8941e7565e587185bdf6e3c4123d45b03092a3acefb6',
-    '8c-32g-256r': '633783394eeed56ef7535f3ad297e0c3c07b76158c13cd22aa83351c7d2d7efc',
-    '8c-48g-512r': '784ef58602ae47730ce2e0aa8965672553797a01cbbecfcd69981bf567cfc4e3',
-    '8c-96g-1024r': 'c32e37242b4fe53c5a3fb69b4868b1301f88c51a335ba029985b55a9cb4cfcec',
+    '1c-12g-0r': 'afefbf736cd5a4442b89d8e31b9d4c4d5b171870b2785998607b9df919ffefac',
+    '1c-24g-64r': 'aeb4a963db77bd7d0850dda1fee7f0f6246adf82f125d2912667d24985bb5aef',
+    '1c-32g-0r': '988af53a60f8ee472cd95750bd0461a03c69b161a4d5b8af69af8578e1e9cc14',
+    '1c-32g-256r': 'a1ea9c509c52822e3e17b9c1e58df36c137e1462725a2cfc2f549613ea028fe7',
+    '1c-48g-512r': '6f4752629f212e6fd3b7a0c87ad23888805357397ad01b3d5edaba5c7a84b015',
+    '1c-96g-1024r': 'e018085c4a95e2c6436c228812e5308646d0772d025247b7525dbf91aaf12b29',
+    '2c-12g-0r': 'f2d54954bf96d508e99a815fe524cf9e7ad0a4207262241d4865cf8c9c4e4487',
+    '2c-24g-64r': '31bac71f3dbaa647f94a66f185ecdffdae76cc8c4ad1b56628d9567cc22a317f',
+    '2c-32g-0r': '2d79bbf9725a4d8782598647f7d6b671f2fcad45ba112ae50df9cf46b5a6ca37',
+    '2c-32g-256r': '90aecda637fc7cb37b714bbfd6c12e55ecdf7afb7141fc4a0d97358e0008a2b4',
+    '2c-48g-512r': 'f36e8be9ca0294e44f9bddfba6495b446dd3a4cd89094e5310260c789cc53d64',
+    '2c-96g-1024r': '16f852fd25fe5d358154903ae1b236b238d12a4c2258b2479c1f039975795e81',
+    '3c-12g-0r': '85e7da2102a3cf175567938f7299b406bb7ef6f6c475c56088906867b34b1527',
+    '3c-24g-64r': 'e223e57819b8530c98f013c1eed578fcb45f24ce637056e17f536fd6cbe040b3',
+    '3c-32g-0r': 'ad9f768939369bb32913f7f0f1e325e3c66c6239ade6cbfb545a601328d9e2c1',
+    '3c-32g-256r': 'c72e334e71a2930f6aaea3bc42090ee3a5d19e2fd7d3d03bedbd9e85ba37d25c',
+    '3c-48g-512r': '57aa4698128f28628a4738358b472104191ec8cb0643a16de3942e09a9035315',
+    '3c-96g-1024r': 'ae62eec535ae4a08b3211bb7f7c6d02388d65a36fc83510a678847f57734f042',
+    '4c-12g-0r': 'b867d3d368a36f39700d8dccf220c7aef61a0b7a0705a47986fd5b2a7eb7229b',
+    '4c-24g-64r': 'de3f24ea9fc13c1d34f312bcc904ac3d225d47ea266bf7ac441cab4a83bdf2e1',
+    '4c-32g-0r': 'a7edf504618c0b19524549ae92444774236badb42377d11b390fb3ae4ea86564',
+    '4c-32g-256r': '8740911316e99f1faeb94c466ea7502899b7ccbdf5b4d54fc0a5e304b81a1542',
+    '4c-48g-512r': 'd50cfd71295f3f0d537a23a5ae04edd1c6769e0d0f0cf100f9ab9b05f56bc450',
+    '4c-96g-1024r': 'ac5315acbed7694d30bd1772bfa29794e03f9fcb5946e016565023c2abd3db01',
+    '5c-12g-0r': '8849bd2f2b838b0cd866a6668291bcf9355aa1b02a6ded9898c0fbad2422e698',
+    '5c-24g-64r': '569be53248bcea3948c520ca04ae399d28084802fa5c044871918ca924d040f0',
+    '5c-32g-0r': 'b01dacf48ace1afb22e2b1e4eb3b555cec1cf5fdc09ea1540c6abbb284509e32',
+    '5c-32g-256r': '5ba8bfc7bbde655e796041295a0e7f536aa5442af6932da0612574f7628fe4c5',
+    '5c-48g-512r': 'e7c58094f46d15eef480983943a8eea16c21f39ece9f64384feb55266bf04852',
+    '5c-96g-1024r': '42c414d09b4c18b1da41c18d53f7b6370c3863d338e6c717b839619d01cc1c5d',
+    '6c-12g-0r': '56ea3ebaaaeffe7c6b3ba38870f6d5c2fa0dbd131ea6bf77a4d6d58f296eb85f',
+    '6c-24g-64r': '1b86a11c77a176720f4dd7961c6cf7f6d36a1402a57deafb9df2328c09985a13',
+    '6c-32g-0r': '214d3e6bfc2e0891dbccfc43be5c72ddf93da92d91851d23d3ddc29a95f78341',
+    '6c-32g-256r': '5afb69f1bb89eb7310cf74b4da722f2e5219bfff12169cc69696edb2a32a5987',
+    '6c-48g-512r': '03baffcf89748b2f7c7a39e1d08ef2d6a1135b53070f9b6a4c90c51c2bf0ca0a',
+    '6c-96g-1024r': '9e835d7f46c84bbf43fa0a468c4e4ff99e21835dc986d31a2687a181e4926577',
+    '7c-12g-0r': '9a88c18b6404b9a70a4786ef00d465140e82c055cceace1ad59d7cc372ea1195',
+    '7c-24g-64r': '8ebc00b8eed398228deef5b2ec5568cb74dd5cb139a68c784c12921ef64b7f43',
+    '7c-32g-0r': '3b6e4f88f010982fffa9ab82205bac8dcc74bb3bef222f507908b0f78985f05f',
+    '7c-32g-256r': '3cd14e9559fccc42c5ed47ee8a30786c2f50363e43a62c0088c8eabc66771d96',
+    '7c-48g-512r': '61c2696cc0f4bc54bf30694c74c751186e111ca1515ce8a5bdea2c528e75392b',
+    '7c-96g-1024r': '1afb9399ec81aeddddf9e5d7b5aa5401718b88c3d122dd15aec6b06c47b396ae',
+    '8c-12g-0r': 'add5e87d2510754e68a5be6cac914648b51b81fb2563d2930a20aa6b817b4b96',
+    '8c-24g-64r': 'f8129ec81c075d1a63d82b541b0da6dea8472f511e746076902ba13f0ce1e87d',
+    '8c-32g-0r': '9b9703f2d33d0f743c7f5dd5356bd06423c26d8f1bcd14cd97da851cb5631fdd',
+    '8c-32g-256r': 'c1cd2b1dc814cfd46f866feffd6b4f8ba90faa50a36bbb060f08aa4e3d067066',
+    '8c-48g-512r': '10bac107464a16100038035cb5608dec25c58fb4d20511454e8c44c2d5de2fe0',
+    '8c-96g-1024r': '3616d8d38dcdb1ed8978779e6d8da7eee9dab29c6357ab10ca5b8cacb04a9284',
 }
 SHAPES = ((12, 0), (24, 64), (32, 0), (32, 256), (48, 512), (96, 1024))
 CARDS = (1, 2, 3, 4, 5, 6, 7, 8)
@@ -198,7 +198,7 @@ class FitPromotion(unittest.TestCase):
         self.assertEqual(X.HY41FLASH_RESIDENT_STREAMED, {"Q4_K_M": TABLE})
         self.assertEqual(self.e["resident_streamed"], {"Q4_K_M": TABLE})
         self.assertEqual(X.mmap_accounting(self.e, "Q4_K_M")["streamed"], TABLE)
-        for tier in ("IQ2_AH", "IQ2_CH", "Q3_K", "SPARK", "Q9_K_M"):
+        for tier in ("Q3_K", "Q9_K_M"):
             with self.subTest(tier=tier):
                 self.assertNotIn(tier, self.e["resident_streamed"])
                 self.assertIsNone(X.mmap_accounting(self.e, tier))
@@ -213,7 +213,7 @@ class FitPromotion(unittest.TestCase):
         self.assertEqual(X.resident_bytes(self.e, PROMOTED, ARTIFACT), REMAINDER)
         self.assertEqual(X.resident_bytes(self.e, PROMOTED, ARTIFACT, on_disk=[FS, SD]), REMAINDER)
         self.assertEqual(X.streamed_bytes(self.e, PROMOTED, ARTIFACT), TABLE)
-        self.assertEqual((X.streamed_bytes(self.e, "Q3_K", 155371005664), X.streamed_bytes(self.e, "SPARK", 1)), (0, 0))
+        self.assertEqual(X.streamed_bytes(self.e, "Q3_K", 155371005664), 0)
         need = self.need({FIRST: FS, SECOND: SD})
         self.assertEqual(need["resident"], REMAINDER)          # the installed model, same exact bytes
         self.assertEqual(need["download"], ARTIFACT)

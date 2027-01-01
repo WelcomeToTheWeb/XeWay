@@ -101,6 +101,22 @@ void hy4flash_mla_attn(const float* q, const float* raw, int64_t ring, const int
                        const float* sinks, float scale, int n_heads, int dim, int dim_v, int64_t n_tokens, float* out,
                        float* scratch, void* stream);
 
+/// INT8 KV variant of hy4flash_mla_attn: same arithmetic, but the cache rows are read from the INT8 layout
+/// (group-64 int8 codes + FP16 scales for the rank content dims, FP16 rope tail) and dequantized inline.
+/// codes/scales/rope_tail replace raw/comp; comp_stride is the row byte stride in the INT8 layout.
+/// rank = dim - rope_dims (the content width), rope = dim - rank (the RoPE tail width).
+void hy4flash_mla_attn_q8(const float* q, const int8_t* codes, const uint16_t* scales, const uint16_t* rope_tail,
+                          int64_t ring, const int32_t* pos, int window, const int32_t* ids, const int32_t* count,
+                          int64_t id_cap, const float* sinks, float scale, int n_heads, int rank, int rope,
+                          int dim_v, int64_t n_tokens, float* out, float* scratch, void* stream);
+
+/// INT8 KV variant of ds41_sink_attn (the reference attention path): same arithmetic, but cache rows are read
+/// from the INT8 layout and dequantized inline.  Used when h_ref_ is active with --kv int8.
+void ds41_sink_attn_q8(const float* q, const int8_t* codes, const uint16_t* scales, const uint16_t* rope_tail,
+                       int64_t ring, const int32_t* pos, int window, const int32_t* ids, const int32_t* count,
+                       int64_t id_cap, const float* sinks, float scale, int n_heads, int rank, int rope,
+                       int64_t n_tokens, float* out, void* stream);
+
 /// Every head's own matrix at once (the MLA's wk_b / wv_b): y[t][h][r] = sum_k W_h[r][k] x[t][h][k] for r < R, k < K,
 /// W the H matrices one after another, each R rows of K in Q8_0 (`rows`: the engine's kNativeQ8Rows order, each row's
 /// int8 values then its FP16 scales; else GGUF blocks).  x and y are F32 at the given strides (floats between tokens
@@ -119,6 +135,35 @@ void hy4flash_hc_read(const float* x, const float* fn, int n_mix, const float* s
 /// `freq_base`, NORM order, then ds41_ring_store): raw [T][R + P] -> cells[pos % ring].
 void hy4flash_kv_store(const float* raw, const float* w, float eps, const int32_t* pos, float freq_base,
                        float* cells, int64_t ring, int64_t rank, int64_t rope, int64_t n_tokens, void* stream);
+
+// ---- INT8 KV cache (design: docs/HY41FLASH_KV_INT8_DESIGN.md, Option B) ----
+// The MLA latent row (rank + rope floats) is stored as: rank content dims as group-64 int8 codes with one FP16
+// scale per 64 values (scale = fp16(max|x|/127), code = clamp(rint(x/scale), -127, 127)), then the rope tail as
+// FP16.  Per row: rank int8 codes + (rank/64) FP16 scales + rope FP16 values.
+//   rank=512, rope=64: 512 B codes + 16 B scales + 128 B rope = 656 B (vs 2,304 B FP32, 71.5% smaller).
+inline constexpr int HY4KV_Q8_GROUP = 64;
+/// Bytes per cached row: content codes + content scales + rope tail (FP16).
+inline constexpr int64_t hy4kv_q8_row_bytes(int64_t rank, int64_t rope) {
+    return rank + (rank / HY4KV_Q8_GROUP) * 2 + rope * 2;
+}
+
+/// The K row into the INT8 cells in one kernel: same arithmetic as hy4flash_kv_store (RMSNorm over the rank
+/// dims, RoPE on the tail), then quantize the rank content dims to group-64 int8 codes + FP16 scales and store
+/// the rope tail as FP16.  codes [cells][rank] int8, scales [cells][rank/64] FP16, rope_tail [cells][rope] FP16.
+void hy4flash_kv_store_q8(const float* raw, const float* w, float eps, const int32_t* pos, float freq_base,
+                          int8_t* codes, uint16_t* scales, uint16_t* rope_tail, int64_t ring, int64_t rank,
+                          int64_t rope, int64_t n_tokens, void* stream);
+
+/// Dequantize one INT8 cache row into FP32: out[0..rank) = codes[i] * scales[i/64], out[rank..rank+rope) =
+/// rope_tail (FP16 -> FP32).  rows [n][rank] int8, scales [n][rank/64] FP16, rope_tail [n][rope] FP16,
+/// out [n][rank+rope] FP32.
+void hy4flash_kv_dequant_q8(const int8_t* codes, const uint16_t* scales, const uint16_t* rope_tail,
+                            int64_t rank, int64_t rope, int64_t n_rows, float* out, void* stream);
+
+/// Gather + dequantize INT8 cache rows: out[j] = dequant(rows[ids[j]]), j < n.  Same addressing as
+/// hy4flash_gather_rows but reads the INT8 layout and writes FP32.
+void hy4flash_gather_rows_q8(const int8_t* codes, const uint16_t* scales, const uint16_t* rope_tail,
+                             const int32_t* ids, int64_t n, int64_t rank, int64_t rope, float* out, void* stream);
 
 /// The query's rotated tail into the full rows in one kernel (ds41_rope on q's tail, then hy4flash_q_split's tail
 /// copy): qf[t][h][R + i] = rope(q[t][h][nope + i]).  q itself is left as it is (its nope part feeds wk_b).
@@ -151,6 +196,13 @@ bool hy4flash_attn_xmx(const float* q, const float* raw, int64_t ring, const int
                        const float* comp, int64_t comp_stride, const int32_t* ids, const int32_t* count, int64_t id_cap,
                        const float* sinks, float scale, int n_heads, int dim, int dim_v, int64_t n_tokens, float* out,
                        void* stream);
+
+/// INT8 KV variant of hy4flash_attn_xmx: reads group-64 int8 codes + FP16 scales (content) and FP16 rope tail,
+/// dequantizing into FP16 SLM tiles for the exact same Xe XMX matrix-engine attention pipeline.
+bool hy4flash_attn_xmx_q8(const float* q, const int8_t* codes, const uint16_t* scales, const uint16_t* rope_tail,
+                          int64_t ring, const int32_t* pos, int window, const int32_t* ids, const int32_t* count,
+                          int64_t id_cap, const float* sinks, float scale, int n_heads, int rank, int rope, int dim_v,
+                          int64_t n_tokens, float* out, void* stream);
 void hy4flash_hc_mix_split(const float* x, const float* fn, int n_mix, const float* scale, const float* base,
                            float rms_eps, float hc_eps, float magnitude, float* pre, float* post, float* partial,
                            int64_t n_embd, int64_t n_tokens, void* stream);
