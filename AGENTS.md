@@ -75,3 +75,20 @@ Long work — a build, a fetch, a window — belongs in a `systemd-run --user --
 owns: an app server restart kills every child it started, and jobs have died that way. Where the machine keeps a probe
 that samples those units and raises an alert, read its events after a crash before deciding what to retry; `LOCAL.md`
 names it.
+
+## Benchmarking & incremental builds
+
+- **Deterministic greedy A/B parity:** `--spec-window auto` and `--suffix-draft` vary window size `T` from wall-clock
+  timing (which can switch GEMV/GDN kernel forms and flip near-tie logits). For exact token-parity A/B runs, pass
+  `--adapt-every 0 --spec-window min-p --spec-min-p 0 --suffix-draft 0` and verify both intra-arm (`r1 == r2`) and
+  cross-arm equality.
+- **Incremental engine builds:** Put `build/venv/bin` on `PATH` for `cmake`/`ninja` (system `PATH` does not include
+  `cmake`). Note that `ur_loader` resolves Level Zero adapters via `libsycl.so`'s `$ORIGIN` RPATH, not `LD_LIBRARY_PATH`
+  alone.
+
+## Git commits and pushes
+
+- Always use the repository's `WelcomeToTheWeb` identity (`git config user.name` / `git config user.email`) as both
+  commit author and committer.
+- Never add `Co-Authored-By:`, collaborator trailers, or AI attribution lines to commits, merges, or pushes.
+- Before pushing, check unpushed commits to confirm `WelcomeToTheWeb` authorship and zero collaborator trailers.
