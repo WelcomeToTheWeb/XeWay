@@ -204,5 +204,46 @@ class InfoTest(unittest.TestCase):
             self.assertEqual(xpu_stats.xeway_info(d)["version"], "1.0.1")
 
 
+class FallbackVramTest(unittest.TestCase):
+    def test_sysfs_fallback_reads_mem_total_on_xe_and_i915(self):
+        with tempfile.TemporaryDirectory() as d:
+            dev_xe = os.path.join(d, "dev_xe")
+            dev_i915 = os.path.join(d, "dev_i915")
+            drv_xe = os.path.join(d, "drivers", "xe")
+            drv_i915 = os.path.join(d, "drivers", "i915")
+            for p in (dev_xe, dev_i915, drv_xe, drv_i915):
+                os.makedirs(p)
+            os.symlink(drv_xe, os.path.join(dev_xe, "driver"))
+            os.symlink(drv_i915, os.path.join(dev_i915, "driver"))
+            with open(os.path.join(dev_xe, "device"), "w") as f:
+                f.write("0xe223\n")
+            with open(os.path.join(dev_i915, "device"), "w") as f:
+                f.write("0x56a0\n")
+
+            class _FakeZes:
+                def __init__(self, pci):
+                    self.pci = pci
+
+                def read(self):
+                    return (4 << 30, 16 << 30) if self.pci == "0000:08:00.0" else (None, None)
+
+            fb = xpu_stats._Fallback()
+            with mock.patch.object(xpu_stats, "intel_cards",
+                                   return_value=[("0000:03:00.0", dev_xe), ("0000:08:00.0", dev_i915)]), \
+                 mock.patch.object(fb, "_busy", return_value={}), \
+                 mock.patch.object(xpu_stats, "link_info", return_value={}), \
+                 mock.patch.object(xpu_stats, "_xe_vram_totals", return_value=(0, 32 << 30)), \
+                 mock.patch.object(xpu_stats.telemetry, "_Zes", _FakeZes):
+                cards = fb.read()
+            # Idle xe card (used=0) still reports mem_total and mem_used=0
+            self.assertEqual(cards["0000:03:00.0"]["name"], "Arc Pro B70")
+            self.assertEqual(cards["0000:03:00.0"]["mem_total"], float(32 << 30))
+            self.assertEqual(cards["0000:03:00.0"]["mem_used"], 0.0)
+            # i915 Alchemist card falls back to Sysman _Zes
+            self.assertEqual(cards["0000:08:00.0"]["name"], "Arc A770")
+            self.assertEqual(cards["0000:08:00.0"]["mem_total"], float(16 << 30))
+            self.assertEqual(cards["0000:08:00.0"]["mem_used"], float(4 << 30))
+
+
 if __name__ == "__main__":
     unittest.main()

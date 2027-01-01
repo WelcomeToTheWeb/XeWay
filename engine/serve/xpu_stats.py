@@ -24,16 +24,19 @@ import time
 import urllib.request
 
 try:
-    from serve import envvars
+    from serve import envvars, hardware, telemetry
 except ImportError:            # run as a script from serve/
     import envvars  # type: ignore[no-redef]
+    import hardware  # type: ignore[no-redef]
+    import telemetry  # type: ignore[no-redef]
 
 XPUMD_URL = envvars.get("XPUMD") or "http://127.0.0.1:9471/metrics"
 HISTORY = 120            # samples kept per series (one a second)
 IDLE_STOP_S = 60         # the sampler stops this long after the last request
 POWER_SANE_W = 5000      # above any one card's draw: a reading past it is a counter wrap, not power
 SERIES = ("busy", "compute", "copy", "mem_bw", "power", "temp", "pcie_rx", "pcie_tx", "freq", "mem_used")
-NAMES = {"e223": "Arc Pro B70", "e221": "Arc Pro B60", "e20b": "Arc B580", "e20c": "Arc B570"}
+NAMES = {"e223": "Arc Pro B70", "e221": "Arc Pro B60", "e20b": "Arc B580", "e20c": "Arc B570",
+         "56a0": "Arc A770", "56a1": "Arc A750", "56a2": "Arc A580", "56a5": "Arc A380", "56a6": "Arc A310"}
 
 _lab = re.compile(r'(\w+)="((?:[^"\\]|\\.)*)"')
 
@@ -190,13 +193,50 @@ def link_info(pci: str, root: str = "/sys/bus/pci/devices") -> dict:
     return out
 
 
+def _xe_vram_totals(pci: str) -> tuple[int | None, int | None]:
+    """Card-wide (used, total) VRAM bytes from the xe driver's DRM_IOCTL_XE_DEVICE_QUERY, even when idle (used == 0)."""
+    for node in sorted(glob.glob(f"/sys/bus/pci/devices/{pci}/drm/renderD*")):
+        try:
+            fd = os.open("/dev/dri/" + os.path.basename(node), os.O_RDWR | os.O_CLOEXEC)
+        except OSError:
+            continue
+        try:
+            regions = hardware.xe_regions(fd, truncate=True)
+            total = sum(r[0] for r in regions)
+            used = sum(r[1] for r in regions)
+            if total > 0:
+                return used, total
+        except (OSError, ValueError):
+            return None, None
+        finally:
+            os.close(fd)
+    return None, None
+
+
 class _Fallback:
-    """sysfs + fdinfo: power from the energy counter, load from this user's DRM clients' cycles."""
+    """sysfs + fdinfo: power from the energy counter, load from this user's DRM clients' cycles, VRAM from xe/Sysman."""
 
     def __init__(self):
         self.energy: dict = {}
         self.cycles: dict = {}
         self.vram: dict = {}
+        self.zes: dict = {}
+
+    def _vram_info(self, pci: str, dev: str) -> tuple[int | None, int | None]:
+        """Card-wide (used, total) VRAM bytes via xe ioctl, falling back to Level Zero Sysman (i915 / Alchemist)."""
+        driver = os.path.basename(os.path.realpath(os.path.join(dev, "driver")))
+        if driver == "xe":
+            used, total = _xe_vram_totals(pci)
+            if total:
+                return used, total
+        zes = self.zes.get(pci)
+        if zes is None:
+            zes = telemetry._Zes(pci)
+            self.zes[pci] = zes
+        used, total = zes.read()
+        if total:
+            return used, total
+        return None, None
 
     def _busy(self) -> dict:
         now = {}
@@ -250,7 +290,12 @@ class _Fallback:
                 c["power"] = round((energy - prev[1]) / 1e6 / (now - prev[0]), 1)
             if pci in busy:
                 c["busy"] = c["compute"] = busy[pci]
-            if self.vram.get(pci):
+            v_used, v_total = self._vram_info(pci, dev)
+            if v_total:
+                c["mem_total"] = float(v_total)
+            if v_used is not None and (v_used > 0 or not self.vram.get(pci)):
+                c["mem_used"] = float(v_used)
+            elif self.vram.get(pci):
                 c["mem_used"] = float(self.vram[pci])
             if hw:
                 temps = {}

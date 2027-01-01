@@ -378,7 +378,7 @@ function renderBoard(withFlashes = false) {
   cards.forEach((c, i) => {
     document.querySelector(`[data-env="${i}"]`).textContent = [num(c.temp) ? fmt(c.temp) + " °C" : null, num(c.power) ? fmt(c.power) + " W" : null, beside ? linkOf(c) : null].filter(Boolean).join(" · ");
     document.querySelector(`[data-gauges="${i}"]`).replaceChildren(gauge(tr("c.load", "Load"), (c.busy || 0) / 100, num(c.busy) ? fmt(c.busy) + "%" : "–"),
-      gauge("VRAM", c.mem_used / c.mem_total, `${gib(c.mem_used)} / ${gib(c.mem_total)} GiB`));
+      gauge("VRAM", c.mem_total > 0 ? c.mem_used / c.mem_total : 0, `${gib(c.mem_used)} / ${gib(c.mem_total)} GiB`));
     document.querySelector(`[data-link="${i}"]`)?.classList.toggle("on", (c.pcie_rx || 0) + (c.pcie_tx || 0) > 5e7);
   });
   renderFlow(); renderHost();
@@ -531,7 +531,7 @@ function renderHardware() {
   $("p-hardware").replaceChildren(el("div", {class: "cards"}, cards.map((c, i) => el("section", null,
     el("h3", null, cardName(c.index ?? i), el("small", null, [c.name, expertsOf(c, i)].filter(Boolean).join(" · "))),
     el("div", {class: "row"}, el("span", {class: "soft"}, tr("c.load", "Load")), el("span", null, num(c.busy) ? fmt(c.busy) + "%" : "–")), bar((c.busy || 0) / 100),
-    el("div", {class: "row"}, el("span", {class: "soft"}, "VRAM"), el("span", null, `${gib(c.mem_used)} / ${gib(c.mem_total)} GiB`)), bar(c.mem_used / c.mem_total),
+    el("div", {class: "row"}, el("span", {class: "soft"}, "VRAM"), el("span", null, `${gib(c.mem_used)} / ${gib(c.mem_total)} GiB`)), bar(c.mem_total > 0 ? c.mem_used / c.mem_total : 0),
     facts([[tr("c.temp", "Temperature"), deg(c.temp)], [tr("c.memTemp", "Memory temperature"), deg(c.mem_temp)], [tr("c.power", "Power"), num(c.power) ? fmt(c.power) + " W" : null],
       [tr("c.clock", "Clock"), num(c.freq) ? `${fmt(c.freq)} / ${fmt(c.freq_max)} MHz` : null], [tr("c.link", "PCIe link"), linkOf(c)],
       [tr("c.traffic", "PCIe in / out"), num(c.pcie_rx) ? `${fmt(c.pcie_rx / 1e6)} / ${fmt(c.pcie_tx / 1e6)} MB/s` : null]]))),
