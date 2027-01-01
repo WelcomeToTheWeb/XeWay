@@ -409,9 +409,12 @@ class Page(unittest.TestCase):
                              capture_output=True, text=True, check=True).stdout
         best_rank, last_rank, zero, quarter, half, peak = json.loads(out)
         self.assertEqual((best_rank, last_rank, zero, peak), (1, 0.12, 0.12, 1))
-        # use maps to brightness as a share of the busiest cell, so barely-used experts stay at the muted end
-        self.assertAlmostEqual(quarter, zero + (peak - zero) / 4, places=6)
-        self.assertAlmostEqual(half, zero + (peak - zero) / 2, places=6)
+        # perceptual sqrt curve: active experts visibly brighten above muted cold cells, monotonically to peak
+        self.assertAlmostEqual(quarter, zero + (peak - zero) * 0.5, places=6)
+        self.assertAlmostEqual(half, zero + (peak - zero) * (0.5 ** 0.5), places=6)
+        self.assertLess(zero, quarter)
+        self.assertLess(quarter, half)
+        self.assertLess(half, peak)
 
     @unittest.skipUnless(shutil.which("node"), "node is not installed")
     def test_only_new_expert_use_counts_towards_a_flash(self):
@@ -430,13 +433,13 @@ console.log(JSON.stringify([
   [...expertUsageDeltas({usage:"rank", units:before.units}, after)],
   groupUse(after.units.slice(0, 2), changed), groupUse(after.units.slice(2), changed),
   flashCut([0, 0, 9, 9, 30, 60, 75, 2], 75), flashCut([...Array(18).fill(0), 60, 75], 75),
-  flashCut([0, 0, 1, 1], 1), flashCut([...Array(14).fill(2), 80, 50], 80),
+  flashCut([0, 0, 1, 1], 1), flashCut([0, 0, 0, 0], 0), flashCut([...Array(14).fill(2), 80, 50], 80),
   groupFlash(75, 75, 60), groupFlash(60, 75, 60), groupFlash(59, 75, 60),
 ]));
 """))
         out = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout
         self.assertEqual(json.loads(out), [[], [], [["0:1", 5], ["0:2", 2]], [], [["0:1", 4]], [],
-                                          5, 2, 75, 60, None, 50, 1, 0.8, 0])
+                                          5, 2, 60, 60, 1, None, 50, 1, 0.8, 0])
 
     def test_expert_grids_do_not_scroll_and_groups_use_columns(self):
         grid = re.search(r"\.die \.expert-grid\{([^}]*)\}", self.CSS).group(1)
@@ -449,9 +452,9 @@ console.log(JSON.stringify([
         self.assertIn("grid-auto-flow:column", groups)
         self.assertIn("minmax(0,1fr)", groups)
 
-    def test_the_layer_grid_is_five_rows_too(self):
+    def test_the_layer_grid_fills_full_height_without_holes(self):
         layer = re.search(r"\.die \.layer-grid\{([^}]*)\}", self.CSS).group(1)
-        self.assertIn("grid-template-rows:repeat(5,14px)", layer)
+        self.assertIn("grid-template-rows:1fr", layer)
         self.assertIn("grid-auto-flow:column", layer)
 
     @unittest.skipUnless(shutil.which("node"), "node is not installed")
@@ -497,23 +500,25 @@ console.log(JSON.stringify([
     def test_expert_groups_fit_five_rows(self):
         lines = [next(x for x in self.JS.splitlines() if x.startswith(f"const {name} = "))
                  for name in ("groupUnits", "groupRows")]
-        calls = ("[0,1,5,161,10240,20000].map((n) => {"
+        calls = ("[0,1,5,21,161,4096,6751,10240,20000].map((n) => {"
                  "const groups = groupUnits(Array.from({length:n},(_,k)=>k));"
                  "const rows = groupRows(groups);"
+                 "const total = groups.reduce((s,g)=>s+g.length,0);"
                  "return [groups.length,rows,rows?Math.ceil(groups.length/rows):0,"
-                 "Math.max(0,...groups.map((g)=>g.length))];})")
+                 "Math.max(0,...groups.map((g)=>g.length)),total];})")
         script = "\n".join(lines) + f"\nconsole.log(JSON.stringify({calls}))"
         out = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout
-        # five rows in every case, more cells becoming columns (never more or fewer rows)
+        # every count >= 5 fills complete 5-row columns with zero trailing holes and preserves every unit
         self.assertEqual(json.loads(out), [
-            [0, 5, 0, 0], [1, 5, 1, 1], [5, 5, 1, 1],
-            [81, 5, 17, 2], [160, 5, 32, 64], [160, 5, 32, 125],
+            [0, 5, 0, 0, 0], [1, 5, 1, 1, 1], [5, 5, 1, 1, 5],
+            [20, 5, 4, 2, 21], [160, 5, 32, 2, 161], [160, 5, 32, 26, 4096],
+            [160, 5, 32, 43, 6751], [160, 5, 32, 64, 10240], [160, 5, 32, 125, 20000],
         ])
 
     @unittest.skipUnless(shutil.which("node"), "node is not installed")
     def test_tensor_cards_share_units_without_double_counting(self):
-        lines = [next(x for x in self.JS.splitlines() if x.startswith(f"const {name} = "))
-                 for name in ("unitsOnCard", "heldExperts")]
+        units = re.search(r"const unitsOnCard = .*?\n\};", self.JS, re.S).group(0)
+        held = next(x for x in self.JS.splitlines() if x.startswith("const heldExperts = "))
         calls = ("[unitsOnCard({tensor:true,cards:[{},{}],units:[[0,0,null],[0,1,2]]},0).length,"
                  "unitsOnCard({tensor:true,cards:[{},{}],units:[[0,0,null],[0,1,2]]},1).length,"
                  "unitsOnCard({tensor:true,cards:[{},{}],units:[[0,0,null],[0,1,2]]},2).length,"
@@ -522,7 +527,7 @@ console.log(JSON.stringify([
                  "heldExperts({known:true,whole:null,tensor:true,cards:[{held:8},{held:8}]}),"
                  "heldExperts({known:true,whole:null,tensor:false,cards:[{held:2},{held:1}]}),"
                  "heldExperts({known:true,whole:true,tensor:true,cards:[{held:8},{held:8}]})]")
-        script = "\n".join(lines) + f"\nconsole.log(JSON.stringify({calls}))"
+        script = "\n".join((units, held)) + f"\nconsole.log(JSON.stringify({calls}))"
         out = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout
         self.assertEqual(json.loads(out), [1, 1, 0, 1, 1, 8, 3, 0])
 

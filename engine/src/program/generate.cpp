@@ -12364,39 +12364,70 @@ int main(int argc, char** argv) {
             else
                 heat.assign(drive.d.usage.size(), 0.0);
         }
-        Clock::time_point live_usage_written_at = Clock::now() - std::chrono::seconds(1);
+        bool live_usage_host_active = !live_usage_active && o.serve && !live_usage_path.empty() && !heat.empty();
+        std::vector<double> live_usage_host_snap;
+        if (live_usage_host_active) {
+            live_usage_host_snap.assign(heat.size(), 0.0);
+            std::fprintf(stderr, "xestrata serve: live expert usage histogram (host): %s\n", live_usage_path.c_str());
+        }
+        Clock::time_point live_usage_written_at = Clock::now() - std::chrono::seconds(2);
         auto collect_live_usage = [&](bool force) {
-            if (!live_usage_active) return;
-            if (heat.size() != live_usage_host.size()) {   // the adaptive tier did not initialize: base profile only
-                live_usage_active = false;
-                std::error_code ec;
-                std::filesystem::remove(live_usage_path, ec);
+            if (live_usage_active) {
+                if (heat.size() != live_usage_host.size()) {   // the adaptive tier did not initialize: base profile only
+                    live_usage_active = false;
+                    std::error_code ec;
+                    std::filesystem::remove(live_usage_path, ec);
+                    return;
+                }
+                if (!force && Clock::now() - live_usage_written_at < std::chrono::seconds(1)) return;
+                // The counter is cumulative: a copy concurrent with a captured graph cannot erase a route with a reset.
+                // The next snapshot picks up any increment that landed after this one.
+                const size_t bytes = live_usage_host.size() * sizeof(uint32_t);
+                const strata::core::OnDevice on(live_usage_owner);
+                if (!strata::gpu::copy(live_usage_host.data(), live_usage_device, bytes)) {
+                    live_usage_active = false;
+                    std::error_code ec;
+                    std::filesystem::remove(live_usage_path, ec);
+                    std::fprintf(stderr, "xestrata serve: live expert usage stopped: %s\n", strata::gpu::last_error());
+                    return;
+                }
+                for (size_t i = 0; i < heat.size(); ++i) {
+                    heat[i] += (double) (live_usage_host[i] - live_usage_previous[i]);
+                    live_usage_previous[i] = live_usage_host[i];
+                }
+                std::string e;
+                if (!strata::core::write_expert_usage(live_usage_path, g.n_layers, g.n_expert, heat, e)) {
+                    live_usage_active = false;
+                    std::error_code ec;
+                    std::filesystem::remove(live_usage_path, ec);
+                    std::fprintf(stderr, "xestrata serve: live expert usage stopped: %s\n", e.c_str());
+                } else {
+                    live_usage_written_at = Clock::now();   // the console polls once a second; do not write faster
+                }
                 return;
             }
+            if (!live_usage_host_active) return;
+            if (drive.d.usage.size() != heat.size() || live_usage_host_snap.size() != heat.size()) return;
             if (!force && Clock::now() - live_usage_written_at < std::chrono::seconds(1)) return;
-            // The counter is cumulative: a copy concurrent with a captured graph cannot erase a route with a reset.
-            // The next snapshot picks up any increment that landed after this one.
-            const size_t bytes = live_usage_host.size() * sizeof(uint32_t);
-            const strata::core::OnDevice on(live_usage_owner);
-            if (!strata::gpu::copy(live_usage_host.data(), live_usage_device, bytes)) {
-                live_usage_active = false;
-                std::error_code ec;
-                std::filesystem::remove(live_usage_path, ec);
-                std::fprintf(stderr, "xestrata serve: live expert usage stopped: %s\n", strata::gpu::last_error());
-                return;
-            }
+            // Partial-resident and layer-split models already accumulate per-window routing in `drive.d.usage` on the
+            // host; stream a monotonic snapshot (`heat + drive.d.usage`) at <= 1 Hz so the WebUI lights up live.
+            bool any_new = false;
             for (size_t i = 0; i < heat.size(); ++i) {
-                heat[i] += (double) (live_usage_host[i] - live_usage_previous[i]);
-                live_usage_previous[i] = live_usage_host[i];
+                const double v = heat[i] + (double) drive.d.usage[i];
+                if (v > live_usage_host_snap[i]) {
+                    live_usage_host_snap[i] = v;
+                    any_new = true;
+                }
             }
+            if (!force && !any_new) return;
             std::string e;
-            if (!strata::core::write_expert_usage(live_usage_path, g.n_layers, g.n_expert, heat, e)) {
-                live_usage_active = false;
+            if (!strata::core::write_expert_usage(live_usage_path, g.n_layers, g.n_expert, live_usage_host_snap, e)) {
+                live_usage_host_active = false;
                 std::error_code ec;
                 std::filesystem::remove(live_usage_path, ec);
                 std::fprintf(stderr, "xestrata serve: live expert usage stopped: %s\n", e.c_str());
             } else {
-                live_usage_written_at = Clock::now();   // the console polls once a second; do not write faster
+                live_usage_written_at = Clock::now();
             }
         };
         Clock::time_point profile_saved_at = Clock::now();
@@ -12818,6 +12849,7 @@ int main(int argc, char** argv) {
                 if (a_err.load()) return false;
                 switch (astate) {
                 case AState::Idle:
+                    if (!drain) collect_live_usage(false);
                     if (drain || a_win - a_last < (int64_t) o.adapt_every) return true;
                     a_last = a_win;
                     ++a_rounds;
@@ -14204,6 +14236,8 @@ int main(int argc, char** argv) {
                     strata::platform::name_this_thread("xs-adapt");
                     adapt_run.ok = adapt();
                 });
+            else if (!in_prompt_read)
+                collect_live_usage(false);
             // --batch-mtp: proposal j is kept when the target picked it after the rows before it (none of them an end
             // token) and there is room to emit every token kept
             std::vector<int> keep(bs.size(), 0);
@@ -14332,6 +14366,7 @@ int main(int argc, char** argv) {
             }
             strata::core::progress().busy.store(was_busy);
             if (!batch_on() && bt_windows > 0) {
+                collect_live_usage(true);
                 const double w = (double) bt_windows, wall = msd(bt_start, Clock::now());
                 char adapt_txt[112] = "";
                 if (!drive.d.usage.empty() && ajob)
@@ -19040,6 +19075,8 @@ int main(int argc, char** argv) {
                         adapt_ok = adapt();
                         dt_adapt += std::chrono::duration<double, std::milli>(Clock::now() - ta).count();
                     });
+                else if (!probe_running)
+                    collect_live_usage(false);
                 const bool commit_ok = ran_tree ? ver.commit_tree(omega_tree, omega_walk, win_pool_fn, win_pool_user, err)
                                                 : ver.commit(a + 1, err);
                 if (!commit_ok) {

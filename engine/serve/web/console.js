@@ -141,7 +141,10 @@ const sideBySide = (cards) => cards.length > 1 && (S.experts?.tensor || cards.ev
 const layersOf = (c, i) => (S.experts?.tensor || c.layers === "half" ? tr("c.halfLayers", "half of each layer") : !c.layers ? "" : c.layers === "all" ? tr("c.allLayers", "all layers")
   : c.layers === "auto" && S.experts?.cards?.[i] ? tr("c.layers", "layers {r}", {r: `${S.experts.cards[i].first}–${S.experts.cards[i].last}`})
   : tr("c.layers", "layers {r}", {r: c.layers.replace("end", S.experts?.cards?.[i]?.last ?? "").replace("-", "–")}));
-const unitsOnCard = (x, i) => (x.units || []).filter((u) => x.tensor ? (i < x.cards.length && (u[2] === null || u[2] === i)) : u[2] === i);
+const unitsOnCard = (x, i) => {
+  const own = (x.units || []).filter((u) => x.tensor ? (i < x.cards.length && (u[2] === null || u[2] === i)) : u[2] === i);
+  return x.usage === "counts" ? own.sort((a, b) => a[0] - b[0] || a[1] - b[1]) : own;
+};
 const heldExperts = (x) => !x?.known || x.whole ? 0 : x.tensor ? Math.max(0, ...x.cards.map((c) => c.held)) : x.cards.reduce((a, c) => a + c.held, 0);
 const expertsOf = (c, i) => {
   const x = S.experts;
@@ -163,12 +166,12 @@ const expertsOf = (c, i) => {
   const totals = tr("c.expertTotals", "expert totals · no usage ranking");
   return x.tensor ? `${layersOf(c, i)} · ${totals}` : totals;
 };
-// the heat is a share of the busiest cell's use: 0.12 is the muted grey of an unused cell, 1 the VRAM blue at the peak
+// perceptual sqrt heat curve: 0.12 muted grey when unused, rises visibly for active experts, 1.0 VRAM blue at peak
 const expertHeat = (uses, peak, rank, ranked) => uses == null
   ? Math.max(0.12, 1 - 0.88 * rank / Math.max(1, ranked - 1))
-  : uses > 0 && peak > 0 ? 0.12 + 0.88 * uses / peak : 0.12;
-// 160 cells make at most 32 columns at five rows; a cell holds a band of the existing expert ranking.
-const groupUnits = (units, target = 160) => { const size = Math.max(1, Math.ceil(units.length / target)); return Array.from({length: Math.ceil(units.length / size)}, (_, k) => units.slice(k * size, (k + 1) * size)); };
+  : uses > 0 && peak > 0 ? 0.12 + 0.88 * Math.sqrt(Math.min(1, uses / peak)) : 0.12;
+// 160 cells fill an exact 32 x 5 rectangle with zero trailing holes for any n >= 160; smaller counts align to whole 5-row columns.
+const groupUnits = (units, target = 160) => { const n = units.length; if (!n) return []; const count = n >= target ? target : (n > 5 ? Math.floor(n / 5) * 5 : n); return Array.from({length: count}, (_, k) => units.slice(Math.floor(k * n / count), Math.floor((k + 1) * n / count))); };
 // every grid is five rows: more cells become columns, fewer leave the grid's last rows out
 const groupRows = () => 5;
 const expertKey = (u) => `${u[0]}:${u[1]}`;
@@ -185,18 +188,45 @@ const expertUsageDeltas = (before, after) => {
   return deltas;
 };
 const groupUse = (group, deltas) => group.reduce((sum, u) => sum + (deltas.get(expertKey(u)) || 0), 0);
-// a card's busiest tenth of groups flashes: at least a tenth of the busiest group's new use (two experts' worth),
-// then the tenth's own cut, so a poll's small blips cannot crowd out the squares using the most experts
+// a card's busiest fifth of active groups flashes, staying responsive even on short low-token responses
 const flashCut = (values, hot) => {
-  const min = Math.max(2, Math.ceil(hot / 10));
+  if (!(hot > 0)) return Infinity;
+  const min = hot >= 4 ? Math.max(2, Math.ceil(hot / 10)) : 1;
   const used = values.filter((v) => v >= min).sort((a, b) => b - a);
-  const k = Math.max(1, Math.ceil(values.length / 10));
+  const k = Math.max(1, Math.ceil(values.length / 5));
   return used.length ? used[Math.min(used.length, k) - 1] : Infinity;
 };
 const groupFlash = (use, hot, cut) => hot > 0 && use >= cut ? Math.min(1, use / hot) : 0;
 const linkOf = (c) => (c.link_gen ? `Gen${c.link_gen} x${c.link_width}` : null);
 const bar = (v) => el("div", {class: "bar"}, el("i", {style: {width: Math.max(0, Math.min(100, (v || 0) * 100)) + "%"}}));
 const gauge = (name, v, words) => el("div", {class: "gauge"}, el("span", null, name), bar(v), el("span", null, words));
+
+function dieGroupData(x, units) {
+  const name = (la) => tr("c.layer", "Layer {n}", {n: la});
+  const counts = x.usage === "counts", groups = groupUnits(units), rows = groupRows(groups);
+  const totals = groups.map((group) => group.reduce((sum, u) => sum + (u[4] || 0), 0));
+  const peak = Math.max(0, ...totals.map((uses, k) => uses / groups[k].length));
+  const newUse = counts ? groups.map((group) => groupUse(group, S.expertFlashes)) : null;
+  const hot = counts ? Math.max(0, ...newUse) : 0;
+  const cut = counts ? flashCut(newUse, hot) : Infinity;
+  return {
+    rows,
+    items: groups.map((group, k) => {
+      const first = group[0], last = group[group.length - 1], uses = totals[k];
+      const use = counts ? tr("c.expertUses", "{n} uses", {n: fmt(uses)})
+        : group.length === 1 ? tr("c.expertRank", "usage rank {n}", {n: fmt(first[3] + 1)})
+        : `${tr("c.expertRank", "usage rank {n}", {n: fmt(first[3] + 1)})}–${fmt(last[3] + 1)}`;
+      const span = first[0] === last[0] ? name(first[0]) : tr("c.layers", "layers {r}", {r: `${first[0]}–${last[0]}`});
+      const label = group.length === 1
+        ? `${name(first[0])} · ${tr("c.expertN", "Expert {n}", {n: first[1]})}\n${use}\nVRAM`
+        : `${span} · ${tr("c.expertsOf", "{n} of {of} experts", {n: fmt(group.length), of: fmt(x.total)})}\n${use}\nVRAM`;
+      const opacity = counts ? expertHeat(uses / group.length, peak, k, groups.length)
+        : group.length === 1 ? expertHeat(null, 1, first[3], x.units.length) : expertHeat(null, 1, k, groups.length);
+      const flash = counts ? groupFlash(newUse[k], hot, cut) : 0;
+      return {label, opacity, flash};
+    }),
+  };
+}
 
 // a chip's core: resident experts as a heat grid, muted grey when cold and VRAM blue with real use (or with rank when
 // counts are unavailable)
@@ -207,7 +237,7 @@ function die(i) {
   // a routed whole-layer model's experts, once its live sidecar exists (the same heat grid a tiered model gets)
   const units = x.units?.length ? unitsOnCard(x, i) : null;
   if (x.whole && !units) {
-    // Every layer is whole on a card (NemoChonk): a cell a layer, shaded by its place in the card's range.
+    // Every layer is whole on a card (NemoChonk): a full-height cell per layer, shaded across the card's range.
     const first = c.first ?? 0, last = c.last ?? x.layers - 1, n = last - first + 1;
     const gib = c.gib ? ` · ${c.gib.toFixed(1)} GiB` : "";
     return el("div", {class: "expert-grid layer-grid", role: "list", tabindex: "0",
@@ -232,48 +262,68 @@ function die(i) {
     });
   }
   if (!units.length) return el("span", {class: "none"}, tr("c.noResidentExperts", "No resident experts are reported for this card."));
-  const counts = x.usage === "counts", groups = groupUnits(units), rows = groupRows(groups);
-  const totals = groups.map((group) => group.reduce((sum, u) => sum + (u[4] || 0), 0));
-  const peak = Math.max(1, ...totals.map((uses, k) => uses / groups[k].length));
-  const newUse = counts ? groups.map((group) => groupUse(group, S.expertFlashes)) : null;
-  const hot = counts ? Math.max(0, ...newUse) : 0;
-  const cut = counts ? flashCut(newUse, hot) : Infinity;
+  const {rows, items} = dieGroupData(x, units);
   return el("div", {class: "expert-grid expert-groups", role: "list", tabindex: "0",
       style: {gridTemplateRows: `repeat(${rows}, 14px)`},
       "aria-label": tr("c.expertHeatAria", "{n} experts in VRAM. Brighter cells are used more.", {n: fmt(units.length)})},
-    groups.map((group, k) => {
-      const first = group[0], last = group[group.length - 1], uses = totals[k];
-      const use = counts ? tr("c.expertUses", "{n} uses", {n: fmt(uses)})
-        : group.length === 1 ? tr("c.expertRank", "usage rank {n}", {n: fmt(first[3] + 1)})
-        : `${tr("c.expertRank", "usage rank {n}", {n: fmt(first[3] + 1)})}–${fmt(last[3] + 1)}`;
-      const label = group.length === 1
-        ? `${name(first[0])} · ${tr("c.expertN", "Expert {n}", {n: first[1]})}\n${use}\nVRAM`
-        : `${tr("c.expertsOf", "{n} of {of} experts", {n: fmt(group.length), of: fmt(x.total)})}\n${use}\nVRAM`;
-      const opacity = counts ? expertHeat(uses / group.length, peak, k, groups.length)
-        : group.length === 1 ? expertHeat(null, 1, first[3], x.units.length) : expertHeat(null, 1, k, groups.length);
-      const flash = counts ? groupFlash(newUse[k], hot, cut) : 0;
-      return el("i", {class: "expert expert-group" + (flash > 0 ? " in-use" : ""), role: "listitem", "aria-label": label, tip: label,
-        style: {"--heat": String(opacity), "--flash": String(flash)}});
-    }));
+    items.map(({label, opacity, flash}) => el("i", {
+      class: "expert expert-group" + (flash > 0 ? " in-use" : ""), role: "listitem", "aria-label": label, tip: label,
+      style: {"--heat": String(opacity), "--flash": String(flash)}})));
+}
+
+function updateDieHeat(cards) {
+  const x = S.experts;
+  if (!x?.known || !x.units?.length) return;
+  cards.forEach((c, i) => {
+    const grid = document.querySelector(`[data-die="${i}"] .expert-groups`);
+    if (!grid) return;
+    const units = unitsOnCard(x, i);
+    const {items} = dieGroupData(x, units);
+    const cells = grid.children;
+    if (cells.length !== items.length) return;
+    for (let k = 0; k < items.length; k++) {
+      const node = cells[k], {label, opacity, flash} = items[k];
+      node.style.setProperty("--heat", String(opacity));
+      node.style.setProperty("--flash", String(flash));
+      node.setAttribute("aria-label", label);
+      node.dataset.tip = label;
+      if (flash > 0) {
+        node.classList.remove("in-use");
+        void node.offsetWidth;
+        node.classList.add("in-use");
+      } else {
+        node.classList.remove("in-use");
+      }
+    }
+    const meta = document.querySelector(`[data-meta="${i}"]`);
+    if (meta) meta.textContent = [c.name, expertsOf(c, i)].filter(Boolean).join(" · ");
+  });
 }
 
 function renderBoard() {
   const cards = wayCards(), x = S.experts, beside = sideBySide(cards);
   if (!cards.length) return;
-  // the chips are built when the cards, the placement or the language change; between that only their figures do, so
-  // the traces keep moving
-  const key = JSON.stringify([cards.map((c) => [c.pci, c.layers, linkOf(c)]), beside, x, StrataI18n.lang]);
-  if (key !== S.boardKey) {
+  // rebuild the chips only when topology/placement structure or language changes; live expert counts update in place
+  const key = JSON.stringify([
+    cards.map((c) => [c.pci, c.layers, linkOf(c)]), beside, StrataI18n.lang,
+    x ? [x.known, x.whole, x.tensor, x.layers, x.experts, x.usage,
+         x.cards?.map((c) => [c.first, c.last, c.held]),
+         x.units?.length ? cards.map((_, i) => groupUnits(unitsOnCard(x, i)).length) : x.by_layer] : null,
+  ]);
+  const rebuilt = key !== S.boardKey;
+  if (rebuilt) {
     S.boardKey = key;
     const trace = () => el("div", {class: "trace", "aria-hidden": "true"}, el("i"), el("i"), el("i"));
     const chip = (c, i) => el("div", {class: "card"},
-      el("article", {class: "chip"}, el("header", null, el("h3", null, cardName(c.index ?? i)), el("span", null, [c.name, expertsOf(c, i)].filter(Boolean).join(" · ")), el("span", {"data-env": i})),
-        el("div", {class: "die"}, die(i)), el("div", {"data-gauges": i, class: "gauges"})),
+      el("article", {class: "chip"}, el("header", null, el("h3", null, cardName(c.index ?? i)), el("span", {"data-meta": i}, [c.name, expertsOf(c, i)].filter(Boolean).join(" · ")), el("span", {"data-env": i})),
+        el("div", {class: "die", "data-die": i}, die(i)), el("div", {"data-gauges": i, class: "gauges"})),
       // the card's own PCIe link: a line for every four lanes
       beside ? null : el("div", {class: "link", "data-link": i}, Array.from({length: Math.max(1, Math.round((c.link_width || 4) / 4))}, () => el("i")), linkOf(c) && el("span", null, linkOf(c))));
     $("way").replaceChildren(...(beside ? cards.map((c, i) => el("div", {class: "lane"}, trace(), chip(c, i), trace()))
       : [el("div", {class: "lane"}, trace(), cards.flatMap((c, i) => (i ? [trace(), chip(c, i)] : [chip(c, i)])), trace())]));
     $("board").classList.toggle("beside", beside);
+  } else {
+    updateDieHeat(cards);
   }
   cards.forEach((c, i) => {
     document.querySelector(`[data-env="${i}"]`).textContent = [num(c.temp) ? fmt(c.temp) + " °C" : null, num(c.power) ? fmt(c.power) + " W" : null, beside ? linkOf(c) : null].filter(Boolean).join(" · ");
