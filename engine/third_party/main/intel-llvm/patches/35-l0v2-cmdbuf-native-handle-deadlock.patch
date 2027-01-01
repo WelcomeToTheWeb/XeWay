@@ -1,0 +1,57 @@
+SPDX-FileCopyrightText: The LLVM project contributors
+SPDX-FileCopyrightText: 2026 the XeWay contributors
+SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+
+l0v2-cmdbuf-native-handle-deadlock: backport of intel/llvm PR #24258
+("[UR][L0v2] Fix deadlock in urCommandBufferGetNativeHandleExp under
+urCommandBufferAppendNativeCommandExp", fixes intel/llvm#17847) to v7.2.1.
+
+In the Level Zero v2 UR adapter, urCommandBufferAppendNativeCommandExp acquires
+hCommandBuffer->commandListManager.lock() before invoking the user callback
+pfnNativeCommand.  Calling urCommandBufferGetNativeHandleExp (via SYCL's
+interop_handle::ext_codeplay_get_native_graph) from inside that callback tried
+to lock the same non-recursive ur_mutex again and self-deadlocked.
+
+Because the command buffer's underlying ze_command_list_handle_t is created on
+construction and never replaced, urCommandBufferGetNativeHandleExp reads it via
+commandListManager.get_no_lock()->getZeCommandList(), matching the L0 v2 queue
+native handle getters.  Also exports urXewayL0v2CmdBufNativeHandleLockFree so
+XeWay's stream_memop probe can distinguish a patched v7.2.1 L0 v2 adapter from
+an unpatched one without risking a deadlock.
+---
+diff --git a/unified-runtime/source/adapters/adapter.map.in b/unified-runtime/source/adapters/adapter.map.in
+index a8d2ad8d7..020180f24 100644
+--- a/unified-runtime/source/adapters/adapter.map.in
++++ b/unified-runtime/source/adapters/adapter.map.in
+@@ -26,6 +26,7 @@
+ 		urGetVirtualMemProcAddrTable;
+ 		urGetDeviceProcAddrTable;
+ 		urGetDeviceExpProcAddrTable;
++		urXewayL0v2CmdBufNativeHandleLockFree;
+ 	local:
+ 		*;
+ };
+diff --git a/unified-runtime/source/adapters/level_zero/v2/command_buffer.cpp b/unified-runtime/source/adapters/level_zero/v2/command_buffer.cpp
+index 818f77416..310732433 100644
+--- a/unified-runtime/source/adapters/level_zero/v2/command_buffer.cpp
++++ b/unified-runtime/source/adapters/level_zero/v2/command_buffer.cpp
+@@ -775,14 +775,16 @@ ur_result_t urCommandBufferAppendNativeCommandExp(
+ ur_result_t
+ urCommandBufferGetNativeHandleExp(ur_exp_command_buffer_handle_t hCommandBuffer,
+                                   ur_native_handle_t *phNativeCommandBuffer) {
+-
+-  auto commandListLocked = hCommandBuffer->commandListManager.lock();
++  // The handle is created on construction and never changed so no lock is
++  // needed (intel/llvm PR #24258).
+   ze_command_list_handle_t ZeCommandList =
+-      commandListLocked->getZeCommandList();
++      hCommandBuffer->commandListManager.get_no_lock()->getZeCommandList();
+   *phNativeCommandBuffer = reinterpret_cast<ur_native_handle_t>(ZeCommandList);
+   return UR_RESULT_SUCCESS;
+ }
+ 
++extern "C" UR_APIEXPORT int urXewayL0v2CmdBufNativeHandleLockFree() { return 1; }
++
+ ur_result_t urCommandBufferUpdateKernelLaunchExp(
+     ur_exp_command_buffer_handle_t hCommandBuffer, uint32_t numUpdateCommands,
+     const ur_exp_command_buffer_update_kernel_launch_desc_t

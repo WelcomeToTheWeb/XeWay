@@ -15,10 +15,19 @@
 //       2. capturing native commands into a HIP graph wraps them in hipGraphAddChildGraphNode, regressing decode by
 //          -17.0% on pcie=kernel (--adapt-every 0: 37.60 -> 31.21 tok/s) and -7.9% on pcie=dma (39.60 -> 36.49 tok/s).
 //   - Level Zero: zexCommandListAppendWriteToMemory / zexCommandListAppendWaitOnMemory on immediate in-order command
-//     lists (plain queues, with ZEX_MEM_ACTION_SCOPE_FLAG_DEVICE | HOST).  Graph mode is left off on Level Zero
-//     because intel/llvm's Level Zero v2 UR adapter (urCommandBufferAppendNativeCommandExp) holds a non-recursive
-//     commandListManager lock while invoking the native callback, which deadlocks if the callback calls
-//     ext_codeplay_get_native_graph (urCommandBufferGetNativeHandleExp).
+//     lists (plain queues, with ZEX_MEM_ACTION_SCOPE_FLAG_DEVICE | HOST) are enabled in auto mode.  Captured SYCL
+//     command_graph support via ext_codeplay_enqueue_native_command / ext_codeplay_get_native_graph is implemented
+//     and deadlock-free when paired with Level Zero v1 or a Level Zero v2 adapter patched with intel/llvm PR #24258
+//     (exporting urXewayL0v2CmdBufNativeHandleLockFree), and passes 100% bit-exactness (64 KiB x 64-replay coherency
+//     stress bad_rounds=0; 1,600/1,600 tokens across 3 Qwen4-35B-A3B regimes on Arc Pro B70, intel-gpu-compute 26.48).
+//     However, it is left opt-in (XESTRATA_STREAM_MEMOP_L0_GRAPH=1) in auto mode because UR's
+//     urCommandBufferAppendNativeCommandExp unconditionally brackets every native command with two full
+//     zeCommandListAppendBarrier() calls:
+//       1. 40x graph wait micro-benchmark on Arc Pro B70: 132.7 us vs 83.7 us for 1-thread wait_flag_ge (+58.5%);
+//       2. Qwen4-35B-A3B-Unbound-Q4_K_M (--spec 4 fixed window): neutral on 100%-resident decode (222.0 -> 222.3
+//          tok/s), but -1.2% on partial-residency decode (--expert-cache 4096: 171.1/172.2 -> 169.1/170.1 tok/s).
+//     Set XESTRATA_STREAM_MEMOP_L0_GRAPH=1 to opt in on a deadlock-free adapter (stock unpatched intel/llvm v7.2.x
+//     L0 v2 adapters are still blocked automatically so probe_device() never self-deadlocks).
 //
 // Driver entry points are resolved dynamically from the libraries the SYCL runtime has already loaded (no vendor SDK
 // headers required; the free build compiles without any CUDA symbol lookup).
@@ -68,6 +77,19 @@ enum class EnvMode { Off, Auto, Force };
 EnvMode env_mode() {
     static const EnvMode mode = [] {
         const char* v = strata::env_get("STREAM_MEMOP");
+        if (v == nullptr || *v == '\0') return EnvMode::Auto;
+        std::string s(v);
+        for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (s == "0" || s == "off" || s == "false" || s == "no") return EnvMode::Off;
+        if (s == "1" || s == "on" || s == "true" || s == "yes") return EnvMode::Force;
+        return EnvMode::Auto;
+    }();
+    return mode;
+}
+
+EnvMode l0_graph_env_mode() {
+    static const EnvMode mode = [] {
+        const char* v = strata::env_get("STREAM_MEMOP_L0_GRAPH");
         if (v == nullptr || *v == '\0') return EnvMode::Auto;
         std::string s(v);
         for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
@@ -283,6 +305,27 @@ const ZeDriverExt& ze_driver_ext() {
     return api;
 }
 
+bool l0_graph_adapter_safe() {
+    const EnvMode gm = l0_graph_env_mode();
+    // Opt-in only: see header comment for Arc Pro B70 measurements (2x zeCommandListAppendBarrier overhead in UR
+    // urCommandBufferAppendNativeCommandExp: +58.5% per wait in micro-benchmark, -1.2% on partial-residency decode).
+    if (gm != EnvMode::Force) return false;
+    // Even when opted in via XESTRATA_STREAM_MEMOP_L0_GRAPH=1, verify the loaded UR adapter will not self-deadlock.
+    // L0 v1 never held commandListManager.lock() across pfnNativeCommand; L0 v2 requires intel/llvm PR #24258
+    // (patched in XeWay's intel-llvm patch 35, exporting urXewayL0v2CmdBufNativeHandleLockFree).
+    void* h_v2 = nullptr;
+#if defined(_WIN32)
+    h_v2 = open_loaded("ur_adapter_level_zero_v2.dll");
+#else
+    for (const char* n : {"libur_adapter_level_zero_v2.so.0", "libur_adapter_level_zero_v2.so"}) {
+        h_v2 = open_loaded(n);
+        if (h_v2 != nullptr) break;
+    }
+#endif
+    if (h_v2 == nullptr) return true;   // L0 v1 adapter active (no deadlock)
+    return find_sym(h_v2, "urXewayL0v2CmdBufNativeHandleLockFree") != nullptr;
+}
+
 // ---------------------------------------------------------------- Per-device capability + raw submission
 
 struct DeviceCaps {
@@ -299,6 +342,7 @@ struct DeviceCaps {
     HIPdevice hip_dev = 0;
     ZexWriteFn zex_write = nullptr;
     ZexWaitFn zex_wait = nullptr;
+    bool l0_graph_safe = false;
 };
 
 bool coherent_spin_enabled() {
@@ -383,8 +427,36 @@ bool raw_submit(sycl::queue& q, const DeviceCaps& caps, bool is_wait, void* mapp
         return true;
     }
     case sycl::backend::ext_oneapi_level_zero: {
-        if (rec) return false;   // UR L0 v2 deadlocks on ext_codeplay_get_native_graph inside native commands
         if (is_wait ? (caps.zex_wait == nullptr) : (caps.zex_write == nullptr)) return false;
+        if (rec) {
+            if (!caps.l0_graph_safe) return false;
+            const ZexWaitFn zex_wait = caps.zex_wait;
+            const ZexWriteFn zex_write = caps.zex_write;
+            q.submit([=](sycl::handler& h) {
+                h.ext_codeplay_enqueue_native_command([=](const sycl::interop_handle& ih) {
+                    if (!ih.ext_codeplay_has_graph())
+                        throw std::runtime_error("Level Zero graph native command without graph");
+                    const ze_command_list_handle_t cl =
+                        ih.ext_codeplay_get_native_graph<sycl::backend::ext_oneapi_level_zero>();
+                    if (cl == nullptr)
+                        throw std::runtime_error("Level Zero native graph command list is null");
+                    int32_t rc = 0;
+                    if (is_wait) {
+                        ZexWaitOnMemDesc desc{kZexWaitGeq, kZexScopeDeviceHost};
+                        rc = zex_wait(cl, &desc, mapped_ptr, value, nullptr);
+                    } else {
+                        ZexWriteToMemDesc desc{kZexScopeDeviceHost};
+                        rc = zex_write(cl, &desc, mapped_ptr, static_cast<uint64_t>(value));
+                    }
+                    if (rc != 0)
+                        throw std::runtime_error(
+                            std::string(is_wait ? "zexCommandListAppendWaitOnMemory"
+                                                : "zexCommandListAppendWriteToMemory") +
+                            " failed (" + std::to_string(rc) + ")");
+                });
+            });
+            return true;
+        }
         const auto native = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(q);
         const auto* cl = std::get_if<ze_command_list_handle_t>(&native);
         if (cl == nullptr || *cl == nullptr) return false;
@@ -500,9 +572,10 @@ DeviceCaps probe_device(const sycl::device& dev, const sycl::context& ctx) {
             caps.zex_wait = reinterpret_cast<ZexWaitFn>(fn_r);
         has_api = caps.zex_write != nullptr || caps.zex_wait != nullptr;
         try_wait = caps.zex_wait != nullptr;
-        // Level Zero graph capture is intentionally left disabled: UR L0 v2 command_buffer.cpp locks a non-recursive
-        // ur_mutex around pfnNativeCommand and locks it again inside urCommandBufferGetNativeHandleExp.
-        try_graph = false;
+        // Level Zero graph capture is opt-in (XESTRATA_STREAM_MEMOP_L0_GRAPH=1 on a deadlock-free adapter: L0 v1, or
+        // L0 v2 with intel/llvm PR #24258) and validated below by 2-replay write + 8-replay wait/coherency self-tests.
+        caps.l0_graph_safe = l0_graph_adapter_safe();
+        try_graph = caps.l0_graph_safe;
         break;
     }
     default:

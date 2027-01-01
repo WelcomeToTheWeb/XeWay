@@ -34,10 +34,17 @@ bool wait_flag(const uint32_t* h_ptr, uint32_t want, int timeout_ms) {
 }
 
 constexpr int kPayloadWords = 64;
+constexpr int kLargePayloadFloats = 16384;   // 64 KiB: matches max PLE / staging host-mapped transfer size
 
 int32_t payload_word(int round, int idx) {
     return static_cast<int32_t>(static_cast<uint32_t>(round) * 0x9E3779B1u ^
                                 (static_cast<uint32_t>(idx) * 0x85EBCA6Bu + 0xC2B2AE35u));
+}
+
+float large_payload_val(int round, int idx) {
+    const uint32_t bits = static_cast<uint32_t>(round) * 0x9E3779B1u ^
+                          (static_cast<uint32_t>(idx) * 0x85EBCA6Bu + 0xC2B2AE35u);
+    return static_cast<float>(bits & 0xFFFFu) * 0.0001220703125f;
 }
 
 void fill_payload(int32_t* h_pay, int round) {
@@ -45,9 +52,24 @@ void fill_payload(int32_t* h_pay, int round) {
     std::atomic_thread_fence(std::memory_order_release);
 }
 
+void fill_large_payload(float* h_pay, int round) {
+    for (int i = 0; i < kLargePayloadFloats; ++i) h_pay[i] = large_payload_val(round, i);
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+}
+
 bool check_payload(const int32_t* got, int round) {
     for (int i = 0; i < kPayloadWords; ++i) {
         if (got[i] != payload_word(round, i)) return false;
+    }
+    return true;
+}
+
+bool check_large_payload(const float* got, int round, int* first_bad) {
+    for (int i = 0; i < kLargePayloadFloats; ++i) {
+        if (got[i] != large_payload_val(round, i)) {
+            if (first_bad != nullptr) *first_bad = i;
+            return false;
+        }
     }
     return true;
 }
@@ -178,6 +200,68 @@ int main() {
             }
             strata::gpu::graph_destroy(g);
         }
+
+        // 3. Large (64 KiB) PLE-like graph stress: prior GPU work overlaps host fill of reused mapped float buffer,
+        //    then graph stream_wait_u32_ge -> copy_from_mapped (16384 floats) -> stream_write_u32, across 64 replays.
+        void* h_lpay_v = strata::gpu::alloc_host(kLargePayloadFloats * sizeof(float));
+        void* d_lpay_v = nullptr;
+        float* d_ldst = nullptr;
+        float* d_dummy = nullptr;
+        CHECK(h_lpay_v != nullptr && strata::gpu::device_pointer(&d_lpay_v, h_lpay_v));
+        CHECK(strata::gpu::alloc_device(&d_ldst, kLargePayloadFloats * sizeof(float)));
+        CHECK(strata::gpu::alloc_device(&d_dummy, kLargePayloadFloats * sizeof(float)));
+        if (h_lpay_v != nullptr && d_lpay_v != nullptr && d_ldst != nullptr && d_dummy != nullptr) {
+            auto* h_lpay = static_cast<float*>(h_lpay_v);
+            auto* d_lpay = static_cast<float*>(d_lpay_v);
+            std::memset(h_lpay, 0, kLargePayloadFloats * sizeof(float));
+            std::vector<float> lgot(kLargePayloadFloats, 0.0f);
+            // Warm up copy_from_mapped + scale_inplace before capture
+            strata::kernels::copy_from_mapped(d_ldst, d_lpay, kLargePayloadFloats, s);
+            strata::kernels::scale_inplace(d_dummy, kLargePayloadFloats, 1.0f, s);
+            CHECK(strata::gpu::stream_sync(s));
+
+            strata::gpu::Graph* g_big = nullptr;
+            CHECK(strata::gpu::begin_capture(s));
+            // Simulate layer-0 GPU compute running concurrently while host writes m_ple_ and raises flag
+            strata::kernels::scale_inplace(d_dummy, kLargePayloadFloats, 1.0f, s);
+            strata::kernels::scale_inplace(d_dummy, kLargePayloadFloats, 1.0f, s);
+            CHECK(strata::gpu::stream_wait_u32_ge(d_wait, 1u, s));
+            strata::kernels::copy_from_mapped(d_ldst, d_lpay, kLargePayloadFloats, s);
+            CHECK(strata::gpu::stream_write_u32(d_done, 88u, s));
+            CHECK(strata::gpu::end_capture(s, &g_big));
+            CHECK(g_big != nullptr);
+            if (g_big != nullptr) {
+                int bad_rounds = 0;
+                for (int rep = 0; rep < 64; ++rep) {
+                    const int round = 1000 + rep;
+                    __atomic_store_n(h_wait, 0u, __ATOMIC_RELEASE);
+                    __atomic_store_n(h_done, 0u, __ATOMIC_RELEASE);
+                    std::atomic_thread_fence(std::memory_order_seq_cst);
+                    CHECK(strata::gpu::graph_launch(g_big, s));
+                    // Write 64 KiB payload AFTER graph launch (exact ple_late host-overlap pattern)
+                    fill_large_payload(h_lpay, round);
+                    __atomic_store_n(h_wait, 1u, __ATOMIC_RELEASE);
+                    std::atomic_thread_fence(std::memory_order_seq_cst);
+                    CHECK(wait_flag(h_done, 88u, 3000));
+                    CHECK(strata::gpu::stream_sync(s));
+                    CHECK(strata::gpu::copy(lgot.data(), d_ldst, kLargePayloadFloats * sizeof(float)));
+                    int first_bad = -1;
+                    if (!check_large_payload(lgot.data(), round, &first_bad)) {
+                        ++bad_rounds;
+                        if (bad_rounds <= 3) {
+                            std::fprintf(stderr, "FAIL large graph coherency rep=%d first_bad=%d got=%g want=%g\n",
+                                         rep, first_bad, lgot[first_bad], large_payload_val(round, first_bad));
+                        }
+                    }
+                }
+                CHECK(bad_rounds == 0);
+                std::printf("stream_memop_test: 64KiB x 64-replay graph coherency bad_rounds=%d\n", bad_rounds);
+                strata::gpu::graph_destroy(g_big);
+            }
+        }
+        strata::gpu::free(d_dummy);
+        strata::gpu::free(d_ldst);
+        strata::gpu::free(h_lpay_v);
     }
 
     strata::gpu::stream_destroy(s);
