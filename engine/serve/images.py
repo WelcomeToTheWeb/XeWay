@@ -82,9 +82,12 @@ works in the VRAM it is given: what it holds and what is free, less a reserve; l
 RAM, so it runs, more slowly, in a few GB.  Before each job it says what the image needs (NEED: the least, and the DiT
 resident with the VAE in one piece), and the config's "gpu_policy" says what happens to the text engine during the job
 (gpu_turn):
-  keep    - it stays loaded and idle (an APU's shared memory, a card with room for both)
+  keep    - it stays loaded and idle (an APU's shared memory, a card with room for both); when the card has less than
+            the job's least, the expert cache shrinks when the engine can (--vram-elastic), else the job is refused
+            with what is short (400): a model the person kept loaded is never unloaded for it
   shrink  - an engine started with --vram-elastic gives the image job VRAM from its expert cache and takes it back
-            afterwards (POST /v1/vram's mechanism; the conversation stays in the engine)
+            afterwards (POST /v1/vram's mechanism; the conversation stays in the engine); a cache that cannot give
+            enough refuses the job rather than unloading the model
   unload  - its conversation is saved to a session file, the engine is stopped, and the next start restores it
   auto    - (default) with no "gpu_pci" named in the config and no GPU named in the request, first look for a card no
             text engine takes that has room for the job's NEED and run it there (separate's turn, so the chat goes
@@ -128,8 +131,9 @@ byte-level BPE: tools/strata_tokenizer.py's Tokenizer.from_hf), "system_prompt":
   image engine leaves free when it sizes itself; spare_mib: the free VRAM that must remain after a job under keep for
   the engine to keep its layers; keep_vram (setup --image-vram; informational here): the person's choice of how much
   VRAM the image model keeps while the text model is loaded - "none" (an image job takes it when it runs: the policy
-  ladder above), "streamed" (setup wrote "gpu_policy": "keep"; the image works in the free VRAM and streams), or
-  "resident" (the same, and setup kept the image's own need free on its card through the text engine's
+  ladder above), "streamed" (setup wrote "gpu_policy": "keep"; the image works in the free VRAM and streams the rest
+  from RAM, and a job short of even its least is refused, the text model staying loaded), or "resident" (the same, and
+  setup kept the image's own need free on its card through the text engine's
   --vram-reserve-mib / --vram-reserve-later-mib, so the image runs at full speed); quant_lowered (only when setup
   lowered them): the sizes setup took instead of the ones
   asked for, because the RAM the text model leaves was short (note(): the server's log and the web page say so).
@@ -6158,11 +6162,22 @@ def ledger_fit(gen: ImageGen, need: dict, job: dict | None = None) -> int:
     return budget
 
 
+def no_room_words(need: dict, room: int) -> str:
+    """The refusal a job gets when the text model the person kept loaded leaves less VRAM than its minimum (400): the
+    numbers, why it is not unloaded, and the ways out."""
+    least = int(need.get("least_mib") or 0)
+    room = max(0, int(room))
+    return (f"this image needs at least {least} MiB of VRAM beside the text model and this card has {room} MiB free "
+            f"for it ({max(0, least - room)} MiB short): the text model stays loaded (gpu_policy keep), so the job is "
+            f"refused rather than made by unloading it - use a smaller image or fewer references, raise the text "
+            f"model's --vram-reserve-mib, or `xeway image-vram none` to let a job unload it")
+
+
 def resolve_policy(svc, gen: ImageGen, need: dict) -> str:
     """auto -> keep / shrink / unload for this job (see the module's docstring); a fixed policy is kept, except that
-    an engine that is not running has nothing to give back (keep), and keep falls back to shrink or unload when the
-    card's free VRAM is below the job's minimum (`least_mib`) rather than failing immediately.  `need`: ImageGen.need's
-    answer."""
+    an engine that is not running has nothing to give back (keep), and keep with less room than the job's minimum
+    (`least_mib`) shrinks the engine's expert cache when it can, or refuses the job with what is short: the text model
+    the person chose to keep is never unloaded for it.  `need`: ImageGen.need's answer."""
     eng = svc.engine
     running = not hasattr(eng, "alive") or eng.alive()
     if not running or not hasattr(eng, "unload"):
@@ -6177,8 +6192,8 @@ def resolve_policy(svc, gen: ImageGen, need: dict) -> str:
                          f"{need['least_mib']} MiB minimum; shrinking the expert cache")
                 return "shrink"
             gen._say(f"image job: gpu_policy keep has {max(0, room)} MiB free, below this job's "
-                     f"{need['least_mib']} MiB minimum; unloading the text model for it")
-            return "unload"
+                     f"{need['least_mib']} MiB minimum; the text model stays loaded, so the job is refused")
+            raise ImageRequestError(no_room_words(need, room))
         return gen.policy
     if gen.cfg.get("uma"):
         return "keep"                         # an APU: the image job and the engine share the RAM either way
@@ -6978,18 +6993,21 @@ def _make_room(svc, gen: ImageGen, policy: str, need: dict):
             gen._say(f"image job: the engine's expert cache gave VRAM back ({out.get('vram_free_mib')} MiB free)")
             got = out.get("vram_free_mib")
             least = max(0, need["least_mib"] - need["held_mib"]) + gen.reserve
-            if isinstance(got, (int, float)) and got < least:
-                # at its smallest the cache still leaves the job short (Florence-2 200 MiB short beside
-                # Qwen3.6-35B-A3B on the B70, 2026-11-09): back to its size, and the text engine unloaded for the job
-                gen._say(f"image job: {got} MiB free with the expert cache at its smallest, the job needs {least}: "
-                         "the model is unloaded for it instead")
-                with contextlib.suppress(Exception):
-                    eng.vram(svc.vram_reserve)
-                return _make_room(svc, gen, "unload", need)
-            return "shrunk"
         except Exception as e:                       # noqa: BLE001 - the job still runs, with what is free
             gen._say(f"image job: the engine could not give VRAM back ({e}); the job runs with what is free")
             return None
+        if isinstance(got, (int, float)) and got < least:
+            # at its smallest the cache still leaves the job short (Florence-2 200 MiB short beside
+            # Qwen3.6-35B-A3B on the B70, 2026-11-09): back to its size, then auto unloads the text engine for the job,
+            # and a policy the person fixed as keep or shrink refuses it (the text model stays loaded)
+            with contextlib.suppress(Exception):
+                eng.vram(svc.vram_reserve)
+            if gen.policy not in ("auto", "unload"):
+                raise ImageRequestError(no_room_words(need, int(got) + int(need.get("held_mib") or 0) - gen.reserve))
+            gen._say(f"image job: {got} MiB free with the expert cache at its smallest, the job needs {least}: "
+                     "the model is unloaded for it instead")
+            return _make_room(svc, gen, "unload", need)
+        return "shrunk"
     if policy == "unload":
         saved = None
         if hasattr(eng, "session_file") and not getattr(eng, "batch", 0):

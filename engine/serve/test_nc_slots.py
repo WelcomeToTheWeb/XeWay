@@ -179,6 +179,10 @@ while True:
                         if v not in ("mtp", "off"):
                             bad = "only draft=mtp or draft=off is supported by NemoChonk slots"
                             break
+                    elif k == "route_prior":
+                        if v != "0":
+                            bad = "only route_prior=0 is supported by NemoChonk slots (its router is already exact)"
+                            break
                     elif k == "img_keys" and head == "BGENI":
                         pass
                     elif k not in BASIC:
@@ -335,6 +339,36 @@ class NcSlotsService(unittest.TestCase):
         self.assertFalse(any(self.engine.slot_busy))
         self.assertTrue(any(h for h in self.engine.slot_held),
                         "the slot's held stream is still tracked for pick_slot/SlotLease")
+
+    def test_loop_recovery_sampling_is_accepted(self):
+        """The guard's penalty plus route_prior=0 recovery line is valid for NemoChonk's exact router."""
+        from serve import loop_guard as LG
+        self.start(info=["batch_slots=2", "nc_slots=2"])
+        guard = LG.LoopGuard()
+        action = None
+        for token in list(range(100, 120)) * 12:
+            action = guard.push(token)
+            if action is not None:
+                break
+        self.assertIsNotNone(action)
+        guard.resume(list(range(100, 120)), action)
+        recovery, _ = guard.sampling({}, 0, 64)
+        recovery["strata_route_prior"] = False       # server.py's post-loop expert routing
+        r = self.chat("loop recovery", ckpt=False, **recovery)
+        self.assertEqual(r["choices"][0]["message"]["content"], "ok, done.")
+        bgen = [x for x in self.sent() if x.startswith("BGEN ")]
+        self.assertEqual(len(bgen), 1, bgen)
+        self.assertIn(" route_prior=0 ", bgen[0])
+        self.assertIn(" penalty_repeat=", bgen[0])
+        self.assertIn(" penalty_last_n=", bgen[0])
+        self.wait_slots_free()
+
+    def test_route_prior_one_is_refused_in_words(self):
+        self.start(info=["batch_slots=2", "nc_slots=2"])
+        self.engine.proc.stdin.write("BGEN 0 1 route_prior=1 1,2,3\n")
+        self.engine.proc.stdin.flush()
+        self.assertEqual(self.engine.lines.get(timeout=5).rstrip("\n"),
+                         "ERR BGEN: only route_prior=0 is supported by NemoChonk slots (its router is already exact)")
 
     def test_a_second_request_neither_stops_nor_hands_back_the_first(self):
         """nc mode: the first request was never solo, so the second's arrival does not STOP and promote it, and

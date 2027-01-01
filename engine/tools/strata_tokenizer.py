@@ -22,6 +22,7 @@ import base64
 import bisect
 import json
 import pathlib
+import re
 import struct
 import sys
 import unicodedata
@@ -752,6 +753,9 @@ class Tokenizer:
             tokens[i] = t
         merges = (path / "merges.txt").read_text(encoding="utf-8").split("\n")
         types = json.loads((path / "token_type.json").read_text())
+        tpl_file = path / "chat_template.jinja"
+        if tpl_file.is_file():
+            _promote_dir_template_tags(vocab, types, tpl_file.read_text(encoding="utf-8"))
         return cls(tokens, merges, types, cfg.get("pre", "qwen35"), cfg.get("special_ids"))
 
     # -------------------------------------------------------------- the algorithm
@@ -1196,6 +1200,38 @@ def extract(gguf_path, out_dir) -> dict:
 # support expects the bare names (HTTP 200 with `content` empty otherwise).  Same ids, bare names, the template's HYTK ''.
 _HY4_SUFFIX = ":opensource"
 _HY4_HYTK = "{%- set HYTK = ':opensource' %}"
+
+
+def _promote_dir_template_tags(vocab: dict[str, int], types: list[int], tmpl: str) -> list[str]:
+    """Promote type-1 protocol tag tokens (e.g. `<tool_call>`, `</tool_call>`, `<think>`, `<arg_key>`) referenced
+    by a pack's `chat_template.jinja` to USER_DEFINED (type 4) when loading an existing tokenizer directory.
+
+    Heals already-built/published native packs whose HF `added_tokens` had `special: false` and whose template built
+    the tags with `.format(HYTK)` (e.g. Hy4.1-Flash native packs), so prompt encoding matches them as single special
+    tokens instead of BPE-splitting them into ASCII pieces.
+    """
+    vars_: dict[str, str] = {}
+    for m in re.finditer(r"\{%-?\s*set\s+(\w+)\s*=\s*([\"'])((?:\\.|(?!\2).)*)\2\s*-?%\}", tmpl):
+        vars_[m.group(1)] = m.group(3)
+    expanded = tmpl
+    if vars_:
+        def _repl(m: re.Match[str]) -> str:
+            val = vars_.get(m.group(3))
+            return m.group(0) if val is None else m.group(1) + m.group(2).replace("{}", val) + m.group(1)
+        expanded = re.sub(r"([\"'])([^\"']*\{\}[^\"']*)\1\.format\((\w+)\)", _repl, tmpl)
+    promoted: list[str] = []
+    n = len(types)
+    for name, idx in vocab.items():
+        if not isinstance(idx, int) or not (0 <= idx < n) or types[idx] != 1 or len(name) < 3:
+            continue
+        if not ((name[0] == "<" and name[-1] == ">") or (name[0] == "[" and name[-1] == "]")):
+            continue
+        if any(c.isspace() for c in name):
+            continue
+        if name in tmpl or name in expanded:
+            types[idx] = 4
+            promoted.append(name)
+    return promoted
 
 
 def _hy4_bare_specials(vocab: dict, tpl: str | None) -> tuple[dict, str | None, int]:

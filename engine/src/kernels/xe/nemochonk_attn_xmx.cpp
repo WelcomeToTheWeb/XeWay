@@ -54,10 +54,15 @@ inline auto at(const A& a, size_t off) {
     return a.template get_multi_ptr<sycl::access::decorated::no>() + off;
 }
 
+template<bool Q8>
 struct NcXmx {
     const float* q;
     const uint16_t* kc;
     const uint16_t* vc;
+    const int8_t* kc_q8;
+    const uint16_t* ks_q8;
+    const int8_t* vc_q8;
+    const uint16_t* vs_q8;
     const int32_t* sel;
     int top;
     int64_t pos0;
@@ -128,16 +133,36 @@ struct NcXmx {
                 rows[t] = r;
             }
             sycl::group_barrier(grp);   // rows ready; the last chunk is done with kb, vb, part, pp
-            for (int i = t; i < CH * (L / 8); i += WG) {   // 16 bytes a work-item a step, K then V
+            for (int i = t; i < CH * (L / 8); i += WG) {   // 8 values a work-item a step, K then V
                 const int c = i / (L / 8), pc = i % (L / 8) * 8;
                 const int32_t r = rows[c];
-                sycl::vec<uint16_t, 8> kv(0), vv(0);
-                if (r >= 0) {
-                    kv = *reinterpret_cast<const sycl::vec<uint16_t, 8>*>(kc + (int64_t) r * L + pc);
-                    vv = *reinterpret_cast<const sycl::vec<uint16_t, 8>*>(vc + (int64_t) r * L + pc);
+                if constexpr (!Q8) {
+                    sycl::vec<uint16_t, 8> kv(0), vv(0);
+                    if (r >= 0) {
+                        kv = *reinterpret_cast<const sycl::vec<uint16_t, 8>*>(kc + (int64_t) r * L + pc);
+                        vv = *reinterpret_cast<const sycl::vec<uint16_t, 8>*>(vc + (int64_t) r * L + pc);
+                    }
+                    *reinterpret_cast<sycl::vec<uint16_t, 8>*>(&kb[(size_t) c * KR + pc]) = kv;
+                    *reinterpret_cast<sycl::vec<uint16_t, 8>*>(&vb[(size_t) c * KR + pc]) = vv;
+                } else {
+                    sycl::vec<half, 8> kh(half(0.0f)), vh(half(0.0f));
+                    if (r >= 0) {
+                        const int g8 = pc >> 6;
+                        const sycl::vec<int8_t, 8> qk =
+                            *reinterpret_cast<const sycl::vec<int8_t, 8>*>(kc_q8 + (int64_t) r * L + pc);
+                        const sycl::vec<int8_t, 8> qv =
+                            *reinterpret_cast<const sycl::vec<int8_t, 8>*>(vc_q8 + (int64_t) r * L + pc);
+                        const float sk = f32_from_f16(ks_q8[(int64_t) r * NG + g8]);
+                        const float sv = f32_from_f16(vs_q8[(int64_t) r * NG + g8]);
+#pragma unroll
+                        for (int u = 0; u < 8; ++u) {
+                            kh[u] = half((float) qk[u] * sk);
+                            vh[u] = half((float) qv[u] * sv);
+                        }
+                    }
+                    *reinterpret_cast<sycl::vec<half, 8>*>(&kb[(size_t) c * KR + pc]) = kh;
+                    *reinterpret_cast<sycl::vec<half, 8>*>(&vb[(size_t) c * KR + pc]) = vh;
                 }
-                *reinterpret_cast<sycl::vec<uint16_t, 8>*>(&kb[(size_t) c * KR + pc]) = kv;
-                *reinterpret_cast<sycl::vec<uint16_t, 8>*>(&vb[(size_t) c * KR + pc]) = vv;
             }
             sycl::group_barrier(grp);
             {   // q.k of this sub-group's 8 rows and 64 dims over the CH keys: hi and lo
@@ -230,19 +255,45 @@ bool nc_mqa_xmx(const float* q, const uint16_t* kc, const uint16_t* vc, const in
     if (queue.get_device().get_info<sycl::info::device::local_mem_size>() < local_bytes()) return false;
     const float scale_log2 = scale * LOG2E;
     const auto e = queue.submit([&](sycl::handler& h) {
-        NcXmx k{q, kc, vc, sel, top, pos0, scale_log2, o,
-                sycl::local_accessor<half, 1>(sycl::range<1>(2 * R * QS), h),
-                sycl::local_accessor<half, 1>(sycl::range<1>(CH * KR), h),
-                sycl::local_accessor<half, 1>(sycl::range<1>(CH * KR), h),
-                sycl::local_accessor<int32_t, 1>(sycl::range<1>(CH), h),
-                sycl::local_accessor<float, 3>(sycl::range<3>(NG, R, CH), h),
-                sycl::local_accessor<half, 3>(sycl::range<3>(2, R, CH), h),
-                sycl::local_accessor<float, 1>(sycl::range<1>(R), h),
-                sycl::local_accessor<float, 1>(sycl::range<1>(R), h),
-                sycl::local_accessor<float, 1>(sycl::range<1>(R), h)};
+        NcXmx<false> k{q, kc, vc, nullptr, nullptr, nullptr, nullptr, sel, top, pos0, scale_log2, o,
+                       sycl::local_accessor<half, 1>(sycl::range<1>(2 * R * QS), h),
+                       sycl::local_accessor<half, 1>(sycl::range<1>(CH * KR), h),
+                       sycl::local_accessor<half, 1>(sycl::range<1>(CH * KR), h),
+                       sycl::local_accessor<int32_t, 1>(sycl::range<1>(CH), h),
+                       sycl::local_accessor<float, 3>(sycl::range<3>(NG, R, CH), h),
+                       sycl::local_accessor<half, 3>(sycl::range<3>(2, R, CH), h),
+                       sycl::local_accessor<float, 1>(sycl::range<1>(R), h),
+                       sycl::local_accessor<float, 1>(sycl::range<1>(R), h),
+                       sycl::local_accessor<float, 1>(sycl::range<1>(R), h)};
         h.parallel_for(sycl::nd_range<1>((size_t) T * WG, (size_t) WG), k);
     });
     if (!stream) core::Runtime::get().wait(e, "nc_mqa_xmx");
+    return true;
+}
+
+bool nc_mqa_xmx_q8(const float* q, const int8_t* kc, const uint16_t* ks, const int8_t* vc, const uint16_t* vs,
+                   const int32_t* sel, int top, float* o, int64_t T, int64_t pos0, int NH, int HD, float scale,
+                   void* stream) {
+    if (T <= 0) return true;
+    if (NH != R || HD != L || T > 0x7fffffff || (sel != nullptr && top <= 0)) return false;
+    if (!xmx_available(XmxType::f16)) return false;
+    auto& queue = core::Runtime::get().stream(stream);
+    if (queue.get_device().get_info<sycl::info::device::local_mem_size>() < local_bytes()) return false;
+    const float scale_log2 = scale * LOG2E;
+    const auto e = queue.submit([&](sycl::handler& h) {
+        NcXmx<true> k{q, nullptr, nullptr, kc, ks, vc, vs, sel, top, pos0, scale_log2, o,
+                      sycl::local_accessor<half, 1>(sycl::range<1>(2 * R * QS), h),
+                      sycl::local_accessor<half, 1>(sycl::range<1>(CH * KR), h),
+                      sycl::local_accessor<half, 1>(sycl::range<1>(CH * KR), h),
+                      sycl::local_accessor<int32_t, 1>(sycl::range<1>(CH), h),
+                      sycl::local_accessor<float, 3>(sycl::range<3>(NG, R, CH), h),
+                      sycl::local_accessor<half, 3>(sycl::range<3>(2, R, CH), h),
+                      sycl::local_accessor<float, 1>(sycl::range<1>(R), h),
+                      sycl::local_accessor<float, 1>(sycl::range<1>(R), h),
+                      sycl::local_accessor<float, 1>(sycl::range<1>(R), h)};
+        h.parallel_for(sycl::nd_range<1>((size_t) T * WG, (size_t) WG), k);
+    });
+    if (!stream) core::Runtime::get().wait(e, "nc_mqa_xmx_q8");
     return true;
 }
 

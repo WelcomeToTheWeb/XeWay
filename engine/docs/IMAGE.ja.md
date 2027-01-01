@@ -117,12 +117,12 @@ vLLM-Omni / OpenAI 互換の画像・動画 API を提供します。認証は�
 ## GPU のメモリの分け合い
 
 - **別 GPU（`--image-gpu auto`）**: テキストモデルが使っていない単体 GPU に画像処理を割り当て、画像生成中もチャットを止めません。2 枚構成で 2 枚目を補助エキスパートキャッシュにしている場合は、画像ジョブの間だけ数十 ms で一時解放して終了後に復帰します。
-- **画像モデルのために VRAM を残す（`--image-vram`、設定の `keep_vram`）**: 3 つの選択肢で、いずれも実行時に同じポリシー判定を通る。`none`（既定）は何も残さず、テキストモデルの隣に収まらない画像はモデルを解放して画像の後に読み込み直す。`streamed` は `"gpu_policy": "keep"` を書き、テキストモデルを読み込んだまま空き VRAM で画像を動かし、収まらない層を RAM からストリーミングする（再読み込みなし、画像は遅い）。`resident` はさらに画像モデル自身の必要量（setup 時に聞く 1024 x 1024 の `NEED`）を空けておき、テキストエンジンの `--vram-reserve-mib`（後のカードなら `--vram-reserve-later-mib`）で維持するので画像は最高速度で動く。その VRAM はテキストモデルが手放すエキスパートキャッシュであり、確保後にモデルがエキスパートを RAM から読むことになる場合は setup が警告する。`xeway image-vram <選択肢>` は画像生成を持つすべての設定に同じ選択を適用し（TUI ウィザードの **Image gen** ステップにも同じ行がある）、この機能が以前に書いた予約は取り戻す。この機能が書いていない予約はそのまま残り、選択はサーバーの次回起動時に読まれる。
+- **画像モデルのために VRAM を残す（`--image-vram`、設定の `keep_vram`）**: 3 つの選択肢で、いずれも実行時に同じポリシー判定を通る。`none`（既定）は何も残さず、テキストモデルの隣に収まらない画像はモデルを解放して画像の後に読み込み直す。`streamed` は `"gpu_policy": "keep"` を書き、テキストモデルを読み込んだまま空き VRAM で画像を動かし、収まらない層を RAM からストリーミングする（再読み込みなし、画像は遅い）。最低限さえ収まらないジョブは、モデルを解放せずに不足分を添えて拒否する（400）。`resident` はさらに画像モデル自身の必要量（setup 時に聞く 1024 x 1024 の `NEED`）を空けておき、テキストエンジンの `--vram-reserve-mib`（後のカードなら `--vram-reserve-later-mib`）で維持するので画像は最高速度で動く。その VRAM はテキストモデルが手放すエキスパートキャッシュであり、確保後にモデルがエキスパートを RAM から読むことになる場合は setup が警告する。`xeway image-vram <選択肢>` は画像生成を持つすべての設定に同じ選択を適用し（TUI ウィザードの **Image gen** ステップにも同じ行がある）、この機能が以前に書いた予約は取り戻す。この機能が書いていない予約はそのまま残り、選択はサーバーの次回起動時に読まれる。
 - **同一 GPU（`--image-gpu-policy`）**:
 
 | ポリシー | 動作 |
 | --- | --- |
-| `keep` | テキストモデルを維持し、空き VRAM に収まる層だけ載せて残りを RAM からストリーミング |
+| `keep` | テキストモデルを維持し、空き VRAM に収まる層だけ載せて残りを RAM からストリーミング（`--vram-elastic` ならエキスパートキャッシュを縮小し、できなければ解放せずジョブを拒否） |
 | `shrink` | テキストモデルの VRAM を一時解放（`--vram-elastic`）し、終了後に復元（ROCm 7.x など返却非対応時は不使用） |
 | `unload` | 会話を保存してテキストエンジンを停止し、次回の要求（`lazy`）または直後（`eager`）に復元（エキスパートは memfd / ページファイルに保持し高速復帰） |
 | `auto`（既定） | 全層が収まれば `keep` → 空けられれば `shrink` → 最低限入ればストリーミング `keep` → 収まらなければ `unload` |
@@ -134,6 +134,7 @@ vLLM-Omni / OpenAI 互換の画像・動画 API を提供します。認証は�
 | `images_not_set_up`（404） | 画像モデル未導入。`xestrata --setup --images <モデル>` を実行 |
 | `this image needs at least X GiB of VRAM`（400） | VRAM 不足。解像度または参照画像枚数を下げる |
 | `the VRAM budget ... is below the weights that always stay`（400） | HunyuanImage 3.0 の常駐重み（約 10 GB）が GPU に入り切らない |
+| `this image needs at least N MiB of VRAM beside the text model`（400） | `keep`（`--image-vram streamed`/`resident` が書く）で空き VRAM がジョブの最低量に足りない。画像を小さくする・参照画像を減らす・テキストモデルの `--vram-reserve-mib` を増やす・`none`（ジョブの間モデルを解放）から選ぶ |
 | `the image engine did not start` / `ended` | `out_dir/xestrata-image.log` を確認。900 秒無応答でハング検知・自動再起動 |
 | `faster with NVIDIA's ... cuDNN` | NVIDIA GPU で cuDNN 未導入（独自カーネルで動作中）。案内のコマンドで導入すると高速化 |
 | `lora_rejected`（400） | 非対応形式・キー衝突。メッセージ内の対象キーを確認 |

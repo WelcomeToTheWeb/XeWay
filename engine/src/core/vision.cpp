@@ -174,6 +174,56 @@ std::string pixtral_vision_canonical_name(const std::string& name, bool& known) 
     return name;
 }
 
+// Source-name -> canonical Hy4.1-Flash (hy_v4_flash) graph name.  The checkpoint's vit.* names map to the same
+// canonical names the GGUF mmproj loader (clip.projector_type = "hy_v4_flash") reads.
+std::string hy4_vision_canonical_name(const std::string& name, bool& known) {
+    known = true;
+    if (name == "vit.embeddings.patch_embedding.weight") return "v.patch_embd.weight";
+    if (name == "vit.embeddings.patch_embedding.bias") return "v.patch_embd.bias";
+    if (name == "vit.embeddings.position_embedding.weight") return "v.position_embd.weight";
+    if (name == "vit.perceive.norm.weight") return "mm.pre_norm.weight";
+    if (name == "vit.perceive.proj.0.weight") return "mm.0.weight";
+    if (name == "vit.perceive.proj.0.bias") return "mm.0.bias";
+    if (name == "vit.perceive.proj.2.weight") return "mm.2.weight";
+    if (name == "vit.perceive.proj.2.bias") return "mm.2.bias";
+    if (name == "vit.perceive.image_newline") return "v.image_newline";
+    static const std::string pfx = "vit.layers.";
+    if (name.rfind(pfx, 0) == 0) {
+        size_t pos = pfx.size();
+        size_t dot = name.find('.', pos);
+        if (dot != std::string::npos && dot > pos) {
+            const std::string idx = name.substr(pos, dot - pos);
+            const std::string rest = name.substr(dot + 1);
+            bool digits = !idx.empty();
+            for (char c : idx) if (!std::isdigit((unsigned char) c)) digits = false;
+            if (digits) {
+                static const std::map<std::string, const char*> tails = {
+                    {"input_layernorm.weight", "ln1.weight"},
+                    {"input_layernorm.bias", "ln1.bias"},
+                    {"post_attention_layernorm.weight", "ln2.weight"},
+                    {"post_attention_layernorm.bias", "ln2.bias"},
+                    {"self_attn.q_proj.weight", "attn_q.weight"},
+                    {"self_attn.q_proj.bias", "attn_q.bias"},
+                    {"self_attn.k_proj.weight", "attn_k.weight"},
+                    {"self_attn.k_proj.bias", "attn_k.bias"},
+                    {"self_attn.v_proj.weight", "attn_v.weight"},
+                    {"self_attn.v_proj.bias", "attn_v.bias"},
+                    {"self_attn.o_proj.weight", "attn_out.weight"},
+                    {"self_attn.o_proj.bias", "attn_out.bias"},
+                    {"mlp.dense_h_to_4h.weight", "ffn_up.weight"},
+                    {"mlp.dense_h_to_4h.bias", "ffn_up.bias"},
+                    {"mlp.dense_4h_to_h.weight", "ffn_down.weight"},
+                    {"mlp.dense_4h_to_h.bias", "ffn_down.bias"},
+                };
+                const auto it = tails.find(rest);
+                if (it != tails.end()) return "v.blk." + idx + "." + it->second;
+            }
+        }
+    }
+    known = false;
+    return name;
+}
+
 bool is_strata_file(const std::string& path) {
     std::FILE* f = std::fopen(path.c_str(), "rb");
     if (f == nullptr) return false;
@@ -819,6 +869,159 @@ void Vision::build_pixtral_vit(const std::unordered_map<std::string, VitTensor>&
     weight_bytes_ += (uint64_t) out_dim_ * 4;
 }
 
+// Hy4.1-Flash's (hy_v4_flash) ViT + projector from the native vision store's canonical tensors.  Same graph the
+// GGUF mmproj loader builds for clip.projector_type = "hy_v4_flash": LayerNorm (weight+bias) ViT blocks with
+// separate Q/K/V projections, learned 2D position embeddings, and the rmsnorm_mlp_adapter projector
+// (RMSNorm mm.pre_norm -> 2x2 stride-2 conv mm.0 -> GELU(erf) -> 1x1 conv mm.2 -> v.image_newline per row).
+void Vision::build_hy4_vit(const std::unordered_map<std::string, VitTensor>& tensors, const std::string& path,
+                           int64_t layers) {
+    if (C_ <= 0 || heads_ <= 0 || patch_ <= 0) throw std::runtime_error("vision: bad shape in " + path);
+    hd_ = C_ / heads_;
+    if (hd_ > 128 || hd_ % 4 != 0) throw std::runtime_error("vision: head size " + std::to_string(hd_));
+    hy4_ = true;
+    pixtral_ = false;
+    has_cls_ = false;
+    neox_rope_ = true;
+    gelu_erf_mlp_ = false;
+    align_corners_ = false;
+
+    auto find = [&](const std::string& name) -> const VitTensor& {
+        const auto it = tensors.find(name);
+        if (it == tensors.end()) throw std::runtime_error("vision: missing tensor " + name + " in " + path);
+        return it->second;
+    };
+    auto get_f32 = [&](const std::string& name) -> std::vector<float> {
+        const VitTensor& vt = find(name);
+        if (!weight_type_ok(vt.type)) throw std::runtime_error("vision: bad dtype for " + name);
+        std::vector<float> out((size_t) elements(vt.shape));
+        for (size_t i = 0; i < out.size(); ++i) out[i] = weight_at(vt.data, vt.type, i);
+        return out;
+    };
+    // LayerNorm with weight + bias (the Hy4 ViT blocks use LayerNorm, not RMSNorm)
+    auto s_norm = [&](const std::string& pfx) -> Norm {
+        const std::vector<float> w = get_f32(pfx + ".weight");
+        const std::vector<float> b = get_f32(pfx + ".bias");
+        if ((int64_t) w.size() != C_ || (int64_t) b.size() != C_)
+            throw std::runtime_error("vision: " + pfx + " norm size mismatch");
+        return {upload_f32(w.data(), (int64_t) w.size()), upload_f32(b.data(), (int64_t) b.size())};
+    };
+    // RMSNorm with weight only (the projector's pre-norm)
+    auto s_rms = [&](const std::string& pfx) -> Norm {
+        const std::vector<float> w = get_f32(pfx + ".weight");
+        if ((int64_t) w.size() != C_) throw std::runtime_error("vision: " + pfx + " RMSNorm size mismatch");
+        return {upload_f32(w.data(), C_), nullptr};
+    };
+    auto s_lin = [&](const std::string& pfx, int64_t want_n, int64_t want_k) -> W {
+        const VitTensor& vt = find(pfx + ".weight");
+        if (vt.shape.size() != 2) throw std::runtime_error("vision: bad linear " + pfx);
+        const int64_t n = vt.shape[0], k = vt.shape[1];
+        if ((want_n > 0 && n != want_n) || (want_k > 0 && k != want_k))
+            throw std::runtime_error("vision: " + pfx + " shape " + std::to_string(n) + "x" +
+                                     std::to_string(k) + " does not match its metadata");
+        const std::vector<float> w = get_f32(pfx + ".weight");
+        const float* b = nullptr;
+        std::vector<float> bv;
+        if (tensors.find(pfx + ".bias") != tensors.end()) {
+            bv = get_f32(pfx + ".bias");
+            if ((int64_t) bv.size() != n) throw std::runtime_error("vision: " + pfx + ".bias size mismatch");
+            b = bv.data();
+        }
+        return linear_from_f32(n, k, w.data(), b);
+    };
+
+    // Patch embedding: HF Conv2d [C][3][patch][patch] flattens to the engine's [C][3*patch*patch] CHW order directly.
+    const int64_t pk = 3 * patch_ * patch_;
+    const std::vector<float> pw = get_f32("v.patch_embd.weight");
+    if ((int64_t) pw.size() != C_ * pk)
+        throw std::runtime_error("vision: the patch embedding does not match its metadata");
+    const std::vector<float> pb = get_f32("v.patch_embd.bias");
+    if ((int64_t) pb.size() != C_) throw std::runtime_error("vision: patch embedding bias size mismatch");
+    if (pool_) {
+        patch16_ = linear_from_f32(C_, pk, pw.data(), pb.data());
+    } else {
+        weight_bytes_ += (uint64_t) (C_ * pk) * 2 + (uint64_t) C_ * 4;
+        if (!dry_) {
+            std::vector<uint16_t> h((size_t) (C_ * pk));
+            for (size_t i = 0; i < h.size(); ++i) h[i] = kernels::f16_from_f32(pw[i]);
+            patch_w_ = upload_f16_dev(h.data(), (int64_t) h.size());
+            patch_b_ = upload_f32_dev(pb.data(), C_);
+        }
+    }
+
+    // Learned 2D position embeddings: HF [grid*grid][C] flattens to the engine's flat [grid*grid*C] directly.
+    const std::vector<float> pos = get_f32("v.position_embd.weight");
+    grid_ = (int64_t) std::lround(std::sqrt((double) (pos.size() / (size_t) C_)));
+    if (grid_ * grid_ * C_ != (int64_t) pos.size())
+        throw std::runtime_error("vision: position embeddings are not a square grid");
+    pos_ = pos;
+
+    // 27 ViT layers: LayerNorm(weight+bias), separate Q/K/V (weight+bias) concatenated, O, FFN up/down.
+    for (int64_t i = 0; i < layers; ++i) {
+        const std::string p = "v.blk." + std::to_string(i) + ".";
+        Layer l;
+        l.ln1 = s_norm(p + "ln1");
+        l.ln2 = s_norm(p + "ln2");
+        std::vector<float> qkvw((size_t) (3 * C_ * C_));
+        std::vector<float> qkvb((size_t) (3 * C_));
+        int64_t part = 0;
+        for (const char* proj : {"attn_q", "attn_k", "attn_v"}) {
+            const std::vector<float> w = get_f32(p + proj + ".weight");
+            const std::vector<float> b = get_f32(p + proj + ".bias");
+            if ((int64_t) w.size() != C_ * C_ || (int64_t) b.size() != C_)
+                throw std::runtime_error("vision: " + p + proj + " size mismatch");
+            std::memcpy(qkvw.data() + (size_t) part * C_ * C_, w.data(), w.size() * 4);
+            std::memcpy(qkvb.data() + (size_t) part * C_, b.data(), b.size() * 4);
+            ++part;
+        }
+        l.qkv = linear_from_f32(3 * C_, C_, qkvw.data(), qkvb.data());
+        l.o = s_lin(p + "attn_out", C_, C_);
+        l.up = s_lin(p + "ffn_up", ffn_, C_);
+        l.down = s_lin(p + "ffn_down", C_, ffn_);
+        layers_.push_back(std::move(l));
+    }
+
+    // Hy4 projector: RMSNorm mm.pre_norm -> 2x2 stride-2 conv mm.0 -> GELU(erf) -> 1x1 conv mm.2.
+    // mm.0.weight: HF Conv2d [mid][C][2][2] (memory [oc][ic][ky][kx]) permuted to the engine's merge-order
+    // [oc][ky][kx][ic], exactly as the GGUF mmproj loader does for its [kw][kh][ic][oc] ggml layout.
+    const VitTensor& w0t = find("mm.0.weight");
+    if (w0t.shape.size() != 4)
+        throw std::runtime_error("vision: hy_v4_flash mm.0.weight is not a 4D conv tensor");
+    const int64_t mid = (int64_t) w0t.shape[0];
+    if ((int64_t) w0t.shape[1] != C_ || (int64_t) w0t.shape[2] != merge_ || (int64_t) w0t.shape[3] != merge_)
+        throw std::runtime_error("vision: hy_v4_flash mm.0.weight shape does not match metadata");
+    const std::vector<float> w0_raw = get_f32("mm.0.weight");
+    const std::vector<float> b0 = get_f32("mm.0.bias");
+    if ((int64_t) b0.size() != mid) throw std::runtime_error("vision: mm.0.bias size mismatch");
+    const int64_t in0 = C_ * merge_ * merge_;
+    std::vector<float> w0_perm((size_t) (mid * in0));
+    for (int64_t oc = 0; oc < mid; ++oc)
+        for (int64_t ic = 0; ic < C_; ++ic)
+            for (int64_t ky = 0; ky < merge_; ++ky)
+                for (int64_t kx = 0; kx < merge_; ++kx) {
+                    const size_t src_i = (size_t) (((oc * C_ + ic) * merge_ + ky) * merge_ + kx);
+                    const size_t dst_i = (size_t) (oc * in0 + (ky * merge_ + kx) * C_ + ic);
+                    w0_perm[dst_i] = w0_raw[src_i];
+                }
+    // mm.2.weight: HF Conv2d [out_dim][mid][1][1] flattens to [out_dim][mid] directly.
+    const VitTensor& w2t = find("mm.2.weight");
+    if (w2t.shape.size() != 4 || (int64_t) w2t.shape[0] != out_dim_ || (int64_t) w2t.shape[1] != mid ||
+        (int64_t) w2t.shape[2] != 1 || (int64_t) w2t.shape[3] != 1)
+        throw std::runtime_error("vision: hy_v4_flash mm.2.weight shape does not match metadata");
+    const std::vector<float> w2_flat = get_f32("mm.2.weight");
+    const std::vector<float> b2 = get_f32("mm.2.bias");
+    if ((int64_t) b2.size() != out_dim_) throw std::runtime_error("vision: mm.2.bias size mismatch");
+
+    final_ = {s_rms("mm.pre_norm"),
+              linear_from_f32(mid, in0, w0_perm.data(), b0.data()),
+              linear_from_f32(out_dim_, mid, w2_flat.data(), b2.data())};
+    if (final_.fc2.n != out_dim_) throw std::runtime_error("vision: the merger's output size");
+
+    const std::vector<float> nl = get_f32("v.image_newline");
+    if ((int64_t) nl.size() != out_dim_) throw std::runtime_error("vision: image_newline size mismatch");
+    img_break_ = nl;
+    weight_bytes_ += (uint64_t) out_dim_ * 4;
+}
+
 // Reads a native pack's `vision.bin` + `vision.txt` (source names mapped to the Pixtral graph's canonical names).
 bool Vision::read_xeway_vision(const std::string& path, std::string& err) {
     try {
@@ -907,9 +1110,12 @@ bool Vision::read_xeway_vision(const std::string& path, std::string& err) {
             }
             return out;
         };
-        if (need_meta("projector_type") != "pixtral")
+        const std::string projector = need_meta("projector_type");
+        const bool is_pixtral = projector == "pixtral";
+        const bool is_hy4 = projector == "hy_v4_flash";
+        if (!is_pixtral && !is_hy4)
             throw std::runtime_error("vision: " + path + ": unsupported native vision projector '" +
-                                     meta["projector_type"] + "'");
+                                     projector + "'");
         const int64_t layers = meta_i("block_count");
         C_ = meta_i("embedding_length");
         heads_ = meta_i("attention.head_count");
@@ -920,8 +1126,10 @@ bool Vision::read_xeway_vision(const std::string& path, std::string& err) {
         image_longest_edge_ = meta_i("image_longest_edge");
         eps_ = meta_f("attention.layer_norm_epsilon", 1e-5f);
         rope_theta_ = meta_f("rope.freq_base", 10000.f);
-        image_mean_ = meta_arr3("image_mean");
-        image_std_ = meta_arr3("image_std");
+        if (is_pixtral) {
+            image_mean_ = meta_arr3("image_mean");
+            image_std_ = meta_arr3("image_std");
+        }
         if (C_ <= 0 || heads_ <= 0 || ffn_ <= 0 || layers <= 0 || out_dim_ <= 0 || patch_ <= 0 || merge_ <= 1 ||
             image_longest_edge_ <= 0 || C_ % heads_ != 0)
             throw std::runtime_error("vision: bad native vision metadata in " + index_path);
@@ -935,11 +1143,12 @@ bool Vision::read_xeway_vision(const std::string& path, std::string& err) {
         glimmer_patch0_ = {};
         glimmer_patch1_ = {};
         glimmer_fc3_ = {};
-        pixtral_ = true;
+        pixtral_ = is_pixtral;
+        hy4_ = is_hy4;
         has_cls_ = false;
-        neox_rope_ = false;
+        neox_rope_ = is_hy4;
         gelu_erf_mlp_ = false;
-        align_corners_ = true;
+        align_corners_ = is_pixtral;
         patch_merger_ = {};
         img_break_.clear();
         layers_.clear();
@@ -958,13 +1167,15 @@ bool Vision::read_xeway_vision(const std::string& path, std::string& err) {
             if (r.bytes < elements(r.shape) * type_bytes(type))
                 throw std::runtime_error("vision: " + r.name + " is shorter than its shape");
             bool known = false;
-            const std::string canonical = pixtral_vision_canonical_name(r.name, known);
+            const std::string canonical = is_hy4 ? hy4_vision_canonical_name(r.name, known)
+                                                 : pixtral_vision_canonical_name(r.name, known);
             if (!known) continue;
             if (view.find(canonical) != view.end())
                 throw std::runtime_error("vision: duplicate canonical tensor " + canonical);
             view[canonical] = {type, r.shape, map.data() + r.off};
         }
-        build_pixtral_vit(view, path, layers);
+        if (is_hy4) build_hy4_vit(view, path, layers);
+        else build_pixtral_vit(view, path, layers);
         return true;
     } catch (const std::exception& e) {
         err = e.what();

@@ -4873,6 +4873,11 @@ class EngineVision(Vision):
     in_engine = True
 
     def __init__(self, cfg: dict, log=None, env: dict | None = None):
+        if not isinstance(cfg.get("fallback"), dict) and cfg.get("exe"):
+            cpu_cfg = {k: v for k, v in cfg.items() if k not in ("mode", "fallback", "gpu", "gpu_pci", "elastic",
+                                                                  "elastic_mib", "elastic_idle_s")}
+            cpu_cfg["gpu"] = False
+            cfg = {**cfg, "fallback": cpu_cfg}
         super().__init__(cfg, log=log, env=env, lazy=True, async_start=False)
         self.mode = "dynamic"
         self.elastic = False

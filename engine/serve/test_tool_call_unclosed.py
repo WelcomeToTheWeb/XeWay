@@ -14,7 +14,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from serve.frontend import OutputParser  # noqa: E402
+from serve.frontend import GlmOutputParser, OutputParser  # noqa: E402
 
 TOOLS = [{"name": "read", "parameters": {"properties": {"path": {"type": "string"}}}},
          {"name": "write", "parameters": {"properties": {"path": {"type": "string"}, "content": {"type": "string"}}}}]
@@ -90,6 +90,92 @@ class UnclosedCall(unittest.TestCase):
         call = ("<tool_call>\n<function=write>\n<parameter=path>\nc.py\n</parameter>\n<parameter=content>\n" + value +
                 "\n</parameter>\n</function>\n</tool_call>")
         self.check(call, [("write", {"path": "c.py", "content": value})])
+
+
+class GlmUnclosedAndTruncatedCall(unittest.TestCase):
+    VIEW_TOOLS = [{"name": "view_chat", "parameters": {"properties": {
+        "chat_id": {"type": "string"},
+        "labels": {"type": "object"},
+    }}}]
+
+    def _run_glm(self, text, step, reason="stop"):
+        p = GlmOutputParser(thinking=False, tools=self.VIEW_TOOLS, stream_tools=True)
+        evs = []
+        for i in range(0, len(text), step):
+            evs += p.feed(text[i:i + step])
+        evs += p.finish(reason)
+        calls = [(e.call.name, e.call.arguments) for e in evs if e.kind == "tool_call"]
+        content = "".join(e.text for e in evs if e.kind == "content")
+        return calls, content
+
+    def test_truncated_closer_before_next_call_and_at_stop(self):
+        text = (
+            "Checking earlier chats."
+            '<tool_call>view_chat<arg_key>chat_id</arg_key><arg_value>170ffbef</arg_value>'
+            '<arg_key>labels</arg_key><arg_value>{"running": "A"}</arg_value></tool_call'
+            '<tool_call>view_chat<arg_key>chat_id</arg_key><arg_value>22e0c72e</arg_value>'
+            '<arg_key>labels</arg_key><arg_value>{"running": "B"}</arg_value></tool_call'
+        )
+        want = [
+            ("view_chat", {"chat_id": "170ffbef", "labels": {"running": "A"}}),
+            ("view_chat", {"chat_id": "22e0c72e", "labels": {"running": "B"}}),
+        ]
+        for step in (1, 3, 7, 4096):
+            with self.subTest(step=step):
+                calls, content = self._run_glm(text, step, reason="stop")
+                self.assertEqual(calls, want)
+                self.assertEqual(content, "Checking earlier chats.")
+
+    def test_split_tool_calls_wrapper_tags_are_stripped(self):
+        text = (
+            "Lead."
+            "<tool_calls>"
+            "<tool_call>view_chat<arg_key>chat_id</arg_key><arg_value>abc</arg_value></tool_call>"
+            "</tool_calls>"
+        )
+        for step in (1, 2, 5, 4096):
+            with self.subTest(step=step):
+                calls, content = self._run_glm(text, step, reason="stop")
+                self.assertEqual(calls, [("view_chat", {"chat_id": "abc"})])
+                self.assertEqual(content, "Lead.")
+
+    def test_truncated_closer_not_recovered_on_length_cut(self):
+        text = "<tool_call>view_chat<arg_key>chat_id</arg_key><arg_value>abc</arg_value></tool_call"
+        for reason in ("length", "cancel", "disconnect"):
+            with self.subTest(reason=reason):
+                calls, _ = self._run_glm(text, 7, reason=reason)
+                self.assertEqual(calls, [])
+
+    def test_large_tool_call_above_rcall_max_streams_without_aborting(self):
+        write_tools = [{"name": "write", "parameters": {"properties": {
+            "file_path": {"type": "string"},
+            "content": {"type": "string"},
+        }}}]
+        html = "<!DOCTYPE html>\n" + ("<div>baseball game line 0123456789</div>\n" * 5000) + "<!-- </tool_call> -->\n</html>"
+        self.assertGreater(len(html), 180_000)
+        text = (
+            "<tool_call>write"
+            "<arg_key>file_path</arg_key><arg_value>C:\\Users\\Webadmin\\game.html</arg_value>"
+            "<arg_key>content</arg_key><arg_value>" + html + "</arg_value>"
+            "</tool_call>"
+        )
+        p = GlmOutputParser(thinking=False, tools=write_tools, stream_tools=True)
+        evs = []
+        streamed_before_end = 0
+        for i in range(0, len(text), 257):
+            chunk_evs = p.feed(text[i:i + 257])
+            evs += chunk_evs
+            if i < len(text) // 2:
+                streamed_before_end += sum(1 for e in chunk_evs if e.kind == "tool_args")
+        evs += p.finish("stop")
+        calls = [(e.call.name, e.call.arguments) for e in evs if e.kind == "tool_call"]
+        content = "".join(e.text for e in evs if e.kind == "content")
+        self.assertEqual(content, "")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][0], "write")
+        self.assertEqual(calls[0][1]["file_path"], "C:\\Users\\Webadmin\\game.html")
+        self.assertEqual(calls[0][1]["content"], html)
+        self.assertGreater(streamed_before_end, 10, "large tool call should stream tool_args incrementally")
 
 
 if __name__ == "__main__":

@@ -401,6 +401,49 @@ void nc_store_f16(const float* src, uint16_t* cache, int64_t T, int64_t width, i
     done(stream, e, "nc_store_f16");
 }
 
+void nc_store_q8(const float* k_src, const float* v_src, int8_t* kc, uint16_t* ks, int8_t* vc, uint16_t* vs,
+                 int64_t T, int64_t width, int64_t pos0, void* stream) {
+    if (T <= 0) return;
+    need(k_src && v_src && kc && ks && vc && vs, "nc_store_q8: null pointer");
+    need(width > 0 && width % kNcKvQ8Group == 0, "nc_store_q8: width must be a multiple of 64");
+    const int groups = (int) (width / kNcKvQ8Group);
+    const int64_t total_grps = T * 2 * groups;
+    constexpr int kGrpsPerWg = 8;
+    const size_t n_wg = (size_t) ((total_grps + kGrpsPerWg - 1) / kGrpsPerWg);
+    const sycl::event e = queue_for(stream).parallel_for(
+        sycl::nd_range<1>(sycl::range<1>(n_wg * 128), sycl::range<1>(128)),
+        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+            const auto sg = it.get_sub_group();
+            const int lane = (int) sg.get_local_linear_id();
+            const int64_t wg = (int64_t) it.get_group(0) * kGrpsPerWg + (int64_t) sg.get_group_linear_id();
+            if (wg >= total_grps) return;
+            const int g = (int) (wg % groups);
+            const int64_t tp = wg / groups;
+            const bool is_v = (tp & 1) != 0;
+            const int64_t t = tp >> 1;
+            const int64_t row = pos0 + t;
+            const int d = g * kNcKvQ8Group + lane * 4;
+            const float* src = (is_v ? v_src : k_src) + t * width + d;
+            const float x0 = src[0], x1 = src[1], x2 = src[2], x3 = src[3];
+            const float am = sycl::fmax(sycl::fmax(sycl::fabs(x0), sycl::fabs(x1)),
+                                        sycl::fmax(sycl::fabs(x2), sycl::fabs(x3)));
+            const float amax = sycl::reduce_over_group(sg, am, sycl::maximum<float>());
+            const sycl::half sh(amax / 127.0f);
+            const uint16_t sbits = sycl::bit_cast<uint16_t>(sh);
+            const float sf = (float) sh;
+            auto q1 = [sf](float v) -> uint32_t {
+                if (sf <= 0.0f) return 0u;
+                int qi = (int) sycl::rint(v / sf);
+                qi = qi < -127 ? -127 : (qi > 127 ? 127 : qi);
+                return (uint32_t) (uint8_t) (int8_t) qi;
+            };
+            const uint32_t pk = q1(x0) | (q1(x1) << 8) | (q1(x2) << 16) | (q1(x3) << 24);
+            *reinterpret_cast<uint32_t*>((is_v ? vc : kc) + row * width + d) = pk;
+            if (lane == 0) (is_v ? vs : ks)[row * groups + g] = sbits;
+        });
+    done(stream, e, "nc_store_q8");
+}
+
 namespace {
 // the indexer's scores in tiles: a work-group 64 tokens x 128 cells (16 x 16 items, each 4 tokens x 8 cells, the
 // cells 16 apart so a sub-group's reads of the keys' tile are consecutive), the queries' and keys' 32-wide slices of
@@ -751,6 +794,36 @@ void nc_mqa(const float* q, const uint16_t* kc, const uint16_t* vc, const int32_
     done(stream, e, "nc_mqa");
 }
 
+void nc_mqa_q8(const float* q, const int8_t* kc, const uint16_t* ks, const int8_t* vc, const uint16_t* vs,
+               const int32_t* sel, int top, float* o, int64_t T, int64_t pos0, int NH, int HD, float scale,
+               void* stream) {
+    if (T <= 0) return;
+    need(q && kc && ks && vc && vs && o, "nc_mqa_q8: null pointer");
+    need(HD > 0 && HD % kNcKvQ8Group == 0 && HD <= 1024, "nc_mqa_q8: head width a multiple of 64, at most 1024");
+    const int ng = HD / kNcKvQ8Group;
+    const sycl::event e = queue_for(stream).parallel_for(
+        sycl::nd_range<1>(sycl::range<1>((size_t) T * NH * HD), sycl::range<1>((size_t) HD)), [=](sycl::nd_item<1> it) {
+            const int64_t row = (int64_t) it.get_group(0), t = row / NH;
+            const int i = (int) it.get_local_id(0), g = i >> 6;
+            const float qi = q[row * HD + i];
+            const bool picked = sel != nullptr && sel[t * top] >= 0;
+            const int64_t n = picked ? top : pos0 + t + 1;
+            float m = -INFINITY, lsum = 0.0f, acc = 0.0f;
+            for (int64_t j = 0; j < n; ++j) {
+                const int64_t c = picked ? (int64_t) sel[t * top + j] : j;
+                const float kv = (float) kc[c * HD + i] * h2f(ks[c * ng + g]);
+                const float s = sycl::reduce_over_group(it.get_group(), qi * kv, sycl::plus<float>()) * scale;
+                const float mn = sycl::fmax(m, s);
+                const float corr = sycl::exp(m - mn), p = sycl::exp(s - mn);
+                lsum = lsum * corr + p;
+                acc = acc * corr + p * ((float) vc[c * HD + i] * h2f(vs[c * ng + g]));
+                m = mn;
+            }
+            o[row * HD + i] = acc / lsum;
+        });
+    done(stream, e, "nc_mqa_q8");
+}
+
 void nc_moe_groups(const int32_t* bounds, int64_t E, const void* base, size_t bytes, unsigned long long* gptr,
                    int32_t* gstart, int32_t* ng, void* stream) {
     need(bounds && base && gptr && gstart && ng, "nc_moe_groups: null pointer");
@@ -880,6 +953,79 @@ void mqa_block(sycl::queue& qu, const float* q, const uint16_t* kc, const uint16
         });
     });
 }
+
+void mqa_block_q8(sycl::queue& qu, const float* q, const int8_t* kc, const uint16_t* ks, const int8_t* vc,
+                  const uint16_t* vs_q8, const int32_t* sel, int top, float* o, int64_t T, int64_t pos0, float scale,
+                  sycl::event& ev) {
+    constexpr int kNg = kMbD / kNcKvQ8Group;
+    ev = qu.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> qs(sycl::range<1>(kMbH * kMbD), h);
+        sycl::local_accessor<sycl::half, 1> kt(sycl::range<1>(kMbD * kMbK), h);   // [d][k]
+        sycl::local_accessor<sycl::half, 1> vs(sycl::range<1>(kMbK * kMbD), h);   // [k][d]
+        sycl::local_accessor<float, 1> ps(sycl::range<1>(kMbH * kMbK), h);
+        sycl::local_accessor<int32_t, 1> cs(sycl::range<1>(kMbK), h);
+        h.parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) T * 256), sycl::range<1>(256)),
+                       [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+            const sycl::sub_group sg = it.get_sub_group();
+            const int64_t t = (int64_t) it.get_group(0);
+            const int lid = (int) it.get_local_id(0), hd = lid / 16, lane = lid % 16, g = lid >> 6;
+            for (int i = lid; i < kMbH * kMbD; i += 256) qs[i] = q[t * kMbH * kMbD + i] * scale;
+            const bool picked = sel != nullptr && sel[t * top] >= 0;
+            const int64_t n = picked ? top : pos0 + t + 1;
+            float acc[16];
+#pragma unroll
+            for (int e = 0; e < 16; ++e) acc[e] = 0.0f;
+            float m = -INFINITY, l = 0.0f;
+            for (int64_t j0 = 0; j0 < n; j0 += kMbK) {
+                const int nk = (int) sycl::min<int64_t>(kMbK, n - j0);
+                it.barrier(sycl::access::fence_space::local_space);
+                if (lid < kMbK) cs[lid] = lid < nk ? (picked ? sel[t * top + j0 + lid] : (int32_t) (j0 + lid)) : -1;
+                it.barrier(sycl::access::fence_space::local_space);
+#pragma unroll 4
+                for (int r = 0; r < kMbK; ++r) {
+                    const int32_t c = cs[r];
+                    const sycl::half kh = c >= 0
+                        ? sycl::half((float) kc[(int64_t) c * kMbD + lid] * h2f(ks[(int64_t) c * kNg + g]))
+                        : sycl::half(0.0f);
+                    const sycl::half vh = c >= 0
+                        ? sycl::half((float) vc[(int64_t) c * kMbD + lid] * h2f(vs_q8[(int64_t) c * kNg + g]))
+                        : sycl::half(0.0f);
+                    kt[lid * kMbK + r] = kh;
+                    vs[r * kMbD + lid] = vh;
+                }
+                it.barrier(sycl::access::fence_space::local_space);
+                float s0 = 0.0f, s1 = 0.0f;
+                const float* qh = &qs[hd * kMbD];
+#pragma unroll 8
+                for (int d = 0; d < kMbD; ++d) {
+                    const float qd = qh[d];
+                    s0 = sycl::fma(qd, (float) kt[d * kMbK + lane], s0);
+                    s1 = sycl::fma(qd, (float) kt[d * kMbK + lane + 16], s1);
+                }
+                if (lane >= nk) s0 = -INFINITY;
+                if (lane + 16 >= nk) s1 = -INFINITY;
+                const float bm = sycl::reduce_over_group(sg, sycl::fmax(s0, s1), sycl::maximum<float>());
+                const float mn = sycl::fmax(m, bm), corr = sycl::exp(m - mn);
+                const float p0 = sycl::exp(s0 - mn), p1 = sycl::exp(s1 - mn);
+                l = l * corr + sycl::reduce_over_group(sg, p0 + p1, sycl::plus<float>());
+                m = mn;
+                ps[hd * kMbK + lane] = p0;
+                ps[hd * kMbK + lane + 16] = p1;
+                sycl::group_barrier(sg);
+#pragma unroll
+                for (int e = 0; e < 16; ++e) acc[e] *= corr;
+                for (int k = 0; k < nk; ++k) {
+                    const float p = ps[hd * kMbK + k];
+#pragma unroll
+                    for (int e = 0; e < 16; ++e) acc[e] = sycl::fma(p, (float) vs[k * kMbD + e * 16 + lane], acc[e]);
+                }
+            }
+            const float inv = 1.0f / l;
+#pragma unroll
+            for (int e = 0; e < 16; ++e) o[(t * kMbH + hd) * kMbD + e * 16 + lane] = acc[e] * inv;
+        });
+    });
+}
 }  // namespace
 
 void nc_mqa_split(const float* q, const uint16_t* kc, const uint16_t* vc, const int32_t* sel, int top, float* o,
@@ -962,6 +1108,99 @@ void nc_mqa_split(const float* q, const uint16_t* kc, const uint16_t* vc, const 
         });
     });
     done(stream, e2, "nc_mqa_split");
+}
+
+void nc_mqa_split_q8(const float* q, const int8_t* kc, const uint16_t* ks, const int8_t* vc, const uint16_t* vs,
+                     const int32_t* sel, int top, float* o, int64_t T, int64_t pos0, int NH, int HD, float scale,
+                     float* part, void* stream, int64_t fixed_rows) {
+    if (T <= 0) return;
+    need(q && kc && ks && vc && vs && o && part, "nc_mqa_split_q8: null pointer");
+    static const bool split_only = std::getenv("NC_MQA_SPLIT") != nullptr;
+    if (!split_only && T > fixed_rows && NH == kMbH && HD == kMbD) {
+        static const bool xmx = [] { const char* v = std::getenv("NC_MQA_XMX"); return v == nullptr || v[0] != '0'; }();
+        if (xmx && nc_mqa_xmx_q8(q, kc, ks, vc, vs, sel, top, o, T, pos0, NH, HD, scale, stream)) return;
+        sycl::event ev;
+        mqa_block_q8(queue_for(stream), q, kc, ks, vc, vs, sel, top, o, T, pos0, scale, ev);
+        done(stream, ev, "nc_mqa_split_q8");
+        return;
+    }
+    need(HD > 0 && HD % kNcKvQ8Group == 0 && HD <= 256, "nc_mqa_split_q8: head width a multiple of 64, at most 256");
+    const int64_t nmax = sel != nullptr ? (int64_t) top : pos0 + T;
+    const std::pair<int64_t, int64_t> sl = mqa_slices(T, NH, nmax, fixed_rows);
+    const int64_t S = sl.first, span = sl.second;
+    const int E = HD / 16, W = HD + 2, ng = HD / kNcKvQ8Group;
+    const bool single_group = (kNcKvQ8Group % E) == 0;
+    sycl::queue& qu = queue_for(stream);
+    const sycl::event e1 = qu.parallel_for(
+        sycl::nd_range<1>(sycl::range<1>((size_t) (T * NH * S) * 16), sycl::range<1>(16)),
+        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+            const auto sg = it.get_sub_group();
+            const int64_t g = (int64_t) it.get_group(0), s = g % S, row = g / S, t = row / NH;
+            const int lane = (int) sg.get_local_linear_id();
+            const int g0 = (lane * E) >> 6;
+            float qv[16], acc[16];
+            for (int e = 0; e < 16; ++e) {
+                qv[e] = e < E ? q[row * HD + lane * E + e] : 0.0f;
+                acc[e] = 0.0f;
+            }
+            const bool picked = sel != nullptr && sel[t * top] >= 0;
+            const int64_t n = picked ? top : pos0 + t + 1;
+            const int64_t j0 = s * span, j1 = sycl::min(n, j0 + span);
+            float m = -INFINITY, l = 0.0f;
+            for (int64_t j = j0; j < j1; ++j) {
+                const int64_t c = picked ? (int64_t) sel[t * top + j] : j;
+                const int8_t* kr = kc + c * HD + lane * E;
+                float d = 0.0f;
+                if (single_group) {
+                    const float sk = h2f(ks[c * ng + g0]);
+                    for (int e = 0; e < 16; ++e)
+                        if (e < E) d += qv[e] * ((float) kr[e] * sk);
+                } else {
+                    for (int e = 0; e < 16; ++e)
+                        if (e < E) d += qv[e] * ((float) kr[e] * h2f(ks[c * ng + ((lane * E + e) >> 6)]));
+                }
+                const float sc = sycl::reduce_over_group(sg, d, sycl::plus<float>()) * scale;
+                const float mn = sycl::fmax(m, sc), corr = sycl::exp(m - mn), p = sycl::exp(sc - mn);
+                l = l * corr + p;
+                const int8_t* vr = vc + c * HD + lane * E;
+                if (single_group) {
+                    const float sv = h2f(vs[c * ng + g0]);
+                    for (int e = 0; e < 16; ++e)
+                        if (e < E) acc[e] = acc[e] * corr + p * ((float) vr[e] * sv);
+                } else {
+                    for (int e = 0; e < 16; ++e)
+                        if (e < E) acc[e] = acc[e] * corr + p * ((float) vr[e] * h2f(vs[c * ng + ((lane * E + e) >> 6)]));
+                }
+                m = mn;
+            }
+            float* pr = part + g * W;
+            for (int e = 0; e < 16; ++e)
+                if (e < E) pr[lane * E + e] = acc[e];
+            if (lane == 0) {
+                pr[HD] = m;
+                pr[HD + 1] = l;
+            }
+        });
+    const sycl::event e2 = qu.submit([&](sycl::handler& h) {
+        h.depends_on(e1);
+        h.parallel_for(sycl::range<1>((size_t) (T * NH * HD)), [=](sycl::id<1> id) {
+            const int64_t row = (int64_t) id[0] / HD;
+            const int i = (int) ((int64_t) id[0] % HD);
+            const float* pr = part + row * S * W;
+            float M = -INFINITY;
+            for (int64_t s = 0; s < S; ++s) M = sycl::fmax(M, pr[s * W + HD]);
+            float L = 0.0f, a = 0.0f;
+            for (int64_t s = 0; s < S; ++s) {
+                const float ms = pr[s * W + HD];
+                if (ms == -INFINITY) continue;
+                const float w = sycl::exp(ms - M);
+                L += pr[s * W + HD + 1] * w;
+                a += pr[s * W + i] * w;
+            }
+            o[row * HD + i] = a / L;
+        });
+    });
+    done(stream, e2, "nc_mqa_split_q8");
 }
 
 void nc_embed_q8_0(const uint8_t* table, size_t row_bytes, const int32_t* tok, float* dst, int64_t T, int n,

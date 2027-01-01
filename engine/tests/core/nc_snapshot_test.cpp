@@ -188,11 +188,24 @@ int main() {
         rec.recurrent_only = true;
         const std::vector<uint8_t> rec_bytes = meta_part(rec);
         Meta rec_dec;
-        check(rec_bytes.size() == kMetaBytes && read_meta_part(rec_bytes, rec_dec) && rec_dec.recurrent_only,
+        check(rec_bytes.size() == kMetaBytes && read_meta_part(rec_bytes, rec_dec) && rec_dec.recurrent_only &&
+                  !rec_dec.kv_int8,
               "recurrent_only metadata round trip");
         auto bad_rec = rec_bytes;
         bad_rec[69] = 2;
         check(!read_meta_part(bad_rec, rec_dec), "invalid recurrent_only boolean rejected");
+    }
+    {
+        Meta q8 = m;
+        q8.kv_int8 = true;
+        const std::vector<uint8_t> q8_bytes = meta_part(q8);
+        Meta q8_dec;
+        check(q8_bytes.size() == kMetaBytes && read_meta_part(q8_bytes, q8_dec) && q8_dec.kv_int8 &&
+                  !q8_dec.recurrent_only,
+              "kv_int8 metadata round trip");
+        auto bad_kv = q8_bytes;
+        bad_kv[70] = 2;
+        check(!read_meta_part(bad_kv, q8_dec), "invalid kv_int8 boolean rejected");
     }
 
     const HostState h = host();

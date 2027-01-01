@@ -47,6 +47,11 @@ void nc_layer_norm(const float* x, const float* w, const float* b, float* y, int
 void nc_scale(float* x, int64_t n, float s, void* stream);
 /// cache[(pos0 + t) * width + i] = fp16(src[t * width + i]) for T rows.
 void nc_store_f16(const float* src, uint16_t* cache, int64_t T, int64_t width, int64_t pos0, void* stream);
+inline constexpr int kNcKvQ8Group = 64;
+/// Quantize T rows of K and V (width a multiple of 64) as int8 codes with an FP16 scale per 64 values into
+/// kc/ks and vc/vs at cell offset pos0.
+void nc_store_q8(const float* k_src, const float* v_src, int8_t* kc, uint16_t* ks, int8_t* vc, uint16_t* vs,
+                 int64_t T, int64_t width, int64_t pos0, void* stream);
 /// The indexer's scores of query rows t (position pos0 + t) against cells 0 .. pos0 + t: sum_h max(iq[t][h] . ik[c],
 /// 0) iw[t][h], into scores[t * ld + c] (cells past the query unwritten).  iq [T][IH][ID], iw [T][IH], ik [cells][ID]
 /// in FP16.
@@ -60,6 +65,9 @@ void nc_topk_rows(const float* scores, int32_t* sel, int64_t T, int64_t pos0, in
 /// multiple of 32, at most 1024.
 void nc_mqa(const float* q, const uint16_t* kc, const uint16_t* vc, const int32_t* sel, int top, float* o, int64_t T,
             int64_t pos0, int NH, int HD, float scale, void* stream);
+void nc_mqa_q8(const float* q, const int8_t* kc, const uint16_t* ks, const int8_t* vc, const uint16_t* vs,
+               const int32_t* sel, int top, float* o, int64_t T, int64_t pos0, int NH, int HD, float scale,
+               void* stream);
 /// x[i] = i.
 /// The routed experts of a window as native_expert_grouped's groups: expert e (bounds[e] < bounds[e + 1], bounds of
 /// moe_route_lists, E + 1 values) as group g in expert order, its blob at base + e * bytes into gptr[g], its first entry
@@ -75,6 +83,9 @@ size_t nc_mqa_part_floats(int64_t T, int NH, int HD, int64_t n, int64_t fixed_ro
 void nc_mqa_split(const float* q, const uint16_t* kc, const uint16_t* vc, const int32_t* sel, int top, float* o,
                   int64_t T, int64_t pos0, int NH, int HD, float scale, float* part, void* stream,
                   int64_t fixed_rows = 8);
+void nc_mqa_split_q8(const float* q, const int8_t* kc, const uint16_t* ks, const int8_t* vc, const uint16_t* vs,
+                     const int32_t* sel, int top, float* o, int64_t T, int64_t pos0, int NH, int HD, float scale,
+                     float* part, void* stream, int64_t fixed_rows = 8);
 void nc_iota(int32_t* x, int64_t n, void* stream);
 /// y = x as FP16 (n values)
 void nc_to_f16(const float* x, uint16_t* y, int64_t n, void* stream);
@@ -84,6 +95,9 @@ void nc_mmq_quantize_relu2(int ggml_type, const float* x, void* xq, int64_t cols
 /// false (nothing launched) where it does not apply
 bool nc_mqa_xmx(const float* q, const uint16_t* kc, const uint16_t* vc, const int32_t* sel, int top, float* o,
                 int64_t T, int64_t pos0, int NH, int HD, float scale, void* stream);
+bool nc_mqa_xmx_q8(const float* q, const int8_t* kc, const uint16_t* ks, const int8_t* vc, const uint16_t* vs,
+                   const int32_t* sel, int top, float* o, int64_t T, int64_t pos0, int NH, int HD, float scale,
+                   void* stream);
 /// dst[t] = row tok[t] of a Q8_0 table (rows of n values, row_bytes apart), as floats; tok on the device
 void nc_embed_q8_0(const uint8_t* table, size_t row_bytes, const int32_t* tok, float* dst, int64_t T, int n,
                    void* stream);

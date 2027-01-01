@@ -300,20 +300,60 @@ class MultiGpuAndKeepFallback(unittest.TestCase):
         roles_sp = server.gpu_roles(cfg_sp, "0000:03:00.0")
         self.assertEqual({r["pci"] for r in roles_sp}, {"0000:03:00.0", "0000:07:00.0"})
 
-    def test_keep_falls_back_to_shrink_or_unload_when_room_is_below_least(self):
+    def test_keep_shrinks_or_refuses_when_room_is_below_least(self):
+        # `xeway image-vram streamed`/`resident` write gpu_policy keep: the text model the person kept loaded is
+        # never unloaded for a job the card has no room for (it was, 2026-12-26: streamed offloaded the whole model)
         need = {"free_mib": 1200, "held_mib": 0, "least_mib": 2714, "full_mib": 12619, "cap_mib": 32665}
         gen = Gen(policy="keep", reserve=512)
         eng_plain = SimpleNamespace(alive=lambda: True, unload=lambda: None)
-        self.assertEqual(images.resolve_policy(SimpleNamespace(engine=eng_plain), gen, need), "unload")
-        self.assertTrue(any("unloading" in s for s in gen.said))
+        with self.assertRaises(images.ImageRequestError) as caught:
+            images.resolve_policy(SimpleNamespace(engine=eng_plain), gen, need)
+        self.assertIn("2714 MiB", str(caught.exception))
+        self.assertIn("stays loaded", str(caught.exception))
+        self.assertIn("xeway image-vram none", str(caught.exception))
+        self.assertTrue(any("the job is refused" in s for s in gen.said))
         gen2 = Gen(policy="keep", reserve=512)
         eng_elastic = SimpleNamespace(alive=lambda: True, unload=lambda: None, vram=lambda x: {},
                                       info={"vram_elastic": 1})
         self.assertEqual(images.resolve_policy(SimpleNamespace(engine=eng_elastic), gen2, need), "shrink")
         self.assertTrue(any("shrinking" in s for s in gen2.said))
-        # When room >= least_mib (accounting for the 768 MiB ledger margin on a 32 GB card), keep stays keep
+        # room >= least_mib (accounting for the 768 MiB ledger margin on a 32 GB card): keep stays keep
         need_ok = {"free_mib": 4000, "held_mib": 0, "least_mib": 2714, "full_mib": 12619, "cap_mib": 32665}
         self.assertEqual(images.resolve_policy(SimpleNamespace(engine=eng_plain), Gen(policy="keep"), need_ok), "keep")
+        # auto keeps the ladder: no room and no shrink, the text model is unloaded for the job
+        self.assertEqual(images.resolve_policy(SimpleNamespace(engine=eng_plain), Gen(policy="auto"), need), "unload")
+
+    def test_a_shrink_that_cannot_give_enough_refuses_under_a_fixed_policy(self):
+        class FakeEngine:
+            def __init__(self, free):
+                self.free, self.calls, self.unloaded = free, [], False
+
+            def vram(self, mib):
+                self.calls.append(mib)
+                return {"vram_free_mib": self.free}
+
+            def unload(self, keep_arena=False):
+                self.unloaded = True
+
+        def fixture(policy, free):
+            eng = FakeEngine(free)
+            gen = SimpleNamespace(policy=policy, reserve=512, _say=lambda text: None,
+                                  cfg={"exe": "/tools/xestrata-image"})
+            return SimpleNamespace(engine=eng, vram_reserve=0, vision=None), gen, eng
+
+        need = {"free_mib": 1200, "held_mib": 0, "least_mib": 2714, "full_mib": 12619, "cap_mib": 32665}
+        svc, gen, eng = fixture("keep", 2000)     # the cache at its smallest: 2000 < 2714 + 512
+        with self.assertRaises(images.ImageRequestError) as caught:
+            images._make_room(svc, gen, "shrink", need)
+        self.assertIn("1488 MiB", str(caught.exception))
+        self.assertEqual(eng.calls, [13131, 24262, 0])   # the cache back to the reserve it had: nothing unloaded
+        self.assertFalse(eng.unloaded)
+        svc, gen, eng = fixture("auto", 2000)
+        self.assertEqual(images._make_room(svc, gen, "shrink", need), "unloaded")
+        self.assertTrue(eng.unloaded)
+        svc, gen, eng = fixture("keep", 3300)     # enough at its smallest: shrunk, nothing unloaded
+        self.assertEqual(images._make_room(svc, gen, "shrink", need), "shrunk")
+        self.assertFalse(eng.unloaded)
 
     def test_ledger_fit_rebases_even_when_held_is_zero(self):
         rebased = []

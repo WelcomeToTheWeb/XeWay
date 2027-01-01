@@ -38,6 +38,7 @@ public:
                                  ///<   forwards)
         bool usage = false;      ///< count every routed (layer, expert) on the device (`usage_counts`), for the web
                                  ///<   console's heat grid; off: the routing is not counted
+        bool kv_int8 = false;    ///< --kv int8: store MQA K and V as group-64 int8 codes + FP16 scales (indexer FP16)
     };
     /// A dump of a device buffer of `rows` rows of `width` floats, under llama.cpp's name for it (attn_norm, gdp_out,
     /// kqv_out, l_out, result_norm) and its layer (-1: none).

@@ -136,7 +136,8 @@ The **Video** tab runs SeedVR2 video upscaling and SAM 3.1 video object tracking
   time by the same policy ladder. `none` (the default) reserves nothing: an image that does not fit beside the text
   model unloads it and loads it again after the image. `streamed` writes `"gpu_policy": "keep"`, so the text model
   stays loaded and the image works in the VRAM that is free, streaming the layers that do not fit from RAM: no
-  reload, slower images. `resident` also keeps the image model's own need free - the engine's `NEED` for a
+  reload, slower images; a job short of even its minimum is refused (400) with what is short, not made by unloading
+  the model. `resident` also keeps the image model's own need free - the engine's `NEED` for a
   1024 x 1024 image, asked at setup - through the text engine's `--vram-reserve-mib` (or
   `--vram-reserve-later-mib`), so images run at full speed; that VRAM is expert cache the text model gives up, and
   setup warns when the reserve leaves the model reading experts from RAM. `xeway image-vram <choice>` applies the
@@ -147,7 +148,7 @@ The **Video** tab runs SeedVR2 video upscaling and SAM 3.1 video object tracking
 
 | Policy | Behavior |
 | --- | --- |
-| `keep` | Keep text model in place; load as many image layers as fit in free VRAM and stream the rest from RAM |
+| `keep` | Keep text model in place; load as many image layers as fit in free VRAM and stream the rest from RAM (shrink the expert cache when `--vram-elastic`, else refuse the job rather than unload it) |
 | `shrink` | Temporarily shrink text-model VRAM (`--vram-elastic`) and restore afterward (skipped on runtimes that cannot return VRAM, such as ROCm 7.x) |
 | `unload` | Save chat state, unload text engine, reload on next request (`lazy`) or immediately (`eager`), keeping experts in memfd / pagefile for fast reload |
 | `auto` (default) | `keep` if all layers fit -> `shrink` if possible -> streaming `keep` if minimum fits -> `unload` |
@@ -159,6 +160,7 @@ The **Video** tab runs SeedVR2 video upscaling and SAM 3.1 video object tracking
 | `images_not_set_up` (404) | Image models not configured; run `xestrata --setup --images <model>` |
 | `this image needs at least X GiB of VRAM` (400) | Insufficient VRAM; lower resolution or reference image count |
 | `the VRAM budget ... is below the weights that always stay` (400) | HunyuanImage 3.0's always-resident weights (~10 GB) do not fit on this GPU |
+| `this image needs at least N MiB of VRAM beside the text model` (400) | The free VRAM is below the job's minimum under `keep` (what `--image-vram streamed`/`resident` write): use a smaller image or fewer references, raise the text model's `--vram-reserve-mib`, or pick `none`, which unloads the model for the job |
 | `the image engine did not start` / `ended` | Check `out_dir/xestrata-image.log`; 900s silence triggers automatic hang recovery |
 | `faster with NVIDIA's ... cuDNN` | cuDNN missing on NVIDIA (running XeStrata kernels); install via the printed command for speed |
 | `lora_rejected` (400) | Unsupported adapter format or conflicting keys; check the key named in the error |

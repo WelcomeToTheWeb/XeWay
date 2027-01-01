@@ -65,6 +65,9 @@ struct Layer {
     // and their kNativeQ8Rows rows as one [q; k; v] matrix (their data point into it): a window's rows in one product
     // straight into qkv
     const void* qkv8 = nullptr;
+    // and their AutoRoundG64Rot128 rows as one [q; k; v] matrix (their data point into it): one fused QKV product
+    // straight into qkv (shared H128 rotation + activation quantization across q/k/v/beta/alpha/gate)
+    const void* qkv_ar = nullptr;
     bool rec = false, routes = false, ffn = false;
     int64_t moe = -1;   // the trunk layer's row in the routing histogram (Options::usage), or -1
     int idx = -1;   // the layer's recurrent state or K/V cache
@@ -137,7 +140,9 @@ struct NcStage {
     std::vector<void*> owned_host;   // NC_SPILL=1: routed expert blobs in pinned, device-readable host USM
     uint64_t bytes = 0;
     uint64_t host_weight_bytes = 0;
-    bool spill = false;
+    enum class SpillMode { None, Auto, All };
+    SpillMode spill_mode = SpillMode::None;
+    int n_spilled = 0;
     uint8_t* staging = nullptr;   // pinned: a mapped file's pages are not a Level Zero copy's source (gpu.hpp)
     static constexpr int64_t kIdxRows = 512;   // the indexer's rows a pass (mqa)
     static constexpr size_t kStaging = 128ull << 20;   // a 2048-token chunk's streams: 72 MiB
@@ -170,6 +175,8 @@ struct NcStage {
     bool snapping = false;
     bool snap_valid = false;   // rollback scratch belongs to the latest successful snapping forward on this slot
     std::vector<uint16_t*> kc, vc, ikc;
+    std::vector<int8_t*> kc_q8, vc_q8;
+    std::vector<uint16_t*> ks_q8, vs_q8;
     // time-sliced slots (opt.slots > 1): the non-selected slots' sequence state, saved beside the active members and
     // restored by select_slot.  Slot 0's entry fills on the first switch away from slot 0; slots 1.. are allocated at load.
     int n_slots = 1;
@@ -185,6 +192,8 @@ struct NcStage {
         std::vector<int64_t> geometry;
         std::vector<float*> gdp_state, gdp_hist, gdp_snap, hist_snap;
         std::vector<uint16_t*> kc, vc, ikc;
+        std::vector<int8_t*> kc_q8, vc_q8;
+        std::vector<uint16_t*> ks_q8, vs_q8;
         float* d_bias = nullptr;
         uint32_t* d_allowed = nullptr;
         void* bias_allocation = nullptr;   // retained even while the active bias pointer is cleared
@@ -205,6 +214,8 @@ struct NcStage {
         std::vector<float*> gdp_state, gdp_hist;
         std::vector<float*> gdp_snap, hist_snap;
         std::vector<uint16_t*> kc, vc, ikc;
+        std::vector<int8_t*> kc_q8, vc_q8;
+        std::vector<uint16_t*> ks_q8, vs_q8;
         float* d_bias = nullptr;
         uint32_t* d_allowed = nullptr;
         int allowed_rows = 0;
@@ -347,8 +358,8 @@ struct NcStage {
         return static_cast<T*>(p);
     }
 
-    template <class T> T* walloc(int64_t n, std::string& err) {
-        if (!spill) return dalloc<T>(n, err);
+    template <class T> T* walloc(int64_t n, std::string& err, bool to_host) {
+        if (!to_host) return dalloc<T>(n, err);
         const size_t b = (size_t) std::max<int64_t>(n, 1) * sizeof(T);
         void* p = gpu::alloc_host(b);
         if (p == nullptr) {
@@ -366,6 +377,35 @@ struct NcStage {
         return static_cast<T*>(p);
     }
 
+    // Decide whether a routed layer's experts (steady_bytes on device, peak_bytes during load/to_native) should be
+    // placed in host USM (true) or device VRAM (false).  Under NC_SPILL=1/auto, fill each GPU's remaining VRAM
+    // (after dense weights, all slots' KV/recurrent caches, and scratch are allocated) down to safety headroom,
+    // spilling only the routed layers that do not fit.  NC_SPILL=all/2 spills every routed layer; unset/0 never spills.
+    bool choose_layer_spill(size_t steady_bytes, size_t peak_bytes, bool& warned_mem_info) {
+        if (spill_mode == SpillMode::None) return false;
+        if (spill_mode == SpillMode::All) return true;
+        const uint64_t max_alloc = max_alloc_bytes();
+        if (max_alloc > 0 && steady_bytes > (size_t) max_alloc) return true;
+        size_t free_b = 0, total_b = 0;
+        if (!gpu::mem_info(&free_b, &total_b)) {
+            if (!warned_mem_info) {
+                std::fprintf(stderr,
+                             "nemochonk: GPU %d: free memory unknown (%s); spilling routed experts to host RAM\n",
+                             dev, gpu::last_error());
+                warned_mem_info = true;
+            }
+            return true;
+        }
+        size_t headroom = (size_t) vram_room(total_b, /*parts*/ 1, /*least*/ 768ull << 20, /*most*/ 1536ull << 20);
+        if (const char* v = std::getenv("NC_SPILL_HEADROOM_MIB"); v != nullptr && v[0] != '\0') {
+            char* end = nullptr;
+            const long mib = std::strtol(v, &end, 10);
+            if (end != v && *end == '\0' && mib >= 0) headroom = (size_t) mib << 20;
+        }
+        const size_t avail = free_b > headroom ? free_b - headroom : 0;
+        return peak_bytes > avail;
+    }
+
     void release(const void* p, size_t n) {
         const auto it = std::find(owned.begin(), owned.end(), p);
         if (it == owned.end()) return;   // host-resident spill weights are immutable and released by ~NcStage
@@ -376,7 +416,7 @@ struct NcStage {
 
     std::vector<int64_t> cow_geometry() const {
         return {N, H, D, V, R, KC, QW, KW, VW, C, NH, HD, IH, ID, top, E, K, L, n_vocab,
-                opt.cells, opt.max_t, decode_rows, n_slots, mtp ? 1 : 0};
+                opt.cells, opt.max_t, decode_rows, n_slots, mtp ? 1 : 0, opt.kv_int8 ? 1 : 0};
     }
 
     uint64_t total_bytes() const {
@@ -421,6 +461,10 @@ struct NcStage {
         dst.hist_snap = b.hist_snap;
         dst.kc = b.kc;
         dst.vc = b.vc;
+        dst.kc_q8 = b.kc_q8;
+        dst.vc_q8 = b.vc_q8;
+        dst.ks_q8 = b.ks_q8;
+        dst.vs_q8 = b.vs_q8;
         dst.ikc = b.ikc;
         dst.d_bias = b.d_bias;
         dst.d_allowed = b.d_allowed;
@@ -457,6 +501,10 @@ struct NcStage {
         hist_snap = std::move(src.hist_snap);
         kc = std::move(src.kc);
         vc = std::move(src.vc);
+        kc_q8 = std::move(src.kc_q8);
+        vc_q8 = std::move(src.vc_q8);
+        ks_q8 = std::move(src.ks_q8);
+        vs_q8 = std::move(src.vs_q8);
         ikc = std::move(src.ikc);
         d_bias = src.d_bias;
         d_allowed = src.d_allowed;
@@ -480,6 +528,10 @@ struct NcStage {
         hist_snap = ss.hist_snap;
         kc = ss.kc;
         vc = ss.vc;
+        kc_q8 = ss.kc_q8;
+        vc_q8 = ss.vc_q8;
+        ks_q8 = ss.ks_q8;
+        vs_q8 = ss.vs_q8;
         ikc = ss.ikc;
         d_bias = ss.d_bias;
         d_allowed = ss.d_allowed;
@@ -497,6 +549,10 @@ struct NcStage {
             owner->hist_snap = hist_snap;
             owner->kc = kc;
             owner->vc = vc;
+            owner->kc_q8 = kc_q8;
+            owner->vc_q8 = vc_q8;
+            owner->ks_q8 = ks_q8;
+            owner->vs_q8 = vs_q8;
             owner->ikc = ikc;
             owner->d_bias = d_bias;
             owner->d_allowed = d_allowed;
@@ -508,6 +564,10 @@ struct NcStage {
             owner->hist_snap = ss.hist_snap;
             owner->kc = ss.kc;
             owner->vc = ss.vc;
+            owner->kc_q8 = ss.kc_q8;
+            owner->vc_q8 = ss.vc_q8;
+            owner->ks_q8 = ss.ks_q8;
+            owner->vs_q8 = ss.vs_q8;
             owner->ikc = ss.ikc;
             owner->d_bias = ss.d_bias;
             owner->d_allowed = ss.d_allowed;
@@ -524,11 +584,16 @@ struct NcStage {
         const size_t sv = (size_t) (H * V * D) * sizeof(float);
         const size_t sh = (size_t) ((KC - 1) * C) * sizeof(float);
         const size_t kv = (size_t) (opt.cells * HD) * sizeof(uint16_t);
+        const size_t kv8 = (size_t) (opt.cells * HD) * sizeof(int8_t);
+        const size_t kvs = (size_t) (opt.cells * (HD / k::kNcKvQ8Group)) * sizeof(uint16_t);
         const size_t iw = (size_t) (opt.cells * ID) * sizeof(uint16_t);
         if (!adopt_vec(owner->gdp_state, sv) || !adopt_vec(owner->gdp_hist, sh) ||
             !adopt_vec(owner->gdp_snap, (size_t) opt.max_t * sv) ||
             !adopt_vec(owner->hist_snap, (size_t) opt.max_t * sh) ||
-            !adopt_vec(owner->kc, kv) || !adopt_vec(owner->vc, kv) || !adopt_vec(owner->ikc, iw))
+            !adopt_vec(owner->kc, kv) || !adopt_vec(owner->vc, kv) ||
+            !adopt_vec(owner->kc_q8, kv8) || !adopt_vec(owner->vc_q8, kv8) ||
+            !adopt_vec(owner->ks_q8, kvs) || !adopt_vec(owner->vs_q8, kvs) ||
+            !adopt_vec(owner->ikc, iw))
             return false;
         if (owner->pend != nullptr && !adopt_allocation(owner, owner->pend, (size_t) N * sizeof(float), err))
             return false;
@@ -621,6 +686,10 @@ struct NcStage {
         remap_vec(source->hist_snap, owner->hist_snap);
         remap_vec(source->kc, owner->kc);
         remap_vec(source->vc, owner->vc);
+        remap_vec(source->kc_q8, owner->kc_q8);
+        remap_vec(source->vc_q8, owner->vc_q8);
+        remap_vec(source->ks_q8, owner->ks_q8);
+        remap_vec(source->vs_q8, owner->vs_q8);
         remap_vec(source->ikc, owner->ikc);
         owner->d_bias = static_cast<float*>(remap(source->d_bias));
         owner->d_allowed = static_cast<uint32_t*>(remap(source->d_allowed));
@@ -656,7 +725,7 @@ struct NcStage {
     // a routed layer's MXFP4 experts as kNativeMxfp4, straight into native_expert_grouped's blobs (to_native's
     // Regroup one MXFP4 routed-expert tensor (when only up or only down is MXFP4 in a mixed-quant file).
     bool mx4_one(const std::string& name, int64_t cols, int64_t rows, const void*& out_ptr, int& out_type,
-                 size_t& out_bytes, std::string& err) {
+                 size_t& out_bytes, std::string& err, bool to_host) {
         size_t sh = 0;
         const TensorInfo* t = find(name, sh);
         if (t == nullptr || t->elements() != (uint64_t) (cols * rows * E) || cols % 256 != 0) {
@@ -664,7 +733,7 @@ struct NcStage {
             return false;
         }
         const size_t eb = k::nc_mmq_row_bytes(k::kNativeMxfp4, cols) * (size_t) rows;
-        auto* blob = walloc<uint8_t>(E * (int64_t) eb, err);
+        auto* blob = walloc<uint8_t>(E * (int64_t) eb, err, to_host);
         if (blob == nullptr) return false;
         using Block = k::mxfp4::BlockX8;
         const uint8_t* src = m.data(sh, *t);
@@ -689,7 +758,7 @@ struct NcStage {
     }
 
     // layout, with no second copy on the device): the same values, regrouped on the host
-    bool mx4_experts(Layer& b, const std::string& up, const std::string& dn, std::string& err) {
+    bool mx4_experts(Layer& b, const std::string& up, const std::string& dn, std::string& err, bool to_host) {
         size_t su = 0, sd = 0;
         const TensorInfo *tu = find(up, su), *td = find(dn, sd);
         if (tu == nullptr || td == nullptr || tu->elements() != (uint64_t) (L * b.Fe * E) ||
@@ -699,7 +768,7 @@ struct NcStage {
         }
         const size_t ub = k::nc_mmq_row_bytes(k::kNativeMxfp4, L) * (size_t) b.Fe;
         const size_t db = k::nc_mmq_row_bytes(k::kNativeMxfp4, b.Fe) * (size_t) L, eb = ub + db;
-        auto* blob = walloc<uint8_t>(E * (int64_t) eb, err);
+        auto* blob = walloc<uint8_t>(E * (int64_t) eb, err, to_host);
         if (blob == nullptr) return false;
         using Block = k::mxfp4::BlockX8;
         const uint8_t *pu = m.data(su, *tu), *pd = m.data(sd, *td);
@@ -721,7 +790,7 @@ struct NcStage {
         b.up_exps = blob;
         b.dn_exps = blob + ub;
         b.up_bytes = b.dn_bytes = eb;
-        if (spill) return true;   // the grouped MMQ reads the host blobs directly; no device-native copy
+        if (to_host) return true;   // the grouped MMQ reads the host blobs directly; no device-native copy
         static const bool off = [] { const char* v = std::getenv("NC_NATIVE_EXPERTS"); return v != nullptr && v[0] == '0'; }();
         if (off || !k::native_expert_supported(b.up_type, b.dn_type, L, b.Fe)) return true;
         b.nl = k::native_expert_layout(b.up_type, b.dn_type, L, b.Fe, -1, false);
@@ -737,8 +806,8 @@ struct NcStage {
     // down rows at blob + e * nl.bytes.  The prompt's grouped products read them in place (an expert's stride the
     // blob's).  A type or shape the native kernels do not take keeps the two tensors.  NC_NATIVE_EXPERTS=0: never;
     // NC_NATIVE_MTP=0: not the MTP head's.
-    bool to_native(Layer& b, std::string& err) {
-        if (spill) return true;   // keep the separate host-resident up/down tensors for the grouped MMQ
+    bool to_native(Layer& b, std::string& err, bool to_host) {
+        if (to_host) return true;   // keep the separate host-resident up/down tensors for the grouped MMQ
         static const bool off = [] { const char* v = std::getenv("NC_NATIVE_EXPERTS"); return v != nullptr && v[0] == '0'; }();
         static const bool mtp_off = [] { const char* v = std::getenv("NC_NATIVE_MTP"); return v != nullptr && v[0] == '0'; }();
         if (off || (mtp_off && &b == &mL) || !k::native_expert_supported(b.up_type, b.dn_type, L, b.Fe)) return true;
@@ -776,7 +845,7 @@ struct NcStage {
 
     // host bytes to the device through the pinned staging buffer; an NC_SPILL destination is already host USM
     bool put(void* dst, const void* src, size_t n, std::string& err) {
-        if (spill && gpu::is_host_usm(dst)) {
+        if (spill_mode != SpillMode::None && gpu::is_host_usm(dst)) {
             std::memcpy(dst, src, n);
             return true;
         }
@@ -817,7 +886,7 @@ struct NcStage {
         if (t == nullptr) { err = "nemochonk: no tensor " + name; return nullptr; }
         const uint64_t b = tensor_payload_bytes(*t);
         if (b == 0) { err = "nemochonk: " + name + " has a type or shape this reader cannot size"; return nullptr; }
-        uint8_t* d = host ? walloc<uint8_t>((int64_t) b, err) : dalloc<uint8_t>((int64_t) b, err);
+        uint8_t* d = host ? walloc<uint8_t>((int64_t) b, err, true) : dalloc<uint8_t>((int64_t) b, err);
         if (d == nullptr || !put(d, m.data(sh, *t), b, err)) return nullptr;
         return d;
     }
@@ -986,7 +1055,7 @@ struct NcStage {
         }
         const uint8_t* src = m.data(sh, *t);
         const size_t in_row = ggml_row_size((ggml_type) t->type, cols), out_row = ggml_row_size(GGML_TYPE_Q8_0, cols);
-        auto* d = host ? walloc<uint8_t>(nrows * (int64_t) out_row, err)
+        auto* d = host ? walloc<uint8_t>(nrows * (int64_t) out_row, err, true)
                        : dalloc<uint8_t>(nrows * (int64_t) out_row, err);
         if (d == nullptr) return nullptr;
         if (t->type == GGML_TYPE_Q8_0) {
@@ -1021,19 +1090,9 @@ struct NcStage {
 
     // AutoRound W4A16 group-64 pre-rotated dense linears (native type AutoRoundG64Rot128).  The packed weights go
     // to the GPU unchanged (native_mmvq / iq_mmq read the int4 G64 blocks directly) and the activation is rotated
-    // by the normalized block-Hadamard H128 in proj().  A narrow alpha/beta matrix also gets its F32 prompt copy
-    // (the 96 rows of the 32 GDP layers: a few MiB, dequantized and de-rotated once at load).
-    static void hadamard128(float* v) {
-        for (int len = 1; len < 128; len <<= 1)
-            for (int i = 0; i < 128; i += 2 * len)
-                for (int j = 0; j < len; ++j) {
-                    const float a = v[i + j], b = v[i + j + len];
-                    v[i + j] = a + b;
-                    v[i + j + len] = a - b;
-                }
-        constexpr float s = 0.08838834764831845f;   // 1 / sqrt(128)
-        for (int i = 0; i < 128; ++i) v[i] *= s;
-    }
+    // by the normalized block-Hadamard H128 in proj() / gdp().  A narrow alpha/beta matrix also gets its F32 prompt
+    // copy (the 96 rows of the 32 GDP layers: a few MiB, dequantized once at load in the same rotated space W' = W R
+    // as w.data, so both proj() and gdp()'s fused ar_pre path multiply rotated activations x R by W').
     bool mat_autoround_g64(const std::string& name, int64_t n_in, int64_t n_out, Mat& w, std::string& err) {
         if (n_in <= 0 || n_in % k::autoround_g64::kHadamardBlock != 0 || n_out <= 0) {
             err = "nemochonk: " + name + " AutoRoundG64Rot128 needs n_in % 128 == 0 and n_out > 0";
@@ -1072,7 +1131,6 @@ struct NcStage {
                         row[(size_t) g * 64 + (size_t) 2 * j + 1] = ((float) (by >> 4) - 8.0f) * d;
                     }
                 }
-                for (int64_t b = 0; b < n_in; b += 128) hadamard128(row + b);
             }
             float* f = dalloc<float>(n_in * n_out, err);
             if (f == nullptr || !put(f, host.data(), host.size() * 4, err)) return false;
@@ -1080,28 +1138,50 @@ struct NcStage {
         }
         return true;
     }
-    bool kv_cells(Layer& b, std::string& err) {
-        b.idx = (int) kc.size();
-        uint16_t* k_ = dalloc<uint16_t>(opt.cells * HD, err);
-        uint16_t* v_ = dalloc<uint16_t>(opt.cells * HD, err);
-        uint16_t* i_ = dalloc<uint16_t>(opt.cells * ID, err);
-        if (k_ == nullptr || v_ == nullptr || i_ == nullptr) return false;
-        kc.push_back(k_);
-        vc.push_back(v_);
-        ikc.push_back(i_);
+    bool alloc_mqa_cache(std::vector<uint16_t*>& k16, std::vector<uint16_t*>& v16,
+                         std::vector<int8_t*>& k8, std::vector<uint16_t*>& ks,
+                         std::vector<int8_t*>& v8, std::vector<uint16_t*>& vs,
+                         std::vector<uint16_t*>& ik16, std::string& err) {
+        if (opt.kv_int8) {
+            const int64_t ng = HD / k::kNcKvQ8Group;
+            int8_t* kq = dalloc<int8_t>(opt.cells * HD, err);
+            uint16_t* ksc = kq != nullptr ? dalloc<uint16_t>(opt.cells * ng, err) : nullptr;
+            int8_t* vq = ksc != nullptr ? dalloc<int8_t>(opt.cells * HD, err) : nullptr;
+            uint16_t* vsc = vq != nullptr ? dalloc<uint16_t>(opt.cells * ng, err) : nullptr;
+            uint16_t* i_ = vsc != nullptr ? dalloc<uint16_t>(opt.cells * ID, err) : nullptr;
+            if (kq == nullptr || ksc == nullptr || vq == nullptr || vsc == nullptr || i_ == nullptr) return false;
+            k8.push_back(kq);
+            ks.push_back(ksc);
+            v8.push_back(vq);
+            vs.push_back(vsc);
+            ik16.push_back(i_);
+        } else {
+            uint16_t* k_ = dalloc<uint16_t>(opt.cells * HD, err);
+            uint16_t* v_ = k_ != nullptr ? dalloc<uint16_t>(opt.cells * HD, err) : nullptr;
+            uint16_t* i_ = v_ != nullptr ? dalloc<uint16_t>(opt.cells * ID, err) : nullptr;
+            if (k_ == nullptr || v_ == nullptr || i_ == nullptr) return false;
+            k16.push_back(k_);
+            v16.push_back(v_);
+            ik16.push_back(i_);
+        }
         return true;
+    }
+    bool kv_cells(Layer& b, std::string& err) {
+        b.idx = (int) ikc.size();
+        return alloc_mqa_cache(kc, vc, kc_q8, ks_q8, vc_q8, vs_q8, ikc, err);
     }
 
     // the MTP head (llama.cpp's build_mtp): one MQA layer and one latent-MoE layer after [enorm(e) | hnorm(h)]
-    bool load_mtp(const TensorModel& mm, std::string& err) {
+    // Split into dense+KV (Phase 1) and routed experts (Phase 2) so partial NC_SPILL knows exact free VRAM first.
+    bool load_mtp_dense(const TensorModel& mm, std::string& err) {
         TensorModel keep = m;
         m = mm;
-        const bool ok = load_mtp_tensors(err);
+        const bool ok = load_mtp_dense_tensors(err);
         m = keep;
         mtp = ok;
         return ok;
     }
-    bool load_mtp_tensors(std::string& err) {
+    bool load_mtp_dense_tensors(std::string& err) {
         const std::string p = "blk." + std::to_string(n_layer) + ".";
         Layer& b = mL;
         b.rec = false;
@@ -1137,37 +1217,87 @@ struct NcStage {
             !mat_q8(p + "nextn.eh_proj.weight", 2 * N, N, ehp, err) || !(enorm = vec(p + "nextn.enorm.weight", N, err)) ||
             !(hnorm = vec(p + "nextn.hnorm.weight", N, err)) || !(shn = vec(p + "nextn.shared_head_norm.weight", N, err)))
             return false;
-        static const bool mx4 = [] { const char* v = std::getenv("NC_MTP_MXFP4"); return v == nullptr || v[0] != '0'; }();
-        if (mx4 && teu->type == GGML_TYPE_MXFP4) {   // as the file has them (NC_MTP_MXFP4=0: to Q8_0, twice the bytes)
-            if (!mx4_experts(b, p + "ffn_up_exps.weight", p + "ffn_down_exps.weight", err)) return false;
-        } else if (teu->type == tdu->type && teu->type != GGML_TYPE_MXFP4 &&
-                   k::nc_mmq_type_ok((int) teu->type)) {
-            // A native pack's own expert format (AutoRound4/3/2, Q8_0, ...): keep the bytes as stored, as load_layer
-            // does for the trunk, instead of converting the MTP head's experts to Q8_0.
-            if (!(b.up_exps = raw(p + "ffn_up_exps.weight", teu, err, spill)) ||
-                !(b.dn_exps = raw(p + "ffn_down_exps.weight", tdu, err, spill)))
-                return false;
-            b.up_type = (int) teu->type;
-            b.dn_type = (int) tdu->type;
-            b.up_bytes = k::nc_mmq_row_bytes(b.up_type, L) * (size_t) b.Fe;
-            b.dn_bytes = k::nc_mmq_row_bytes(b.dn_type, b.Fe) * (size_t) L;
-            if (!to_native(b, err)) return false;
-        } else {
-            std::fprintf(stderr, "nemochonk: the MTP head's experts to Q8_0 on GPU %d ...\n", dev);
-            if (!(b.up_exps = q8_rows(p + "ffn_up_exps.weight", L, b.Fe * E, err, spill)) ||
-                !(b.dn_exps = q8_rows(p + "ffn_down_exps.weight", b.Fe, L * E, err, spill)))
-                return false;
-            b.up_type = b.dn_type = GGML_TYPE_Q8_0;
-            b.up_bytes = k::nc_mmq_row_bytes(GGML_TYPE_Q8_0, L) * (size_t) b.Fe;
-            b.dn_bytes = k::nc_mmq_row_bytes(GGML_TYPE_Q8_0, b.Fe) * (size_t) L;
-            if (!to_native(b, err)) return false;
-        }
         if (!kv_cells(b, err) || !(pend = dalloc<float>(N, err)) || !(mg = dalloc<float>((opt.chunk + 1) * N, err)) ||
             !(mout = dalloc<float>(opt.chunk * N, err)))
             return false;
         Fmax = std::max({Fmax, b.F, b.Fe});
         FeMax = std::max(FeMax, b.Fe);
         return true;
+    }
+    void estimate_mtp_experts(const TensorModel& mm, size_t& steady, size_t& peak) {
+        TensorModel keep = m;
+        m = mm;
+        const std::string p = "blk." + std::to_string(n_layer) + ".";
+        size_t sh = 0;
+        const TensorInfo* teu = find(p + "ffn_up_exps.weight", sh);
+        const TensorInfo* tdu = find(p + "ffn_down_exps.weight", sh);
+        static const bool mx4 = [] { const char* v = std::getenv("NC_MTP_MXFP4"); return v == nullptr || v[0] != '0'; }();
+        static const bool off = [] { const char* v = std::getenv("NC_NATIVE_EXPERTS"); return v != nullptr && v[0] == '0'; }();
+        static const bool mtp_off = [] { const char* v = std::getenv("NC_NATIVE_MTP"); return v != nullptr && v[0] == '0'; }();
+        steady = peak = 0;
+        if (teu != nullptr && tdu != nullptr) {
+            if (mx4 && teu->type == GGML_TYPE_MXFP4) {
+                const size_t ub = k::nc_mmq_row_bytes(k::kNativeMxfp4, L) * (size_t) mL.Fe;
+                const size_t db = k::nc_mmq_row_bytes(k::kNativeMxfp4, mL.Fe) * (size_t) L;
+                steady = peak = (size_t) E * (ub + db);
+            } else if (teu->type == tdu->type && teu->type != GGML_TYPE_MXFP4 && k::nc_mmq_type_ok((int) teu->type)) {
+                const size_t ub = k::nc_mmq_row_bytes((int) teu->type, L) * (size_t) mL.Fe;
+                const size_t db = k::nc_mmq_row_bytes((int) tdu->type, mL.Fe) * (size_t) L;
+                steady = (size_t) E * (ub + db);
+                const bool will_native = !off && !mtp_off &&
+                                         k::native_expert_supported((int) teu->type, (int) tdu->type, L, mL.Fe);
+                peak = will_native ? steady * 2 : steady;
+            } else {
+                const size_t ub = k::nc_mmq_row_bytes(GGML_TYPE_Q8_0, L) * (size_t) mL.Fe;
+                const size_t db = k::nc_mmq_row_bytes(GGML_TYPE_Q8_0, mL.Fe) * (size_t) L;
+                steady = (size_t) E * (ub + db);
+                const bool will_native = !off && !mtp_off &&
+                                         k::native_expert_supported(GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, L, mL.Fe);
+                peak = will_native ? steady * 2 : steady;
+            }
+        }
+        m = keep;
+    }
+    bool load_mtp_experts(const TensorModel& mm, bool to_host, std::string& err) {
+        TensorModel keep = m;
+        m = mm;
+        const std::string p = "blk." + std::to_string(n_layer) + ".";
+        Layer& b = mL;
+        size_t sh = 0;
+        const TensorInfo* teu = find(p + "ffn_up_exps.weight", sh);
+        const TensorInfo* tdu = find(p + "ffn_down_exps.weight", sh);
+        static const bool mx4 = [] { const char* v = std::getenv("NC_MTP_MXFP4"); return v == nullptr || v[0] != '0'; }();
+        bool ok = true;
+        if (mx4 && teu->type == GGML_TYPE_MXFP4) {   // as the file has them (NC_MTP_MXFP4=0: to Q8_0, twice the bytes)
+            ok = mx4_experts(b, p + "ffn_up_exps.weight", p + "ffn_down_exps.weight", err, to_host);
+        } else if (teu->type == tdu->type && teu->type != GGML_TYPE_MXFP4 &&
+                   k::nc_mmq_type_ok((int) teu->type)) {
+            // A native pack's own expert format (AutoRound4/3/2, Q8_0, ...): keep the bytes as stored, as load_layer
+            // does for the trunk, instead of converting the MTP head's experts to Q8_0.
+            if (!(b.up_exps = raw(p + "ffn_up_exps.weight", teu, err, to_host)) ||
+                !(b.dn_exps = raw(p + "ffn_down_exps.weight", tdu, err, to_host)))
+                ok = false;
+            else {
+                b.up_type = (int) teu->type;
+                b.dn_type = (int) tdu->type;
+                b.up_bytes = k::nc_mmq_row_bytes(b.up_type, L) * (size_t) b.Fe;
+                b.dn_bytes = k::nc_mmq_row_bytes(b.dn_type, b.Fe) * (size_t) L;
+                ok = to_native(b, err, to_host);
+            }
+        } else {
+            std::fprintf(stderr, "nemochonk: the MTP head's experts to Q8_0 on GPU %d ...\n", dev);
+            if (!(b.up_exps = q8_rows(p + "ffn_up_exps.weight", L, b.Fe * E, err, to_host)) ||
+                !(b.dn_exps = q8_rows(p + "ffn_down_exps.weight", b.Fe, L * E, err, to_host)))
+                ok = false;
+            else {
+                b.up_type = b.dn_type = GGML_TYPE_Q8_0;
+                b.up_bytes = k::nc_mmq_row_bytes(GGML_TYPE_Q8_0, L) * (size_t) b.Fe;
+                b.dn_bytes = k::nc_mmq_row_bytes(GGML_TYPE_Q8_0, b.Fe) * (size_t) L;
+                ok = to_native(b, err, to_host);
+            }
+        }
+        m = keep;
+        return ok;
     }
 
     bool load_layer(int64_t l, Layer& b, std::string& err) {
@@ -1210,6 +1340,30 @@ struct NcStage {
                     at += n;
                 }
                 b.qkv8 = f;
+            } else if (b.q.type == k::autoround_g64::kType && b.k.type == k::autoround_g64::kType &&
+                       b.v.type == k::autoround_g64::kType && b.q.ar64_rot && b.k.ar64_rot && b.v.ar64_rot) {
+                // AutoRoundG64Rot128 rows are contiguous ([out, n_in/64, 34 B]): concatenate [q; k; v] into one matrix
+                const size_t row = k::autoround_g64::row_bytes(N);
+                auto* f = dalloc<uint8_t>((int64_t) (row * (size_t) C), err);
+                if (f == nullptr) return false;
+                size_t at = 0;
+                for (Mat* w : {&b.q, &b.k, &b.v}) {
+                    const size_t n = row * (size_t) w->n_out;
+                    if (!gpu::copy_async(f + at, w->data, n, cs, "nemochonk qkv_ar")) {
+                        err = std::string("nemochonk: qkv_ar: ") + gpu::last_error();
+                        return false;
+                    }
+                    at += n;
+                }
+                if (!gpu::stream_sync(cs)) { err = std::string("nemochonk: qkv_ar: ") + gpu::last_error(); return false; }
+                at = 0;
+                for (Mat* w : {&b.q, &b.k, &b.v}) {
+                    const size_t n = row * (size_t) w->n_out;
+                    release(w->data, n);
+                    w->data = f + at;
+                    at += n;
+                }
+                b.qkv_ar = f;
             }
             b.idx = (int) gdp_state.size();
             float* stt = dalloc<float>(H * V * D, err);
@@ -1253,46 +1407,12 @@ struct NcStage {
                 size_t sx = 0;
                 tu = find(p + "ffn_up_exps.weight", sx);
                 td = find(p + "ffn_down_exps.weight", sx);
-                if (tu != nullptr && td != nullptr && tu->type == GGML_TYPE_MXFP4 && td->type == GGML_TYPE_MXFP4) {
-                    if (!mx4_experts(b, p + "ffn_up_exps.weight", p + "ffn_down_exps.weight", err)) return false;
-                    return true;
-                }
-                if (tu != nullptr && tu->type == GGML_TYPE_MXFP4) {
-                    if (!mx4_one(p + "ffn_up_exps.weight", L, b.Fe, b.up_exps, b.up_type, b.up_bytes, err)) return false;
-                } else {
-                    if (!(b.up_exps = raw(p + "ffn_up_exps.weight", tu, err, spill))) return false;
-                    if (tu->shape.size() < 3 || (int64_t) tu->shape[0] != L || (int64_t) tu->shape[1] != b.Fe ||
-                        (int64_t) tu->shape[2] != E) {
-                        err = "nemochonk: block " + std::to_string(l) + "'s up experts have unexpected shapes";
-                        return false;
-                    }
-                    b.up_type = (int) tu->type;
-                    if (!k::nc_mmq_type_ok(b.up_type) || b.Fe % 128 != 0 || L % 128 != 0) {
-                        err = "nemochonk: block " + std::to_string(l) + "'s up experts (" + tu->type_name() +
-                              ") are not a type or shape the grouped products take";
-                        return false;
-                    }
-                    b.up_bytes = k::nc_mmq_row_bytes(b.up_type, L) * (size_t) b.Fe;
-                }
-                if (td != nullptr && td->type == GGML_TYPE_MXFP4) {
-                    if (!mx4_one(p + "ffn_down_exps.weight", b.Fe, L, b.dn_exps, b.dn_type, b.dn_bytes, err))
-                        return false;
-                } else {
-                    if (!(b.dn_exps = raw(p + "ffn_down_exps.weight", td, err, spill))) return false;
-                    if (td->shape.size() < 3 || (int64_t) td->shape[0] != b.Fe || (int64_t) td->shape[1] != L ||
-                        (int64_t) td->shape[2] != E) {
-                        err = "nemochonk: block " + std::to_string(l) + "'s down experts have unexpected shapes";
-                        return false;
-                    }
-                    b.dn_type = (int) td->type;
-                    if (!k::nc_mmq_type_ok(b.dn_type) || b.Fe % 128 != 0 || L % 128 != 0) {
-                        err = "nemochonk: block " + std::to_string(l) + "'s down experts (" + td->type_name() +
-                              ") are not a type or shape the grouped products take";
-                        return false;
-                    }
-                    b.dn_bytes = k::nc_mmq_row_bytes(b.dn_type, b.Fe) * (size_t) L;
-                }
-                if (!to_native(b, err)) return false;
+                if (tu == nullptr) { err = "nemochonk: no tensor " + p + "ffn_up_exps.weight"; return false; }
+                if (td == nullptr) { err = "nemochonk: no tensor " + p + "ffn_down_exps.weight"; return false; }
+                // Record expert tensor types now so Phase 1 scratch sizing (e.g. has_q2k) sees them; the expert
+                // blobs themselves are allocated in Phase 2 once all dense/KV/scratch buffers are placed.
+                b.up_type = (int) tu->type;
+                b.dn_type = (int) td->type;
             } else {
                 b.F = s.ff_dense[(size_t) l];
                 if (!mat(p + "ffn_up.weight", N, b.F, b.up, err) || !mat(p + "ffn_down.weight", b.F, N, b.down, err))
@@ -1302,12 +1422,91 @@ struct NcStage {
         return true;
     }
 
+    void estimate_layer_experts(int64_t l, const Layer& b, size_t& steady, size_t& peak) const {
+        const std::string p = "blk." + std::to_string(l) + ".";
+        size_t sx = 0;
+        const TensorInfo* tu = find(p + "ffn_up_exps.weight", sx);
+        const TensorInfo* td = find(p + "ffn_down_exps.weight", sx);
+        steady = peak = 0;
+        if (tu == nullptr || td == nullptr) return;
+        if (tu->type == GGML_TYPE_MXFP4 && td->type == GGML_TYPE_MXFP4) {
+            const size_t ub = k::nc_mmq_row_bytes(k::kNativeMxfp4, L) * (size_t) b.Fe;
+            const size_t db = k::nc_mmq_row_bytes(k::kNativeMxfp4, b.Fe) * (size_t) L;
+            steady = peak = (size_t) E * (ub + db);
+            return;
+        }
+        const int up_ty = tu->type == GGML_TYPE_MXFP4 ? k::kNativeMxfp4 : (int) tu->type;
+        const int dn_ty = td->type == GGML_TYPE_MXFP4 ? k::kNativeMxfp4 : (int) td->type;
+        const size_t up_tot = tu->type == GGML_TYPE_MXFP4
+                                  ? (size_t) E * k::nc_mmq_row_bytes(k::kNativeMxfp4, L) * (size_t) b.Fe
+                                  : (size_t) tensor_payload_bytes(*tu);
+        const size_t dn_tot = td->type == GGML_TYPE_MXFP4
+                                  ? (size_t) E * k::nc_mmq_row_bytes(k::kNativeMxfp4, b.Fe) * (size_t) L
+                                  : (size_t) tensor_payload_bytes(*td);
+        steady = up_tot + dn_tot;
+        static const bool off = [] { const char* v = std::getenv("NC_NATIVE_EXPERTS"); return v != nullptr && v[0] == '0'; }();
+        const bool will_native = !off && k::native_expert_supported(up_ty, dn_ty, L, b.Fe);
+        peak = will_native ? steady * 2 : steady;
+    }
+
+    bool load_layer_experts(int64_t l, Layer& b, bool to_host, std::string& err) {
+        const std::string p = "blk." + std::to_string(l) + ".";
+        size_t sx = 0;
+        const TensorInfo* tu = find(p + "ffn_up_exps.weight", sx);
+        const TensorInfo* td = find(p + "ffn_down_exps.weight", sx);
+        if (tu != nullptr && td != nullptr && tu->type == GGML_TYPE_MXFP4 && td->type == GGML_TYPE_MXFP4) {
+            return mx4_experts(b, p + "ffn_up_exps.weight", p + "ffn_down_exps.weight", err, to_host);
+        }
+        if (tu != nullptr && tu->type == GGML_TYPE_MXFP4) {
+            if (!mx4_one(p + "ffn_up_exps.weight", L, b.Fe, b.up_exps, b.up_type, b.up_bytes, err, to_host)) return false;
+        } else {
+            if (!(b.up_exps = raw(p + "ffn_up_exps.weight", tu, err, to_host))) return false;
+            if (tu->shape.size() < 3 || (int64_t) tu->shape[0] != L || (int64_t) tu->shape[1] != b.Fe ||
+                (int64_t) tu->shape[2] != E) {
+                err = "nemochonk: block " + std::to_string(l) + "'s up experts have unexpected shapes";
+                return false;
+            }
+            b.up_type = (int) tu->type;
+            if (!k::nc_mmq_type_ok(b.up_type) || b.Fe % 128 != 0 || L % 128 != 0) {
+                err = "nemochonk: block " + std::to_string(l) + "'s up experts (" + tu->type_name() +
+                      ") are not a type or shape the grouped products take";
+                return false;
+            }
+            b.up_bytes = k::nc_mmq_row_bytes(b.up_type, L) * (size_t) b.Fe;
+        }
+        if (td != nullptr && td->type == GGML_TYPE_MXFP4) {
+            if (!mx4_one(p + "ffn_down_exps.weight", b.Fe, L, b.dn_exps, b.dn_type, b.dn_bytes, err, to_host))
+                return false;
+        } else {
+            if (!(b.dn_exps = raw(p + "ffn_down_exps.weight", td, err, to_host))) return false;
+            if (td->shape.size() < 3 || (int64_t) td->shape[0] != b.Fe || (int64_t) td->shape[1] != L ||
+                (int64_t) td->shape[2] != E) {
+                err = "nemochonk: block " + std::to_string(l) + "'s down experts have unexpected shapes";
+                return false;
+            }
+            b.dn_type = (int) td->type;
+            if (!k::nc_mmq_type_ok(b.dn_type) || b.Fe % 128 != 0 || L % 128 != 0) {
+                err = "nemochonk: block " + std::to_string(l) + "'s down experts (" + td->type_name() +
+                      ") are not a type or shape the grouped products take";
+                return false;
+            }
+            b.dn_bytes = k::nc_mmq_row_bytes(b.dn_type, b.Fe) * (size_t) L;
+        }
+        return to_native(b, err, to_host);
+    }
+
     bool load(const TensorModel& model, const ModelSpec& spec, const Options& o_, int64_t lb_, int64_t le_, int dev_,
               const TensorModel* mtp_model, std::string& err) {
         m = model;
         s = spec;
         opt = o_;
-        spill = std::getenv("NC_SPILL") != nullptr && std::getenv("NC_SPILL")[0] == '1';
+        spill_mode = SpillMode::None;
+        if (const char* v = std::getenv("NC_SPILL"); v != nullptr && v[0] != '\0' && v[0] != '0') {
+            if (std::strcmp(v, "all") == 0 || std::strcmp(v, "ALL") == 0 || std::strcmp(v, "2") == 0)
+                spill_mode = SpillMode::All;
+            else
+                spill_mode = SpillMode::Auto;
+        }
         decode_rows = std::max(kNativeRows, std::min(opt.max_t, (int64_t) k::kWindowMaxT));
         native_rows = decode_rows;
         lb = lb_;
@@ -1327,6 +1526,10 @@ struct NcStage {
             FeMax = std::max(FeMax, s.ff_exp[(size_t) l]);
         }
         if (opt.chunk <= 0 || opt.cells <= 0) { err = "nemochonk: chunk and cells must be positive"; return false; }
+        if (opt.kv_int8 && (HD <= 0 || HD % k::kNcKvQ8Group != 0)) {
+            err = "nemochonk: --kv int8 requires head width a multiple of 64";
+            return false;
+        }
         cs = gpu::stream_create();
         staging = static_cast<uint8_t*>(gpu::alloc_host(kStaging));
         if (cs == nullptr || staging == nullptr) { err = std::string("nemochonk: stream or staging: ") + gpu::last_error(); return false; }
@@ -1345,31 +1548,22 @@ struct NcStage {
             embd_dev = static_cast<const uint8_t*>(raw("token_embd.weight", tq, err));
             if (embd_dev == nullptr || !(d_tok = dalloc<int32_t>(opt.chunk, err))) return false;
         }
+        // Phase 1: dense weights, output head, MTP dense weights, all slots' KV/recurrent caches, and chunk scratch
+        // go on the GPU first so partial NC_SPILL knows the exact remaining free VRAM before placing routed experts.
         layers.resize((size_t) (le - lb));
         for (int64_t l = lb; l < le; ++l) {
             if (!load_layer(l, layers[(size_t) (l - lb)], err)) return false;
-            // a routed layer names its experts and their row of the routing histogram: the web console reads these
-            // lines to put each expert on the card that holds its layer (serve/console_view.py)
-            if (layers[(size_t) (l - lb)].routes)
-                std::fprintf(stderr, "nemochonk: layer %lld loaded on GPU %d (%.2f GiB there so far), %lld experts (moe %lld)\n",
-                             (long long) l, dev, bytes / 1073741824.0, (long long) s.n_expert, (long long) s.moe_index(l));
-            else
-                std::fprintf(stderr, "nemochonk: layer %lld loaded on GPU %d (%.2f GiB there so far)\n", (long long) l, dev,
-                             bytes / 1073741824.0);
         }
         if (le == s.n_layer) {
             if (!(head_read = vec("hc_head_read.weight", 3, err)) || !(out_norm = vec("output_norm.weight", N, err)) ||
                 !mat("output.weight", N, n_vocab, out, err))
                 return false;
-            if (mtp_model != nullptr && !load_mtp(*mtp_model, err)) return false;
+            if (mtp_model != nullptr && !load_mtp_dense(*mtp_model, err)) return false;
         }
-        if (n_native > 0)
-            std::fprintf(stderr, "nemochonk: GPU %d: %d routed layers' experts as native blobs (a window's experts "
-                         "through native_expert_grouped)\n", dev, n_native);
         if (opt.max_t < 1 || opt.max_t > opt.chunk) { err = "nemochonk: max_t must be 1..chunk"; return false; }
         // a chunk's buffers
         const int64_t T = opt.chunk, maxin = std::max({2 * N, Fmax, NH * HD, H * V});
-        if (!(x = dalloc<float>(T * N, err)) || !(ar_in = dalloc<float>(T * N, err)) ||
+        if (!(x = dalloc<float>(T * N, err)) || !(ar_in = dalloc<float>(T * std::max(N, H * V), err)) ||
             !(st = dalloc<float>(T * N * 3, err)) || !(tmp = dalloc<float>(T * N, err)) ||
             !(cur = dalloc<float>(T * N, err)) || !(rt = dalloc<float>(T * N, err)) || !(upd = dalloc<float>(T * N, err)) ||
             !(aux = dalloc<float>(T * N, err)) || !(xq = dalloc<uint8_t>(T * maxin / 32 * 36, err)) ||
@@ -1422,7 +1616,7 @@ struct NcStage {
                 pb[(size_t) (2 * r + 1)] = (int32_t) r;
             }
             if (!(pbounds = dalloc<int32_t>(2 * (T + 1), err)) || !put(pbounds, pb.data(), pb.size() * 4, err)) return false;
-            if (!spill) {   // spill always uses the grouped MMQ, so none of the native expert's scratch is needed
+            if (spill_mode != SpillMode::All) {   // native expert scratch (~1.3 MiB) used by any VRAM-resident layer
                 if (const char* v = std::getenv("NC_NATIVE_PROMPT"); v != nullptr && v[0] == '1') {
                     native_prompt = true;
                     native_rows = T;
@@ -1453,6 +1647,45 @@ struct NcStage {
                              dalloc<float>(std::max<int64_t>(opt.max_t, decode_rows) * N, err)))
                 return false;
         }
+        // Phase 2: place routed experts in VRAM until headroom is reached, spilling only the overflow to host USM.
+        // Prioritize MTP experts on the last stage (run multiple times per decode window), then trunk routed layers.
+        bool warned_mem_info = false;
+        int n_vram_routed = 0;
+        if (mtp && mtp_model != nullptr) {
+            size_t steady = 0, peak = 0;
+            estimate_mtp_experts(*mtp_model, steady, peak);
+            const bool mtp_spill = choose_layer_spill(steady, peak, warned_mem_info);
+            if (!load_mtp_experts(*mtp_model, mtp_spill, err)) return false;
+            if (mtp_spill) ++n_spilled;
+            else ++n_vram_routed;
+        }
+        for (int64_t l = lb; l < le; ++l) {
+            Layer& b = layers[(size_t) (l - lb)];
+            bool lspill = false;
+            if (b.routes) {
+                size_t steady = 0, peak = 0;
+                estimate_layer_experts(l, b, steady, peak);
+                lspill = choose_layer_spill(steady, peak, warned_mem_info);
+                if (!load_layer_experts(l, b, lspill, err)) return false;
+                if (lspill) ++n_spilled;
+                else ++n_vram_routed;
+                // a routed layer names its experts and their row of the routing histogram: the web console reads these
+                // lines to put each expert on the card that holds its layer (serve/console_view.py)
+                std::fprintf(stderr, "nemochonk: layer %lld loaded on GPU %d (%.2f GiB there so far), %lld experts (moe %lld)%s\n",
+                             (long long) l, dev, bytes / 1073741824.0, (long long) s.n_expert, (long long) s.moe_index(l),
+                             lspill ? " [RAM]" : "");
+            } else {
+                std::fprintf(stderr, "nemochonk: layer %lld loaded on GPU %d (%.2f GiB there so far)\n", (long long) l, dev,
+                             bytes / 1073741824.0);
+            }
+        }
+        if (n_native > 0)
+            std::fprintf(stderr, "nemochonk: GPU %d: %d routed layers' experts as native blobs (a window's experts "
+                         "through native_expert_grouped)\n", dev, n_native);
+        if (n_spilled > 0)
+            std::fprintf(stderr, "nemochonk: GPU %d: %d routed layer(s) in VRAM, %d routed layer(s) in host RAM "
+                         "(%.2f GiB VRAM, %.2f GiB RAM)\n",
+                         dev, n_vram_routed, n_spilled, bytes / 1073741824.0, host_weight_bytes / 1073741824.0);
         if (!reset(err) || !fp16_copies(err)) return false;
         // Warm and cache iq_mmq's Xe2 sub-group vs work-group form choice once per unique prompt shape (cached on disk
         // after the first start; NC_MMQ_TUNE=0 disables, =2 tunes MoE experts only).  MoE times with n=16 (~27 MB).
@@ -1479,6 +1712,7 @@ struct NcStage {
                 tune_mat(b.v);
                 tune_mat(b.o);
                 if (b.rec) {
+                    if (b.qkv_ar != nullptr && mmq_tune == 1) tune(k::autoround_g64::kType, C, N, 1);
                     tune_mat(b.gate);
                 } else {
                     tune_mat(b.iqb);
@@ -1531,28 +1765,18 @@ struct NcStage {
                     ss.hist_snap.push_back(s2);
                 }
             } else {
-                uint16_t* k_ = dalloc<uint16_t>(opt.cells * HD, err);
-                uint16_t* v_ = dalloc<uint16_t>(opt.cells * HD, err);
-                uint16_t* i_ = dalloc<uint16_t>(opt.cells * ID, err);
-                if (k_ == nullptr || v_ == nullptr || i_ == nullptr) return false;
-                ss.kc.push_back(k_);
-                ss.vc.push_back(v_);
-                ss.ikc.push_back(i_);
+                if (!alloc_mqa_cache(ss.kc, ss.vc, ss.kc_q8, ss.ks_q8, ss.vc_q8, ss.vs_q8, ss.ikc, err))
+                    return false;
             }
         }
         if (mtp) {
             // load_mtp_tensors appended the head's cells after the trunk's; mirror that exact layout for this slot.
-            if (mL.idx != (int) ss.kc.size()) {
+            if (mL.idx != (int) ss.ikc.size()) {
                 err = "nemochonk: the MTP head's slot cache layout does not match the trunk";
                 return false;
             }
-            uint16_t* k_ = dalloc<uint16_t>(opt.cells * HD, err);
-            uint16_t* v_ = dalloc<uint16_t>(opt.cells * HD, err);
-            uint16_t* i_ = dalloc<uint16_t>(opt.cells * ID, err);
-            if (k_ == nullptr || v_ == nullptr || i_ == nullptr) return false;
-            ss.kc.push_back(k_);
-            ss.vc.push_back(v_);
-            ss.ikc.push_back(i_);
+            if (!alloc_mqa_cache(ss.kc, ss.vc, ss.kc_q8, ss.ks_q8, ss.vc_q8, ss.vs_q8, ss.ikc, err))
+                return false;
             if (!(ss.pend = dalloc<float>(N, err)) ||
                 !(ss.pend_snap = dalloc<float>(std::max<int64_t>(opt.max_t, decode_rows) * N, err)))
                 return false;
@@ -1589,6 +1813,10 @@ struct NcStage {
         cur.hist_snap = hist_snap;
         cur.kc = kc;
         cur.vc = vc;
+        cur.kc_q8 = kc_q8;
+        cur.vc_q8 = vc_q8;
+        cur.ks_q8 = ks_q8;
+        cur.vs_q8 = vs_q8;
         cur.ikc = ikc;
         cur.d_bias = d_bias;
         cur.d_allowed = d_allowed;
@@ -1608,6 +1836,10 @@ struct NcStage {
         hist_snap = tgt.hist_snap;
         kc = tgt.kc;
         vc = tgt.vc;
+        kc_q8 = tgt.kc_q8;
+        vc_q8 = tgt.vc_q8;
+        ks_q8 = tgt.ks_q8;
+        vs_q8 = tgt.vs_q8;
         ikc = tgt.ikc;
         d_bias = tgt.d_bias;
         d_allowed = tgt.d_allowed;
@@ -1669,12 +1901,35 @@ struct NcStage {
     }
 
     void gdp(const Layer& b, int64_t l, int64_t T) {
+        static const bool ar64_fused = [] {
+            const char* v = std::getenv("NC_AR64_FUSED");
+            return v == nullptr || v[0] != '0';
+        }();
+        static const bool mmvq_only = std::getenv("NC_PROMPT_MMVQ") != nullptr;
+        const bool ar_dec = ar64_fused && T <= row_exact_rows() && b.qkv_ar != nullptr &&
+                            b.beta.ar64_rot && b.alpha.ar64_rot && b.gate.ar64_rot &&
+                            b.beta.type == k::autoround_g64::kType && b.alpha.type == k::autoround_g64::kType &&
+                            b.gate.type == k::autoround_g64::kType;
+        const bool ar_pre = ar64_fused && T > row_exact_rows() && !mmvq_only && pbounds != nullptr &&
+                            b.qkv_ar != nullptr && b.qkv16 == nullptr &&
+                            C % 128 == 0 && N % 32 == 0 && k::nc_mmq_type_ok(k::autoround_g64::kType) &&
+                            b.beta.f32 != nullptr && b.alpha.f32 != nullptr &&
+                            b.gate.ar64_rot && b.gate.type == k::autoround_g64::kType &&
+                            b.gate.f32 == nullptr && b.gate.f16 == nullptr && b.gate.n_out % 128 == 0;
         if (T > row_exact_rows() && b.qkv16 != nullptr && xh != nullptr) {
             k::nc_to_f16(cur, xh, T * N, cs);
             k::xmx_gemm(k::XmxType::f16, xh, b.qkv16, qkv, T, C, N, C, cs);
         } else if (T <= row_exact_rows() && b.qkv8 != nullptr) {
             k::quantize_q8_1(cur, xq, (int) N, (int) T, k::Q81Rule::Decode, cs);
             k::native_mmvq(k::kNativeQ8Rows, b.qkv8, xq, qkv, (int) N, (int) C, (int) T, cs);
+        } else if (ar_dec) {
+            k::hadamard_rows(cur, ar_in, T, N, k::autoround_g64::kHadamardBlock, nullptr, cs);
+            k::quantize_q8_1(ar_in, xq, (int) N, (int) T, k::Q81Rule::Decode, cs);
+            k::native_mmvq(k::autoround_g64::kType, b.qkv_ar, xq, qkv, (int) N, (int) C, (int) T, cs);
+        } else if (ar_pre) {
+            k::hadamard_rows(cur, ar_in, T, N, k::autoround_g64::kHadamardBlock, nullptr, cs);
+            k::nc_mmq_quantize(k::autoround_g64::kType, ar_in, nullptr, xqm, N, T, cs);
+            k::nc_mmq_grouped(k::autoround_g64::kType, b.qkv_ar, 0, C, N, 1, xqm, T, pbounds + 2 * T, T, iota, qkv, cs);
         } else {
             proj(b.q, cur, gq, T);
             proj(b.k, cur, gk, T);
@@ -1687,15 +1942,29 @@ struct NcStage {
         k::nc_gdp_conv(qkv, gdp_hist[(size_t) b.idx], b.conv, mixed, T, C, (int) KC, cs,
                        snapping ? hist_snap[(size_t) b.idx] : nullptr);
         k::nc_l2_rows(mixed, T, C, H + H * R, (int) D, 1e-6f, cs);
-        proj(b.beta, cur, beta, T);
-        proj(b.alpha, cur, g, T);
+        if (ar_dec) {
+            k::native_mmvq(b.beta.type, b.beta.data, xq, beta, (int) N, (int) b.beta.n_out, (int) T, cs);
+            k::native_mmvq(b.alpha.type, b.alpha.data, xq, g, (int) N, (int) b.alpha.n_out, (int) T, cs);
+        } else if (ar_pre) {
+            k::f32_gemm_rows(ar_in, N, b.beta.f32, beta, b.beta.n_out, N, b.beta.n_out, T, cs);
+            k::f32_gemm_rows(ar_in, N, b.alpha.f32, g, b.alpha.n_out, N, b.alpha.n_out, T, cs);
+        } else {
+            proj(b.beta, cur, beta, T);
+            proj(b.alpha, cur, g, T);
+        }
         k::nc_gdp_gates(beta, g, b.dt, b.a, (float) s.ssm_decay_min, T, H, R, cs);
         tick(15);
         k::nc_gdp_scan(gdp_state[(size_t) b.idx], mixed, beta, g, o, T, C, (int) H, (int) D, (int) V, (int) R,
                        1.0f / std::sqrt((float) D), cs, snapping ? gdp_snap[(size_t) b.idx] : nullptr);
         tick(16);
         out_dump("gdp_out", l, o, V, T * H);
-        proj(b.gate, cur, z, T);
+        if (ar_dec) {
+            k::native_mmvq(b.gate.type, b.gate.data, xq, z, (int) N, (int) b.gate.n_out, (int) T, cs);
+        } else if (ar_pre) {
+            k::nc_mmq_grouped(b.gate.type, b.gate.data, 0, b.gate.n_out, N, 1, xqm, T, pbounds + 2 * T, T, iota, z, cs);
+        } else {
+            proj(b.gate, cur, z, T);
+        }
         k::nc_gdp_out(o, z, b.ssm_norm, y, T, (int) H, (int) V, eps, cs);
         proj(b.o, y, upd, T);
         tick(17);
@@ -1706,8 +1975,12 @@ struct NcStage {
         proj(b.q, cur, q, T);
         proj(b.k, cur, kk, T);
         proj(b.v, cur, vv, T);
-        k::nc_store_f16(kk, kc[a], T, HD, p0, cs);
-        k::nc_store_f16(vv, vc[a], T, HD, p0, cs);
+        if (opt.kv_int8) {
+            k::nc_store_q8(kk, vv, kc_q8[a], ks_q8[a], vc_q8[a], vs_q8[a], T, HD, p0, cs);
+        } else {
+            k::nc_store_f16(kk, kc[a], T, HD, p0, cs);
+            k::nc_store_f16(vv, vc[a], T, HD, p0, cs);
+        }
         tick(18);
         // the indexer's keys go in their cache for every token, so a later chunk can select among them
         proj(b.ik, cur, ik, T);
@@ -1734,12 +2007,22 @@ struct NcStage {
         }
         if (reuse) ++sel_reused;
         static const bool old = std::getenv("NC_MQA_OLD") != nullptr;
-        if (old)
-            k::nc_mqa(q, kc[a], vc[a], select ? sel : nullptr, (int) top, att, T, p0, (int) NH, (int) HD,
-                      1.0f / std::sqrt((float) HD), cs);
-        else
-            k::nc_mqa_split(q, kc[a], vc[a], select ? sel : nullptr, (int) top, att, T, p0, (int) NH, (int) HD,
-                            1.0f / std::sqrt((float) HD), mpart, cs, row_exact_rows());
+        if (opt.kv_int8) {
+            if (old)
+                k::nc_mqa_q8(q, kc_q8[a], ks_q8[a], vc_q8[a], vs_q8[a], select ? sel : nullptr, (int) top, att, T,
+                             p0, (int) NH, (int) HD, 1.0f / std::sqrt((float) HD), cs);
+            else
+                k::nc_mqa_split_q8(q, kc_q8[a], ks_q8[a], vc_q8[a], vs_q8[a], select ? sel : nullptr, (int) top, att,
+                                   T, p0, (int) NH, (int) HD, 1.0f / std::sqrt((float) HD), mpart, cs,
+                                   row_exact_rows());
+        } else {
+            if (old)
+                k::nc_mqa(q, kc[a], vc[a], select ? sel : nullptr, (int) top, att, T, p0, (int) NH, (int) HD,
+                          1.0f / std::sqrt((float) HD), cs);
+            else
+                k::nc_mqa_split(q, kc[a], vc[a], select ? sel : nullptr, (int) top, att, T, p0, (int) NH, (int) HD,
+                                1.0f / std::sqrt((float) HD), mpart, cs, row_exact_rows());
+        }
         out_dump("kqv_out", l, att, NH * HD, T);
         proj(b.o, att, upd, T);
         tick(23);
@@ -2193,10 +2476,19 @@ struct NcStage {
         const size_t sv = (size_t) (H * V * D) * 4, sh = (size_t) ((KC - 1) * C) * 4;
         for (size_t i = 0; i < gdp_state.size(); ++i)
             if (!f(gdp_state[i], sv, 4) || !f(gdp_hist[i], sh, 4)) return false;
-        for (size_t a = 0; a < kc.size(); ++a)
-            if (!f(kc[a], (size_t) (tokens * HD) * 2, 2) || !f(vc[a], (size_t) (tokens * HD) * 2, 2) ||
-                !f(ikc[a], (size_t) (tokens * ID) * 2, 2))
-                return false;
+        for (size_t a = 0; a < ikc.size(); ++a) {
+            if (opt.kv_int8) {
+                const size_t codes = (size_t) (tokens * HD);
+                const size_t scales = (size_t) (tokens * (HD / k::kNcKvQ8Group)) * 2;
+                if (!f(kc_q8[a], codes, 1) || !f(ks_q8[a], scales, 2) ||
+                    !f(vc_q8[a], codes, 1) || !f(vs_q8[a], scales, 2))
+                    return false;
+            } else {
+                if (!f(kc[a], (size_t) (tokens * HD) * 2, 2) || !f(vc[a], (size_t) (tokens * HD) * 2, 2))
+                    return false;
+            }
+            if (!f(ikc[a], (size_t) (tokens * ID) * 2, 2)) return false;
+        }
         if (mtp && !f(pend, (size_t) N * 4, 4)) return false;
         return true;
     }
@@ -2212,14 +2504,17 @@ struct NcStage {
         NemoChonk::StateBytes b;
         b.recurrent = gdp_state.size() * (size_t) (H * V * D) * 4;
         b.conv_history = gdp_hist.size() * (size_t) ((KC - 1) * C) * 4;
-        const size_t trunk = mtp && !kc.empty() ? kc.size() - 1 : kc.size();
+        const size_t kv_per_tok = opt.kv_int8
+            ? (size_t) HD * 2 + (size_t) (HD / k::kNcKvQ8Group) * 2 * 2
+            : (size_t) HD * 2 * 2;
+        const size_t trunk = mtp && !ikc.empty() ? ikc.size() - 1 : ikc.size();
         for (size_t a = 0; a < trunk; ++a) {
-            b.kv += (size_t) tokens * (size_t) HD * 2 * 2;
+            b.kv += (size_t) tokens * kv_per_tok;
             b.indexer += (size_t) tokens * (size_t) ID * 2;
         }
         if (mtp) {
-            if (trunk < kc.size()) {
-                b.mtp_kv = (size_t) tokens * (size_t) HD * 2 * 2;
+            if (trunk < ikc.size()) {
+                b.mtp_kv = (size_t) tokens * kv_per_tok;
                 b.mtp_indexer = (size_t) tokens * (size_t) ID * 2;
             }
             b.mtp_pending = (size_t) N * 4;
@@ -2733,6 +3028,7 @@ bool NemoChonk::save(int64_t tokens, std::vector<std::vector<uint8_t>>& parts, s
     meta.vocab = (uint64_t) L.n_vocab;
     meta.max_t = (int32_t) L.opt.max_t;
     meta.mtp = L.mtp;
+    meta.kv_int8 = L.opt.kv_int8;
     meta.history_bytes = L.history.size() * sizeof(int32_t);
     meta.bias_bytes = L.d_bias != nullptr ? (size_t) L.n_vocab * sizeof(float) : 0;
     const size_t words = (size_t) ((L.n_vocab + 31) / 32);
@@ -2782,8 +3078,15 @@ bool NemoChonk::restore(int64_t tokens, const std::vector<std::vector<uint8_t>>&
             err = "nemochonk: recurrent-only checkpoint cannot replace full KV state";
             return false;
         }
+        if (meta.kv_int8 != L.opt.kv_int8) {
+            err = "nemochonk: the snapshot's KV format differs";
+            return false;
+        }
     } else if (!nc_snapshot::read_legacy_meta_part(parts[0], legacy) || trailing_parts != 0) {
         err = "nemochonk: bad legacy snapshot header";
+        return false;
+    } else if (L.opt.kv_int8) {
+        err = "nemochonk: the snapshot's KV format differs";
         return false;
     }
     const int64_t state_tokens = v2 ? meta.tokens : legacy[0];
@@ -2929,6 +3232,7 @@ bool NemoChonk::save_recurrent(int64_t tokens, std::vector<std::vector<uint8_t>>
     meta.max_t = (int32_t) L.opt.max_t;
     meta.mtp = L.mtp;
     meta.recurrent_only = true;
+    meta.kv_int8 = L.opt.kv_int8;
     meta.history_bytes = 0;
     meta.bias_bytes = 0;
     meta.allowed_rows = 0;
@@ -3057,22 +3361,21 @@ bool NemoChonk::vision_borrow(const std::vector<uint64_t>& block_sizes,
             }
         }
     }
-    // All-VRAM lending path: temporarily back up the minimum set of stage-0 device-resident routed expert
+    // Device-resident lending path: temporarily back up the minimum set of stage-0 device-resident routed expert
     // allocations to host RAM, lend their GPU spans for the vision pass, and restore them on vision_return().
+    // Works on both all-VRAM and partial-spill layouts (host-resident spilled layers are skipped below).
     std::vector<std::pair<uint8_t*, uint64_t>> candidates;
-    if (!st0.spill) {
-        for (const Layer& b : st0.layers) {
-            if (!b.routes || b.up_exps == nullptr) continue;
-            if (gpu::is_host_usm(b.up_exps)) continue;
-            const auto* up_ptr = static_cast<const uint8_t*>(b.up_exps);
-            const uint64_t up_total = (uint64_t) st0.E * (uint64_t) (b.native ? b.nl.bytes : b.up_bytes);
-            if (up_total > 0) candidates.emplace_back(const_cast<uint8_t*>(up_ptr), up_total);
-            if (!b.native && b.dn_exps != nullptr && !gpu::is_host_usm(b.dn_exps)) {
-                const auto* dn_ptr = static_cast<const uint8_t*>(b.dn_exps);
-                const bool inside_up = dn_ptr >= up_ptr && dn_ptr < up_ptr + up_total;
-                const uint64_t dn_total = (uint64_t) st0.E * (uint64_t) b.dn_bytes;
-                if (!inside_up && dn_total > 0) candidates.emplace_back(const_cast<uint8_t*>(dn_ptr), dn_total);
-            }
+    for (const Layer& b : st0.layers) {
+        if (!b.routes || b.up_exps == nullptr) continue;
+        if (gpu::is_host_usm(b.up_exps)) continue;
+        const auto* up_ptr = static_cast<const uint8_t*>(b.up_exps);
+        const uint64_t up_total = (uint64_t) st0.E * (uint64_t) (b.native ? b.nl.bytes : b.up_bytes);
+        if (up_total > 0) candidates.emplace_back(const_cast<uint8_t*>(up_ptr), up_total);
+        if (!b.native && b.dn_exps != nullptr && !gpu::is_host_usm(b.dn_exps)) {
+            const auto* dn_ptr = static_cast<const uint8_t*>(b.dn_exps);
+            const bool inside_up = dn_ptr >= up_ptr && dn_ptr < up_ptr + up_total;
+            const uint64_t dn_total = (uint64_t) st0.E * (uint64_t) b.dn_bytes;
+            if (!inside_up && dn_total > 0) candidates.emplace_back(const_cast<uint8_t*>(dn_ptr), dn_total);
         }
     }
     std::vector<std::pair<uint8_t*, uint64_t>> chosen;

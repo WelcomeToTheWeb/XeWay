@@ -152,6 +152,36 @@ class DynamicVisionTests(unittest.TestCase):
         self.assertIn("no_room", v.fallback_why or "")
         v.close()
 
+    def test_no_room_falls_back_without_explicit_fallback_block(self):
+        cpu = self._cpu_script()
+        cfg = {
+            "mode": "dynamic",
+            "exe": cpu,
+            "mmproj": str(self.dir / "mm.gguf"),
+            "model": str(self.dir / "m.gguf"),
+            "gpu": False,
+            "max_tokens": 1024,
+            "min_tokens": 0,
+        }
+        v = server.EngineVision(cfg)
+        self.assertIsNotNone(v.fallback)
+        self.assertIsNotNone(v.cpu_spawn)
+        eng = FakeEngine(fail_msg="no_room: expert cache cannot lend enough slots for dynamic vision (1057 MiB needed)")
+        v.attach(eng)
+
+        def keep_popen(what, args, **kw):
+            kw.pop("role", None)
+            p = subprocess.Popen(args, **kw)
+            self.procs.append(p)
+            return p
+
+        with mock.patch.object(server, "popen", keep_popen):
+            res = v.encode_all([TINY_PNG])
+        self.assertTrue(v.on_cpu)
+        self.assertEqual(res[0][1], 12)
+        self.assertIn("no_room", v.fallback_why or "")
+        v.close()
+
     def test_setup_dynamic_config_and_budget(self):
         self.assertEqual(setup_mod.VISION["dynamic"]["reserve_mib"], 0)
         budget = setup_mod.resolve_vision_budget("high", None, "dynamic", 131072, self.dir / "none.json")

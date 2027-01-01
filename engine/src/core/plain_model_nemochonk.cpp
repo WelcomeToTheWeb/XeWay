@@ -128,6 +128,10 @@ std::string find_mtp(const std::string& gguf, const std::string& given) {
 
 bool PlainModel::load_nemochonk(std::string& err) {
     try {
+        if (opt_.kv_q4 != 0 || opt_.kv_tcq != 0 || opt_.kv_i4r != 0) {
+            err = "plain model: --kv takes fp16 or int8 for NemoChonk";
+            return false;
+        }
         int slots = std::max(1, opt_.batch_slots);
         const char* slots_src = opt_.batch_slots > 1 ? "--batch" : nullptr;
         if (const char* s = std::getenv("NC_SLOTS")) {
@@ -152,6 +156,7 @@ bool PlainModel::load_nemochonk(std::string& err) {
         NemoChonk::Options o;
         o.slots = slots;
         o.usage = opt_.count_routing;   // --expert-usage: the web console's live heat grid counts the routing
+        o.kv_int8 = opt_.kv_int8;
         if (opt_.max_cells == 0) {
             const int64_t ctx = spec_.context_length > 0 ? spec_.context_length : 65536;
             opt_.max_cells = std::min<int64_t>(ctx, 65536);
@@ -273,9 +278,9 @@ bool PlainModel::load_nemochonk(std::string& err) {
             }
         }
         std::fprintf(stderr,
-                     "xestrata (nemochonk): %.2f GiB on %d GPU(s), %lld cells, window %d rows, %d draft(s) a window\n",
+                     "xestrata (nemochonk): %.2f GiB on %d GPU(s), %lld cells, window %d rows, %d draft(s) a window%s\n",
                      nc_->nc.device_bytes() / 1073741824.0, std::max(ndev, 1), (long long) o.cells, (int) o.max_t,
-                     nc_drafts());
+                     nc_drafts(), o.kv_int8 ? ", int8 KV" : "");
         if (nc_->nc.host_bytes() != 0)
             std::fprintf(stderr, "xestrata (nemochonk): %.2f GiB of routed expert weights in host RAM (NC_SPILL)\n",
                          nc_->nc.host_bytes() / 1073741824.0);

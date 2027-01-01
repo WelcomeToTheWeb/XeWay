@@ -167,6 +167,7 @@ struct Meta {
     int32_t max_t = 0;
     bool mtp = false;
     bool recurrent_only = false;
+    bool kv_int8 = false;
     uint64_t history_bytes = 0, bias_bytes = 0;
     uint32_t allowed_rows = 0, allowed_words = 0;
 };
@@ -186,7 +187,7 @@ inline void put_meta(Writer& w, const Meta& m) {
     w.i32(m.max_t);
     w.u8(m.mtp ? 1 : 0);
     w.u8(m.recurrent_only ? 1 : 0);
-    w.u8(0);
+    w.u8(m.kv_int8 ? 1 : 0);
     w.u8(0);
     w.u64(m.history_bytes);
     w.u64(m.bias_bytes);
@@ -196,19 +197,20 @@ inline void put_meta(Writer& w, const Meta& m) {
 
 inline bool get_meta(Reader& r, Meta& m) {
     Meta out;
-    uint8_t magic[8] = {}, mtp = 0, rec_only = 0;
+    uint8_t magic[8] = {}, mtp = 0, rec_only = 0, kv_fmt = 0;
     uint32_t version = 0, header_bytes = 0;
     const bool ok = r.i64(out.tokens) && r.i64(out.mtp_done) && r.i64(out.pend_ok) &&
                     r.raw(magic, sizeof magic) && std::equal(std::begin(magic), std::end(magic), std::begin(kMetaMagic)) &&
                     r.u32(version) && r.u32(header_bytes) && version == kVersion && header_bytes == kMetaBytes &&
                     r.i32(out.slot) && r.i32(out.slots) && r.i32(out.stages) && r.i32(out.device_parts) &&
                     r.u64(out.vocab) && r.i32(out.max_t) && r.u8(mtp) && mtp <= 1 &&
-                    r.u8(rec_only) && rec_only <= 1 && r.skip(2) &&
+                    r.u8(rec_only) && rec_only <= 1 && r.u8(kv_fmt) && kv_fmt <= 1 && r.skip(1) &&
                     r.u64(out.history_bytes) && r.u64(out.bias_bytes) && r.u32(out.allowed_rows) &&
                     r.u32(out.allowed_words);
     if (!ok) return false;
     out.mtp = mtp != 0;
     out.recurrent_only = rec_only != 0;
+    out.kv_int8 = kv_fmt != 0;
     m = out;
     return true;
 }

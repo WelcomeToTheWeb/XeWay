@@ -1573,6 +1573,9 @@ def call_end(text: str, final: bool = False, hold: bool = True) -> int:
 
 GLM_KEY, GLM_KEY_END, GLM_VALUE, GLM_VALUE_END = "<arg_key>", "</arg_key>", "<arg_value>", "</arg_value>"
 HY4FLASH_CALLS_TAGS = ("<tool_calls>", "</tool_calls>")   # XeMaya: Hy4-flash's wrapper around its GLM-form calls
+_GLM_CALL_END_TRUNC = CALL_END[:-1]                       # "</tool_call" (missing trailing ">")
+_GLM_TRUNC_NEXT_RE = re.compile(r"</tool_call\s*(?=<tool_call>)")
+_GLM_OUTER_MARKERS = (CALL_START,) + HY4FLASH_CALLS_TAGS
 
 
 def glm_call_body(body: str) -> str:
@@ -1587,46 +1590,187 @@ def glm_call_body(body: str) -> str:
     return "".join(out) + FUNC_END
 
 
+_GLM_NAME_RE = re.compile(r"^[^<>\s]{1,128}$")
+
+
 class GlmCallRewriter:
-    """GLM's calls, as they stream, in the XML form OutputParser reads: the text outside `<tool_call>...</tool_call>`
-    passes as it comes (a partial `<tool_call>` held back), a call is held until its `</tool_call>` and then written
-    out rewritten (glm_call_body).  A `<tool_call>` that a `</think>` follows before its end, or that runs past
-    RCALL_MAX, was not a call: it goes on as it was written."""
+    """GLM/Hy4.1 calls, streamed incrementally into the XML form OutputParser reads.
+
+    Once `<tool_call>NAME<arg_key>` is confirmed, `<tool_call>\n<function=NAME>\n` and each `<parameter=K>\n...`
+    value stream immediately to OutputParser with O(1) buffering and no 32 KB RCALL_MAX cap, so large `write`/`edit`
+    tool calls (e.g. 40K+ token files) stream live and never abort into raw text.  Only the short header before the
+    first `<arg_key>` or `</tool_call>` is bounded by RCALL_MAX.
+    """
 
     def __init__(self):
-        self.buf, self.inside = "", False
+        self.buf = ""
+        self.state = "outside"  # outside | head | key | pre_val | val | between
+
+    def _emit_hold(self, out: list[str], markers: tuple[str, ...]) -> None:
+        max_m = max(len(m) for m in markers) - 1
+        keep = next((n for n in range(min(max_m, len(self.buf)), 0, -1)
+                     if any(m.startswith(self.buf[-n:]) for m in markers)), 0)
+        if len(self.buf) > keep:
+            out.append(self.buf[:len(self.buf) - keep])
+            self.buf = self.buf[len(self.buf) - keep:]
 
     def feed(self, delta: str) -> str:
-        # XeMaya: Hy4-flash wraps its calls in <tool_calls>...</tool_calls> (each one token): the wrapper is dropped
-        for tag in HY4FLASH_CALLS_TAGS:
-            delta = delta.replace(tag, "")
         self.buf += delta
-        out = []
+        out: list[str] = []
         while True:
-            if not self.inside:
-                i = self.buf.find(CALL_START)
-                if i < 0:
-                    keep = next((n for n in range(min(len(CALL_START) - 1, len(self.buf)), 0, -1)
-                                 if CALL_START.startswith(self.buf[-n:])), 0)
-                    out.append(self.buf[:len(self.buf) - keep])
-                    self.buf = self.buf[len(self.buf) - keep:]
+            if self.state == "outside":
+                earliest_pos, earliest_tag = -1, None
+                for tag in _GLM_OUTER_MARKERS:
+                    pos = self.buf.find(tag)
+                    if pos >= 0 and (earliest_pos < 0 or pos < earliest_pos):
+                        earliest_pos, earliest_tag = pos, tag
+                if earliest_pos < 0:
+                    self._emit_hold(out, _GLM_OUTER_MARKERS)
                     return "".join(out)
-                out.append(self.buf[:i])
-                self.buf, self.inside = self.buf[i + len(CALL_START):], True
-            end, think = self.buf.find(CALL_END), self.buf.find(THINK_END)
-            if end >= 0 and (think < 0 or think > end):
-                out.append(CALL_START + "\n" + glm_call_body(self.buf[:end]) + "\n" + CALL_END)
-                self.buf, self.inside = self.buf[end + len(CALL_END):], False
-            elif think >= 0 or len(self.buf) > RCALL_MAX:
-                out.append(CALL_START)
-                self.inside = False
-            else:
-                return "".join(out)
+                if earliest_pos:
+                    out.append(self.buf[:earliest_pos])
+                self.buf = self.buf[earliest_pos + len(earliest_tag):]
+                if earliest_tag == CALL_START:
+                    self.state = "head"
+                continue
 
-    def flush(self) -> str:
-        """The end of the output: what is held, as it was written."""
-        text = (CALL_START if self.inside else "") + self.buf
-        self.buf, self.inside = "", False
+            if self.state == "head":
+                key_i = self.buf.find(GLM_KEY)
+                end_i = self.buf.find(CALL_END)
+                think_i = self.buf.find(THINK_END)
+                trunc = _GLM_TRUNC_NEXT_RE.search(self.buf)
+                # Pick the earliest delimiter in the header (function name only).
+                cands = []
+                if key_i >= 0:
+                    cands.append((key_i, "key", len(GLM_KEY)))
+                if end_i >= 0:
+                    cands.append((end_i, "end", len(CALL_END)))
+                if trunc is not None:
+                    cands.append((trunc.start(), "trunc", trunc.end() - trunc.start()))
+                if think_i >= 0:
+                    cands.append((think_i, "think", 0))
+                if not cands:
+                    if len(self.buf) > RCALL_MAX:
+                        out.append(CALL_START)
+                        self.state = "outside"
+                        continue
+                    return "".join(out)
+                pos, kind, skip = min(cands, key=lambda x: x[0])
+                if kind == "think":
+                    out.append(CALL_START)
+                    self.state = "outside"
+                    continue
+                name = self.buf[:pos].strip()
+                if kind == "key":
+                    if not _GLM_NAME_RE.match(name):
+                        out.append(CALL_START)
+                        self.state = "outside"
+                        continue
+                    out.append(f"{CALL_START}\n<function={name}>\n")
+                    self.buf = self.buf[pos + skip:]
+                    self.state = "key"
+                    continue
+                # Zero-argument call: `end` (`</tool_call>`) or `trunc` (`</tool_call<tool_call>`).
+                out.append(CALL_START + "\n" + glm_call_body(self.buf[:pos]) + "\n" + CALL_END)
+                self.buf = self.buf[pos + skip:]
+                self.state = "outside"
+                continue
+
+            if self.state == "key":
+                end_k = self.buf.find(GLM_KEY_END)
+                if end_k < 0:
+                    if len(self.buf) > RCALL_MAX:
+                        out.append(GLM_KEY)
+                        self.state = "outside"
+                        continue
+                    return "".join(out)
+                key = self.buf[:end_k].strip()
+                out.append(f"<parameter={key}>\n")
+                self.buf = self.buf[end_k + len(GLM_KEY_END):]
+                self.state = "pre_val"
+                continue
+
+            if self.state == "pre_val":
+                s = self.buf.lstrip()
+                if s.startswith(GLM_VALUE):
+                    self.buf = s[len(GLM_VALUE):]
+                    self.state = "val"
+                    continue
+                if GLM_VALUE.startswith(s):
+                    self.buf = s
+                    return "".join(out)
+                # Unexpected token where <arg_value> was expected: fall back to streaming until </arg_value> or close.
+                self.buf = s
+                self.state = "val"
+                continue
+
+            if self.state == "val":
+                end_v = self.buf.find(GLM_VALUE_END)
+                if end_v < 0:
+                    self._emit_hold(out, (GLM_VALUE_END,))
+                    return "".join(out)
+                out.append(self.buf[:end_v] + f"\n{PARAM_END}\n")
+                self.buf = self.buf[end_v + len(GLM_VALUE_END):]
+                self.state = "between"
+                continue
+
+            # self.state == "between": after </arg_value>, expecting <arg_key> or </tool_call> (or </tool_call<tool_call>)
+            s = self.buf.lstrip()
+            self.buf = s
+            if not self.buf:
+                return "".join(out)
+            if self.buf.startswith(GLM_KEY):
+                self.buf = self.buf[len(GLM_KEY):]
+                self.state = "key"
+                continue
+            if self.buf.startswith(CALL_END):
+                out.append(FUNC_END + "\n" + CALL_END)
+                self.buf = self.buf[len(CALL_END):]
+                self.state = "outside"
+                continue
+            m = _GLM_TRUNC_NEXT_RE.match(self.buf)
+            if m is not None:
+                out.append(FUNC_END + "\n" + CALL_END)
+                self.buf = self.buf[m.end():]
+                self.state = "outside"
+                continue
+            if self.buf.startswith("</tool_calls>"):
+                out.append(FUNC_END + "\n" + CALL_END)
+                self.buf = self.buf[len("</tool_calls>"):]
+                self.state = "outside"
+                continue
+            # Hold while self.buf could still complete <arg_key>, </tool_call>, </tool_calls>, or </tool_call<tool_call>.
+            if (GLM_KEY.startswith(self.buf) or CALL_END.startswith(self.buf)
+                    or "</tool_calls>".startswith(self.buf)):
+                return "".join(out)
+            if self.buf.startswith(_GLM_CALL_END_TRUNC):
+                rest = self.buf[len(_GLM_CALL_END_TRUNC):].lstrip()
+                if not rest or CALL_START.startswith(rest):
+                    return "".join(out)
+            # Unexpected text after </arg_value> (e.g. </think> in reasoning): stop rewriting this call.
+            self.state = "outside"
+            continue
+
+    def flush(self, reason: str | None = None) -> str:
+        """The end of the output: close a completed or truncated-closer call on natural stop, else return verbatim."""
+        natural = reason in (None, "stop")
+        if self.state == "between" and natural:
+            tail = self.buf.rstrip()
+            if tail.endswith("</tool_calls>"):
+                tail = tail[:-len("</tool_calls>")].rstrip()
+            if not tail or tail == _GLM_CALL_END_TRUNC:
+                self.buf, self.state = "", "outside"
+                return FUNC_END + "\n" + CALL_END
+        if self.state == "head" and natural:
+            tail = self.buf.rstrip()
+            if tail.endswith("</tool_calls>"):
+                tail = tail[:-len("</tool_calls>")].rstrip()
+            if tail.endswith(_GLM_CALL_END_TRUNC):
+                body = tail[:-len(_GLM_CALL_END_TRUNC)]
+                self.buf, self.state = "", "outside"
+                return CALL_START + "\n" + glm_call_body(body) + "\n" + CALL_END
+        text = (CALL_START if self.state == "head" else "") + self.buf
+        self.buf, self.state = "", "outside"
         return text
 
 
@@ -3488,4 +3632,4 @@ class GlmOutputParser(OutputParser):
         return super().feed(self.rewriter.feed(delta))
 
     def finish(self, reason: str | None = None) -> list[Event]:
-        return super().feed(self.rewriter.flush()) + super().finish(reason)
+        return super().feed(self.rewriter.flush(reason)) + super().finish(reason)
