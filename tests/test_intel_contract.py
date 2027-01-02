@@ -1,4 +1,4 @@
-"""Validate the Phase 0 Intel-only support contract and its documentation links.
+"""Validate the Intel-only support contract and its documentation links.
 
 This is a host-only text/document contract test. It does not start a server, read model weights, or use a GPU.
 Run: python3 -m unittest -q tests/test_intel_contract.py
@@ -38,6 +38,7 @@ class IntelOnlyContract(unittest.TestCase):
     def test_contract_names_both_intel_generations_and_card_scaling(self):
         for phrase in (
             "Intel Arc GPUs only",
+            "-DXEWAY_INTEL_ONLY=ON",
             "Alchemist",
             "Xe1",
             "Battlemage",
@@ -60,20 +61,30 @@ class IntelOnlyContract(unittest.TestCase):
         ):
             self.assertIn(phrase, self.flat)
 
-    def test_artifact_tiers_and_sidecar_first_policy_are_recorded(self):
+    def test_artifact_tiers_and_native_primary_policy_are_recorded(self):
         for phrase in (
-            "Tier A — Intel-native safetensors",
-            "AutoRound W4A16 / compressed-tensors",
-            "vLLM-XPU sidecar first",
-            "pinned stock `vllm/vllm-openai-xpu` image",
-            "Do not build or maintain a custom vLLM image",
+            "Tier A — XeWay Native (GGUF-free Intel-native packs)",
+            "Primary runtime path",
+            "MXFP4",
+            "AutoRound4",
+            "INTEL_QUANTIZATION_PLAYBOOK.md",
+            "Optional fallback — vLLM-XPU sidecar",
+            "vllm/vllm-openai-xpu@sha256:",
+            "do not build or maintain a custom vLLM image",
             "no `--enforce-eager`",
-            "no CUDA-only flags",
+            "CUDA-only flags",
             "`--moe-backend marlin`",
-            "Native engine W4A16/compressed-tensors support is deferred",
             "Tier B — GGUF",
+            "Quality over speed",
+            "must be opt-in and never enabled by default",
         ):
             self.assertIn(phrase, self.flat)
+        for stale in (
+            "Superseded 2026-12-30",
+            "vLLM-XPU sidecar first",
+            "Native engine W4A16/compressed-tensors support is deferred",
+        ):
+            self.assertNotIn(stale, self.flat)
 
     def test_local_storage_benchmark_rule_and_evidence_fields_are_exact(self):
         for phrase in (
@@ -93,12 +104,13 @@ class IntelOnlyContract(unittest.TestCase):
     def test_release_gate_checks_are_present(self):
         for phrase in (
             "Target hardware is Intel Arc Alchemist and Battlemage; no NVIDIA/AMD cells are required or claimed",
-            "advertised hardware shapes are listed as measured or unmeasured",
+            "advertised hardware shapes are listed as measured, host-tested, or unmeasured",
+            "Tier A XeWay Native pack, optional vLLM-XPU sidecar, or Tier B GGUF",
             "Every benchmark/qualification number satisfies section 4, including local storage",
             "Vendor-neutral inherited engine code is not advertised as XeWay support",
         ):
             self.assertIn(phrase, self.flat)
-        self.assertGreaterEqual(self.contract.count("- [ ]"), 6)
+        self.assertGreaterEqual(self.contract.count("- [ ]"), 7)
 
     def test_root_docs_point_to_contract_and_state_intel_only_support(self):
         readme = flat(README.read_text())

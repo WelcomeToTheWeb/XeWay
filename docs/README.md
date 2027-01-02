@@ -21,7 +21,7 @@ records. For user-facing quick start, commands, and current catalog tables, star
 | [MODEL_IMPLEMENTATION.md](MODEL_IMPLEMENTATION.md) | Reusable new-model capability contract, XeWay Native engine implementation path, and release gate |
 | [INTEL_QUANTIZATION_PLAYBOOK.md](INTEL_QUANTIZATION_PLAYBOOK.md) | Practical Intel AutoRound / MXFP4 / INT4 / INT3 / INT2 quantization and verification playbook |
 | [NATIVE_TIERED_EXPERTS.md](NATIVE_TIERED_EXPERTS.md) | Sensitivity-ranked mixed-precision expert tiering (`tools/tier_plans/`) for native packs |
-| [XEWAY_2_0_NATIVE.md](XEWAY_2_0_NATIVE.md) | XeWay 2.0 Intel Native release preparation checklist and open qualification items |
+| [XEWAY_2_0_NATIVE.md](XEWAY_2_0_NATIVE.md) | XeWay 2.0 Intel Native release overview, native catalog summary, checklist, and open qualification items |
 
 ---
 

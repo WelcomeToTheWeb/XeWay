@@ -15,8 +15,9 @@ The authoritative contract is [`docs/INTEL_SUPPORT_CONTRACT.md`](docs/INTEL_SUPP
 
 - the hardware matrix (both generations, single card through 8 cards, entry to 32 GB VRAM classes, measured vs.
   host-tested vs. unmeasured labelling);
-- the two artifact tiers: **Tier A** Intel-native safetensors (AutoRound W4A16 / compressed-tensors, FP8), sidecar-first
-  through a pinned vLLM-XPU image; **Tier B** GGUF, supported and Intel-optimized;
+- the two artifact tiers: **Tier A** XeWay Native packs (GGUF-free Intel-native MXFP4 / AutoRound packs, primary;
+  optional pinned vLLM-XPU sidecar fallback for formats without a native kernel); **Tier B** GGUF, supported and
+  Intel-optimized;
 - the **local-storage rule**: benchmarks and qualifications must read model/PLE/expert artifacts from local storage,
   never CIFS/SMB/NFS; a network-share run is a storage experiment, not a model comparison;
 - the required benchmark identity: machine, GPU generation, card count, VRAM, model/quant/revision, context,
@@ -57,9 +58,10 @@ check all four against what runs now.
 
 | Source | Use it for |
 |---|---|
-| `docs/INTEL_SUPPORT_CONTRACT.md` | the Intel-only hardware, artifact-tier, storage, and evidence contract |
-| `docs/VLLM_XPU_SIDECAR_IMPLEMENTATION.md` | the Phase 2a vLLM-XPU sidecar backend, config shape, lifecycle and open qualification items |
-| `docs/XEWAY_NATIVE_ENGINE_IMPLEMENTATION.md` | Phase 2b: Intel-only engine profile, native AutoRound pack v1 format, and the C++ loader wiring plan |
+| `docs/INTEL_SUPPORT_CONTRACT.md` | the Intel-only hardware, artifact-tier, quality-over-speed, storage, and evidence contract |
+| `docs/INTEL_QUANTIZATION_PLAYBOOK.md` | Intel Arc native quantization, packing, and verification playbook (`MXFP4`, `AutoRound4`, mixed `INT3`/`INT2`) |
+| `docs/VLLM_XPU_SIDECAR_IMPLEMENTATION.md` | historical Phase 2a reference for the optional vLLM-XPU sidecar backend (`xeway_sidecar.py`) |
+| `docs/XEWAY_NATIVE_ENGINE_IMPLEMENTATION.md` | historical Phase 2b record for the Intel-only engine profile and native AutoRound pack v1 bring-up |
 | `LOCAL.md` (this folder, not in git) | this machine: its cards, links, production config and the commands to start and stop it. Read it first. |
 | `build/README.md` (not in git) | the current state of this machine's studies, and the ideas already measured and settled |
 | `MODELS.md`, `README.md` | what XeWay runs and how fast it ran on the reference machine; each row names its setup |

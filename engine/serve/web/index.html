@@ -11,18 +11,29 @@
 <script src="web/i18n.js"></script>
 <script defer src="web/console.js"></script>
 </head>
-<body>
+<body data-mode="workspace">
 <header class="top">
-  <h1 class="brand"><img src="web/xeway-icon.svg" alt="" width="34" height="34">XeWay</h1>
-  <div class="model">
-    <span class="dot" id="dot" data-state="off"></span>
-    <strong id="model"></strong>
-    <select id="models" hidden aria-label="Model" data-i18n-label="c.model"></select>
-    <span class="soft" id="state" role="status"></span>
-  </div>
-  <div class="prefs">
-    <select id="lang" aria-label="Language" data-i18n-label="c.language"></select>
-    <button type="button" id="theme" data-i18n="c.theme">Light or dark</button>
+  <img class="banner-art" src="web/xeway-banner.jpg" alt="" aria-hidden="true">
+  <h1 class="sr-only">XeWay</h1>
+  <div class="top-main">
+    <div class="model">
+      <span class="dot" id="dot" data-state="off"></span>
+      <strong id="model"></strong>
+      <select id="models" hidden aria-label="Model" data-i18n-label="c.model"></select>
+      <span class="state-pill" id="state" role="status"></span>
+    </div>
+    <div class="top-live" id="top-live" aria-label="Live telemetry" data-i18n-label="c.liveTelemetry">
+      <span class="live-chip"><span class="soft" data-i18n="c.promptTokens">Prompt</span> <b id="top-pre">–</b> <i class="soft">tok/s</i></span>
+      <span class="live-chip"><span class="soft" data-i18n="c.decode">Decode</span> <b id="top-dec">–</b> <i class="soft">tok/s</i></span>
+      <span class="live-chip hide-sm"><span class="soft" data-i18n="c.slots">Slots</span> <b id="top-slots">–</b></span>
+      <span class="live-chip hide-md"><span class="soft" data-i18n="c.power">Power</span> <b id="top-power">–</b></span>
+    </div>
+    <div class="prefs">
+      <button type="button" id="calm" aria-pressed="false" title="Turn off expert flash and pulse animations while keeping smooth live heat" data-i18n-title="c.flashTip" data-i18n="c.flashOn">Flash: On</button>
+      <select id="lang" aria-label="Language" data-i18n-label="c.language"></select>
+      <button type="button" id="theme" data-i18n="c.theme">Light or dark</button>
+      <button type="button" id="focus-top" class="focus-btn" aria-pressed="false" aria-keyshortcuts="f" title="Toggle full-canvas Atlas Focus mode (F)" data-i18n-title="c.atlasFocusTip"><span id="focus-top-label" data-i18n="c.atlasFocus">Atlas Focus</span><kbd>F</kbd></button>
+    </div>
   </div>
 </header>
 
@@ -33,58 +44,118 @@
 </form>
 <p class="notice bad" id="problem" role="alert" hidden></p>
 
-<main>
-  <section class="board" id="board" aria-label="The way a request takes" data-i18n-label="c.way">
-    <div class="end in">
-      <h2><span data-i18n="c.prompt">Prompt reading</span> <small id="pre-when"></small></h2>
-      <p class="big"><b id="pre">–</b> <i>tok/s</i></p>
-      <div class="chart" id="pre-chart"></div>
-      <p class="soft" id="pre-sub"></p>
+<div class="shell">
+  <aside class="sidebar" id="sidebar">
+    <div class="sidebar-top">
+      <div class="tabs" role="tablist" aria-orientation="vertical" aria-label="Details" data-i18n-label="c.details">
+        <button type="button" role="tab" id="t-overview" aria-controls="p-overview" aria-keyshortcuts="1"><kbd>1</kbd><span data-i18n="c.overview">Overview</span></button>
+        <button type="button" role="tab" id="t-requests" aria-controls="p-requests" aria-keyshortcuts="2"><kbd>2</kbd><span data-i18n="c.requests">Requests</span><em id="n-requests"></em></button>
+        <button type="button" role="tab" id="t-chats" aria-controls="p-chats" aria-keyshortcuts="3"><kbd>3</kbd><span data-i18n="c.slots">Slots</span><em id="n-chats"></em></button>
+        <button type="button" role="tab" id="t-hardware" aria-controls="p-hardware" aria-keyshortcuts="4"><kbd>4</kbd><span data-i18n="c.hardware">Hardware</span><em id="n-hardware"></em></button>
+        <button type="button" role="tab" id="t-totals" aria-controls="p-totals" aria-keyshortcuts="5"><kbd>5</kbd><span data-i18n="c.totals">Totals</span></button>
+        <button type="button" role="tab" id="t-log" aria-controls="p-log" aria-keyshortcuts="6"><kbd>6</kbd><span data-i18n="c.log">Log</span><em id="n-log"></em></button>
+        <button type="button" role="tab" id="t-about" aria-controls="p-about" aria-keyshortcuts="7"><kbd>7</kbd><span data-i18n="c.about">About</span></button>
+      </div>
+      <button type="button" id="focus-side" class="focus-side" aria-keyshortcuts="f"><span data-i18n="c.enterAtlas">Enter Atlas Focus</span><kbd>F</kbd></button>
     </div>
-    <div class="way" id="way"></div>
-    <div class="end out">
-      <h2><span data-i18n="c.decode">Decode</span> <small id="dec-when"></small></h2>
-      <p class="big"><b id="dec">–</b> <i>tok/s</i></p>
-      <div class="chart" id="dec-chart"></div>
-      <p class="soft" id="dec-sub"></p>
-    </div>
-    <div class="host" id="host"></div>
-  </section>
+    <section class="rig" id="rig" aria-label="Computer" data-i18n-label="c.computer"></section>
+  </aside>
 
-  <section class="detail">
-    <div class="tabs" role="tablist" aria-orientation="vertical" aria-label="Details" data-i18n-label="c.details">
-      <button type="button" role="tab" id="t-overview" aria-controls="p-overview" aria-keyshortcuts="1"><kbd>1</kbd><span data-i18n="c.overview">Overview</span></button>
-      <button type="button" role="tab" id="t-requests" aria-controls="p-requests" aria-keyshortcuts="2"><kbd>2</kbd><span data-i18n="c.requests">Requests</span><em id="n-requests"></em></button>
-      <button type="button" role="tab" id="t-chats" aria-controls="p-chats" aria-keyshortcuts="3"><kbd>3</kbd><span data-i18n="c.slots">Slots</span><em id="n-chats"></em></button>
-      <button type="button" role="tab" id="t-hardware" aria-controls="p-hardware" aria-keyshortcuts="4"><kbd>4</kbd><span data-i18n="c.hardware">Hardware</span><em id="n-hardware"></em></button>
-      <button type="button" role="tab" id="t-totals" aria-controls="p-totals" aria-keyshortcuts="5"><kbd>5</kbd><span data-i18n="c.totals">Totals</span></button>
-      <button type="button" role="tab" id="t-log" aria-controls="p-log" aria-keyshortcuts="6"><kbd>6</kbd><span data-i18n="c.log">Log</span><em id="n-log"></em></button>
-      <button type="button" role="tab" id="t-about" aria-controls="p-about" aria-keyshortcuts="7"><kbd>7</kbd><span data-i18n="c.about">About</span></button>
+  <main class="workspace">
+    <div class="pane overview-pane" id="p-overview" role="tabpanel" aria-labelledby="t-overview" hidden>
+      <section class="kpis" id="kpis">
+        <article class="kpi end in">
+          <div class="kpi-head"><h2><span data-i18n="c.prompt">Prompt reading</span> <small id="pre-when"></small></h2></div>
+          <p class="big"><b id="pre">–</b> <i>tok/s</i></p>
+          <div class="chart" id="pre-chart"></div>
+          <p class="soft kpi-sub" id="pre-sub"></p>
+        </article>
+        <article class="kpi end out">
+          <div class="kpi-head"><h2><span data-i18n="c.decode">Decode</span> <small id="dec-when"></small></h2></div>
+          <p class="big"><b id="dec">–</b> <i>tok/s</i></p>
+          <div class="chart" id="dec-chart"></div>
+          <p class="soft kpi-sub" id="dec-sub"></p>
+        </article>
+        <article class="kpi kpi-session">
+          <div class="kpi-head">
+            <h2 data-i18n="c.sessionCache">Session &amp; cache</h2>
+            <button type="button" class="link-btn" data-tab="totals" data-i18n="c.totals">Totals</button>
+          </div>
+          <div id="ob-totals"></div>
+        </article>
+      </section>
+
+      <section class="board observatory" id="board" aria-label="The way a request takes" data-i18n-label="c.way">
+        <div class="obs-head">
+          <div class="obs-title-row">
+            <h2 data-i18n="c.observatory">Expert Observatory</h2>
+            <span class="obs-badge" id="obs-topology" hidden></span>
+            <div class="obs-legend" id="obs-legend"></div>
+          </div>
+          <div class="obs-tools">
+            <div class="pinned-hud" id="pinned-hud" hidden></div>
+            <button type="button" id="focus-stage" class="focus-btn" aria-pressed="false" aria-keyshortcuts="f"><span id="focus-stage-label" data-i18n="c.atlasFocus">Atlas Focus</span><kbd>F</kbd></button>
+          </div>
+        </div>
+        <div class="host" id="host"></div>
+        <div class="way" id="way"></div>
+      </section>
+
+      <section class="activity-row" id="activity-row">
+        <section class="tile" id="o-requests">
+          <div class="tile-head">
+            <h3 data-i18n="c.requests">Requests</h3>
+            <button type="button" class="link-btn" data-tab="requests" id="ob-requests-more"></button>
+          </div>
+          <div id="ob-requests"></div>
+        </section>
+        <section class="tile" id="o-log">
+          <div class="tile-head">
+            <h3 data-i18n="c.log">Log</h3>
+            <button type="button" class="link-btn" data-tab="log" data-i18n="c.openLog">Open log</button>
+          </div>
+          <div id="ob-log"></div>
+        </section>
+      </section>
     </div>
-    <div class="panes">
-    <div class="pane tiles" id="p-overview" role="tabpanel" aria-labelledby="t-overview" hidden>
-      <section class="tile" id="o-requests"><h3><button type="button" data-tab="requests" data-i18n="c.requests">Requests</button></h3><div id="ob-requests"></div></section>
-      <section class="tile" id="o-chats"><h3><button type="button" data-tab="chats" data-i18n="c.slots">Slots</button></h3><div id="ob-chats"></div></section>
-      <section class="tile" id="o-totals"><h3><button type="button" data-tab="totals" data-i18n="c.totals">Totals</button></h3><div id="ob-totals"></div></section>
-      <section class="tile" id="o-hardware"><h3><button type="button" data-tab="hardware" data-i18n="c.hardware">Hardware</button></h3><div id="ob-hardware"></div></section>
-      <section class="tile" id="o-log"><h3><button type="button" data-tab="log" data-i18n="c.log">Log</button></h3><div id="ob-log"></div></section>
-      <section class="tile" id="o-about"><h3><button type="button" data-tab="about" data-i18n="c.about">About</button></h3><div id="ob-about"></div></section>
-    </div>
+
     <div class="pane" id="p-requests" role="tabpanel" aria-labelledby="t-requests" hidden></div>
     <div class="pane" id="p-chats" role="tabpanel" aria-labelledby="t-chats" hidden></div>
     <div class="pane" id="p-hardware" role="tabpanel" aria-labelledby="t-hardware" hidden></div>
     <div class="pane" id="p-totals" role="tabpanel" aria-labelledby="t-totals" hidden></div>
     <div class="pane" id="p-log" role="tabpanel" aria-labelledby="t-log" hidden><div id="log" tabindex="0"></div></div>
     <div class="pane" id="p-about" role="tabpanel" aria-labelledby="t-about" hidden></div>
+  </main>
+</div>
+
+<section class="atlas-drawer" id="atlas-drawer" hidden>
+  <div class="drawer-head">
+    <div class="drawer-head-left">
+      <h3 id="drawer-title"></h3>
+      <button type="button" class="link-btn" id="drawer-open-full" data-i18n="c.openFullPage">Open full page</button>
     </div>
-  </section>
-</main>
+    <button type="button" id="drawer-close" data-i18n="c.close">Close</button>
+  </div>
+  <div class="drawer-body" id="drawer-body"></div>
+</section>
+
+<nav class="atlas-dock" id="atlas-dock" hidden aria-label="Details" data-i18n-label="c.details">
+  <div class="dock-pills" id="dock-pills">
+    <button type="button" data-drawer="requests" data-i18n="c.requests">Requests</button>
+    <button type="button" data-drawer="chats" data-i18n="c.slots">Slots</button>
+    <button type="button" data-drawer="hardware" data-i18n="c.hardware">Hardware</button>
+    <button type="button" data-drawer="totals" data-i18n="c.totals">Totals</button>
+    <button type="button" data-drawer="log" data-i18n="c.log">Log</button>
+    <button type="button" data-drawer="about" data-i18n="c.about">About</button>
+  </div>
+  <span class="dock-tail" id="dock-tail"></span>
+</nav>
 
 <dialog id="request" aria-labelledby="rq-title">
   <header><h2 id="rq-title"></h2><button type="button" id="rq-close" data-i18n="c.close">Close</button></header>
   <div id="rq-body"></div>
 </dialog>
-<footer><span id="tail"></span><span id="sum"></span></footer>
+<footer id="page-footer"><span id="tail"></span><span id="sum"></span></footer>
 <div id="tip" role="status" hidden></div>
 </body>
 </html>

@@ -43,9 +43,10 @@ Version **2.0.0** · Linux · **Intel Arc only** (Battlemage & Alchemist) ·
 - **Drop-in OpenAI & Anthropic APIs.** Supports `/v1/chat/completions`, `/v1/responses`, `/v1/completions`,
   `/v1/messages`, tool calling, strict JSON Schema, vision (images & video), image generation
   (`/v1/images/generations`), and a single-port multi-model router (`:32123`).
-- **Modern Terminal UI & Web Console.** A keyboard- and mouse-driven Textual TUI (`xeway`) checks what fits your
-  cards and RAM before downloading, while each server exposes a read-only live web console with request traces,
-  hardware telemetry, and an expert heat grid.
+- **Modern Textual TUI & Neural Atlas Web Console.** A keyboard- and mouse-driven Textual TUI (`xeway`) with an
+  11-step setup wizard (Presets & Custom context/concurrency tabs, live VRAM/RAM fit check, and explicit trade-off
+  badges) configures and monitors your rig, while each server hosts a read-only **Hybrid Sidebar Workspace + Neural
+  Atlas** web console with an Expert Observatory, full-canvas **Atlas Focus** mode (`F`), and per-card telemetry.
 
 ---
 
@@ -71,27 +72,31 @@ for *your* cards and RAM inside `xeway` or `xeway sizes <family>`.
 
 ## Screenshots
 
-**Terminal UI — Dashboard & Catalog.** Monitor live servers, slot activity, prompt-cache reuse, and per-card GPU load,
-VRAM, power, clocks, temperatures, and PCIe link status. Browse Families › Models › Quants with live fit badges worked
-out for your machine.
+**Textual Terminal UI — Dashboard & Catalog.** Monitor live servers, slot activity, cache reuse, and per-card Intel
+Arc load, VRAM, clocks, temperatures, and PCIe link status from a TUI-native sidebar layout (`1`–`6`, mouse, or
+`Ctrl+P` Command Palette). Browse `Families › Models › Quants` with instant search (`/`) and live fit badges calculated
+for your machine.
 
-| Running / Dashboard | Model Catalog |
+| Dashboard (`1`) | Model Catalog (`3`) |
 | --- | --- |
-| ![Terminal UI Running view showing live decode speed and per-GPU stats](docs/screenshots/tui-running.png) | ![Terminal UI Models view showing families, quants, and fit badges](docs/screenshots/tui-models.png) |
+| ![Textual TUI Dashboard showing running models, router status, and 3x Arc Pro B70 telemetry](docs/screenshots/tui-running.png) | ![Textual TUI Model Catalog showing Families, Models, Quants, search filter, and live fit badges](docs/screenshots/tui-models.png) |
 
-**Guided Setup Wizard.** Press `n` to pick a model, multi-card layout, context length, parallel chats, KV cache, and
-access controls with a live VRAM/RAM gauge and single-panel Review before anything downloads.
+**11-Step Guided Setup Wizard (`n`).** Choose multi-card placement (`C` cycles card combinations), configure context
+length and concurrent chats via **Presets** or the **Custom** tab with a live VRAM/RAM fit gauge, review accuracy
+trade-offs (`↔` / `⚡`), and jump straight to any step from the Review panel before downloading or restarting.
 
-| Card Layouts | Fit Check | Review |
+| Card Layouts (Step 4) | Parameters & Custom Fit (Step 5) | Review & Trade-Offs (Step 10) |
 | --- | --- | --- |
-| ![Setup step: card layouts including layer split and tensor parallel](docs/screenshots/tui-setup-cards.png) | ![Setup step: context, parallel chats, and VRAM/RAM fit check](docs/screenshots/tui-setup-fit.png) | ![Setup step: full review panel with speed and quality trade-offs](docs/screenshots/tui-setup-review.png) |
+| ![Setup wizard Cards step with clickable step rail, multi-card split options, and live VRAM gauge](docs/screenshots/tui-setup-cards.png) | ![Setup wizard Parameters step with Presets and Custom tabs, KV cache accuracy label, and live VRAM gauge](docs/screenshots/tui-setup-fit.png) | ![Setup wizard Review panel highlighting trade-off badges before applying settings](docs/screenshots/tui-setup-review.png) |
 
-**Live Web Console.** Every model server exposes a read-only dashboard at `http://127.0.0.1:<port>/` showing a live
-request board across cards, expert placement heat grid (VRAM / RAM / disk), recent requests, hardware stats, and logs.
+**Live Web Console — Hybrid Sidebar Workspace & Neural Atlas.** Every server hosts a read-only web console
+(`http://127.0.0.1:<port>/`, or `:32123` via the router) pairing a TUI-aligned left sidebar and pinned rig summary
+with the **Expert Observatory** (per-column activity ribbons, layer ticks, click-to-lock cell inspector, and a
+persisted `Flash: On/Off` toggle). Press **`F`** for full-canvas **Atlas Focus** mode with slide-up inspect drawers.
 
-| Overview | Hardware |
-| --- | --- |
-| ![Web console Overview with live request trace across two GPUs](docs/screenshots/web-overview.png) | ![Web console Hardware tab showing per-card telemetry and PCIe link](docs/screenshots/web-hardware.png) |
+| Workspace Overview (`1`) | Atlas Focus Mode (`F`) | Hardware Telemetry (`4`) |
+| --- | --- | --- |
+| ![Web console Hybrid Sidebar Workspace with KPI cards, Expert Observatory, and pinned rig summary](docs/screenshots/web-overview.png) | ![Web console full-canvas Atlas Focus mode showing expanded Expert Observatory and bottom dock](docs/screenshots/web-atlas-focus.png) | ![Web console Hardware tab showing per-card Arc Pro B70 telemetry, power sparklines, and host stats](docs/screenshots/web-hardware.png) |
 
 ---
 
@@ -167,15 +172,16 @@ anywhere:
 
 | Key / Section | What you can do |
 | --- | --- |
-| **`1` Dashboard** | Live server status, decode/prefill speeds, active slots, cache reuse, and per-GPU load/VRAM/power/temp/PCIe grid (`s` stop, `r` restart, `e` settings, `l` logs, `o` router) |
-| **`2` Installed** | Manage downloaded models & packs (`Enter` start, `s` stop, `e` settings, `p` save preset, `u` update, `c` check Hub, `x` remove) |
-| **`3` Catalog** | Browse Families › Models › Quants with live fit badges (`✓ fits`, `~ RAM`, `✗ too big`) (`Enter` setup, `i` install, `r` refresh) |
+| **`1` Dashboard** | Live server table, decode/prefill speeds, active slots, cache reuse, and 1–8 Intel Arc XPU telemetry grid (`s` stop, `r` restart, `e` settings, `l` logs, `o` router) |
+| **`2` Installed** | Manage downloaded models & native packs (`Enter` start, `s` stop, `e` settings, `p` save preset, `u` update, `c` check Hub, `x` remove) |
+| **`3` Catalog** | Searchable (`/`) Families › Models › Quants browser with live fit badges (`✓ fits`, `~ RAM`, `✗ too big`) (`Enter` setup, `i` install, `r` refresh) |
 | **`4` Presets** | Launch, edit, or delete saved model + layout + parameter presets |
 | **`5` Bench** | Run quick A/B benchmarks on a model and compare tok/s and TTFT across settings |
 | **`6` Logs** | Inspect session activity and live server/engine logs |
 
-Global keys: **`n`** new setup wizard · **`U`** check/install XeWay updates · **`Ctrl+P`** command palette · **`?`**
-help · **`q`** quit (running servers keep serving in the background).
+Global keys: **`n`** 11-step setup wizard (with clickable step rail, **Presets** & **Custom** context/concurrency tabs,
+live VRAM/RAM gauge, and Review trade-off badges) · **`U`** check/install XeWay updates · **`Ctrl+P`** command palette ·
+**`?`** help · **`q`** quit (running servers keep serving in the background).
 
 ### Command Line
 
@@ -306,6 +312,7 @@ xeway set ID compiler 2.41.16       # pin an installed Intel IGC compiler versio
 | `xeway`, `xeway_router.py` | Control CLI and multi-model HTTP router |
 | `xeway_tui/` | Textual terminal UI (`app.py`, `model.py`, `theme.py`, `styles.tcss`, `screens/`, `widgets/`) |
 | `engine/` | Intel-only SYCL engine source (XeStrata + XeMaya + XeWay native/oneAPI 2026.3 work) |
+| `engine/serve/web/` | Read-only Hybrid Sidebar Workspace + Neural Atlas Web Console (`index.html`, `console.js`, `console.css`, 9 locales) |
 | `tools/` | Native pack converters (`autoround_qwen4_native.py`, `nemochonk_native.py`, `hy41flash_native.py`, `deepseek41_native.py`), tier plans, and `make_release.sh` |
 | `templates/` | Built-in launch config templates per model family |
 | `packaging/`, `install.sh` | `.run`, `.deb`, `.rpm` builders and source installer |
@@ -321,9 +328,20 @@ a running server.
 
 ## Monitoring
 
-Every server hosts a read-only **Web Console** at `http://127.0.0.1:<port>/` (or `http://<host>:32123/` via the router)
-with live speeds, per-card expert heat grids, recent requests, slot activity, hardware telemetry, and logs. If an API
-key is configured, the console requires it; set `"api_monitor": false` in a model's config to disable prompt recording.
+Every server hosts a read-only **Web Console** at `http://127.0.0.1:<port>/` (or `http://<host>:32123/` via the router,
+with a live model switcher) using a **Hybrid Sidebar Workspace + Neural Atlas** layout:
+
+- **Sidebar Workspace (`1`–`7`):** TUI-aligned left navigation (`Overview`, `Requests`, `Slots`, `Hardware`, `Totals`,
+  `Log`, `About`) with a pinned rig summary (`VRAM`, `RAM`, power, CPU) and top-bar live telemetry chips (`Prompt`,
+  `Decode`, `Slots`, `Power`).
+- **Expert Observatory:** Live per-card (`1..8` Intel Arc GPUs) expert usage heat maps with per-column activity
+  ribbons, layer axis ticks, `Cold` / `Hot` / `Live burst` legend, click-to-lock cell inspector, and a persisted
+  **`Flash: On/Off`** accessibility toggle.
+- **Atlas Focus Mode (`F`):** Press `F` (or click **Atlas Focus**) to expand the Expert Observatory full-canvas, with
+  a bottom dock and slide-up inspect drawers for `Requests`, `Slots`, `Hardware`, `Totals`, `Log`, and `About`.
+- **Themes, Languages & Security:** Dark/light themes and 9 built-in locales (`de`, `en`, `es`, `fr`, `ja`, `ko`, `pt`,
+  `ru`, `zh`). The console is strictly read-only; if an API key is configured, it prompts for it in-browser, and
+  setting `"api_monitor": false` in a model's config disables prompt recording.
 
 For Prometheus metrics and Grafana dashboards, install Intel's optional monitoring stack (Docker + Compose required):
 

@@ -341,6 +341,12 @@ class Addresses(unittest.TestCase):
         self.assertIn("default-src 'self'", headers["Content-Security-Policy"])
         self.assertNotIn("unsafe", headers["Content-Security-Policy"])
 
+    def test_the_banner_asset_is_served(self):
+        code, headers, body = self.get("/web/xeway-banner.jpg")
+        self.assertEqual(code, 200)
+        self.assertEqual(headers["Content-Type"], "image/jpeg")
+        self.assertTrue(body.startswith(b"\xff\xd8"))
+
     def test_the_old_pages_lead_to_their_tabs(self):
         self.addCleanup(setattr, self.svc, "api_monitor", self.svc.api_monitor)
         self.svc.api_monitor = False                           # no request records: no address for them either
@@ -546,6 +552,21 @@ console.log(JSON.stringify([
         script = "\n".join((units, held)) + f"\nconsole.log(JSON.stringify({calls}))"
         out = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout
         self.assertEqual(json.loads(out), [1, 1, 0, 1, 1, 8, 3, 0])
+
+    def test_flash_off_calm_toggle_disables_flashes_and_pulses(self):
+        self.assertIn('id="calm"', self.HTML)
+        self.assertIn('[data-calm="true"] .die .expert-group.in-use', self.CSS)
+        self.assertIn('[data-calm="true"] .dot[data-state="busy"]', self.CSS)
+        self.assertIn('prefers-reduced-motion: reduce', self.JS)
+        self.assertIn('store.set("calm", S.calm)', self.JS)
+
+    def test_hybrid_atlas_focus_and_banner_header_exist(self):
+        for marker in ('src="web/xeway-banner.jpg"', 'id="focus-top"', 'id="focus-stage"',
+                       'id="focus-side"', 'id="atlas-dock"', 'id="atlas-drawer"', 'id="pinned-hud"'):
+            self.assertIn(marker, self.HTML)
+        for rule in ('.way[data-cards="1"]', '.way[data-cards="2"]', '.way[data-cards="4"]', '.way[data-cards="8"]'):
+            self.assertIn(rule, self.CSS)
+        self.assertIn('store.set("mode", S.mode)', self.JS)
 
 
 if __name__ == "__main__":

@@ -1,97 +1,117 @@
 <!--
-SPDX-FileCopyrightText: 2026 the XeWay contributors
+SPDX-FileCopyrightText: 2026-2027 the XeWay contributors
 SPDX-License-Identifier: MIT
 -->
-# XeWay 2.0 release preparation — Intel Native engine featured
+# XeWay 2.0 — Intel Native Release Overview & Qualification Status
 
-> **Superseded 2026-12-30 (catalog consolidation):** the Qwen4-35B-A3B AutoRound catalog entries were merged into
-> ONE entry, `qwen4-35b-autoround-native`, offering tiers **MXFP4** (default), **INT3** and **INT2**. Retired from
-> the catalog: `qwen4-35b-autoround` (GGUF), `qwen4-35b-autoround-mxfp4-native`, `qwen4-35b-autoround-vllm`, and
-> the INT4 default tier / INT8-planned tile. This document remains the historical implementation and
-> qualification record; where it names a retired entry as a current catalog offering, the catalog in `xeway`
-> and the consolidated section in `MODELS.md` are authoritative.
+Updated: **2027-01-01**. Status: **XeWay 2.0.0** (`VERSION = 2.0.0`, `release/xeway-2.0.0`). This document summarizes
+the Intel Native architecture shipped in XeWay 2.0.0, the five consolidated XeWay Native model families in `xeway`,
+what is completed for 2.0.0, and the remaining open qualification items. For authoritative per-model benchmark tables
+and catalog fit numbers, see [MODELS.md](../MODELS.md) and each family's native-pack record; for hardware, artifact
+tier, quality-over-speed, and local-storage rules, see [INTEL_SUPPORT_CONTRACT.md](INTEL_SUPPORT_CONTRACT.md).
 
-Updated: 2026-12-28. Status: **local 2.0.0 test build** of the merged XeWay Native engine; promotion of native
-variants as release-qualified defaults stays gated on the frozen-release checks below.
+---
 
-## What 2.0 features
+## 1. What XeWay 2.0.0 ships
 
-XeWay 2.0 is the Intel Native release: the engine reads self-contained, GGUF-free **XeWay Native** packs directly
-from local storage, and the TUI/CLI installs the staged packs from public Hugging Face repositories.
+XeWay 2.0.0 makes **Tier A XeWay Native** (GGUF-free, Intel-native packs) the primary runtime path across Intel Arc
+Alchemist (Xe1) and Battlemage (Xe2) GPUs on Linux, alongside first-class **Tier B GGUF** support:
 
-1. **Qwen4-35B-A3B XeWay Native** (one entry: `qwen4-35b-autoround-native`, model **XeWay Native**, quants INT4
-   INT3 INT2 + planned INT8): AutoRound4 W4A16 group-128 routed experts (`0x58530006`) with Q8_0 dense/PLE/head,
-   native MTP and Qwen3-VL vision. INT4 is staged at `XeWay/Qwen4-35B-A3B-AutoRound-Native-INT4` revision
-   `64a617d17ab977a2fd406132563b4e57de79caea`; INT3/INT2 are derived from the same compressed-tensors AutoRound
-   checkpoint's own INT4 experts (not another model's quantization) and staged at
-   `XeWay/Qwen4-35B-A3B-AutoRound-Native-INT3` rev `ebbc2d0332eeeaf0f55a0102e433362056524207` (40,649,581,590 B pack)
-   and `…-INT2` rev `ed71770ad557501cd1b43d56373dcc54c5f9b103` (36,623,049,695 B pack).  All three tiles download the
-   complete staged pack prebuilt through the TUI; INT4 remains the qualified pack, INT3/INT2 gates stay open.
-2. **Qwen3.8-Flash-Next XeWay Native** (one entry: `qwen38-flash-next-autoround-native`, family
-   **Qwen3.8-Flash-Next**, model **XeWay Native**, quants **INT4 INT3 INT2**): built directly from
-   `Intel/Qwen3.8-Flash-Next-W4A16-AutoRound` revision `4c67bf686b7f7fd386bae6b07ab59e8ff1d5b897` by
-   `tools/autoround_qwen4_native.py`; the checkpoint's own GPTQ g128 experts become native AutoRound4 blocks with
-   no requantization, and the checkpoint's own BF16 PLE shards become the Q8_0 `ple.bin` table. The native writer
-   derives INT3/INT2 from the same checkpoint's INT4 experts; dense/head/PLE, native `mtp-rt` and
-   `vision.safetensors` are shared from the INT4 pack.  Staged publicly: INT4
-   `XeWay/Qwen3.8-Flash-Next-AutoRound-Native-INT4` (127,149,168,097 B), INT3 `…-INT3` rev
-   `be01cd8ef0ddfdac92d460b3342557529f1e8be1` (113,937,110,727 B), INT2 `…-INT2` rev
-   `903266cbd555e5ac6c3c3b2b5ad2dc55b57a40d9` (98,837,616,321 B).  One-card measured on xe0: basic 5/5 all tiers,
-   fixed quality native INT4 19/24 vs Unsloth UD-Q4_K_XL 20/24, decode 38.2/40.9 tok/s c1/c2 vs baseline
-   **c=1 29.6 tok/s (30.4, 28.8); c=2 30.5 tok/s (30.6, 30.4)**. See [`QWEN38_AUTOROUND_NATIVE.md`](QWEN38_AUTOROUND_NATIVE.md).
-3. **NemoChonk Nano XeWay Native** (one entry: `nemochonk-autoround-native`, family **NemoChonk Nano 95B-A7B**,
-   model **XeWay Native**, quants **INT4 INT3 INT2**): the 224 gated-delta linears stay in AutoRound W4A16 g64
-   `AutoRoundG64Rot128` (`0x5853000A`), exact BF16/F32 dense, the 29 routed-expert layers (including MTP block 40)
-   use AutoRound4/3/2 group-128 derived from the checkpoint's own MXFP4 experts, and the native Pixtral
-   `vision.bin`/`vision.txt` store and converted `tekken` tokenizer are included.  Public staged repos:
-   INT4 `XeWay/NemoChonk-Nano-95B-A7B-AutoRound-Native-INT4` rev
-   `ac677e09c4f3939bb951fdc99eb10a05d7adde93` (58,812,868,526 B), INT3
-   `XeWay/NemoChonk-Nano-95B-A7B-AutoRound-Native-INT3` rev
-   `6f1ccab9f3c3f8306dcf4fd1ca836c14d896ed58` (48,595,543,936 B), INT2
-   `XeWay/NemoChonk-Nano-95B-A7B-AutoRound-Native-INT2` rev
-   `a366487b350f37d87bd2e5661d5d633aadf34abb` (36,918,601,539 B).  All three packs passed a two-B70 native
-   load/generate smoke (`tokens:
-   1035,1032`; 189.6/180.1/137.5 s loads, 51.57/42.05/31.18 GiB on xe0+xe1, production on xe2 ready after each
-   window); the base pack's recorded qualification is basic 7/7, tools 40/40, vision, 120K needle and quality 21/24,
-   decode 77.8/80.2 tok/s c=1/c=2 (see [`NEMOCHONK_NATIVE_PACK.md`](NEMOCHONK_NATIVE_PACK.md)).
-4. **Intel Native release profile:** Linux-only, Intel Arc Alchemist/Battlemage builds via
-   `-DXEWAY_INTEL_ONLY=ON`; `release/xeway-<version>` carries a `flash_next` engine and a `qwen4_35b_a3b` engine
-   from the same source tree, plus the native vision reader.
-5. **Prebuilt-pack TUI fetch:** `xeway get`/TUI downloads a staged native pack directly from its public Hub repo
-   (token-aware API listing and curl auth), verifies sizes/LFS hashes, and writes the `--pack` config with the pack's
-   own tokenizer, MTP and vision. No local re-quantization is needed for the staged tiers.
+- **Consolidated MXFP4-default native catalog (`xeway`):** One XeWay Native catalog entry per model family across
+  **5 families**, each offering **MXFP4** (lossless default, never double-quantized to RTN INT4) plus opt-in
+  sensitivity-ranked mixed-precision **INT3** and **INT2** tiers per
+  [INTEL_QUANTIZATION_PLAYBOOK.md](INTEL_QUANTIZATION_PLAYBOOK.md) and
+  [NATIVE_TIERED_EXPERTS.md](NATIVE_TIERED_EXPERTS.md). Pre-consolidation duplicate Qwen4 GGUF/vLLM/separate-MXFP4
+  entries and double-quantized RTN `INT4` tiers were retired on 2026-12-30.
+- **Intel-only engine profile (`-DXEWAY_INTEL_ONLY=ON`):** Linux x86-64, `-DSTRATA_LICENSE=free` (no CUDA/HIP/oneMKL),
+  shipping `flash_next` + `qwen4_35b_a3b` and TP2 geometries in `release/xeway-2.0.0/` with verified `BUILDINFO`
+  features (`hy4flash*`, `nemochonk*`, `glimmer*`, `deepseek41*`, `tensor-parallel`, `tensor-cache`, `tensor-save`).
+- **Native formats & KV cache:** Lossless `kNativeMxfp4` (`BlockX8`, `0x58530005`) and `MXFP4X4` (`BlockX4`,
+  `0x5853000C` for 128-aligned widths such as Qwen3.8 `down_proj`), `AutoRound4`/`3`/`2`, `AutoRoundG64Rot128`
+  (`0x5853000A`, rotated GDP linears + prefill), `Q8_0` (`kNativeQ8Rows`) dense/PLE, `MXFP8Rows` (`0x5853000B`)
+  streamed Engram tables, and opt-in INT8 KV cache (`--kv int8`) for NemoChonk Nano and Hy4.1-Flash.
+- **Intel oneAPI 2026.3 engine upgrades (Workstreams #1–#4):**
+  - **WS #1:** oneDNN v3.14.2 MXFP4/INT8 GEMM and SDPA `host_scalar` hardening.
+  - **WS #2:** `Runtime::wait_low_power` / `gpu::stream_sync_sleep` for long GPU waits, SKU-independent `ip_version` /
+    `XeGen` detection, and `SYCL_LAUNCH_BLOCKING=1` fault diagnostics.
+  - **WS #3:** Scalable `2..8` GPU `TpComm` (`HostRing` + dynamically loaded optional `oneCCL 2022.3`, `libccl.so.2`)
+    and generalized N-stage TP peer wiring (`--tp-pack`/`--tp-native`/`--tp-mtp`/`--tp-device`/`--tp-shards`, plus
+    `flash_next_tp4` and `qwen4_35b_a3b_tp4` geometries).
+  - **WS #4:** Backported UR Level Zero v2 PR #24258 deadlock fix (`libur_adapter_level_zero_v2.so.0.12.0` bundled in
+    `release/xeway-2.0.0/engine/lib/`); plain-queue L0 stream memops enabled by default, captured-graph L0 memops kept
+    opt-in (`XESTRATA_STREAM_MEMOP_L0_GRAPH=1`).
+- **Textual TUI & direct pack delivery:** Modern Textual terminal UI (`xeway_tui/`, bundled `.tui-venv` in
+  `install.sh` and `.run`/`.deb`/`.rpm` packages) and `xeway get` fetch prebuilt public `XeWay/*` packs (or build
+  locally from the pinned upstream checkpoint for Qwen4 MXFP4) with SHA-256 verification, local-storage checks, and
+  automatic `--pack` config generation.
 
-## Release checklist for the 2.0 bump
+---
 
-- [ ] Rebuild both engine shapes from the current branch (`install.sh --rebuild` or `tools/make_release.sh`) and
-      record engine/vision/tp2 SHA-256 in `BUILDINFO`; do not reuse pre-native rcs.
-- [ ] Point `VERSION`, `README.md`, `CHANGELOG.md` and `MODELS.md` at `2.0.0` only after the gates below are signed.
-- [x] Freeze and upload the public staged repositories for Qwen3.8 INT4/INT3/INT2 and Qwen4 INT4/INT3/INT2; pin
-      their commit revisions and pack byte sizes in the catalog entries.  Keep **one XeWay Native entry per model
-      family** (tiers are tiles inside that entry); leave the other GGUF variants as they are.  Done 2026-12-28:
-      Qwen3.8 INT4 rev `92f3c3ac…`, INT3 rev `be01cd8e…`, INT2 rev `903266cb…`; Qwen4 INT4
-      rev `64a617d1…`, INT3 rev `ebbc2d03…`, INT2 rev `ed71770a…`.  Uninstalled prebuilt tiles report their staged
-      pack byte size in the TUI.  NemoChonk Nano INT4/INT3/INT2 staged publicly and pinned: INT4
-      rev `ac677e09…` (58,812,868,526 B), INT3 rev `6f1ccab9…`
-      (48,595,543,936 B), INT2 rev `a366487b…` (36,918,601,539 B).
-- [ ] Run the Qwen3.8 INT4/INT3/INT2 smoke/gate matrix on the frozen release from local storage only
-      (`xe0`/`xe1`, production on `xe2` untouched and restored/verified with `python3 xeway status`): text/streaming/
-      Anthropic API, tools, fixed quality probe, comparable Unsloth `UD-Q4_K_XL` baseline, MTP parity and local
-      throughput cells c=1/c=2, vision, and a long-context needle.
-- [ ] Run the same release smoke on the Qwen4 native pack/tiers (`qwen4-35b-autoround-native` + INT4/INT3/INT2).
-- [ ] Record measured vs. host-tested vs. unmeasured shapes honestly per `docs/INTEL_SUPPORT_CONTRACT.md`; no
-      hardware cap is derived from this 2-card B70 machine.
-- [ ] Keep GGUF families as the fallback route until each native variant passes its gate.
+## 2. XeWay Native catalog families (5 families, 15 tiers)
 
-## Honest open items
+Each family has one native catalog entry in `xeway` with **MXFP4** (default), **INT3**, and **INT2** tiers (exact
+catalog pins as of 2027-01-01):
 
-- **Glimmer 1.5, Inkling-2-Mini, SenseNova-Loop-9B:** TUI families still lack an AutoRound-native engine binding and
-  their own AutoRound-calibrated INT4/INT3/INT2 builds; do not point them at another model's AutoRound pack.
-- **NemoChonk tier gates:** the NemoChonk INT4/INT3/INT2 native packs are staged publicly and all three passed a
-  two-B70 load/generate smoke; separate quality/speed gates for the derived tiers, the full frozen-release matrix
-  (4/6/8-card pairs, Alchemist/smaller-VRAM shapes, long multi-slot soak, same-base comparison against the source
-  MXFP4 pack), and release promotion remain open.
-- **Qwen3.8 fine-tunes** (Swift/DavidAU/GSQ/huihui variants) must be quantized from their own checkpoints; the base
-  Qwen3.8 native pack is not a substitute for them.
-- **Full multi-card/smaller-VRAM/Alchemist matrix** for the new Qwen3.8 native packs remains unmeasured on this
-  reference machine (only the one-B70 qualification shape is measured here).
+| Family (`xeway` ID) | Source Checkpoint (pinned) | Native Components | Tiers & Pack / Resident Sizes | Prebuilt Hub Repos (`XeWay/*`) | Spec / Record |
+|---|---|---|---|---|---|
+| **Qwen4-35B-A3B** (`qwen4-35b-autoround-native`) | `intel-ai/Qwen4-35B-A3B-MXFP4-AutoRound` (`2e67c19a…`) | `BlockX8` MXFP4 experts, Q8_0 dense/PLE/head, native MTP & Qwen3-VL vision/video (`qwen4_35b_a3b`) | **MXFP4**: 44.68 GB / 19.6 GiB<br>**INT3**: 40.65 GB / 15.9 GiB<br>**INT2**: 36.62 GB / 12.1 GiB | MXFP4 built locally via `tools/autoround_qwen4_native.py`;<br>INT3 `…-INT3` (`124a0508…`),<br>INT2 `…-INT2` (`e943ad0c…`) | [AUTOROUND4_NATIVE_FORMAT.md](AUTOROUND4_NATIVE_FORMAT.md) |
+| **Qwen3.8-Flash-Next** (`qwen38-flash-next-autoround-native`) | `intel-ai/Qwen3.8-Flash-Next-MXFP4-BF16Attn-PLEMXFP8-CT-AutoRound` (`702d1104…`) | `BlockX8` gate/up + `BlockX4` (`0x5853000C`) down_proj, Q8_0 dense/PLE/head, native MTP & vision/video (`flash_next`) | **MXFP4**: 129.04 GB / 66.1 GiB<br>**INT3**: 116.35 GB / 54.2 GiB<br>**INT2**: 101.25 GB / 40.2 GiB | `…-MXFP4` (`a037c0ef…`),<br>`…-INT3` (`34b94e50…`),<br>`…-INT2` (`661bbee0…`) | [QWEN38_AUTOROUND_NATIVE.md](QWEN38_AUTOROUND_NATIVE.md) |
+| **NemoChonk Nano** (`nemochonk-autoround-native`) | `urakozz/NemoChonk-Nano-95B-A7B-Preview-W4A16-g64-AutoRound` (`0014ce43…`) | Lossless MXFP4 experts + block-40 MTP, `AutoRoundG64Rot128` GDP linears, Q8_0 dense/embed/head, native Pixtral vision, INT8 KV | **MXFP4**: 57.41 GB / 50.3 GiB<br>**INT3**: 47.74 GB / 41.3 GiB<br>**INT2**: 37.68 GB / 31.9 GiB | `…-MXFP4` (`9ac102df…`),<br>`…-INT3` (`14e5c1ab…`),<br>`…-INT2` (`ffe3a758…`) | [NEMOCHONK_NATIVE_PACK.md](NEMOCHONK_NATIVE_PACK.md) |
+| **Hy4.1-Flash** (`hy41flash-autoround-native`) | `intel-ai/Hy4.1-flash-MXFP4-AutoRound` (`ef8237b5…`) | `xeway-native-plain-v1`, lossless MXFP4 experts, Q8_0 dense/head & streamed Engram (67.3 GB), native `vision.{bin,txt}`, DFly2.1 (`dfly/`), INT8 MLA KV | **MXFP4**: 156.07 GB / 80.7 GiB<br>**INT3**: 140.66 GB / 66.4 GiB<br>**INT2**: 122.09 GB / 49.1 GiB | `…-MXFP4` (`98743de8…`),<br>`…-INT3` (`e3f77b3e…`),<br>`…-INT2` (`b0d97c64…`) | [HY41FLASH_NATIVE_PACK.md](HY41FLASH_NATIVE_PACK.md) |
+| **DeepSeek-V4.1-Flash-1214** (`ds41-autoround-native`) | `intel-ai/DeepSeek-V4.1-Flash-1214-MXFP4-AutoRound` (`e54d252f…`) | `xeway-native-plain-v1`, lossless MXFP4 experts, Q8_0 dense/head, `MXFP8Rows` streamed Engram (202.8 GB), native `deepseek4v` vision (0.97 GB), lossless-MXFP4 DSpark (7.94 GB), DSML tools | **MXFP4**: 510.22 GB (9.1 GiB dense)<br>**INT3**: 454.17 GB (3.425 bpw)<br>**INT2**: 386.22 GB (2.425 bpw) | `…-MXFP4` (`3686043b…`),<br>`…-INT3` (`a2d2fef8…`),<br>`…-INT2` (`9f24028a…`) | [DEEPSEEK41_NATIVE_PACK.md](DEEPSEEK41_NATIVE_PACK.md) |
+
+> **Note:** On `ds41-autoround-native`, routed experts (153.5–268.9 GiB) and Engram tables (188.8 GiB) stream via
+> VRAM/RAM/NVMe tiering while only the ~9.1 GiB dense path must sit on-card; see
+> [DEEPSEEK41_NATIVE_PACK.md](DEEPSEEK41_NATIVE_PACK.md) and [MODELS.md](../MODELS.md#deepseek-v41-flash-1214).
+
+---
+
+## 3. Release 2.0.0 checklist
+
+### Completed for 2.0.0
+
+- [x] **Intel-only 2.0.0 engine builds & manifest verification:** Built and synced all 4 release geometries into
+      `release/xeway-2.0.0/` (`flash_next`, `qwen4_35b_a3b`, plus TP2 geometries) with `BUILDINFO` SHA-256 hashes,
+      patched `libur_adapter_level_zero_v2.so.0.12.0` (PR #24258), and verified `MANIFEST.sha256`.
+- [x] **Version & release docs bumped to 2.0.0:** Updated `VERSION`, [README.md](../README.md),
+      [CHANGELOG.md](../CHANGELOG.md), [MODELS.md](../MODELS.md), [docs/README.md](README.md), and
+      [INTEL_SUPPORT_CONTRACT.md](INTEL_SUPPORT_CONTRACT.md).
+- [x] **Consolidated native catalog & public Hub staging:** Unified all 5 native families to one catalog entry each
+      with Playbook-aligned **MXFP4** (default) / **INT3** / **INT2** tiers, pinned revisions, byte sizes, and
+      updated Hugging Face model cards across `XeWay/*`.
+- [x] **DeepSeek-V4.1-Flash-1214 native qualification:** Qualified `MXFP4`, mixed `INT3`, and mixed `INT2` with
+      native `deepseek4v` vision, lossless-MXFP4 DSpark drafting, and DSML tool calling on 3× Arc Pro B70 from local
+      NVMe (`engine/data/records/ds41-native-qual-2027-01-01.json`).
+- [x] **Workstreams #1–#4 & Textual TUI:** Qualified oneAPI 2026.3 engine upgrades (2×/3× B70 `TpComm` / `oneCCL`,
+      TP2 exact greedy parity, UR L0 v2 deadlock fix + coherency stress) and migrated the terminal UI to Textual
+      with bundled `.tui-venv` packaging.
+
+### Remaining qualification items (post-2.0.0)
+
+- [ ] **Frozen `release/xeway-2.0.0` full-tier quality & speed gates:** Complete full 24-question quality, 40-call
+      tool, long-context needle, vision, and matched GGUF baseline A/B gates on the frozen `2.0.0` binaries (local
+      NVMe/SSD only) for every derived mixed `INT3` / `INT2` tier across Qwen4-35B-A3B, Qwen3.8-Flash-Next,
+      NemoChonk Nano, and Hy4.1-Flash.
+- [ ] **Multi-card / smaller-VRAM / Alchemist hardware matrix:** Record measured hardware results beyond the local
+      Arc Pro B70 reference rig (Alchemist Xe1 A-series 6–16 GB, Battlemage B570/B580/B60 10–24 GB, and 4–8 card
+      splits/TP4/TP8); today those shapes are supported by scalable fit/layout code and host tests, and remain
+      labelled **unmeasured** per [INTEL_SUPPORT_CONTRACT.md](INTEL_SUPPORT_CONTRACT.md).
+- [ ] **Keep Tier B GGUF families first-class** alongside XeWay Native while per-tier and multi-hardware native
+      qualification expands.
+
+---
+
+## 4. Honest open items
+
+- **Muse Glimmer 1.5 (`glimmer`):** Currently cataloged as Tier B GGUF (`glimmer-unsloth`, experimental). GGUF-free
+  XeWay Native support (lossless MXFP4 + mixed INT3/INT2, native vision/video, native DFlash2 drafter) is in
+  development and not yet catalog-shipped in 2.0.0.
+- **DeepSeek-V4.1-Flash-1214 native limits:** Single-chat serving (`max_par: 1`), FP16-only KV cache, GGUF
+  `mmproj`/DSpark loading, and >32K long-context / Alchemist qualification remain open (tracked in
+  [DEEPSEEK_V41_FLASH_1214_IMPLEMENTATION.md](DEEPSEEK_V41_FLASH_1214_IMPLEMENTATION.md)).
+- **Fine-tunes stay distinct from base native packs:** Fine-tuned variants (such as Qwen3.8 Swift/huihui, Qwen4
+  Swift/Unbound/AtomicChat, NemoChonk Unbound/AtomicChat, Hy4.1 Unbound) must be built from their own checkpoints;
+  base native packs are never substituted for fine-tunes.
+- **Hardware coverage disclosure:** Local qualification runs on Intel Arc Pro B70 (32 GB, Xe2). Smaller VRAM classes,
+  4–8 card setups, and Alchemist (Xe1) hardware remain unmeasured until run on those machines, with no local machine
+  caps baked into the engine, fit logic, or catalog.
