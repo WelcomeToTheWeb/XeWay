@@ -1183,6 +1183,174 @@ void Vision::build_ds41_vit(const std::unordered_map<std::string, VitTensor>& te
     weight_bytes_ += (uint64_t) (3 * out_dim_) * 4;
 }
 
+// Muse Glimmer 1.5 (muse-glimmer-1.5) ViT + 3-layer projector from the native vision store's canonical v.*/mm.* tensors.
+// Supports both CPU reference (pool_ -> glimmer_weights_) and GPU / staged-loan paths with exact parity to GGUF mmproj.
+void Vision::build_glimmer_vit(const std::unordered_map<std::string, VitTensor>& tensors, const std::string& path,
+                               int64_t layers, int64_t pos_grid, int64_t proj_hidden, int64_t video_pool,
+                               int64_t video_max_tokens, uint64_t bin_size) {
+    auto find = [&](const std::string& name) -> const VitTensor& {
+        const auto it = tensors.find(name);
+        if (it == tensors.end()) throw std::runtime_error("vision: " + path + ": missing native tensor " + name);
+        return it->second;
+    };
+    auto get_f32 = [&](const std::string& name) -> std::vector<float> {
+        const VitTensor& vt = find(name);
+        if (!weight_type_ok(vt.type)) throw std::runtime_error("vision: unsupported dtype for " + name);
+        std::vector<float> out((size_t) elements(vt.shape));
+        for (size_t i = 0; i < out.size(); ++i) out[i] = weight_at(vt.data, vt.type, i);
+        return out;
+    };
+    auto f32_view = [&](const std::string& name, const std::vector<int64_t>& gguf_shape) -> glimmer::F32TensorView {
+        const VitTensor& vt = find(name);
+        if (vt.type != kTypeF32) throw std::runtime_error("vision: glimmer native " + name + " must be F32");
+        uint64_t want = 1;
+        for (int64_t d : gguf_shape) want *= (uint64_t) d;
+        if (elements(vt.shape) != want)
+            throw std::runtime_error("vision: glimmer native " + name + " element count mismatch");
+        return {reinterpret_cast<const float*>(vt.data), gguf_shape};
+    };
+    auto bf16_lin = [&](const std::string& name, int64_t in_dim, int64_t out_dim) -> glimmer::Bf16Linear {
+        const VitTensor& vt = find(name);
+        if (vt.type != kTypeBF16 || vt.shape.size() != 2 || vt.shape[0] != out_dim || vt.shape[1] != in_dim)
+            throw std::runtime_error("vision: glimmer native " + name + " must be BF16 [" + std::to_string(out_dim) +
+                                     "," + std::to_string(in_dim) + "]");
+        return {reinterpret_cast<const uint16_t*>(vt.data), in_dim, out_dim};
+    };
+
+    grid_ = pos_grid;
+    glimmer_video_pool_ = video_pool;
+    glimmer_video_max_tokens_ = video_max_tokens;
+    glimmer_rope_theta_ = rope_theta_;
+    has_cls_ = false;
+    neox_rope_ = false;
+    gelu_erf_mlp_ = true;
+    align_corners_ = false;
+    glimmer_ = true;
+    i8_ = false;
+
+    if (pool_) {
+        glimmer::VisionSpec spec;
+        spec.layers = layers;
+        spec.width = C_;
+        spec.ffn_width = ffn_;
+        spec.heads = heads_;
+        spec.patch = patch_;
+        spec.merge = merge_;
+        spec.pos_grid = pos_grid;
+        spec.projector_hidden = proj_hidden;
+        spec.text_width = out_dim_;
+        spec.video_pool_factor = video_pool;
+        spec.video_max_frame_tokens = video_max_tokens;
+        spec.norm_eps = eps_;
+        spec.rope_theta = rope_theta_;
+        auto gw = std::make_unique<glimmer::VisionWeights>();
+        gw->spec = spec;
+        gw->patch.first = f32_view("v.patch_embd.weight", {patch_, patch_, 3, C_});
+        gw->patch.second = f32_view("v.patch_embd.weight.1", {patch_, patch_, 3, C_});
+        gw->patch.patch_w = patch_;
+        gw->patch.patch_h = patch_;
+        gw->patch.channels = 3;
+        gw->patch.inner = 3 * patch_ * patch_;
+        gw->patch.output = C_;
+        gw->position = f32_view("v.position_embd.weight", {C_, pos_grid * pos_grid});
+        gw->pre_ln = {f32_view("v.pre_ln.weight", {C_}), f32_view("v.pre_ln.bias", {C_})};
+        gw->post_ln = {f32_view("v.post_ln.weight", {C_}), f32_view("v.post_ln.bias", {C_})};
+        gw->layers.reserve((size_t) layers);
+        auto layer_lin = [&](const std::string& pfx, int64_t in_d, int64_t out_d) -> glimmer::F32Linear {
+            const auto b = f32_view(pfx + ".bias", {out_d});
+            return {bf16_lin(pfx + ".weight", in_d, out_d), b.data, out_d};
+        };
+        for (int64_t i = 0; i < layers; ++i) {
+            const std::string p = "v.blk." + std::to_string(i);
+            glimmer::VisionLayerView lv;
+            lv.ln1 = {f32_view(p + ".ln1.weight", {C_}), f32_view(p + ".ln1.bias", {C_})};
+            lv.ln2 = {f32_view(p + ".ln2.weight", {C_}), f32_view(p + ".ln2.bias", {C_})};
+            lv.q = layer_lin(p + ".attn_q", C_, C_);
+            lv.k = layer_lin(p + ".attn_k", C_, C_);
+            lv.v = layer_lin(p + ".attn_v", C_, C_);
+            lv.out = layer_lin(p + ".attn_out", C_, C_);
+            lv.ffn_up = layer_lin(p + ".ffn_up", C_, ffn_);
+            lv.ffn_down = layer_lin(p + ".ffn_down", ffn_, C_);
+            gw->layers.push_back(lv);
+        }
+        gw->projector = {bf16_lin("mm.0.weight", C_ * merge_ * merge_, proj_hidden),
+                         bf16_lin("mm.1.weight", proj_hidden, proj_hidden),
+                         bf16_lin("mm.2.weight", proj_hidden, out_dim_)};
+        glimmer_weights_ = std::move(gw);
+        weight_bytes_ = bin_size;
+        return;
+    }
+
+    auto s_ln = [&](const std::string& pfx) -> Norm {
+        const std::vector<float> w = get_f32(pfx + ".weight");
+        const std::vector<float> b = get_f32(pfx + ".bias");
+        if ((int64_t) w.size() != C_ || (int64_t) b.size() != C_)
+            throw std::runtime_error("vision: glimmer native " + pfx + " norm size mismatch");
+        return {upload_f32(w.data(), C_), upload_f32(b.data(), C_)};
+    };
+    auto s_lin = [&](const std::string& pfx, int64_t want_n, int64_t want_k) -> W {
+        const VitTensor& vt = find(pfx + ".weight");
+        if (vt.shape.size() != 2 || vt.shape[0] != want_n || vt.shape[1] != want_k)
+            throw std::runtime_error("vision: glimmer native " + pfx + " shape mismatch");
+        const std::vector<float> w = get_f32(pfx + ".weight");
+        std::vector<float> bv;
+        const float* bp = nullptr;
+        if (tensors.find(pfx + ".bias") != tensors.end()) {
+            bv = get_f32(pfx + ".bias");
+            if ((int64_t) bv.size() != want_n)
+                throw std::runtime_error("vision: glimmer native " + pfx + ".bias size mismatch");
+            bp = bv.data();
+        }
+        return linear_from_f32(want_n, want_k, w.data(), bp);
+    };
+    auto s_lin_cat3 = [&](const std::string& a, const std::string& b, const std::string& c) -> W {
+        const std::vector<float> wa = get_f32(a + ".weight"), wb = get_f32(b + ".weight"), wc = get_f32(c + ".weight");
+        const std::vector<float> ba = get_f32(a + ".bias"), bb = get_f32(b + ".bias"), bc = get_f32(c + ".bias");
+        if ((int64_t) wa.size() != C_ * C_ || (int64_t) wb.size() != C_ * C_ || (int64_t) wc.size() != C_ * C_ ||
+            (int64_t) ba.size() != C_ || (int64_t) bb.size() != C_ || (int64_t) bc.size() != C_)
+            throw std::runtime_error("vision: glimmer native qkv shape mismatch");
+        std::vector<float> ww;
+        ww.reserve((size_t) (3 * C_ * C_));
+        ww.insert(ww.end(), wa.begin(), wa.end());
+        ww.insert(ww.end(), wb.begin(), wb.end());
+        ww.insert(ww.end(), wc.begin(), wc.end());
+        std::vector<float> bb_all;
+        bb_all.reserve((size_t) (3 * C_));
+        bb_all.insert(bb_all.end(), ba.begin(), ba.end());
+        bb_all.insert(bb_all.end(), bb.begin(), bb.end());
+        bb_all.insert(bb_all.end(), bc.begin(), bc.end());
+        return linear_from_f32(3 * C_, C_, ww.data(), bb_all.data());
+    };
+
+    const int64_t pk = 3 * patch_ * patch_;
+    const std::vector<float> p0 = get_f32("v.patch_embd.weight");
+    const std::vector<float> p1 = get_f32("v.patch_embd.weight.1");
+    if ((int64_t) p0.size() != C_ * pk || (int64_t) p1.size() != C_ * pk)
+        throw std::runtime_error("vision: glimmer native patch weight shape mismatch");
+    glimmer_patch0_ = linear_from_f32(C_, pk, p0.data(), nullptr);
+    glimmer_patch1_ = linear_from_f32(C_, pk, p1.data(), nullptr);
+    pos_ = get_f32("v.position_embd.weight");
+    if ((int64_t) pos_.size() != pos_grid * pos_grid * C_)
+        throw std::runtime_error("vision: glimmer native position table shape mismatch");
+    pre_ln_ = s_ln("v.pre_ln");
+    layers_.clear();
+    layers_.reserve((size_t) layers);
+    for (int64_t i = 0; i < layers; ++i) {
+        const std::string p = "v.blk." + std::to_string(i) + ".";
+        Layer l;
+        l.ln1 = s_ln(p + "ln1");
+        l.ln2 = s_ln(p + "ln2");
+        l.qkv = s_lin_cat3(p + "attn_q", p + "attn_k", p + "attn_v");
+        l.o = s_lin(p + "attn_out", C_, C_);
+        l.up = s_lin(p + "ffn_up", ffn_, C_);
+        l.down = s_lin(p + "ffn_down", C_, ffn_);
+        layers_.push_back(std::move(l));
+    }
+    final_ = {s_ln("v.post_ln"), s_lin("mm.0", proj_hidden, C_ * merge_ * merge_),
+              s_lin("mm.1", proj_hidden, proj_hidden)};
+    glimmer_fc3_ = s_lin("mm.2", out_dim_, proj_hidden);
+}
+
 // Reads a native pack's `vision.bin` + `vision.txt` (source names mapped to the Pixtral graph's canonical names).
 bool Vision::read_xeway_vision(const std::string& path, std::string& err) {
     try {
@@ -1275,7 +1443,8 @@ bool Vision::read_xeway_vision(const std::string& path, std::string& err) {
         const bool is_pixtral = projector == "pixtral";
         const bool is_hy4 = projector == "hy_v4_flash";
         const bool is_ds41 = projector == "deepseek4v";
-        if (!is_pixtral && !is_hy4 && !is_ds41)
+        const bool is_glimmer = projector == "muse-glimmer-1.5";
+        if (!is_pixtral && !is_hy4 && !is_ds41 && !is_glimmer)
             throw std::runtime_error("vision: " + path + ": unsupported native vision projector '" +
                                      projector + "'");
         const int64_t layers = meta_i("block_count");
@@ -1285,8 +1454,9 @@ bool Vision::read_xeway_vision(const std::string& path, std::string& err) {
         out_dim_ = meta_i("projection_dim");
         patch_ = meta_i("patch_size");
         merge_ = meta_i("spatial_merge_size");
-        image_longest_edge_ = is_ds41 ? (meta.count("image_longest_edge") ? meta_i("image_longest_edge") : 0)
-                                      : meta_i("image_longest_edge");
+        image_longest_edge_ = (is_ds41 || is_glimmer)
+                                  ? (meta.count("image_longest_edge") ? meta_i("image_longest_edge") : 0)
+                                  : meta_i("image_longest_edge");
         eps_ = meta_f("attention.layer_norm_epsilon", is_ds41 ? 1e-6f : 1e-5f);
         rope_theta_ = meta_f("rope.freq_base", 10000.f);
         min_pixels_ = meta.count("min_pixels") ? meta_i("min_pixels") : 295936;
@@ -1299,10 +1469,11 @@ bool Vision::read_xeway_vision(const std::string& path, std::string& err) {
             image_std_ = {0.5f, 0.5f, 0.5f};
         }
         if (C_ <= 0 || heads_ <= 0 || ffn_ <= 0 || layers <= 0 || out_dim_ <= 0 || patch_ <= 0 || merge_ <= 1 ||
-            (!is_ds41 && image_longest_edge_ <= 0) || C_ % heads_ != 0)
+            (!is_ds41 && !is_glimmer && image_longest_edge_ <= 0) || C_ % heads_ != 0)
             throw std::runtime_error("vision: bad native vision metadata in " + index_path);
         hd_ = C_ / heads_;
         if (hd_ > 128 || hd_ % 4 != 0) throw std::runtime_error("vision: head size " + std::to_string(hd_));
+        native_vision_map_.reset();
         glimmer_weights_.reset();
         glimmer_ = false;
         glimmer_video_pool_ = 0;
@@ -1316,7 +1487,7 @@ bool Vision::read_xeway_vision(const std::string& path, std::string& err) {
         ds41_ = is_ds41;
         has_cls_ = false;
         neox_rope_ = is_hy4 || is_ds41;
-        gelu_erf_mlp_ = is_ds41;
+        gelu_erf_mlp_ = is_ds41 || is_glimmer;
         align_corners_ = is_pixtral;
         patch_merger_ = {};
         img_break_.clear();
@@ -1325,7 +1496,8 @@ bool Vision::read_xeway_vision(const std::string& path, std::string& err) {
         layers_.clear();
         deepstack_.clear();
         owned_f32_.clear();
-        platform::MappedFile map(bin_path);
+        auto map_ptr = std::make_unique<platform::MappedFile>(bin_path);
+        const platform::MappedFile& map = *map_ptr;
         std::unordered_map<std::string, VitTensor> view;
         for (const Row& r : rows) {
             int type = -1;
@@ -1338,17 +1510,29 @@ bool Vision::read_xeway_vision(const std::string& path, std::string& err) {
             if (r.bytes < elements(r.shape) * type_bytes(type))
                 throw std::runtime_error("vision: " + r.name + " is shorter than its shape");
             bool known = false;
-            const std::string canonical = is_hy4  ? hy4_vision_canonical_name(r.name, known)
-                                        : is_ds41 ? ds41_vision_canonical_name(r.name, known)
-                                                  : pixtral_vision_canonical_name(r.name, known);
+            const std::string canonical = is_glimmer ? ((known = true), r.name)
+                                        : is_hy4     ? hy4_vision_canonical_name(r.name, known)
+                                        : is_ds41    ? ds41_vision_canonical_name(r.name, known)
+                                                     : pixtral_vision_canonical_name(r.name, known);
             if (!known) continue;
             if (view.find(canonical) != view.end())
                 throw std::runtime_error("vision: duplicate canonical tensor " + canonical);
             view[canonical] = {type, r.shape, map.data() + r.off};
         }
-        if (is_hy4) build_hy4_vit(view, path, layers);
-        else if (is_ds41) build_ds41_vit(view, path, layers);
-        else build_pixtral_vit(view, path, layers);
+        if (is_glimmer) {
+            const int64_t pos_grid = meta.count("pos_grid") ? meta_i("pos_grid") : glimmer::kPositionGridSide;
+            const int64_t proj_hidden = meta.count("projector_hidden") ? meta_i("projector_hidden") : glimmer::kProjectorHidden;
+            const int64_t video_pool = meta.count("video_pool_factor") ? meta_i("video_pool_factor") : glimmer::kVideoPoolFactor;
+            const int64_t video_max = meta.count("video_max_frame_tokens") ? meta_i("video_max_frame_tokens") : glimmer::kVideoMaxFrameTokens;
+            if (pool_) native_vision_map_ = std::move(map_ptr);
+            build_glimmer_vit(view, path, layers, pos_grid, proj_hidden, video_pool, video_max, map.size());
+        } else if (is_hy4) {
+            build_hy4_vit(view, path, layers);
+        } else if (is_ds41) {
+            build_ds41_vit(view, path, layers);
+        } else {
+            build_pixtral_vit(view, path, layers);
+        }
         return true;
     } catch (const std::exception& e) {
         err = e.what();

@@ -293,7 +293,7 @@ inline bool read_model_spec_meta(const XewayMeta& m, ModelSpec& s, std::string& 
         return false;
     }
     if (A == "nemochonk") return read_nemochonk_spec_meta(m, s, err);
-    if (A == "hy_v4_flash" || A == "deepseek41") {
+    if (A == "hy_v4_flash" || A == "deepseek41" || A == "muse-glimmer") {
         XewayMetaView view(m);
         if (!read_model_spec(view, s, err)) {
             err = "xeway model.meta: " + err;

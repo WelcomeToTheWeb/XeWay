@@ -2306,17 +2306,17 @@ CATALOG = [
              "MXFP4": {"dir": "intel-Qwen3.8-Flash-Next-MXFP4-AutoRound-native",
                        "tier_plan": "tools/tier_plans/qwen38-flash-next-autoround-mxfp4.json",
                        "prebuilt_repo": "XeWay/Qwen3.8-Flash-Next-AutoRound-Native-MXFP4",
-                       "prebuilt_revision": "de194f4384e2982e1b37e7ef9f39b53e73c37914",
+                       "prebuilt_revision": "a037c0ef4c266d0848ddae15f49b52906c6be056",
                        "pack_bytes": 129036605062, "resident_bytes": 70930601472},
              "INT3": {"dir": "intel-Qwen3.8-Flash-Next-AutoRound-native-int3",
                       "tier_plan": "tools/tier_plans/qwen38-flash-next-autoround-int3.json",
                       "prebuilt_repo": "XeWay/Qwen3.8-Flash-Next-AutoRound-Native-INT3",
-                      "prebuilt_revision": "5df5b2d05ad35d8f5e2e85b950ad52097635aa07",
+                      "prebuilt_revision": "34b94e503321237c89058fae3f99c8a0f0881300",
                       "pack_bytes": 116348835937, "resident_bytes": 58242831872},
              "INT2": {"dir": "intel-Qwen3.8-Flash-Next-AutoRound-native-int2",
                       "tier_plan": "tools/tier_plans/qwen38-flash-next-autoround-int2.json",
                       "prebuilt_repo": "XeWay/Qwen3.8-Flash-Next-AutoRound-Native-INT2",
-                      "prebuilt_revision": "86be1a2ca6be69ff425acb21fe5c247c1fe3d805",
+                      "prebuilt_revision": "661bbee0d46f5a6eb03749d5599c50762e5cb29d",
                       "pack_bytes": 101249341315, "resident_bytes": 43143337472},
          },
      }},
@@ -2447,37 +2447,39 @@ CATALOG = [
      "kind": "native", "local": True, "local_kind": "native-pack",
      "by": "XeWay Native pack with AutoRound quantization",
      "engine": "unsloth", "geometry": "qwen4_35b_a3b",
-     "about": "XeWay Native pack: MXFP4 (default) or AutoRound INT3/INT2 group-128 routed experts, Q8_0 dense/PLE/head, native MTP drafts, vision and video",
+     "about": "XeWay Native pack: lossless MXFP4 (default) or Playbook mixed INT3/INT2 routed experts, Q8_0 dense/PLE/head, native MTP drafts, vision and video",
      "source": "intel-ai/Qwen4-35B-A3B-MXFP4-AutoRound",
      "dir": "intel-Qwen4-35B-A3B-MXFP4-AutoRound-native",
      "id": "xeway-qwen4-35b-a3b-autoround-native", "tier": "MXFP4",
-     "resident_bytes": 21079494144, "size_bytes": 44676106912,
+     "resident_bytes": 21079494144, "size_bytes": 44676113114,
      "ple": 20.27, "kv_token": 11.4e3, "seq_gib": 0.09, "max_ctx": 1048576,
      "one_card": True, "one_extra_gib": -0.85, "vision": True, "match": "AutoRound-native",
      "license": "Apache-2.0", "mmproj": {"path": "vision.safetensors"},
-     "quants": {"MXFP4": "AutoRound MXFP4 (default) — native MXFP4 group-32 experts (E2M1 + E8M0/32, 4.25 bpw) packed from the MXFP4 checkpoint, MXFP8 PLE decoded to Q8_0, Q8_0 dense/head, native MTP/vision; 20/24 fixed probe, 155.7/202.2 tok/s c=1/c=2",
-                "INT3": "AutoRound INT3 — AutoRound3 group-128 affine experts (3.25 bpw) derived from the AutoRound INT4 checkpoint's experts, Q8_0 dense/PLE/head, native MTP/vision; staged prebuilt pack",
-                "INT2": "AutoRound INT2 — AutoRound2 group-128 affine experts (2.25 bpw) derived from the AutoRound INT4 checkpoint's experts, Q8_0 dense/PLE/head, native MTP/vision; staged prebuilt pack"},
+     "quants": {"MXFP4": "AutoRound MXFP4 (default) — lossless native MXFP4 group-32 experts (BlockX8, 4.25 bpw), MXFP8 PLE decoded to Q8_0, Q8_0 dense/head, native MTP/vision; 20/24 fixed probe, 155.7/202.2 tok/s c=1/c=2",
+                "INT3": "Derived mixed INT3 — boundary + QSA down_proj lossless MXFP4 (21 roles), rest MSE-clipped AutoRound3 (99 roles, 3.425 bpw avg), Q8_0 dense/PLE/head, native MTP/vision",
+                "INT2": "Derived mixed INT2 — boundary + QSA down_proj MSE-clipped AutoRound3 (21 roles), rest MSE-clipped AutoRound2 (99 roles, 2.425 bpw avg), Q8_0 dense/PLE/head, native MTP/vision"},
      "native_pack": {
          "repo": "intel-ai/Qwen4-35B-A3B-MXFP4-AutoRound",
          "revision": "2e67c19a07784c076feb057d5dc239912941d4e1",
          "dir": "intel-Qwen4-35B-A3B-MXFP4-AutoRound",
          "tier_plan": "tools/tier_plans/qwen4-35b-autoround-mxfp4.json",
-         "checkpoint_bytes": 46539536050, "pack_bytes": 44676106912,
+         "checkpoint_bytes": 46539536050, "pack_bytes": 44676113114,
          "tiers": {
              "MXFP4": {"dir": "intel-Qwen4-35B-A3B-MXFP4-AutoRound-native",
-                      "tier_plan": "tools/tier_plans/qwen4-35b-autoround-mxfp4.json",
-                      "pack_bytes": 44676106912, "resident_bytes": 21079494144},
+                       "tier_plan": "tools/tier_plans/qwen4-35b-autoround-mxfp4.json",
+                       "prebuilt_repo": "XeWay/Qwen4-35B-A3B-AutoRound-Native-MXFP4",
+                       "prebuilt_revision": "f9a4a1be69ad8ddfa8da1ae2e1f077d730579ee3",
+                       "pack_bytes": 44676113114, "resident_bytes": 21079494144},
              "INT3": {"dir": "intel-Qwen4-35B-A3B-AutoRound-native-int3",
                       "tier_plan": "tools/tier_plans/qwen4-35b-autoround-int3.json",
                       "prebuilt_repo": "XeWay/Qwen4-35B-A3B-AutoRound-Native-INT3",
-                      "prebuilt_revision": "124a0508d8eb463cff1c73191b9101fdd0618a5b",
-                      "pack_bytes": 40649581590, "resident_bytes": 17052962304},
+                      "prebuilt_revision": "2fb5444e1937f1043f70ab7e25f9b45a2b8b15e6",
+                      "pack_bytes": 41354224802, "resident_bytes": 17757605376},
              "INT2": {"dir": "intel-Qwen4-35B-A3B-AutoRound-native-int2",
                       "tier_plan": "tools/tier_plans/qwen4-35b-autoround-int2.json",
                       "prebuilt_repo": "XeWay/Qwen4-35B-A3B-AutoRound-Native-INT2",
-                      "prebuilt_revision": "e943ad0c186f22eb41df4dcf65780fd863163517",
-                      "pack_bytes": 36623049695, "resident_bytes": 13026430464},
+                      "prebuilt_revision": "10b527997c0d9e670961a5cdf42adc53e8512fd6",
+                      "pack_bytes": 37327692937, "resident_bytes": 13731073536},
          },
      }},
     # NemoChonk Nano AutoRound W4A16 in XeWay's own GGUF-free native pack (2026-12-28): 224 gated-delta
@@ -2517,8 +2519,8 @@ CATALOG = [
          "checkpoint_bytes": 60447863241, "pack_bytes": 57406943490,
          "tiers": {
              "MXFP4": {"dir": "intel-NemoChonk-Nano-95B-A7B-W4A16-AutoRound-native-mxfp4", "tier": "MXFP4", "prebuilt_repo": "XeWay/NemoChonk-Nano-95B-A7B-AutoRound-Native-MXFP4", "prebuilt_revision": "9ac102df85b7a923f98fb618f67c16021f51842d", "pack_bytes": 57406943490, "resident_bytes": 54018990144},
-             "INT3": {"dir": "intel-NemoChonk-Nano-95B-A7B-AutoRound-native-int3", "tier": "INT3", "prebuilt_repo": "XeWay/NemoChonk-Nano-95B-A7B-AutoRound-Native-INT3", "prebuilt_revision": "314265c62fe5a6314b8f15aaa42620ec6b0140cb", "pack_bytes": 47743267819, "resident_bytes": 44355313728},
-             "INT2": {"dir": "intel-NemoChonk-Nano-95B-A7B-AutoRound-native-int2", "tier": "INT2", "prebuilt_repo": "XeWay/NemoChonk-Nano-95B-A7B-AutoRound-Native-INT2", "prebuilt_revision": "8c35a3d871c90ca2993eed82daec87dffb7890a6", "pack_bytes": 37676938287, "resident_bytes": 34288984128},
+             "INT3": {"dir": "intel-NemoChonk-Nano-95B-A7B-AutoRound-native-int3", "tier": "INT3", "prebuilt_repo": "XeWay/NemoChonk-Nano-95B-A7B-AutoRound-Native-INT3", "prebuilt_revision": "14e5c1abf0ca2b1003a933f60f6a9db90ea0418f", "pack_bytes": 47743267819, "resident_bytes": 44355313728},
+             "INT2": {"dir": "intel-NemoChonk-Nano-95B-A7B-AutoRound-native-int2", "tier": "INT2", "prebuilt_repo": "XeWay/NemoChonk-Nano-95B-A7B-AutoRound-Native-INT2", "prebuilt_revision": "ffe3a758a8b4f79961bd7870bb0a99e29caeb5ec", "pack_bytes": 37676938287, "resident_bytes": 34288984128},
          },
      }},
     # ---- Hy4.1-Flash MXFP4 AutoRound in XeWay's own GGUF-free native pack: the checkpoint's 41 MoE layers keep
@@ -2550,17 +2552,17 @@ CATALOG = [
          "tiers": {
              "MXFP4": {"dir": "intel-Hy4.1-flash-MXFP4-AutoRound-native", "tier": "MXFP4",
                        "prebuilt_repo": "XeWay/Hy4.1-Flash-AutoRound-Native-MXFP4",
-                       "prebuilt_revision": "11bc4184ed71fdacea7798158612b078ec83ff53",
+                       "prebuilt_revision": "98743de8a815eeb38c022cdd9e54c9afa2a4a1a1",
                        "checkpoint_bytes": 217889697906, "pack_bytes": 156065753704,
                        "resident_bytes": 86675581236},
              "INT3": {"dir": "intel-Hy4.1-flash-MXFP4-AutoRound-native-int3", "tier": "INT3",
                       "prebuilt_repo": "XeWay/Hy4.1-Flash-AutoRound-Native-INT3",
-                      "prebuilt_revision": "a7954cd59c68c62c9c16ed5667fbcd1fb3fb6003",
+                      "prebuilt_revision": "e3f77b3e565318a4de29ec29d851659412480c15",
                       "checkpoint_bytes": 217889697906, "pack_bytes": 140664270290,
                       "resident_bytes": 71274096948},
              "INT2": {"dir": "intel-Hy4.1-flash-MXFP4-AutoRound-native-int2", "tier": "INT2",
                       "prebuilt_repo": "XeWay/Hy4.1-Flash-AutoRound-Native-INT2",
-                      "prebuilt_revision": "163f358782eafaf4919c7255deb03872e4ebc361",
+                      "prebuilt_revision": "b0d97c6418e1d3d756e58fa2b6e5c556658caa4b",
                       "checkpoint_bytes": 217889697906, "pack_bytes": 122091892196,
                       "resident_bytes": 52701718836},
          },
@@ -2704,6 +2706,49 @@ CATALOG = [
              GLIMMER_MMPROJ: (3852786720, "96ae317bb6741636efe642451abe709c223b6d435977b0ba3134e0483ad2f057"),
              GLIMMER_DFLASH: (1883987232, "06617fd223cfaaa9ced6eb06d926a63e28b91f3ddfe9601de39933203f0e4be9")},
      "quants": {"UD-Q4_K_XL": "4-bit dynamic quant"}},
+    # ---- Muse Glimmer 1.5 XeWay Native (2027-01-01): GGUF-free native pack built from
+    #      intel-ai/Muse-Glimmer-1.5-30B-MXFP4-Mixed-W4A16 + meta-models/Muse-Glimmer-1.5-30B-assistant (DFlash2).
+    #      Lossless MXFP4 BlockX8 primary (4.25 bpw), Playbook MSE-clipped mixed INT3 tier, native 50-layer
+    #      vision.bin/vision.txt (images + paired-frame video), native dflash2.pack, native ATEM tokenizer.
+    {"family": "glimmer-autoround-native", "group": "glimmer", "author": "XeWay Native",
+     "title": "Muse Glimmer 1.5 30B XeWay Native", "arch": "muse-glimmer",
+     "kind": "native", "plain": True, "local": True, "local_kind": "native-pack",
+     "by": "XeWay Native pack: lossless MXFP4 dense weights, native vision/video, DFlash2 drafter, mixed INT3 tier",
+     "engine": "(XeWay: glimmer runner + vision)",
+     "about": "XeWay Native pack: lossless MXFP4 (primary) or mixed MSE-clipped INT3, native vision & paired-frame video, native DFlash2 drafter",
+     "source": "intel-ai/Muse-Glimmer-1.5-30B-MXFP4-Mixed-W4A16",
+     "dir": "intel-Muse-Glimmer-1.5-30B-MXFP4-AutoRound-native",
+     "id": "xeway-glimmer-autoround-native", "tier": "MXFP4",
+     "resident_bytes": 16511980544, "size_bytes": 20375321671,
+     "ple": 0, "kv_token": 13312, "seq_gib": 0.05, "fixed_gib": 2.4, "layers": 52, "max_ctx": 1048576,
+     "one_card": True, "needs": "glimmer", "vision": True, "mmproj": {"path": "vision.bin"},
+     "vision_cfg": {"gpu": False, "max_tokens": 4096, "min_tokens": 0,
+                    "video": {"enabled": True, "fps": 2.0, "max_frames": 600, "frame_tokens": 256},
+                    "glimmer": True},
+     "match": "intel-Muse-Glimmer-1.5-30B-", "license": "Apache-2.0",
+     "sampling": {"temperature": 1.0, "top_p": 0.95},
+     "quants": {
+         "MXFP4": "Lossless MXFP4 (primary): all 52 dense layers + embed/head in lossless MXFP4 BlockX8 (4.25 bpw, 14.80 GB), native 50L vision.bin (3.85 GB), native DFlash2 drafter (1.71 GB); 57.2 tok/s on 1× B70",
+         "INT3": "Mixed INT3 (MSE-clipped): embed/head, 4 boundary layers & interior NoPE attn/ffn_down lossless MXFP4, rest MSE-clipped AutoRound3 (12.23 GB), native vision + DFlash2; 48.1 tok/s on 1× B70",
+     },
+     "native_pack": {
+         "repo": "intel-ai/Muse-Glimmer-1.5-30B-MXFP4-Mixed-W4A16",
+         "revision": "cad6c568aa63f1a37557d90f265d6437f72c6c19",
+         "converter": "tools/glimmer_native.py",
+         "checkpoint_bytes": 16540000000, "pack_bytes": 20375321671,
+         "tiers": {
+             "MXFP4": {"dir": "intel-Muse-Glimmer-1.5-30B-MXFP4-AutoRound-native", "tier": "MXFP4",
+                       "prebuilt_repo": "XeWay/Muse-Glimmer-1.5-30B-AutoRound-Native-MXFP4",
+                       "prebuilt_revision": "deabc4aae5d42102d2a5904fc8c0dd7e3903e947",
+                       "pack_bytes": 20375321671, "resident_bytes": 16511980544},
+             "INT3": {"dir": "intel-Muse-Glimmer-1.5-30B-AutoRound-native-int3", "tier": "INT3",
+                      "prebuilt_repo": "XeWay/Muse-Glimmer-1.5-30B-AutoRound-Native-INT3",
+                      "prebuilt_revision": "7d172322e37a7dee92c863caff74eb40b8846ce5",
+                      "pack_bytes": 17798972043, "resident_bytes": 13935629312},
+             # Derived INT2 on dense 30B failed the live xe2 quality gate (0/5 sanity, repetition collapse)
+             # and is withheld under XeWay's quality-over-speed contract pending calibrated AutoRound W2A16.
+         },
+     }},
     # ---- DeepSeek-V4.1-Flash-1214 (arch "deepseek41", the plain path): the capability contract and every open row are
     #      in docs/DEEPSEEK_V41_FLASH_1214_IMPLEMENTATION.md.  One chat at a time (the engine's DS4.1 block has no batch
     #      slots), pictures not yet (plain_generate.cpp's --vision allowlist), the DSpark draft not yet (no --draft
@@ -2817,7 +2862,7 @@ CATALOG = [
                       "checkpoint_bytes": 510536786185, "pack_bytes": 386218910640,
                       "resident_bytes": 9770947008,
                       "prebuilt_repo": "XeWay/DeepSeek-V4.1-Flash-1214-AutoRound-Native-INT2",
-                      "prebuilt_revision": "0595e2ab472070979bde725dc686016cb60b2774"},
+                      "prebuilt_revision": "9f24028a018e34995d09ad8be400e2960d45c89c"},
          },
      }},
 ]
@@ -7698,6 +7743,8 @@ def attachable_vision(cfg: dict, fam: dict | None = None) -> dict | None:
                 if fam.get("arch") == "hy_v4_flash":
                     sec["fallback"] = {"exe": str(exe), "gpu": False,
                                        "max_tokens": min(max_tok, 1024), "min_tokens": 0}
+                if fam.get("arch") == "muse-glimmer":
+                    sec["glimmer"] = True
                 if fam.get("arch") == "qwen" or ((vcfg_base.get("video") or {}).get("enabled")):
                     sec["video"] = dict(vcfg_base.get("video") or
                                         {"enabled": True, "fps": 1.0, "max_frames": 16, "frame_tokens": 256})
@@ -8065,14 +8112,20 @@ def write_plain_native_config(e: dict, t: dict, say=print) -> str | None:
               (pack / str(ds_meta.get("dir") or "dspark") / "config.txt").is_file() and
               (pack / str(ds_meta.get("dir") or "dspark") / "experts.bin").is_file() and
               release_lists(rel, "deepseek41-dspark"))
+    dflash = (e.get("arch") == "muse-glimmer" and isinstance(drafter, dict) and
+              drafter.get("kind") == "dflash2" and drafter.get("status") == "ready" and
+              (pack / str(drafter.get("file") or "dflash2.pack")).is_file() and
+              release_lists(rel, "glimmer-dflash"))
     # Native vision store (vision.bin + vision.txt, xweway-native-vision-v1): attach the dynamic vision loan
     # when the manifest marks it ready, same as the Qwen4 native pack's vision.safetensors path.
     vis = manifest.get("vision") or {}
     vision_cfg = None
-    if e.get("arch") in ("hy_v4_flash", "deepseek41") and vis.get("status") == "ready":
+    if e.get("arch") in ("hy_v4_flash", "deepseek41", "muse-glimmer") and vis.get("status") == "ready":
         vindex = pack / str(vis.get("index") or "vision.txt")
         vbin = pack / str(vis.get("file") or "vision.bin")
-        vis_feat = "hy4flash-vision" if e.get("arch") == "hy_v4_flash" else "deepseek41-vision"
+        vis_feat = ("hy4flash-vision" if e.get("arch") == "hy_v4_flash"
+                    else "deepseek41-vision" if e.get("arch") == "deepseek41"
+                    else "glimmer")
         if vindex.is_file() and vbin.is_file() and release_lists(rel, vis_feat):
             own = engine_dir(rel, g) / "xestrata-vision"
             vreader = own if own.is_file() else vision_exe()
@@ -8080,15 +8133,30 @@ def write_plain_native_config(e: dict, t: dict, say=print) -> str | None:
                 if e.get("arch") == "deepseek41":
                     max_tokens = min(int(vis.get("max_image_tokens") or 1024), 1024)
                     min_tokens = 0
+                elif e.get("arch") == "muse-glimmer":
+                    max_tokens = 4096
+                    min_tokens = 0
                 else:
                     max_tokens = min(int(vis.get("img_max_token_num") or 4096), 4096)
                     min_tokens = 4
                 vision_cfg = {"mode": "dynamic", "exe": str(vreader), "mmproj": str(vindex),
                               "model": str(pack / "xeway_model.json"), "gpu": False,
-                              "max_tokens": max_tokens, "min_tokens": min_tokens,
-                              "fallback": {"exe": str(vreader), "gpu": False,
-                                           "max_tokens": min(max_tokens, 1024), "min_tokens": 0}}
-    if e.get("arch") == "deepseek41":
+                              "max_tokens": max_tokens, "min_tokens": min_tokens}
+                if e.get("arch") == "muse-glimmer":
+                    vision_cfg["glimmer"] = True
+                    vision_cfg["video"] = {"enabled": True, "fps": 2.0, "max_frames": 600, "frame_tokens": 256}
+                else:
+                    vision_cfg["fallback"] = {"exe": str(vreader), "gpu": False,
+                                              "max_tokens": min(max_tokens, 1024), "min_tokens": 0}
+    if e.get("arch") == "muse-glimmer":
+        draft_args = (["--draft", "dflash2", "--draft-model", str(pack / str(drafter.get("file") or "dflash2.pack"))]
+                      if dflash else ["--spec", "0", "--draft", "off"])
+        args = ["--native", str(pack), "--max-context", "131072", "--vram-reserve-mib", "512",
+                *draft_args,
+                "--conversation-cache-mib", "2048", "--conversation-cache-slots", "4",
+                "--conversation-cache-min-tokens", "4096",
+                "--conversation-save", str(STATE / f"conv-save-{new}"), "--conversation-save-mib", "8192"]
+    elif e.get("arch") == "deepseek41":
         save = STATE / f"expert-profile-{new}.bin"
         if dspark:
             max_t = max(2, int(ds_meta.get("max_drafts") or 5) + 1)
@@ -8152,6 +8220,10 @@ def write_plain_native_config(e: dict, t: dict, say=print) -> str | None:
                                         "multi-card split",
             "dir": str(pack / str(ds_meta.get("dir") or "dspark")),
             "max_drafts": int(ds_meta.get("max_drafts") or 5)}
+    elif dflash:
+        cfg["xeway"]["drafter"] = {
+            "kind": "dflash2", "status": "native pack DFlash2 drafter",
+            "file": str(pack / str(drafter.get("file") or "dflash2.pack"))}
     have = [p for p, _ in _intel_cards()]
     if have:
         cfg["gpu_pci"] = have[-1]
@@ -8176,7 +8248,7 @@ def write_native_config(e: dict, t: dict, say=print) -> str | None:
     import shutil
     if e.get("arch") == "nemochonk":
         return write_nemochonk_native_config(e, t, say)
-    if e.get("arch") in ("hy_v4_flash", "deepseek41"):
+    if e.get("arch") in ("hy_v4_flash", "deepseek41", "muse-glimmer"):
         return write_plain_native_config(e, t, say)
     rel = release_for(e)
     g = e.get("geometry") or "flash_next"

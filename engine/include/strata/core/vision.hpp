@@ -23,6 +23,10 @@ namespace strata {
 class GgufFile;
 }
 
+namespace strata::platform {
+class MappedFile;
+}
+
 namespace strata::core::glimmer {
 struct VisionWeights;
 }
@@ -148,6 +152,9 @@ private:
                        int64_t layers);
     void build_ds41_vit(const std::unordered_map<std::string, VitTensor>& tensors, const std::string& path,
                         int64_t layers);
+    void build_glimmer_vit(const std::unordered_map<std::string, VitTensor>& tensors, const std::string& path,
+                           int64_t layers, int64_t pos_grid, int64_t proj_hidden, int64_t video_pool,
+                           int64_t video_max_tokens, uint64_t bin_size);
     int64_t inkling_defaults();
     void build_inkling_vit(const std::unordered_map<std::string, VitTensor>& tensors, int64_t layers,
                            const std::string& path);
@@ -211,6 +218,7 @@ private:
     kernels::cpu::VisionAttention attn_;
     std::vector<float> cx_, ch_, cy_, cbig_;
     std::unique_ptr<GgufFile> g_;
+    std::unique_ptr<platform::MappedFile> native_vision_map_;
     std::unique_ptr<glimmer::VisionWeights> glimmer_weights_;
     bool glimmer_ = false;
     int64_t glimmer_video_pool_ = 0;

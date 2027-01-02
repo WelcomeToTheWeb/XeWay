@@ -49,7 +49,7 @@ and VRAM sizes. NVIDIA and AMD are out of scope. See the
 | [DeepSeek-V4.1-Flash-1214](#deepseek-v41-flash-1214) | `engine/` (2.0.0+ native; GGUF 1.4.0+) | 1–N (1–3 measured) | 32–96 GB+ | 3.65–3.85 tok/s (3× B70 NVMe, MXFP4/INT2); 2.39 tok/s (INT3) | TTFT 3.6–9.0 s (17 tok, 3× B70 NVMe) | images (Native `deepseek41-vision`) | 1M |
 | [Hy4.1-Flash (AngelSlim)](#hy41-flash-angelslim) | `engine/` (`xeway-1.3.2-hy41`, BUILDINFO `hy4flash`, `hy4flash-mtp`) | 1–3+ (dynamic 1..N fit) | 64–96 GB+ | 23–26 tok/s (3× B70 MTP; up to 43 tok/s warm); 20–22 tok/s base | 321–397 tok/s (3× B70); 40–98 tok/s (2× B70) | blocked: no pinned projector (image gen ✓) | 128K verified (1M metadata) |
 | [NemoChonk Nano](#nemochonk-nano) | `engine/` (1.2.0+) | 2 | 16 GB+ | 79–93 tok/s (MTP; +5–13% in 1.3.0) | 2,146–2,929 tok/s | — | 128K |
-| [Muse Glimmer 1.5](#muse-glimmer-15-experimental) (experimental) | `engine/` (1.3.0, BUILDINFO `glimmer`) | 1–2 | 32 GB+ | 31–35 tok/s base, 36–48 tok/s (DFlash2) | 1,370–1,510 tok/s (19K–125K) | images + video (GPU/dynamic) | 128K verified (1M metadata) |
+| [Muse Glimmer 1.5](#muse-glimmer-15-experimental) | `engine/` (2.0.0+ native; 1.3.0+ GGUF, BUILDINFO `glimmer`) | 1–2 | 32 GB+ | 48–57 tok/s (Native DFlash2); 36–48 tok/s (GGUF DFlash2) | 1,370–1,510 tok/s (19K–125K) | images + video (GPU/dynamic) | 128K verified (1M metadata) |
 | [GLM-5.3-Flash](#glm-53-flash-experimental) (experimental) | `engine/` | 2 | 96 GB | 13 tok/s | 152 tok/s | — | — |
 
 \* Vision on Flash-Next needs a variation that ships a vision encoder (Swift 1.5, ISTA-DASLab, huihui Swift,
@@ -196,14 +196,14 @@ One self-contained native pack per tier (`xeway_model.json`, `dense.bin`, `exper
 
 | Quant | Download | In memory | Source | Notes |
 | --- | ---: | ---: | --- | --- |
-| MXFP4 (default) | 44.7 GB | 19.6 GiB | built from `intel-ai/Qwen4-35B-A3B-MXFP4-AutoRound` (rev `2e67c19a…`) by `tools/autoround_qwen4_native.py` | `kNativeMxfp4` BlockX8 experts (E2M1 + E8M0/32, 4.25 bpw), MXFP8 PLE decoded to Q8_0, Q8_0 dense/head, native MTP/vision |
-| INT3 | 40.6 GB | 15.9 GiB | staged prebuilt `XeWay/Qwen4-35B-A3B-AutoRound-Native-INT3` (rev `ebbc2d03…`) | AutoRound3 group-128 experts (3.25 bpw) derived from the AutoRound INT4 checkpoint's own experts |
-| INT2 | 36.6 GB | 12.1 GiB | staged prebuilt `XeWay/Qwen4-35B-A3B-AutoRound-Native-INT2` (rev `ed71770a…`) | AutoRound2 group-128 experts (2.25 bpw), same derivation |
+| MXFP4 (default) | 44.7 GB | 19.6 GiB | prebuilt [`XeWay/Qwen4-35B-A3B-AutoRound-Native-MXFP4`](https://huggingface.co/XeWay/Qwen4-35B-A3B-AutoRound-Native-MXFP4) (`f9a4a1be…`), built from `intel-ai/Qwen4-35B-A3B-MXFP4-AutoRound` (`2e67c19a…`) | `kNativeMxfp4` BlockX8 experts (4.25 bpw, 17.11 GB), MXFP8→Q8_0 PLE (21.76 GB), Q8_0 dense/head, native MTP/vision; 1× B70 `xeway-2.0.0`: 5/5 sanity, tools/vision PASS, **145.5 tok/s** |
+| INT3 | 41.4 GB | 16.5 GiB | prebuilt [`XeWay/Qwen4-35B-A3B-AutoRound-Native-INT3`](https://huggingface.co/XeWay/Qwen4-35B-A3B-AutoRound-Native-INT3) (`2fb5444e…`) | Playbook mixed v2 (`3.425 bpw` avg, 13.79 GB experts): 21 protected roles lossless `Mxfp4` + 99 MSE-clipped `AutoRound3`; 1× B70 `xeway-2.0.0`: 5/5 sanity, tools/vision PASS, **156.5 tok/s** |
+| INT2 | 37.3 GB | 12.8 GiB | prebuilt [`XeWay/Qwen4-35B-A3B-AutoRound-Native-INT2`](https://huggingface.co/XeWay/Qwen4-35B-A3B-AutoRound-Native-INT2) (`10b52799…`) | Playbook mixed v2 (`2.425 bpw` avg, 9.76 GB experts): 21 protected roles MSE-`AutoRound3` + 99 MSE-`AutoRound2`; 1× B70 `xeway-2.0.0`: 4/5 sanity, tools/vision PASS, **142.0 tok/s** |
 
-`xeway get`/the TUI downloads the public upstream checkpoint and runs `tools/autoround_qwen4_native.py`
-automatically for MXFP4 (resume, disk check, SHA-256 verification; source checkpoint kept for rebuilds) and fetches
-the staged INT3/INT2 packs directly. `xeway get qwen4-35b-autoround-native MXFP4` (or `INT3`/`INT2`) writes a config
-that reads only `--pack`, with the pack's native MTP drafts and dynamic vision.
+`xeway get`/the TUI fetches the prebuilt `MXFP4`, `INT3`, and `INT2` native packs directly from Hugging Face (with
+`tools/autoround_qwen4_native.py` available to rebuild locally from `intel-ai/Qwen4-35B-A3B-MXFP4-AutoRound`).
+`xeway get qwen4-35b-autoround-native MXFP4` (or `INT3`/`INT2`) writes a config that reads only `--pack`, with the
+pack's native MTP drafts and dynamic vision.
 
 ✓ Vision · ✓ Video · – Image gen · ✓ MTP drafts · ✓ Batching
 
@@ -472,7 +472,7 @@ and streamed `MXFP8Rows` Engram, `experts.bin` + `native_experts.txt`, native `j
 | --- | ---: | --- | --- | --- |
 | MXFP4 (default) | 510.22 GB | 9.1 / 188.8 / 268.9 GiB | [`XeWay/DeepSeek-V4.1-Flash-1214-AutoRound-Native-MXFP4`](https://huggingface.co/XeWay/DeepSeek-V4.1-Flash-1214-AutoRound-Native-MXFP4) (`3686043b…`) | Load 79.9 s; **3.65–3.67 tok/s** (`draft=off`); DSpark 80.0% acc (`exact=True`); Vision + DSML PASS |
 | INT3 | 454.17 GB | 9.1 / 188.8 / 216.7 GiB | [`XeWay/DeepSeek-V4.1-Flash-1214-AutoRound-Native-INT3`](https://huggingface.co/XeWay/DeepSeek-V4.1-Flash-1214-AutoRound-Native-INT3) (`a2d2fef8…`) | Load 151.4 s; **2.39 tok/s** (`draft=off`); DSpark 78.3% acc; mixed MSE-clipped `3.425 bpw` avg |
-| INT2 | 386.22 GB | 9.1 / 188.8 / 153.5 GiB | [`XeWay/DeepSeek-V4.1-Flash-1214-AutoRound-Native-INT2`](https://huggingface.co/XeWay/DeepSeek-V4.1-Flash-1214-AutoRound-Native-INT2) (`0595e2ab…`) | Load 114.2 s; **3.85 tok/s** (`draft=off`); DSpark 97.1% acc; mixed MSE-clipped `2.425 bpw` avg |
+| INT2 | 386.22 GB | 9.1 / 188.8 / 153.5 GiB | [`XeWay/DeepSeek-V4.1-Flash-1214-AutoRound-Native-INT2`](https://huggingface.co/XeWay/DeepSeek-V4.1-Flash-1214-AutoRound-Native-INT2) (`9f24028a…`) | Load 114.2 s; **3.85 tok/s** (`draft=off`); DSpark 97.1% acc; mixed MSE-clipped `2.425 bpw` avg |
 
 Details: [`docs/DEEPSEEK41_NATIVE_PACK.md`](docs/DEEPSEEK41_NATIVE_PACK.md).
 
@@ -654,6 +654,28 @@ token/finish parity):
   **12.300 s → 10.700 s** (chunk 1024).
 
 ## Muse Glimmer 1.5 (experimental)
+
+### Muse Glimmer 1.5 30B XeWay Native (AutoRound, Playbook-aligned)
+
+`glimmer-autoround-native` · XeWay Native pack (`xeway-native-plain-v1`) · sources: `intel-ai/Muse-Glimmer-1.5-30B-MXFP4-Mixed-W4A16` (`cad6c568…`) + `meta-models/Muse-Glimmer-1.5-30B-assistant` (DFlash2) · Apache-2.0
+
+One self-contained GGUF-free native pack per tier (`xeway_model.json`, `model.meta`, `tensors.bin`/`tensors.txt`,
+50-layer native `vision.bin`/`vision.txt` with split temporal slabs for images and paired-frame video, native 5-layer
+`dflash2.pack`, and native ATEM tokenizer). Built by `tools/glimmer_native.py` with lossless Q/K RoPE row
+unpermutation, exact `+1.0` block norm shifts, and synthesized QK-norms (`3.87` / `1.0`). Defaults to exact FP16 KV
+(`13,312 B/tok` across the 13 full-attention NoPE layers; `--kv int8` opt-in).
+
+| Quant | Download | Resident (weights + DFlash2) | Hub Repository | 1× Arc Pro B70 (`xeway-2.0.0`, local NVMe, 32K, DFlash2) |
+| --- | ---: | ---: | --- | --- |
+| MXFP4 (default) | 20.38 GB | 15.38 GiB (16.51 GB) | [`XeWay/Muse-Glimmer-1.5-30B-AutoRound-Native-MXFP4`](https://huggingface.co/XeWay/Muse-Glimmer-1.5-30B-AutoRound-Native-MXFP4) (`deabc4aa…`) | Load 24.0 s; math `391` exact; sanity **5/5**; ATEM tools PASS; dynamic GPU vision single+multi PASS; **57.2 tok/s** (DFlash2 60.3% acc) |
+| INT3 | 17.80 GB | 12.98 GiB (13.94 GB) | [`XeWay/Muse-Glimmer-1.5-30B-AutoRound-Native-INT3`](https://huggingface.co/XeWay/Muse-Glimmer-1.5-30B-AutoRound-Native-INT3) (`7d172322…`) | Load 24.0 s; math `391` exact; sanity **5/5**; ATEM tools PASS; dynamic GPU vision single+multi PASS; **48.1 tok/s** (DFlash2 57.7% acc); Playbook mixed (lossless MXFP4 embed/head/boundary/NoPE + MSE-`AutoRound3`) |
+
+> **Derived `INT2` withheld:** Because Muse Glimmer 1.5 30B is a dense 52-layer model (unlike MoE models where
+> attention stays at higher precision), derived 2-bit quantization from MXFP4 failed the live `xe2` quality gate
+> (`0/5` sanity, repetition collapse) and is not published or catalog-advertised pending calibrated AutoRound W2A16
+> from BF16.
+
+### Muse Glimmer 1.5 30B (Unsloth UD)
 
 `glimmer-unsloth` · by meta-models; GGUFs by Unsloth · [huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF)
 

@@ -1482,6 +1482,8 @@ const char* PlainModel::head_name() const {
     if (rad_ != nullptr) return "output.weight";
     size_t at = 0;
     if (yskn_ && yskn_->find_tensor("lm_head") != nullptr) return "output.weight";
+    if (native_store_ != nullptr)
+        return native_store_->find("output.weight") != nullptr ? "output.weight" : "token_embd.weight";
     return model_->find("output.weight", &at) != nullptr ? "output.weight" : "token_embd.weight";
 }
 
@@ -1648,7 +1650,7 @@ int64_t PlainModel::phys_layer_of(int64_t l) const {
 
 // Resident GGUF only. Upload into one allocation instead of allocating and copying the individual tensors a
 // second time. Publish the pack and its decode views only after all uploads succeed.
-bool PlainModel::upload_prompt_pack(const GgufModel& m, W& pack,
+bool PlainModel::upload_prompt_pack(const WeightSource& m, W& pack,
                                     std::initializer_list<std::pair<std::string, W*>> parts) {
     if (prompt_pack_limit_ == 0 || stream_into_ != nullptr || parts.size() < 2 || parts.size() > 3) return false;
     struct Slice {
@@ -1689,7 +1691,7 @@ bool PlainModel::upload_prompt_pack(const GgufModel& m, W& pack,
         // Each decode view keeps the alignment of a separately allocated weight.
         if (row_bytes == 0 || len != row_bytes * t->shape[1] || len > prompt_pack_limit_ - bytes || bytes % 256 != 0)
             return false;
-        slices[n++] = {m.shard(shard).tensor_data(*t), len, (int) t->shape[1], view};
+        slices[n++] = {m.data(*t, shard), len, (int) t->shape[1], view};
         bytes += len;
         combined.n_out += (int) t->shape[1];
     }
@@ -1726,7 +1728,7 @@ bool PlainModel::upload_prompt_pack(const GgufModel& m, W& pack,
     return true;
 }
 
-bool PlainModel::load_block(const GgufModel& m, int64_t l, Block& b, std::string& err) {
+bool PlainModel::load_block(const WeightSource& m, int64_t l, Block& b, std::string& err) {
     const ModelSpec& s = spec_;
     const bool loop = s.arch == ModelArch::SenseNovaLoop;
     const bool q35 = s.arch == ModelArch::Qwen35Moe || s.arch == ModelArch::Qwen35 || loop;
@@ -2077,7 +2079,8 @@ bool PlainModel::load(const PlainOptions& opt, std::string& err) {
             nc_store_ = std::move(store);
             return load_nemochonk(err);
         }
-        if (spec_.arch == ModelArch::Hy4Flash || spec_.arch == ModelArch::DeepSeek41) {
+        if (spec_.arch == ModelArch::Hy4Flash || spec_.arch == ModelArch::DeepSeek41 ||
+            spec_.arch == ModelArch::MuseGlimmer) {
             native_store_ = std::move(store);
             // Fall through to the common setup (context, split, preflight) and load_arch, as the GGUF path does.
         } else {
@@ -2364,7 +2367,8 @@ bool PlainModel::load_stage(const PlainOptions& opt, PlainModel* root, int64_t l
             err = std::string("plain model: ") + e.what();
             return false;
         }
-        if (spec_.arch != ModelArch::Hy4Flash && spec_.arch != ModelArch::DeepSeek41) {
+        if (spec_.arch != ModelArch::Hy4Flash && spec_.arch != ModelArch::DeepSeek41 &&
+            spec_.arch != ModelArch::MuseGlimmer) {
             err = "plain model: native pack architecture '" + spec_.arch_name + "' is not supported by the stage loader";
             return false;
         }
@@ -3183,7 +3187,7 @@ bool PlainModel::load_qwen(std::string& err) {
                 return false;
         }
     } else {
-        const GgufModel& m = *model_;
+        const WeightSource m = native_store_ != nullptr ? WeightSource(*native_store_) : WeightSource(*model_);
         if (!load_hadamard(err)) return false;
         if (!load_embedding(err)) return false;
         if (last() || cpu_tail_ != nullptr) {   // the head: the last stage's (an encoder's: none; a CPU tail's: here)
@@ -3201,7 +3205,8 @@ bool PlainModel::load_qwen(std::string& err) {
     // Native .rad [QKV|Z] / [gate|up] already use their IQR paths; safetensors, .yskn and borrowed/streamed
     // blocks keep their own layouts. GGUF packs replace the original bytes; the corresponding activation slab
     // below also replaces existing slots, so neither reserves extra prefill VRAM under W0-3.
-    if (dense_ && model_ != nullptr && !rad_ && !yskn_ && !opt_.encoder && !opt_.stream_blocks && !loop_ad_.active &&
+    if (dense_ && (model_ != nullptr || native_store_ != nullptr) && !rad_ && !yskn_ && !opt_.encoder &&
+        !opt_.stream_blocks && !loop_ad_.active &&
         opt_.prompt_chunk > 0 && s.n_ff > 0 && s.n_ff % 64 == 0 && strata::env_auto("COMBINE_QKV_GU") != 0 &&
         !prefill::prefill_fp32_ref_enabled() && !k::no_xmx() && k::has_form(k::MatrixForm::f16_grouped)) {
         const auto b = PrefillVramBudget::for_device(dev_).snapshot();
@@ -3291,7 +3296,10 @@ bool PlainModel::load_qwen(std::string& err) {
                     b = blocks_[(size_t) prior];
                     b.gdn = gdn; b.attn = attn;
                 } else {
-                    ok = (rad_ != nullptr) ? load_block_rad(l, b, err) : load_block(*model_, l, b, err);
+                    ok = (rad_ != nullptr)
+                             ? load_block_rad(l, b, err)
+                             : load_block(native_store_ != nullptr ? WeightSource(*native_store_) : WeightSource(*model_),
+                                          l, b, err);
                 }
             }
         }
@@ -3303,7 +3311,7 @@ bool PlainModel::load_qwen(std::string& err) {
             if (rad_seen_rec && rad_seen_attn) start_rad_onednn_warm(l + 1);
         }
     }
-    if (st_dir_ == nullptr) {
+    if (st_dir_ == nullptr && model_ != nullptr) {
         if (!load_qsa_indexers(model_.get(), n_attn, err)) return false;
         if (loop_ad_.active && !load_loop_adapter(err)) return false;
     }
@@ -3363,7 +3371,8 @@ bool PlainModel::load_qwen(std::string& err) {
     if (rad_ != nullptr) {
         // Fallback for single-type or short .rad models that did not trigger early async warm-up during block upload.
         start_rad_onednn_warm(le_);
-    } else if (model_ != nullptr && !yskn_ && !opt_.encoder && !opt_.dry && k::onednn_dense_ok(cs_)) {
+    } else if ((model_ != nullptr || native_store_ != nullptr) && !yskn_ && !opt_.encoder && !opt_.dry &&
+               k::onednn_dense_ok(cs_)) {
         // Overlap oneDNN dense FP16 matmul JIT compilation for 1K/2K/4K prompt shapes with expert RAM/VRAM loading.
         std::set<std::pair<int64_t, int64_t>> seen;
         std::vector<k::DenseWarmShape> dnn_shapes;
@@ -7098,6 +7107,7 @@ bool PlainModel::set_positions(const int32_t* pos3, int64_t n, std::string& err)
 }
 
 bool PlainModel::load_hadamard(std::string& err) {
+    if (native_store_ != nullptr || model_ == nullptr) return true;
     const GgufFile& f = model_->shard(0);
     const MetaValue* ver = f.get("prism.hadamard.version");
     const MetaValue* tied_kv = f.get("prism.hadamard.tied_output");
@@ -7215,7 +7225,7 @@ bool PlainModel::load_hadamard(std::string& err) {
 
 bool PlainModel::load_embedding(std::string& err) {
     // the embedding stays in the mapping: a token's row is dequantized on the host (embed)
-    const GgufModel& m = *model_;
+    const WeightSource m = native_store_ != nullptr ? WeightSource(*native_store_) : WeightSource(*model_);
     size_t at = 0;
     const TensorInfo* t = m.find("token_embd.weight", &at);
     if (t == nullptr && yskn_ != nullptr) yskn_emb_ = yskn_->find_tensor("embed_tokens");
@@ -7250,7 +7260,7 @@ bool PlainModel::load_embedding(std::string& err) {
     n_vocab_ = (int64_t) t->shape[1];
     emb_row_ = k::cpu::native_row_bytes(emb_type_, spec_.n_embd);
     if (emb_row_ == 0) { err = "plain model: token_embd.weight's type has no host dequantizer"; return false; }
-    emb_ = m.shard(at).tensor_data(*t);
+    emb_ = m.data(*t, at);
     return true;
 }
 

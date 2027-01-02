@@ -163,32 +163,33 @@ class NativeVariant(unittest.TestCase):
         t = sizes[0]
         self.assertFalse(t["installed"])
         self.assertIn("xeway_model.json", t["local_missing"])
-        self.assertEqual(t["download"], 44676106912)
+        self.assertEqual(t["download"], 44676113114)
         self.assertEqual(t["resident"], 21079494144)
         self.assertEqual(X.fetch_plan(self.e, t), {"link": {}, "get": [], "bytes": 0})
-        self.assertEqual(X.native_pack_estimate(self.e), (46539536050, 44676106912))
+        self.assertEqual(X.native_pack_estimate(self.e), (46539536050, 44676113114))
         self.make_release()
         said = []
         with mock.patch.object(X, "hf_files", side_effect=OSError("offline")):
             self.assertIsNone(X.fetch(self.e, t, say=said.append))
-        self.assertTrue(any("cannot read the checkpoint file list" in s for s in said))
+        self.assertTrue(any("cannot read the staged pack file list" in s for s in said), said)
 
     def test_mxfp4_native_catalog_and_autopack_fields(self):
-        """The consolidated entry (2026-12-30): one XeWay Native family carries MXFP4 (default, built from the
-        MXFP4 checkpoint) plus the INT3/INT2 prebuilt tiers; the former split entries are retired."""
+        """The consolidated entry (2026-12-30, updated 2027-01-01): one XeWay Native family carries MXFP4
+        (default, prebuilt) plus Playbook mixed INT3/INT2 prebuilt tiers; the former split entries are retired."""
         e = X.variant(FAMILY)
         self.assertEqual(e["id"], "xeway-qwen4-35b-a3b-autoround-native")
         self.assertEqual((e["tier"], e["local_kind"], e["geometry"]), ("MXFP4", "native-pack", "qwen4_35b_a3b"))
         self.assertEqual(e["native_pack"]["repo"], "intel-ai/Qwen4-35B-A3B-MXFP4-AutoRound")
         self.assertEqual(e["native_pack"]["revision"], "2e67c19a07784c076feb057d5dc239912941d4e1")
-        self.assertEqual(X.native_pack_estimate(e), (46539536050, 44676106912))
+        self.assertEqual(e["native_pack"]["tiers"]["MXFP4"]["prebuilt_repo"], "XeWay/Qwen4-35B-A3B-AutoRound-Native-MXFP4")
+        self.assertEqual(X.native_pack_estimate(e), (46539536050, 44676113114))
         for retired in ("qwen4-35b-autoround", "qwen4-35b-autoround-mxfp4-native", "qwen4-35b-autoround-vllm"):
             self.assertIsNone(X.variant(retired), retired)
         sizes = X.hf_sizes(e)
         self.assertEqual([t["tier"] for t in sizes], ["MXFP4", "INT3", "INT2"])
         self.assertFalse(sizes[0]["installed"])
         self.assertTrue(sizes[0]["outpack"])
-        self.assertEqual(sizes[0]["download"], 44676106912)
+        self.assertEqual(sizes[0]["download"], 44676113114)
         pack = self.models / e["dir"]
         build_native_pack(pack)
         t = X.hf_sizes(e)[0]
@@ -196,7 +197,10 @@ class NativeVariant(unittest.TestCase):
         self.assertIs(X.family_of({"id": "m", "cfg": {"args": ["--pack", str(pack)], "xeway": {}}}), e)
 
     def test_autopack_downloads_reuses_checkpoint_and_runs_packer(self):
-        e = X.variant(FAMILY)
+        import copy
+        e = copy.deepcopy(X.variant(FAMILY))
+        e["native_pack"]["tiers"]["MXFP4"].pop("prebuilt_repo", None)
+        e["native_pack"]["tiers"]["MXFP4"].pop("prebuilt_revision", None)
         ap = e["native_pack"]
         ckpt = self.models / ap["dir"]
         ckpt.mkdir()
@@ -249,7 +253,7 @@ class NativeVariant(unittest.TestCase):
                 "vram_use": 3 * 30.5 * GiB, "ram_use": 84 * GiB}
         for fam, tiers in (
                 ("qwen4-35b-autoround-native",
-                 {"MXFP4": 21079494144, "INT3": 17052962304, "INT2": 13026430464}),
+                 {"MXFP4": 21079494144, "INT3": 17757605376, "INT2": 13731073536}),
                 ("qwen38-flash-next-autoround-native",
                  {"MXFP4": 70930601472, "INT3": 58242831872, "INT2": 43143337472}),
                 ("hy41flash-autoround-native",
@@ -866,6 +870,120 @@ class NemoChonkNativeVariant(unittest.TestCase):
             self.assertEqual(args["base_revision"], e["native_pack"]["base_revision"])
             self.assertEqual(args["expert_tier"], "MXFP4")
             self.assertTrue(args["q8_dense"])
+
+
+def build_glimmer_native_pack(out: Path, *, tensors: int = 4000, vision: int = 64, dflash: int = 32,
+                              tier: str = "MXFP4") -> dict:
+    out.mkdir(parents=True, exist_ok=True)
+    files = {
+        "model.meta": b"general.architecture string muse-glimmer\nmuse-glimmer.block_count u32 52\n",
+        "tensors.txt": b"# xeway native tensor store index v1\n",
+        "tensors.bin": b"t" * tensors,
+        "vision.bin": b"v" * vision,
+        "vision.txt": b"# xeway native vision source index v1\n",
+        "dflash2.pack": b"d" * dflash,
+        "tokenizer/vocab.json": b"{}\n",
+        "tokenizer/merges.txt": b"\n",
+        "tokenizer/token_type.json": b"[]\n",
+        "tokenizer/tokenizer.json": b"{}\n",
+        "tokenizer/chat_template.jinja": b"{{ messages }}\n",
+    }
+    for rel, data in files.items():
+        p = out / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(data)
+    manifest = {
+        "format": "xeway-native-plain-v1",
+        "version": 1,
+        "tier": tier,
+        "architecture": "muse-glimmer",
+        "geometry": {"num_hidden_layers": 52, "hidden_size": 6656},
+        "tensor_store": {"file": "tensors.bin", "index": "tensors.txt", "tensors": 526, "bytes": tensors},
+        "vision": {"status": "ready", "format": "xeway-native-vision-v1", "projector_type": "muse-glimmer-1.5",
+                   "file": "vision.bin", "index": "vision.txt", "tensors": 462, "bytes": vision},
+        "drafter": {"kind": "dflash2", "status": "ready", "file": "dflash2.pack", "bytes": dflash},
+        "tokenizer": {"status": "ready", "dir": "tokenizer"},
+        "files": [{"path": rel, "bytes": len(data)} for rel, data in files.items()],
+    }
+    (out / "xeway_model.json").write_text(json.dumps(manifest, indent=2) + "\n")
+    return manifest
+
+
+class GlimmerNativeVariant(unittest.TestCase):
+    FAMILY = "glimmer-autoround-native"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.models, self.configs, self.state = self.root / "models", self.root / "configs", self.root / "state"
+        for d in (self.models, self.configs, self.state):
+            d.mkdir()
+        def fake_models():
+            out = []
+            for f in sorted(self.configs.glob("*.json")):
+                try:
+                    cfg = json.loads(f.read_text())
+                except (OSError, ValueError) as ex:
+                    out.append({"id": f.stem, "path": f, "error": str(ex), "cfg": {}})
+                else:
+                    out.append({"id": f.stem, "path": f, "error": None, "cfg": cfg})
+            return out
+        for name, val in (("MODELS_DIR", self.models), ("CONFIGS", self.configs), ("STATE", self.state),
+                          ("models", fake_models)):
+            p = mock.patch.object(X, name, val)
+            p.start()
+            self.addCleanup(p.stop)
+        self.e = X.variant(self.FAMILY)
+        self.pack = self.models / self.e["dir"]
+
+    def make_release(self) -> Path:
+        rel = self.root / "release" / "xeway-glimmer-test"
+        (rel / "engine").mkdir(parents=True)
+        (rel / "engine" / "strata").write_bytes(b"E")
+        (rel / "engine" / "xestrata-vision").write_bytes(b"V")
+        (rel / "BUILDINFO").write_text("release: xeway-glimmer-test\ngeometry: flash_next\n"
+                                       "features: glimmer glimmer-dflash\n")
+        return rel
+
+    def test_glimmer_native_catalog_and_config(self):
+        e = self.e
+        self.assertIsNotNone(e)
+        self.assertEqual(e["arch"], "muse-glimmer")
+        self.assertEqual(e["tier"], "MXFP4")
+        self.assertEqual(list(e["quants"]), ["MXFP4", "INT3"])
+        self.assertEqual(e["kv_token"], 13312)
+        ap = e["native_pack"]
+        self.assertEqual(ap["repo"], "intel-ai/Muse-Glimmer-1.5-30B-MXFP4-Mixed-W4A16")
+        self.assertEqual(ap["converter"], "tools/glimmer_native.py")
+        for tier in ("MXFP4", "INT3"):
+            self.assertTrue(ap["tiers"][tier]["prebuilt_repo"].endswith("-" + tier))
+            self.assertEqual(len(ap["tiers"][tier]["prebuilt_revision"]), 40)
+
+        build_glimmer_native_pack(self.pack, tier="MXFP4")
+        rel = self.make_release()
+        t = next(x for x in X.hf_sizes(e) if x["tier"] == "MXFP4")
+        self.assertTrue(t["installed"])
+        self.assertEqual(t["local_missing"], [])
+        self.assertIs(X.family_of({"id": "m", "cfg": {"args": ["--native", str(self.pack)], "xeway": {}}}), e)
+
+        with mock.patch.object(X, "release_for", lambda ev: rel), \
+                mock.patch.object(X, "_intel_cards", lambda: [("0000:03:00.0", "a")]):
+            self.assertEqual(X.fetch(e, t, say=lambda s: None), t["id"])
+        cfg = json.loads((self.configs / f"{t['id']}.json").read_text())
+        a = cfg["args"]
+        self.assertEqual(X.arg_of(cfg, "--native"), str(self.pack))
+        self.assertNotIn("--kv", a)  # exact FP16 KV default (quality over speed)
+        self.assertEqual(X.arg_of(cfg, "--draft"), "dflash2")
+        self.assertEqual(X.arg_of(cfg, "--draft-model"), str(self.pack / "dflash2.pack"))
+        self.assertIn("--vision", a)
+        self.assertEqual(cfg["vision"]["mode"], "dynamic")
+        self.assertEqual(cfg["vision"]["mmproj"], str(self.pack / "vision.txt"))
+        self.assertEqual(cfg["vision"]["model"], str(self.pack / "xeway_model.json"))
+        self.assertTrue(cfg["vision"]["glimmer"])
+        self.assertTrue(cfg["vision"]["video"]["enabled"])
+        self.assertEqual(cfg["xeway"]["family"], self.FAMILY)
+        self.assertTrue((self.configs / t["id"] / "tokenizer" / "tokenizer.json").is_file())
 
 
 if __name__ == "__main__":

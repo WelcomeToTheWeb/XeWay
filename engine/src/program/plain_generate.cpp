@@ -179,7 +179,8 @@ bool is_ernie_arch(const std::string& arch) {
 // load, so the dense products' W8A8 choice (Gemm::llm_w8a8) and the int8 library it may load land before the
 // weights take the room.  A key it does not carry reads as 0 (a dense model's, model_spec.hpp).
 bool dense_gguf(const std::string& path, const std::string& arch) {
-    if (std::filesystem::is_directory(path) && strata::artifact::is_xeway_native_pack_dir(path)) return false;
+    if (std::filesystem::is_directory(path) && strata::artifact::is_xeway_native_pack_dir(path))
+        return arch == "muse-glimmer";
     if (arch.empty() || is_ernie_arch(arch) || arch == "suzume" || strata::artifact::is_strata_file(path) ||
         strata::artifact::is_yskn_text_file(path) || strata::rad::RadReader::probe(path) ||
         strata::rad::RadReader::probe_mix(path))
@@ -290,20 +291,62 @@ std::vector<int32_t> eos_tokens(const std::string& path, const std::string& arch
 int32_t token_id(const std::string& path, const char* text) {
     if (std::filesystem::is_directory(path) && strata::artifact::is_xeway_native_pack_dir(path)) {
         if (text == nullptr) return -1;
-        std::ifstream f(std::filesystem::path(path) / "tokenizer" / "tekken.json", std::ios::binary);
-        if (!f) return -1;
-        const std::string all((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-        const std::string needle = std::string("\"token_str\": \"") + text + "\"";
-        const size_t at = all.find(needle);
-        if (at == std::string::npos) return -1;
-        const size_t rank_pos = all.rfind("\"rank\":", at);
-        if (rank_pos == std::string::npos) return -1;
-        const char* q = all.c_str() + rank_pos + 7;
-        while (*q == ' ' || *q == '\t') ++q;
-        char* end = nullptr;
-        const long v = std::strtol(q, &end, 10);
-        if (end == q || v < 0 || v > 1000000000) return -1;
-        return (int32_t) v;
+        {
+            std::ifstream f(std::filesystem::path(path) / "tokenizer" / "tekken.json", std::ios::binary);
+            if (f) {
+                const std::string all((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+                const std::string needle = std::string("\"token_str\": \"") + text + "\"";
+                const size_t at = all.find(needle);
+                if (at != std::string::npos) {
+                    const size_t rank_pos = all.rfind("\"rank\":", at);
+                    if (rank_pos != std::string::npos) {
+                        const char* q = all.c_str() + rank_pos + 7;
+                        while (*q == ' ' || *q == '\t') ++q;
+                        char* end = nullptr;
+                        const long v = std::strtol(q, &end, 10);
+                        if (end != q && v >= 0 && v <= 1000000000) return (int32_t) v;
+                    }
+                }
+            }
+        }
+        {
+            std::ifstream f(std::filesystem::path(path) / "tokenizer" / "tokenizer.json", std::ios::binary);
+            if (f) {
+                const std::string all((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+                try {
+                    strata::artifact::manifest_detail::JsonParser p{all.data(), all.size(), 0};
+                    const auto root = p.parse_val();
+                    if (const auto* sp = root.get("special_ids")) {
+                        if (const auto* v = sp->get(text)) {
+                            const int64_t id = v->as_i64(-1);
+                            if (id >= 0) return (int32_t) id;
+                        }
+                    }
+                } catch (const std::exception&) {
+                }
+            }
+        }
+        {
+            std::ifstream f(std::filesystem::path(path) / "tokenizer" / "vocab.json", std::ios::binary);
+            if (f) {
+                const std::string all((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+                const std::string needle = std::string("\"") + text + "\"";
+                size_t at = all.find(needle);
+                while (at != std::string::npos) {
+                    const char* q = all.c_str() + at + needle.size();
+                    while (*q == ' ' || *q == '\t') ++q;
+                    if (*q == ':') {
+                        ++q;
+                        while (*q == ' ' || *q == '\t') ++q;
+                        char* end = nullptr;
+                        const long v = std::strtol(q, &end, 10);
+                        if (end != q && v >= 0 && v <= 1000000000) return (int32_t) v;
+                    }
+                    at = all.find(needle, at + 1);
+                }
+            }
+        }
+        return -1;
     }
     if (strata::artifact::is_strata_file(path) || strata::artifact::is_yskn_text_file(path)) return -1;
     if (strata::rad::RadReader::probe(path) || strata::rad::RadReader::probe_mix(path)) {

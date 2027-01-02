@@ -35,6 +35,8 @@
 // the multi-column kernel with NCOLS = 1 and the ncols = 1 layout (4 warps, 1 row, or 4 rows for small K) is the
 // single-column path, so both share one set of dot-product traits.  A warp is a sub-group of 32.
 #include "strata/kernels/autoround_g64.hpp"
+#include "strata/kernels/autoround_tiers.hpp"
+#include "strata/kernels/mxfp4.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/q8_act.hpp"
 #include "strata/kernels/iq_kernels.hpp"
@@ -543,8 +545,15 @@ bool mmvq_pair2_impl(const void* w1, const void* w2, const void* x_q8_1, float* 
 
 // the i-quants', Q4_1's and Q5_1's bodies (iq_kernels.cpp), the arguments checked as the native bodies check theirs
 template<int TY>
+constexpr int iq_body_block_elems() noexcept {
+    if constexpr (TY == 3 || TY == 7) return 32;
+    else if constexpr (TY == autoround3::kType || TY == autoround2::kType) return 128;
+    else return 256;
+}
+
+template<int TY>
 void iq_body(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
-    validate_shape(n_in, ncols, TY == 3 || TY == 7 ? 32 : 256);
+    validate_shape(n_in, ncols, iq_body_block_elems<TY>());
     if (n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
     validate_pointer(weights);
     validate_pointer(x_q8_1);
@@ -559,7 +568,7 @@ std::map<std::tuple<int, int, int>, std::unique_ptr<core::PerDevice<char>>> iq_t
 
 template<int TY>
 void iq_tune(const void* weights, int n_in, int n_out, void* stream) {
-    validate_shape(n_in, 1, TY == 3 || TY == 7 ? 32 : 256);
+    validate_shape(n_in, 1, iq_body_block_elems<TY>());
     if (n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
     validate_pointer(weights);
     auto& q = validate_stream(stream);
@@ -738,7 +747,8 @@ bool native_mmvq_supported(int ggml_type) noexcept {
            ggml_type == 12 || ggml_type == 13 || ggml_type == 14 || ggml_type == 20 ||
            ggml_type == 23 || ggml_type == 42 || ggml_type == 142 || ggml_type == 16 || ggml_type == 17 || ggml_type == 18 ||
            ggml_type == 21 || ggml_type == 22 || ggml_type == 29 || ggml_type == 19 ||
-           ggml_type == autoround_g64::kType;
+           ggml_type == autoround_g64::kType ||
+           ggml_type == kNativeMxfp4 || ggml_type == autoround3::kType || ggml_type == autoround2::kType;
 }
 
 std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out) {
@@ -761,6 +771,9 @@ std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out) {
     case 42: block_elems = 64; block_bytes = 18; break;
     case 142: block_elems = 128; block_bytes = 34; break;
     case autoround_g64::kType: block_elems = autoround_g64::kGroup; block_bytes = autoround_g64::kBlockBytes; break;
+    case kNativeMxfp4: block_elems = 256; block_bytes = (int) sizeof(mxfp4::BlockX8); break;
+    case autoround3::kType: block_elems = autoround3::kGroup; block_bytes = autoround3::kBlockBytes; break;
+    case autoround2::kType: block_elems = autoround2::kGroup; block_bytes = autoround2::kBlockBytes; break;
     case 16: case 17: case 18: case 19: case 21: case 22: case 29:
         block_elems = 256; block_bytes = (int) iq_row_bytes(ggml_type, 256); break;
     default: throw std::invalid_argument("unsupported native MMVQ GGML type");
@@ -858,6 +871,9 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
     case 21: iq_body<21>(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
     case 22: iq_body<22>(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
     case 29: iq_body<29>(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
+    case kNativeMxfp4: iq_body<kNativeMxfp4>(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
+    case autoround3::kType: iq_body<autoround3::kType>(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
+    case autoround2::kType: iq_body<autoround2::kType>(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
     default: throw std::invalid_argument("unsupported native MMVQ GGML type " + std::to_string(ggml_type));
     }
 }
@@ -946,6 +962,9 @@ void native_mmvq_tune(int ggml_type, const void* weights, int n_in, int n_out, v
     case 21: iq_tune<21>(weights, n_in, n_out, stream); break;
     case 22: iq_tune<22>(weights, n_in, n_out, stream); break;
     case 29: iq_tune<29>(weights, n_in, n_out, stream); break;
+    case kNativeMxfp4: iq_tune<kNativeMxfp4>(weights, n_in, n_out, stream); break;
+    case autoround3::kType: iq_tune<autoround3::kType>(weights, n_in, n_out, stream); break;
+    case autoround2::kType: iq_tune<autoround2::kType>(weights, n_in, n_out, stream); break;
     default: break;
     }
 }

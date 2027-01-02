@@ -110,6 +110,8 @@ inline const char* ggml_type_name(uint32_t t) {
         return "Q2_0";
     case 43:   // XeMaya: Hy4-flash's Engram table
         return "F8_E4M3";
+    case 0x58530005:   // XeWay: 256-value MXFP4 BlockX8 (8 E8M0 scales + 128 split_half code bytes)
+        return "Mxfp4";
     case 0x58530006:
         return "AutoRound4";
     case 0x58530007:
@@ -247,6 +249,10 @@ inline bool block_geometry(uint32_t t, int& elems, int& bytes) {
     case 39:   // MXFP4: 32 values = an E8M0 scale + 16 bytes of E2M1 codes (NemoChonk's MTP head's experts)
         elems = 32;
         bytes = 17;
+        return true;
+    case 0x58530005:   // MXFP4 BlockX8: 256 values = 8 E8M0 scales + 128 split_half code bytes
+        elems = 256;
+        bytes = 136;
         return true;
     case 0x58530006:   // AutoRound4 group-128: 64 code bytes + fp16 scale per 128 values
         elems = 128;

@@ -1,11 +1,14 @@
 {
   "version": 1,
-  "name": "qwen4-35b-autoround-int2-v1",
-  "description": "All 40 routed-expert layers in XeWay native AutoRound INT2 group-128 layout (AutoRound2).",
+  "name": "qwen4-35b-autoround-int2-v2",
+  "description": "Sensitivity-ranked mixed INT2 plan for Qwen4-35B-A3B (40 layers, 2.425 bpw avg): 4 boundary layers (0, 1, 38, 39) and interior full-attention (QSA) down_proj roles stay in MSE-optimal clipped AutoRound3 (3.25 bpw); remaining 99 roles use MSE-optimal clipped AutoRound2 group-128 affine (2.25 bpw) derived from intel-ai/Qwen4-35B-A3B-MXFP4-AutoRound.",
   "default": {
     "gate": "AutoRound2",
     "up": "AutoRound2",
     "down": "AutoRound2"
   },
-  "layers": []
+  "layers": [
+    {"layers": [0, 1, 38, 39], "gate": "AutoRound3", "up": "AutoRound3", "down": "AutoRound3"},
+    {"layers": [3, 7, 11, 15, 19, 23, 27, 31, 35], "down": "AutoRound3"}
+  ]
 }

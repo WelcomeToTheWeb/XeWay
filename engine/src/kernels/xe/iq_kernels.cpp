@@ -4553,6 +4553,9 @@ template void iq_gemv<19>(const void*, const void*, float*, int, int, int, void*
 template void iq_gemv<21>(const void*, const void*, float*, int, int, int, void*);
 template void iq_gemv<22>(const void*, const void*, float*, int, int, int, void*);
 template void iq_gemv<29>(const void*, const void*, float*, int, int, int, void*);
+template void iq_gemv<kNativeMxfp4>(const void*, const void*, float*, int, int, int, void*);
+template void iq_gemv<autoround3::kType>(const void*, const void*, float*, int, int, int, void*);
+template void iq_gemv<autoround2::kType>(const void*, const void*, float*, int, int, int, void*);
 
 namespace {
 // The types dq_dispatch decodes a 256-value piece of (the F16 route's dequantizers: iq_dequant_f16,

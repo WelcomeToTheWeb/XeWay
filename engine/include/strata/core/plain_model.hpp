@@ -1434,8 +1434,8 @@ private:
     bool tune_uploaded(std::string& err);
     /// Block `l`'s weights (blk.<l>.*): its mixer, norms, router and shared expert.
     uint64_t prompt_pack_limit_ = 0;                         // zero: no C9 packs or packed output layout
-    bool upload_prompt_pack(const GgufModel& m, W& pack, std::initializer_list<std::pair<std::string, W*>> parts);
-    bool load_block(const GgufModel& m, int64_t l, Block& b, std::string& err);
+    bool upload_prompt_pack(const WeightSource& m, W& pack, std::initializer_list<std::pair<std::string, W*>> parts);
+    bool load_block(const WeightSource& m, int64_t l, Block& b, std::string& err);
     /// An F32 vector or matrix, or a BF16 one widened to F32 at load (exact: Qwen3.6's MTP layer keeps its two routers
     /// in BF16).
     bool upload_f32(const WeightSource& m, const std::string& name, uint64_t elements, const float*& out, std::string& err);
