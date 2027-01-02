@@ -194,6 +194,7 @@ class XeWaySidecar(unittest.TestCase):
     def test_start_plan_allows_sidecar_without_native_engine(self):
         with mock.patch.object(X, "_intel_cards", lambda: [(A, "/a"), (B, "/b")]), \
                 mock.patch.object(X, "servers", lambda: []), \
+                mock.patch.object(X, "orphans", lambda: []), \
                 mock.patch.object(X, "port_busy", lambda p: False), \
                 mock.patch.object(X, "mem_available", lambda: 80 * X.GiB), \
                 mock.patch.object(X, "card_error", lambda c: ""):

@@ -31,10 +31,10 @@ records. For user-facing quick start, commands, and current catalog tables, star
 | --- | --- |
 | [AUTOROUND4_NATIVE_FORMAT.md](AUTOROUND4_NATIVE_FORMAT.md) | On-disk and kernel spec for native `AutoRound4` group-128 W4A16 packs |
 | [QWEN38_AUTOROUND_NATIVE.md](QWEN38_AUTOROUND_NATIVE.md) | Qwen3.8-Flash-Next GGUF-free native pack conversion and single-card qualification record |
-| [NEMOCHONK_NATIVE_PACK.md](NEMOCHONK_NATIVE_PACK.md) | NemoChonk Nano (`AutoRoundG64Rot128` + `MXFP4`/`INT4`/`INT3`/`INT2` tiers + Pixtral native vision) |
+| [NEMOCHONK_NATIVE_PACK.md](NEMOCHONK_NATIVE_PACK.md) | NemoChonk Nano (`AutoRoundG64Rot128` + `MXFP4`/`INT3`/`INT2` tiers + Pixtral native vision) |
 | [HY41FLASH_NATIVE_PACK.md](HY41FLASH_NATIVE_PACK.md) | Hy4.1-Flash native `xeway-native-plain-v1` pack (`MXFP4`/`INT3`/`INT2` + DFly2.1 drafter) |
 | [HY41FLASH_KV_INT8_DESIGN.md](HY41FLASH_KV_INT8_DESIGN.md) | Hy4.1-Flash INT8 MLA latent KV cache (`--kv int8`) design and parity verification |
-| [DEEPSEEK41_NATIVE_PACK.md](DEEPSEEK41_NATIVE_PACK.md) | DeepSeek-V4.1-Flash-1214 native pack (`MXFP4`/`INT4`/`INT3`/`INT2`, `MXFP8Rows` Engram tables, streaming build) |
+| [DEEPSEEK41_NATIVE_PACK.md](DEEPSEEK41_NATIVE_PACK.md) | DeepSeek-V4.1-Flash-1214 native pack (`MXFP4`/`INT3`/`INT2`, `MXFP8Rows` Engram tables, vision, DSpark) |
 
 ---
 
@@ -49,7 +49,7 @@ Living per-family implementation and qualification records following [MODEL_IMPL
 | [NEMOCHONK_IMPLEMENTATION.md](NEMOCHONK_IMPLEMENTATION.md) | NemoChonk Nano (Mistral 5 Nano 95B-A7B) |
 | [HY41FLASH_IMPLEMENTATION.md](HY41FLASH_IMPLEMENTATION.md) | Hy4.1-Flash (220B A12B) |
 | [DEEPSEEK_V41_FLASH_1214_IMPLEMENTATION.md](DEEPSEEK_V41_FLASH_1214_IMPLEMENTATION.md) | DeepSeek-V4.1-Flash-1214 (748B A16B) |
-| [MUSE_GLIMMER_1_5_IMPLEMENTATION.md](MUSE_GLIMMER_1_5_IMPLEMENTATION.md) | Muse Glimmer 1.5 (30B multimodal, experimental) |
+| [MUSE_GLIMMER_1_5_IMPLEMENTATION.md](MUSE_GLIMMER_1_5_IMPLEMENTATION.md) | Muse Glimmer 1.5 (30B multimodal; GGUF & XeWay Native `MXFP4`/`INT3`) |
 
 ---
 

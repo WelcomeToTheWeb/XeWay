@@ -31,8 +31,8 @@ Version **2.0.0** · Linux · **Intel Arc only** (Battlemage & Alchemist) ·
   you are giving up quality for speed. Default speedups — speculative decoding, VRAM/RAM expert tiering, shared-pass
   overlap, batched sampling, and multi-GPU execution — speed up inference without silently degrading output quality.
 - **XeWay Native packs (GGUF-free) + GGUF support.** Run Intel AutoRound native packs (**MXFP4** default, plus opt-in
-  smaller **INT4**, **INT3**, and **INT2** tiers) directly on Intel Arc — no GGUF conversion required — alongside full
-  support for GGUF quants from Unsloth, AtomicChat, AngelSlim, UkisAI, and more.
+  sensitivity-ranked mixed **INT3** and **INT2** tiers) directly on Intel Arc — no GGUF conversion required — alongside
+  full support for GGUF quants from Unsloth, AtomicChat, AngelSlim, UkisAI, and more.
 - **Big MoE models on desktop & workstation Arc cards.** Models from 6 GB up to 500+ GB run smoothly by caching hot
   experts in VRAM and streaming cold experts from RAM or local NVMe while the GPU stays busy.
 - **Scales across 1 to 8 Intel Arc GPUs.** Run one model per card, replicate across cards, split layers across cards,
@@ -52,7 +52,7 @@ Version **2.0.0** · Linux · **Intel Arc only** (Battlemage & Alchemist) ·
 
 ## Quick Model Picks
 
-XeWay's catalog includes **8 model families** (28 catalog entries across XeWay Native and GGUF). Every quant is sized
+XeWay's catalog includes **6 model families** (25 catalog entries: 6 XeWay Native + 19 GGUF). Every quant is sized
 for *your* cards and RAM inside `xeway` or `xeway sizes <family>`.
 
 | Model Family | Highlights | Typical Setup (32 GB Arc Pro B70 ref.) | Measured Decode (1 chat, MTP/draft) | Details |
@@ -62,7 +62,7 @@ for *your* cards and RAM inside `xeway` or `xeway sizes <family>`.
 | **[NemoChonk Nano](MODELS.md#nemochonk-nano)** | Mistral 5 Nano 95B (7B active); Pixtral vision, 1–16 slots, 128K ctx | 2× 32 GB cards (or `NC_SPILL=1` lower VRAM) | **78–93 tok/s** (Native / GGUF) | [NemoChonk](MODELS.md#nemochonk-nano) |
 | **[Hy4.1-Flash](MODELS.md#hy41-flash-angelslim)** | 220B (12B active) MoE; Engram table, 128K verified, image gen | 1–3+× 32 GB cards + 64–96 GB RAM | **23–26 tok/s** (3× B70 `Q8e5` MTP; up to 43 warm) | [Hy4.1-Flash](MODELS.md#hy41-flash-angelslim) |
 | **[DeepSeek-V4.1-Flash-1214](MODELS.md#deepseek-v41-flash-1214)** | 748B (16B active) MoE; native Vision, DSpark, DSML tools, 1M ctx | 1–N× 32 GB cards + 96 GB RAM + NVMe | **3.65–3.85 tok/s** (3× B70 NVMe, Native MXFP4/INT2; DSpark 78–97% acc) | [DeepSeek-V4.1](MODELS.md#deepseek-v41-flash-1214) |
-| **[Muse Glimmer 1.5](MODELS.md#muse-glimmer-15-experimental)** | 30B multimodal (experimental); images, video, DFlash2, 128K ctx | 1–2× 32 GB cards | **36–48 tok/s** (DFlash2) | [Glimmer 1.5](MODELS.md#muse-glimmer-15-experimental) |
+| **[Muse Glimmer 1.5](MODELS.md#muse-glimmer-15-experimental)** | 30B multimodal; native vision, video, ATEM tools, DFlash2, 128K ctx | 1–2× 32 GB cards | **48–57 tok/s** (XeWay Native DFlash2) · **36–48 tok/s** (GGUF DFlash2) | [XeWay Native](MODELS.md#muse-glimmer-15-30b-xeway-native-autoround-playbook-aligned) · [GGUF](MODELS.md#muse-glimmer-15-30b-unsloth-ud) |
 
 > **Note on hardware sizes:** Smaller Intel Arc cards (Arc B580 12 GB, B570 10 GB, A770 16 GB, A750 8 GB, B60 24 GB)
 > work too — experts that exceed VRAM stay in RAM or NVMe. Keep model packs and tables on **local NVMe/SSD** (never
@@ -313,7 +313,7 @@ xeway set ID compiler 2.41.16       # pin an installed Intel IGC compiler versio
 | `xeway_tui/` | Textual terminal UI (`app.py`, `model.py`, `theme.py`, `styles.tcss`, `screens/`, `widgets/`) |
 | `engine/` | Intel-only SYCL engine source (XeStrata + XeMaya + XeWay native/oneAPI 2026.3 work) |
 | `engine/serve/web/` | Read-only Hybrid Sidebar Workspace + Neural Atlas Web Console (`index.html`, `console.js`, `console.css`, 9 locales) |
-| `tools/` | Native pack converters (`autoround_qwen4_native.py`, `nemochonk_native.py`, `hy41flash_native.py`, `deepseek41_native.py`), tier plans, and `make_release.sh` |
+| `tools/` | Native pack converters (`autoround_qwen4_native.py`, `nemochonk_native.py`, `hy41flash_native.py`, `deepseek41_native.py`, `glimmer_native.py`), tier plans, and `make_release.sh` |
 | `templates/` | Built-in launch config templates per model family |
 | `packaging/`, `install.sh` | `.run`, `.deb`, `.rpm` builders and source installer |
 | `docs/` | Contracts, quantization playbook, native format specs, and qualification records ([Docs Index](docs/README.md)) |

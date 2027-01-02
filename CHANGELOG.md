@@ -16,11 +16,33 @@ Notable changes to XeWay by release. Measured numbers apply to the setup named o
 
 ### Consolidated XeWay Native Catalog, `MXFP4X4`, and INT8 KV Cache
 
-- **Consolidated MXFP4-default native catalog (`xeway`):** Unified XeWay Native entries across all 5 families with
-  **MXFP4** as the default tier (`qwen4-35b-autoround-native`, `qwen38-flash-next-autoround-native`,
-  `hy41flash-autoround-native`, `ds41-autoround-native`, `nemochonk-autoround-native`: **MXFP4 / INT3 / INT2** per
-  the Intel Quantization Playbook), retiring duplicate pre-consolidation Qwen4 GGUF/vLLM/separate-MXFP4 catalog entries
-  and double-quantized RTN `INT4` tiers on MXFP4-source models.
+- **Consolidated MXFP4-default native catalog (`xeway`):** Unified XeWay Native entries across **all 6 catalog model
+  families (17 tiers)** with **MXFP4** as the default tier (`qwen4-35b-autoround-native`,
+  `qwen38-flash-next-autoround-native`, `hy41flash-autoround-native`, `ds41-autoround-native`,
+  `nemochonk-autoround-native`, and `glimmer-autoround-native`: **MXFP4 / INT3 / INT2** on MoE families, **MXFP4 /
+  INT3** on dense Muse Glimmer 1.5 per the Intel Quantization Playbook), retiring duplicate pre-consolidation Qwen4
+  GGUF/vLLM/separate-MXFP4 entries and legacy double-quantized RTN `INT4` tiers/Hub repositories.
+- **Muse Glimmer 1.5 30B XeWay Native (`glimmer-autoround-native`):**
+  - Added dense `Mxfp4` (`0x58530005`), `AutoRound3`, and `AutoRound2` `iq_gemv`/`native_mmvq` support and
+    `PlainModel` native pack loading (`plain_model.cpp`, `plain_generate.cpp`, `xeway_native.hpp`), plus native
+    50-layer `muse-glimmer-1.5` vision loading (`vision.bin`/`vision.txt`, CPU + GPU dynamic loan) in `vision.cpp`.
+  - Added `tools/glimmer_native.py` and offline synthetic tests (`tests/test_glimmer_native.py`) packing lossless
+    MXFP4 BlockX8 weights (with lossless Q/K RoPE row unpermutation, exact `+1.0` block norm shifts, and synthesized
+    `3.87`/`1.0` QK-norms), split-slab 50-layer vision (3.85 GB), native 5-layer `dflash2.pack` (1.71 GB), and ATEM
+    tokenizer. Catalog entry defaults to exact FP16 KV (`kv_token = 13312`; `--kv int8` opt-in).
+  - Verified live on 1× Arc Pro B70 (`release/xeway-2.0.0`, local NVMe): `MXFP4` (20.38 GB / 15.38 GiB resident)
+    passed 5/5 sanity, math `391`, ATEM tools, dynamic GPU single+multi-image vision, **57.2 tok/s** (DFlash2 60.3%);
+    Playbook mixed `INT3` (17.80 GB / 12.98 GiB resident) passed 5/5 sanity, ATEM tools, dynamic GPU vision,
+    **48.1 tok/s** (DFlash2 57.7%). Derived dense `INT2` failed the live quality gate (`0/5` sanity, repetition
+    collapse) and is withheld under XeWay's quality-over-speed contract pending calibrated AutoRound W2A16.
+- **Qwen4-35B-A3B Native `MXFP4` & Playbook Mixed v2 `INT3`/`INT2` + HF Repo Hygiene:**
+  - Published prebuilt `XeWay/Qwen4-35B-A3B-AutoRound-Native-MXFP4` (`f9a4a1be…`, 44.68 GB) and upgraded `INT3`
+    (`2fb5444e…`, 41.35 GB, 3.425 bpw mixed) and `INT2` (`10b52799…`, 37.33 GB, 2.425 bpw mixed) with Playbook v2
+    boundary + interior QSA `down_proj` protection (`tools/tier_plans/qwen4-35b-autoround-*.json`), all passing live
+    `xe2` verification (145.5 / 156.5 / 142.0 tok/s with native MTP, tools, and vision).
+  - Deleted retired legacy `INT4` HF repos, super-squashed history and purged orphaned historical LFS blobs across all
+    `XeWay/*` repos (~1.29 TB reclaimed, `usedStorage == HEAD`, strictly monotonic `MXFP4 > INT3 > INT2`), and updated
+    all pinned `prebuilt_revision` SHAs in `xeway`.
 - **DeepSeek-V4.1-Flash-1214 Full XeWay Native Integration (`deepseek41`, `deepseek41-vision`, `deepseek41-dspark`):**
   - Added Playbook-aligned mixed-precision MSE-clipped `INT3` (`3.425 bpw`, 454.17 GB) and `INT2` (`2.425 bpw`,
     386.22 GB) derivation with a fused C/OpenMP F16C fast-path in `tools/deepseek41_native.py` (with automatic

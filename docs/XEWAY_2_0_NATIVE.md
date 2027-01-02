@@ -5,7 +5,7 @@ SPDX-License-Identifier: MIT
 # XeWay 2.0 — Intel Native Release Overview & Qualification Status
 
 Updated: **2027-01-01**. Status: **XeWay 2.0.0** (`VERSION = 2.0.0`, `release/xeway-2.0.0`). This document summarizes
-the Intel Native architecture shipped in XeWay 2.0.0, the five consolidated XeWay Native model families in `xeway`,
+the Intel Native architecture shipped in XeWay 2.0.0, all six consolidated XeWay Native model families in `xeway`,
 what is completed for 2.0.0, and the remaining open qualification items. For authoritative per-model benchmark tables
 and catalog fit numbers, see [MODELS.md](../MODELS.md) and each family's native-pack record; for hardware, artifact
 tier, quality-over-speed, and local-storage rules, see [INTEL_SUPPORT_CONTRACT.md](INTEL_SUPPORT_CONTRACT.md).
@@ -18,11 +18,11 @@ XeWay 2.0.0 makes **Tier A XeWay Native** (GGUF-free, Intel-native packs) the pr
 Alchemist (Xe1) and Battlemage (Xe2) GPUs on Linux, alongside first-class **Tier B GGUF** support:
 
 - **Consolidated MXFP4-default native catalog (`xeway`):** One XeWay Native catalog entry per model family across
-  **5 families**, each offering **MXFP4** (lossless default, never double-quantized to RTN INT4) plus opt-in
-  sensitivity-ranked mixed-precision **INT3** and **INT2** tiers per
+  **all 6 families**, each offering **MXFP4** (lossless default, never double-quantized to RTN INT4) plus opt-in
+  sensitivity-ranked mixed-precision **INT3** and (for MoE families) **INT2** tiers per
   [INTEL_QUANTIZATION_PLAYBOOK.md](INTEL_QUANTIZATION_PLAYBOOK.md) and
   [NATIVE_TIERED_EXPERTS.md](NATIVE_TIERED_EXPERTS.md). Pre-consolidation duplicate Qwen4 GGUF/vLLM/separate-MXFP4
-  entries and double-quantized RTN `INT4` tiers were retired on 2026-12-30.
+  entries and double-quantized RTN `INT4` tiers were retired.
 - **Intel-only engine profile (`-DXEWAY_INTEL_ONLY=ON`):** Linux x86-64, `-DSTRATA_LICENSE=free` (no CUDA/HIP/oneMKL),
   shipping `flash_next` + `qwen4_35b_a3b` and TP2 geometries in `release/xeway-2.0.0/` with verified `BUILDINFO`
   features (`hy4flash*`, `nemochonk*`, `glimmer*`, `deepseek41*`, `tensor-parallel`, `tensor-cache`, `tensor-save`).
@@ -41,24 +41,25 @@ Alchemist (Xe1) and Battlemage (Xe2) GPUs on Linux, alongside first-class **Tier
     `release/xeway-2.0.0/engine/lib/`); plain-queue L0 stream memops enabled by default, captured-graph L0 memops kept
     opt-in (`XESTRATA_STREAM_MEMOP_L0_GRAPH=1`).
 - **Textual TUI & direct pack delivery:** Modern Textual terminal UI (`xeway_tui/`, bundled `.tui-venv` in
-  `install.sh` and `.run`/`.deb`/`.rpm` packages) and `xeway get` fetch prebuilt public `XeWay/*` packs (or build
-  locally from the pinned upstream checkpoint for Qwen4 MXFP4) with SHA-256 verification, local-storage checks, and
-  automatic `--pack` config generation.
+  `install.sh` and `.run`/`.deb`/`.rpm` packages) and `xeway get` fetch prebuilt public `XeWay/*` packs across all 6
+  native families (with local rebuild converters retained under `tools/`) with SHA-256 verification, local-storage
+  checks, and automatic `--pack`/`--native` config generation.
 
 ---
 
-## 2. XeWay Native catalog families (5 families, 15 tiers)
+## 2. XeWay Native catalog families (6 families, 17 tiers)
 
-Each family has one native catalog entry in `xeway` with **MXFP4** (default), **INT3**, and **INT2** tiers (exact
-catalog pins as of 2027-01-01):
+Each family has one native catalog entry in `xeway` with **MXFP4** (default) plus opt-in Playbook mixed **INT3** (and
+**INT2** on MoE families; exact catalog pins as of 2027-01-01):
 
 | Family (`xeway` ID) | Source Checkpoint (pinned) | Native Components | Tiers & Pack / Resident Sizes | Prebuilt Hub Repos (`XeWay/*`) | Spec / Record |
 |---|---|---|---|---|---|
-| **Qwen4-35B-A3B** (`qwen4-35b-autoround-native`) | `intel-ai/Qwen4-35B-A3B-MXFP4-AutoRound` (`2e67c19a…`) | `BlockX8` MXFP4 experts, Q8_0 dense/PLE/head, native MTP & Qwen3-VL vision/video (`qwen4_35b_a3b`) | **MXFP4**: 44.68 GB / 19.6 GiB<br>**INT3**: 40.65 GB / 15.9 GiB<br>**INT2**: 36.62 GB / 12.1 GiB | MXFP4 built locally via `tools/autoround_qwen4_native.py`;<br>INT3 `…-INT3` (`124a0508…`),<br>INT2 `…-INT2` (`e943ad0c…`) | [AUTOROUND4_NATIVE_FORMAT.md](AUTOROUND4_NATIVE_FORMAT.md) |
+| **Qwen4-35B-A3B** (`qwen4-35b-autoround-native`) | `intel-ai/Qwen4-35B-A3B-MXFP4-AutoRound` (`2e67c19a…`) | `BlockX8` MXFP4 experts, Q8_0 dense/PLE/head, native MTP & Qwen3-VL vision/video (`qwen4_35b_a3b`) | **MXFP4**: 44.68 GB / 19.6 GiB<br>**INT3**: 41.35 GB / 16.5 GiB<br>**INT2**: 37.33 GB / 12.8 GiB | `…-MXFP4` (`f9a4a1be…`),<br>`…-INT3` (`2fb5444e…`),<br>`…-INT2` (`10b52799…`) | [AUTOROUND4_NATIVE_FORMAT.md](AUTOROUND4_NATIVE_FORMAT.md) |
 | **Qwen3.8-Flash-Next** (`qwen38-flash-next-autoround-native`) | `intel-ai/Qwen3.8-Flash-Next-MXFP4-BF16Attn-PLEMXFP8-CT-AutoRound` (`702d1104…`) | `BlockX8` gate/up + `BlockX4` (`0x5853000C`) down_proj, Q8_0 dense/PLE/head, native MTP & vision/video (`flash_next`) | **MXFP4**: 129.04 GB / 66.1 GiB<br>**INT3**: 116.35 GB / 54.2 GiB<br>**INT2**: 101.25 GB / 40.2 GiB | `…-MXFP4` (`a037c0ef…`),<br>`…-INT3` (`34b94e50…`),<br>`…-INT2` (`661bbee0…`) | [QWEN38_AUTOROUND_NATIVE.md](QWEN38_AUTOROUND_NATIVE.md) |
 | **NemoChonk Nano** (`nemochonk-autoround-native`) | `urakozz/NemoChonk-Nano-95B-A7B-Preview-W4A16-g64-AutoRound` (`0014ce43…`) | Lossless MXFP4 experts + block-40 MTP, `AutoRoundG64Rot128` GDP linears, Q8_0 dense/embed/head, native Pixtral vision, INT8 KV | **MXFP4**: 57.41 GB / 50.3 GiB<br>**INT3**: 47.74 GB / 41.3 GiB<br>**INT2**: 37.68 GB / 31.9 GiB | `…-MXFP4` (`9ac102df…`),<br>`…-INT3` (`14e5c1ab…`),<br>`…-INT2` (`ffe3a758…`) | [NEMOCHONK_NATIVE_PACK.md](NEMOCHONK_NATIVE_PACK.md) |
 | **Hy4.1-Flash** (`hy41flash-autoround-native`) | `intel-ai/Hy4.1-flash-MXFP4-AutoRound` (`ef8237b5…`) | `xeway-native-plain-v1`, lossless MXFP4 experts, Q8_0 dense/head & streamed Engram (67.3 GB), native `vision.{bin,txt}`, DFly2.1 (`dfly/`), INT8 MLA KV | **MXFP4**: 156.07 GB / 80.7 GiB<br>**INT3**: 140.66 GB / 66.4 GiB<br>**INT2**: 122.09 GB / 49.1 GiB | `…-MXFP4` (`98743de8…`),<br>`…-INT3` (`e3f77b3e…`),<br>`…-INT2` (`b0d97c64…`) | [HY41FLASH_NATIVE_PACK.md](HY41FLASH_NATIVE_PACK.md) |
 | **DeepSeek-V4.1-Flash-1214** (`ds41-autoround-native`) | `intel-ai/DeepSeek-V4.1-Flash-1214-MXFP4-AutoRound` (`e54d252f…`) | `xeway-native-plain-v1`, lossless MXFP4 experts, Q8_0 dense/head, `MXFP8Rows` streamed Engram (202.8 GB), native `deepseek4v` vision (0.97 GB), lossless-MXFP4 DSpark (7.94 GB), DSML tools | **MXFP4**: 510.22 GB (9.1 GiB dense)<br>**INT3**: 454.17 GB (3.425 bpw)<br>**INT2**: 386.22 GB (2.425 bpw) | `…-MXFP4` (`3686043b…`),<br>`…-INT3` (`a2d2fef8…`),<br>`…-INT2` (`9f24028a…`) | [DEEPSEEK41_NATIVE_PACK.md](DEEPSEEK41_NATIVE_PACK.md) |
+| **Muse Glimmer 1.5 30B** (`glimmer-autoround-native`) | `intel-ai/Muse-Glimmer-1.5-30B-MXFP4-Mixed-W4A16` (`cad6c568…`) + `meta-models/Muse-Glimmer-1.5-30B-assistant` | `xeway-native-plain-v1`, dense lossless MXFP4 BlockX8 (`0x58530005`) / Playbook mixed `INT3`, native 50L `vision.{bin,txt}` (images + video), native `dflash2.pack` (1.71 GB), ATEM tokenizer | **MXFP4**: 20.38 GB / 15.4 GiB<br>**INT3**: 17.80 GB / 13.0 GiB | `…-MXFP4` (`deabc4aa…`),<br>`…-INT3` (`7d172322…`) | [MUSE_GLIMMER_1_5_IMPLEMENTATION.md](MUSE_GLIMMER_1_5_IMPLEMENTATION.md) |
 
 > **Note:** On `ds41-autoround-native`, routed experts (153.5–268.9 GiB) and Engram tables (188.8 GiB) stream via
 > VRAM/RAM/NVMe tiering while only the ~9.1 GiB dense path must sit on-card; see
@@ -76,9 +77,14 @@ catalog pins as of 2027-01-01):
 - [x] **Version & release docs bumped to 2.0.0:** Updated `VERSION`, [README.md](../README.md),
       [CHANGELOG.md](../CHANGELOG.md), [MODELS.md](../MODELS.md), [docs/README.md](README.md), and
       [INTEL_SUPPORT_CONTRACT.md](INTEL_SUPPORT_CONTRACT.md).
-- [x] **Consolidated native catalog & public Hub staging:** Unified all 5 native families to one catalog entry each
-      with Playbook-aligned **MXFP4** (default) / **INT3** / **INT2** tiers, pinned revisions, byte sizes, and
-      updated Hugging Face model cards across `XeWay/*`.
+- [x] **Consolidated native catalog & clean public Hub staging:** Unified all 6 native families (17 tiers) to one
+      catalog entry each with Playbook-aligned **MXFP4** (default) / **INT3** / **INT2** tiers (MXFP4 + INT3 on dense
+      Muse Glimmer 1.5), pinned revisions, exact byte sizes, zero orphaned LFS blobs (`usedStorage == HEAD` across all
+      `XeWay/*` repos), and Basalt Hugging Face model cards.
+- [x] **Muse Glimmer 1.5 & Qwen4-35B-A3B 2.0.0 live gates:** Qualified `glimmer-autoround-native` (`MXFP4` 57.2 tok/s,
+      mixed `INT3` 48.1 tok/s, 5/5 sanity, ATEM tools, dynamic GPU vision, DFlash2) and `qwen4-35b-autoround-native`
+      (`MXFP4` 145.5 tok/s, Playbook mixed v2 `INT3` 156.5 tok/s, `INT2` 142.0 tok/s, tools & vision PASS) on 1× Arc
+      Pro B70 (`release/xeway-2.0.0`, local NVMe).
 - [x] **DeepSeek-V4.1-Flash-1214 native qualification:** Qualified `MXFP4`, mixed `INT3`, and mixed `INT2` with
       native `deepseek4v` vision, lossless-MXFP4 DSpark drafting, and DSML tool calling on 3× Arc Pro B70 from local
       NVMe (`engine/data/records/ds41-native-qual-2027-01-01.json`).
@@ -103,9 +109,11 @@ catalog pins as of 2027-01-01):
 
 ## 4. Honest open items
 
-- **Muse Glimmer 1.5 (`glimmer`):** Currently cataloged as Tier B GGUF (`glimmer-unsloth`, experimental). GGUF-free
-  XeWay Native support (lossless MXFP4 + mixed INT3/INT2, native vision/video, native DFlash2 drafter) is in
-  development and not yet catalog-shipped in 2.0.0.
+- **Muse Glimmer 1.5 (`glimmer-autoround-native`):** `MXFP4` and Playbook mixed `INT3` (with native 50L vision/video
+  and native DFlash2) passed live `xe2` gating and are shipped in 2.0.0. Derived `INT2` on this dense 30B model failed
+  the live quality gate (`0/5` sanity, repetition collapse) and is withheld under XeWay's quality-over-speed contract
+  pending calibrated AutoRound W2A16 from BF16. Full 24-question quality, paired-frame video (`ffmpeg`), and 128K
+  long-context native gates remain open.
 - **DeepSeek-V4.1-Flash-1214 native limits:** Single-chat serving (`max_par: 1`), FP16-only KV cache, GGUF
   `mmproj`/DSpark loading, and >32K long-context / Alchemist qualification remain open (tracked in
   [DEEPSEEK_V41_FLASH_1214_IMPLEMENTATION.md](DEEPSEEK_V41_FLASH_1214_IMPLEMENTATION.md)).
